@@ -873,7 +873,8 @@ pub fn Bindings(comptime App: type) type {
         pub fn onCommandOutputChunk(ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, chunk: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.commandOutput(lifecycle_id, stream, chunk);
+            // The main agent's output is drawn from its turn's messages.
+            if (messageReads(agent) != null) return tui_messages.commandOutput(lifecycle_id, stream, chunk);
             if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             try app_worker_runtime.Runtime(App).pushCommandOutput(app, agent, lifecycle_id, stream, chunk);
         }
@@ -881,7 +882,9 @@ pub fn Bindings(comptime App: type) type {
         pub fn onMcpProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.mcpProgress(lifecycle_id, text);
+            // The main agent's progress is drawn from its turn's messages.
+            if (messageReads(agent) != null) return tui_messages.mcpProgress(lifecycle_id, text);
+            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = lifecycle_id, .text = text } }, "engine");
             var label_buf: [512]u8 = undefined;
             const label = std.mem.print(
                 &label_buf,
@@ -965,14 +968,16 @@ pub fn Bindings(comptime App: type) type {
         pub fn onWebSearchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebSearchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.webSearchProgress(call_id, progress);
+            if (messageReads(agent) != null) return tui_messages.webSearchProgress(call_id, progress);
+            if (messageReads(agent) != null) tui_messages.testSourceProgress(call_id, "engine");
             app_worker_runtime.Runtime(App).pushWebSearchProgress(app, agent, call_id, progress) catch {};
         }
 
         pub fn onWebFetchProgress(ctx: *anyopaque, call_id: []const u8, progress: types.WebFetchProgress) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (messageReads(agent) != null) tui_messages.webFetchProgress(call_id, progress);
+            if (messageReads(agent) != null) return tui_messages.webFetchProgress(call_id, progress);
+            if (messageReads(agent) != null) tui_messages.testSourceProgress(call_id, "engine");
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -1220,22 +1225,22 @@ pub fn Bindings(comptime App: type) type {
             return app.resolveCommandPlacement(agent, arena, call);
         }
 
-        fn agentDescribeToolAction(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentDescribeToolAction(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.describeToolActionWithAdvertised(agent, arena, call, display_target, advertised_dynamic_tool_names);
+            return app.describeToolActionWithFacts(agent, arena, call, display_target, mcp_tool_available);
         }
 
-        fn agentDescribeToolActionCompleted(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentDescribeToolActionCompleted(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.describeToolActionCompletedWithAdvertised(agent, arena, call, display_target, advertised_dynamic_tool_names);
+            return app.describeToolActionCompletedWithFacts(agent, arena, call, display_target, mcp_tool_available);
         }
 
-        fn agentDescribeToolActionDenied(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentDescribeToolActionDenied(ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.describeToolActionDeniedWithAdvertised(agent, arena, call, display_target, label, advertised_dynamic_tool_names);
+            return app.describeToolActionDeniedWithFacts(agent, arena, call, display_target, label, mcp_tool_available);
         }
 
         fn agentDynamicToolAvailable(ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
@@ -1321,10 +1326,11 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (messageReads(agent) != null) if (handoff.full_view) |view| {
-                tui_messages.keepCommittedDiff(view.lifecycle_id.call_id, handoff.tracker.raw_path, handoff.display_source_path, handoff.tracker.previous_content, view.after_content);
+                tui_messages.keepCommittedDiff(view.lifecycle_id, handoff.tracker.raw_path, handoff.display_source_path, handoff.tracker.previous_content, view.after_content);
             };
             return .{
-                .diff = publishCommittedDiff(app, agent, handoff),
+                // The main agent's diff block is drawn from its turn's messages (`tui_tool_reader.zig`).
+                .diff = if (messageReads(agent) != null and handoff.full_view != null) .published else publishCommittedDiff(app, agent, handoff),
                 .tracker = publishCommittedTracker(app, agent, handoff),
             };
         }
@@ -1566,7 +1572,104 @@ pub fn Bindings(comptime App: type) type {
                 .served = if (comptime @hasField(App, "session_leader")) appOf(agent).session_leader.servedSession() else null,
                 .session_id = messageSessionId,
                 .command_running = messageCommandRunning,
+                .cards = .{
+                    .ctx = agent,
+                    .lifecycle = messageCardLifecycle,
+                    .command_output = messageCardOutput,
+                    .command_output_complete = messageCardOutputComplete,
+                    .mcp_progress = messageCardMcpProgress,
+                    .web_fetch_progress = messageCardWebFetchProgress,
+                    .web_search_progress = messageCardWebSearchProgress,
+                    .diff_block = messageCardDiff,
+                    .words = .{
+                        .ctx = agent,
+                        .describe_active = agentDescribeToolAction,
+                        .describe_completed = agentDescribeToolActionCompleted,
+                        .describe_denied = agentDescribeToolActionDenied,
+                        .subagent_status_renderer = subagentStatusRenderer(agent),
+                        .diff_marker_styles = .{
+                            .added = ui_render.diff_added_marker_style,
+                            .removed = ui_render.diff_removed_marker_style,
+                        },
+                    },
+                    .registry = appOf(agent).toolRegistry(agent),
+                },
             };
+        }
+
+        // The main agent's tool cards, which the message reader draws in
+        // place of the engine's own pushes (`tui_tool_reader.zig`).
+        fn messageCardLifecycle(context: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            tui_messages.testSource(event, "messages");
+            try app_worker_runtime.Runtime(App).pushToolLifecycle(appOf(agent), agent, event);
+        }
+
+        /// A chunk of a command's output; dropped once the worker is cancelled, as the engine's own push drops it.
+        fn messageCardOutput(context: *anyopaque, id: types.ToolLifecycleId, stream: command_output_content.Stream, bytes: []const u8) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
+            try app_worker_runtime.Runtime(App).pushCommandOutput(appOf(agent), agent, id, stream, bytes);
+        }
+
+        fn messageCardOutputComplete(context: *anyopaque, id: types.ToolLifecycleId) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            try app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .command_output_complete = id });
+        }
+
+        fn messageCardMcpProgress(context: *anyopaque, id: types.ToolLifecycleId, text: []const u8) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            var label_buf: [512]u8 = undefined;
+            const label = std.mem.print(
+                &label_buf,
+                "{s}● {s}{s}",
+                .{ ui_render.bold_style, text, reset_style },
+            ) catch ui_render.bold_style ++ "● MCP progress" ++ reset_style;
+            const event: types.ToolLifecycleEvent = .{ .progress = .{ .id = id, .text = label } };
+            tui_messages.testSource(event, "messages");
+            try app_worker_runtime.Runtime(App).pushToolLifecycle(appOf(agent), agent, event);
+        }
+
+        /// An edit's file change, formatted as the TUI's diff block with the TUI's own
+        /// styles: its preview, and the review rows Ctrl+O shows.
+        fn messageCardDiff(context: *anyopaque, id: types.ToolLifecycleId, change: @import("tui_tool_reader.zig").FileChangeView) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            const c_alloc = std.heap.c_allocator;
+            const styles: diff_mod.FormatStyles = .{
+                .added_fg = ui_render.diff_added_style,
+                .removed_fg = ui_render.diff_removed_style,
+                .context_fg = ui_render.dim_style,
+                .added_marker_fg = ui_render.diff_added_marker_style,
+                .removed_marker_fg = ui_render.diff_removed_marker_style,
+                .reset = ui_render.reset_style,
+            };
+            var arena_state = std.heap.ArenaAllocator.init(c_alloc);
+            defer arena_state.deinit();
+            const preview = try diff_mod.formatFileChangePreview(c_alloc, try @import("tui_tool_reader.zig").fileChangePreview(arena_state.allocator(), change), styles);
+            errdefer c_alloc.free(preview);
+            const content = try diff_mod.formatFileChangeReviewLines(c_alloc, change.review, styles);
+            errdefer c_alloc.free(content);
+            const call_id = try c_alloc.dupe(u8, id.call_id);
+            errdefer c_alloc.free(call_id);
+            tui_messages.testSourceDiff(id.call_id, "messages");
+            try app_worker_runtime.Runtime(App).pushDiffBlock(appOf(agent), agent, .{
+                .preview = preview,
+                .additions = std.math.cast(u32, change.additions) orelse return error.DiffStatOverflow,
+                .deletions = std.math.cast(u32, change.deletions) orelse return error.DiffStatOverflow,
+                .full = .{ .content = content, .lifecycle_id = .{ .turn_id = id.turn_id, .call_id = call_id } },
+            });
+        }
+
+        fn messageCardWebFetchProgress(context: *anyopaque, id: types.ToolLifecycleId, progress: types.WebFetchProgress) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            tui_messages.testSource(.{ .progress = .{ .id = id, .text = "" } }, "messages");
+            try app_worker_runtime.Runtime(App).pushWebFetchProgress(appOf(agent), agent, id.call_id, progress);
+        }
+
+        fn messageCardWebSearchProgress(context: *anyopaque, id: types.ToolLifecycleId, progress: types.WebSearchProgress) anyerror!void {
+            const agent: *AppAgent = @ptrCast(@alignCast(context));
+            tui_messages.testSource(.{ .progress = .{ .id = id, .text = "" } }, "messages");
+            try app_worker_runtime.Runtime(App).pushWebSearchProgress(appOf(agent), agent, id.call_id, progress);
         }
 
         /// Whether the main agent's managed executions still run `call_id`'s command, for its
@@ -1652,6 +1755,15 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushEvent(ctx: *anyopaque, event: WorkerEvent) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
+            // The main agent's cards and its commands' output ends come from its turn's
+            // messages (`tui_tool_reader.zig`); a turn's end is no message, so it stays.
+            if (messageReads(agent) != null) switch (event) {
+                .tool_lifecycle => |lifecycle| if (lifecycle != .turn_finished) return,
+                .command_output_complete => return,
+                else => {},
+            };
+            // A main-agent card event past this point is the engine's own; the test file says so.
+            if (event == .tool_lifecycle and messageReads(agent) != null) tui_messages.testSource(event.tool_lifecycle, "engine");
             if (event == .finish_prompt) {
                 var finished = event.finish_prompt;
                 // The turn's end capture runs here, on the agent's worker,
@@ -2624,17 +2736,17 @@ const FakeApp = struct {
         return null;
     }
 
-    fn describeToolActionWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         _ = self;
         return arena.print("run {s}", .{call.name});
     }
 
-    fn describeToolActionCompletedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         _ = self;
         return arena.print("done {s}", .{call.name});
     }
 
-    fn describeToolActionDeniedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         _ = self;
         return arena.print("denied {s} {s}", .{ call.name, label });
     }
@@ -3821,13 +3933,13 @@ const CallbackSessionApp = struct {
     fn resolveUnselectedMcpTool(_: *@This(), _: anytype, _: Allocator, _: []const u8) !?tool_mcp_runtime.SelectedTool {
         return null;
     }
-    fn describeToolActionWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionWithFacts(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, "");
     }
-    fn describeToolActionCompletedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, "");
     }
-    fn describeToolActionDeniedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, "");
     }
     fn permissionTargetForCallWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {

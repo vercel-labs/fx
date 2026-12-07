@@ -5799,13 +5799,13 @@ pub fn Runtime(comptime App: type) type {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
             const call = try shownHistoricalCall(app, agent, action_arena.allocator(), model_call);
-            const action = try app.describeToolActionDeniedWithAdvertised(
+            const action = try app.describeToolActionDeniedWithFacts(
                 agent,
                 action_arena.allocator(),
                 call,
                 historicalSessionTarget(action_arena.allocator(), labels, call),
                 "Cancelled",
-                &.{},
+                false,
             );
             const entry_id = try writeCompletedToolStatus(sink, .cancelled, action);
             const replayed_output = try writeCommandReplay(
@@ -5870,7 +5870,7 @@ pub fn Runtime(comptime App: type) type {
                         &labels.saved_output_sources,
                     );
             const label = "Cancelled";
-            const action = try app.describeToolActionDeniedWithAdvertised(agent, arena, call, target, label, &.{});
+            const action = try app.describeToolActionDeniedWithFacts(agent, arena, call, target, label, false);
             if (std.mem.eql(u8, std.mem.trim(u8, action, " "), label)) return false;
             const entry_id = try writeCompletedToolStatus(sink, .cancelled, action);
             try sink.attachHistoricalCancelledCallDetail(entry_id, call);
@@ -6113,7 +6113,7 @@ pub fn Runtime(comptime App: type) type {
             const outcome_decision = command_decision orelse terminal_action_decision orelse
                 try tool_presentation.runningCommandDecision(action_arena.allocator(), call, result.output);
             const formatted_action_base = if (deferred)
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
@@ -6122,44 +6122,44 @@ pub fn Runtime(comptime App: type) type {
                         types.context_deferred_tool_status_label
                     else
                         types.deferred_tool_result_output,
-                    &.{},
+                    false,
                 )
             else if (permission_denial_reason) |reason|
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
                     tool_admission.permissionDeniedStatusLabel(reason),
-                    &.{},
+                    false,
                 )
             else if (outcome_decision) |decision|
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
                     decision.label,
-                    &.{},
+                    false,
                 )
             else if (try tooling_presentation.subagentStatusLine(action_arena.allocator(), call, result.output)) |line|
                 line
             else if (result.status == .success)
-                try app.describeToolActionCompletedWithAdvertised(
+                try app.describeToolActionCompletedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
-                    &.{},
+                    false,
                 )
             else
-                try app.describeToolActionDeniedWithAdvertised(
+                try app.describeToolActionDeniedWithFacts(
                     agent,
                     action_arena.allocator(),
                     call,
                     action_target,
                     try tooling_presentation.subagentFailureLabel(call, result.output),
-                    &.{},
+                    false,
                 );
             // A failed MCP call's line says why, as it did live
             // (`tool_presentation.mcpFailureCause`).
@@ -6425,12 +6425,12 @@ pub fn Runtime(comptime App: type) type {
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
-            const base = try app.describeToolActionCompletedWithAdvertised(
+            const base = try app.describeToolActionCompletedWithFacts(
                 agent,
                 action_arena.allocator(),
                 call,
                 presentation.path,
-                &.{},
+                false,
             );
             const action = try tool_presentation.formatToolStatusWithStats(
                 action_arena.allocator(),
@@ -8052,7 +8052,7 @@ const TestApp = struct {
         try self.replay_events.append(self.alloc, .command_output_summary_flush);
     }
 
-    fn describeToolActionCompletedWithAdvertised(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, display_target: ?[]const u8, _: bool) ![]const u8 {
         if (self.action_description_allocates_scratch) {
             _ = try arena.dupe(u8, "temporary parsed arguments");
         }
@@ -8065,7 +8065,7 @@ const TestApp = struct {
         return arena.print("● Completed {s}", .{call.name});
     }
 
-    fn describeToolActionDeniedWithAdvertised(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, target: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         if (self.action_description_allocates_scratch) {
             _ = try arena.dupe(u8, "temporary parsed arguments");
         }
@@ -14717,10 +14717,10 @@ const Eb03SwitchApp = struct {
     fn appendAssistantTable(_: *Eb03SwitchApp, _: assistant_presentation.TablePayload) !void {}
     fn appendAssistantCodeBlock(_: *Eb03SwitchApp, _: assistant_presentation.CodeBlockPayload) !void {}
     fn appendAssistantThematicRule(_: *Eb03SwitchApp) !void {}
-    fn describeToolActionCompletedWithAdvertised(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
-    fn describeToolActionDeniedWithAdvertised(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(_: *Eb03SwitchApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
     fn toolRegistry(_: *const Eb03SwitchApp, _: anytype) tool_dispatch.Registry {
@@ -16311,10 +16311,10 @@ const SwitchSaveNoticeApp = struct {
     fn appendAssistantTable(_: *SwitchSaveNoticeApp, _: assistant_presentation.TablePayload) !void {}
     fn appendAssistantCodeBlock(_: *SwitchSaveNoticeApp, _: assistant_presentation.CodeBlockPayload) !void {}
     fn appendAssistantThematicRule(_: *SwitchSaveNoticeApp) !void {}
-    fn describeToolActionCompletedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionCompletedWithFacts(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
-    fn describeToolActionDeniedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolActionDeniedWithFacts(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: bool) ![]const u8 {
         return arena.dupe(u8, call.name);
     }
     fn toolRegistry(_: *const SwitchSaveNoticeApp, _: anytype) tool_dispatch.Registry {

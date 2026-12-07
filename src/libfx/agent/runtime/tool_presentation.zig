@@ -66,7 +66,9 @@ pub fn providerToolOnlyReads(
 /// `arguments_json` when it is one complete JSON object. A streaming call's
 /// arguments are that only once the provider has sent all of them, since no
 /// valid text can follow a complete object. Null otherwise.
-fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
+/// The arguments a streamed card shows: all of them once they are one JSON
+/// object, else none yet.
+pub fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
     const json = arguments_json orelse return null;
     const start = std.mem.trimStart(u8, json, " \t\r\n");
     if (start.len == 0 or start[0] != '{') return null;
@@ -85,6 +87,95 @@ fn fallbackToolDisplay(
     else
         tool_name;
     return if (registry.lookup(lookup_name) != null) "tool call" else tool_name;
+}
+
+/// What a streamed call's row is worded from: the tool the model invoked,
+/// with the activity and action label its streamed row starts with
+/// (`ProvisionalToolStatuses.preflight`), the label the model's provider gave
+/// the call when its arguments ended, the arguments so far, and the label the
+/// call's previous streamed row named.
+pub const StreamedCall = struct {
+    tool_name: []const u8,
+    activity_kind: types.ToolActivityKind,
+    action_label: []const u8,
+    label_value: ?[]const u8 = null,
+    arguments_json: ?[]const u8 = null,
+    previous_label: ?[]const u8 = null,
+};
+
+/// A streamed call's row: its text, the tool and activity it shows, and the
+/// label it names, which the call's next streamed row keeps. The text is
+/// null while a toolbox call names nothing yet, and its row stays hidden.
+pub const StreamedRow = struct {
+    text: ?[]const u8,
+    tool_name: []const u8,
+    activity_kind: types.ToolActivityKind,
+    label: ?[]const u8,
+};
+
+/// The row of a call whose arguments still stream, written in `buf`, as
+/// core words it and a front end words it from the call's streamed card.
+pub fn provisionalRow(arena: Allocator, registry: tool_dispatch.Registry, call: StreamedCall, buf: *[512]u8) !StreamedRow {
+    // A toolbox call's row, once its arguments arrive, reads as what it
+    // opens, runs, or searches, since the first string in them may be
+    // any of those.
+    const is_toolbox = std.mem.eql(u8, call.tool_name, toolbox.tool_name);
+    var observed_label = if (is_toolbox) null else call.label_value;
+    var observed_kind = call.activity_kind;
+    var shown_tool_name = call.tool_name;
+    const argument_label: ?[]const u8 = if (is_toolbox) resource: {
+        const json = call.arguments_json orelse break :resource null;
+        if (try toolboxBuiltinRunRow(arena, registry, json, buf)) |row| {
+            observed_label = row.label_value;
+            observed_kind = row.activity_kind;
+            shown_tool_name = row.tool_name;
+            break :resource row.label;
+        }
+        // While the arguments stream in they do not parse yet, but the
+        // action and the whole name after it already say what the call
+        // does, so its row does not read as a bare "Using" until they end.
+        const args = tool_args.parseToolArgsObject(arena, json) catch streamed: {
+            const action = tooling_presentation.toolboxStreamedAction(arena, json) catch break :resource null;
+            break :streamed tool_args.parseToolArgsObject(arena, action orelse break :resource null) catch break :resource null;
+        };
+        const spec = registry.lookup(call.tool_name) orelse break :resource null;
+        const presentation = tool_dispatch.presentationForArgs(spec.*, args);
+        const value = tool_dispatch.presentationLabelValue(presentation, args) orelse break :resource null;
+        const encoded = text_utils.encodeTerminalSafe(arena, value, buf.len) catch break :resource null;
+        if (encoded.truncated) break :resource null;
+        const formatted = formatProvisionalProgressLabel(buf, presentation.action_label, encoded.bytes) catch break :resource null;
+        observed_label = value;
+        observed_kind = presentation.activity_kind;
+        break :resource formatted;
+    } else null;
+    // A subagent call's row names its subagent once its arguments hold
+    // the name, while they stream in or once complete, and keeps a name
+    // it already shows; the first string in them is its action.
+    const is_subagent = std.mem.eql(u8, call.tool_name, "subagent");
+    if (is_subagent) {
+        observed_label = tooling_presentation.subagentStreamedAgent(call.arguments_json orelse "") orelse call.previous_label;
+    }
+    // Any other builtin call's row names its target, such as the file a
+    // read opens, once that value streams in.
+    const builtin = registry.lookup(call.tool_name);
+    const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
+        tooling_presentation.streamedLabelValue(spec.label_arg_kind, call.arguments_json orelse "")
+    else
+        null else null;
+    if (streamed_value) |value| observed_label = value;
+    const shown_label = if (is_subagent and observed_label != null)
+        (try text_utils.encodeTerminalSafe(arena, observed_label.?, 64)).bytes
+    else if (streamed_value) |value|
+        (try text_utils.encodeTerminalSafe(arena, value, 240)).bytes
+    else
+        observed_label;
+    const label = argument_label orelse try formatProvisionalProgressLabel(buf, call.action_label, shown_label);
+    return .{
+        .text = if (is_toolbox and argument_label == null) null else label,
+        .tool_name = shown_tool_name,
+        .activity_kind = observed_kind,
+        .label = observed_label,
+    };
 }
 
 pub const ProvisionalToolStatuses = struct {
@@ -169,63 +260,18 @@ pub const ProvisionalToolStatuses = struct {
         var buf: [512]u8 = undefined;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        // A toolbox call's row, once its arguments arrive, reads as what it
-        // opens, runs, or searches, since the first string in them may be
-        // any of those.
-        const is_toolbox = std.mem.eql(u8, tool_name, toolbox.tool_name);
-        var observed_label = if (is_toolbox) null else label_value;
-        var observed_kind = activity_kind;
-        var shown_tool_name = tool_name;
-        const argument_label: ?[]const u8 = if (is_toolbox) resource: {
-            const json = arguments_json orelse break :resource null;
-            if (try toolboxBuiltinRunRow(scratch.allocator(), hooks.tool_registry, json, &buf)) |row| {
-                observed_label = row.label_value;
-                observed_kind = row.activity_kind;
-                shown_tool_name = row.tool_name;
-                break :resource row.label;
-            }
-            // While the arguments stream in they do not parse yet, but the
-            // action and the whole name after it already say what the call
-            // does, so its row does not read as a bare "Using" until they end.
-            const args = tool_args.parseToolArgsObject(scratch.allocator(), json) catch streamed: {
-                const action = tooling_presentation.toolboxStreamedAction(scratch.allocator(), json) catch break :resource null;
-                break :streamed tool_args.parseToolArgsObject(scratch.allocator(), action orelse break :resource null) catch break :resource null;
-            };
-            const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
-            const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = tool_dispatch.presentationLabelValue(presentation, args) orelse break :resource null;
-            const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
-            if (encoded.truncated) break :resource null;
-            const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
-            observed_label = value;
-            observed_kind = presentation.activity_kind;
-            break :resource formatted;
-        } else null;
-        // A subagent call's row names its subagent once its arguments hold
-        // the name, while they stream in or once complete, and keeps a name
-        // it already shows; the first string in them is its action.
-        const is_subagent = std.mem.eql(u8, tool_name, "subagent");
-        if (is_subagent) {
+        const row = try provisionalRow(scratch.allocator(), hooks.tool_registry, .{
+            .tool_name = tool_name,
+            .activity_kind = activity_kind,
+            .action_label = action_label,
+            .label_value = label_value,
+            .arguments_json = arguments_json,
             // The kept name is the tracked call's own, which `recordTracked`
             // replaces below, so the row reads a copy.
-            observed_label = tooling_presentation.subagentStreamedAgent(arguments_json orelse "") orelse
-                if (self.trackedLabel(tool_id)) |kept| try scratch.allocator().dupe(u8, kept) else null;
-        }
-        // Any other builtin call's row names its target, such as the file a
-        // read opens, once that value streams in.
-        const builtin = hooks.tool_registry.lookup(tool_name);
-        const streamed_value = if (builtin) |spec| if (!is_toolbox and !is_subagent and observed_label == null)
-            tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments_json orelse "")
-        else
-            null else null;
-        if (streamed_value) |value| observed_label = value;
-        const shown_label = if (is_subagent and observed_label != null)
-            (try text_utils.encodeTerminalSafe(scratch.allocator(), observed_label.?, 64)).bytes
-        else if (streamed_value) |value|
-            (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes
-        else
-            observed_label;
-        const label = argument_label orelse try formatProvisionalProgressLabel(&buf, action_label, shown_label);
+            .previous_label = if (self.trackedLabel(tool_id)) |kept| try scratch.allocator().dupe(u8, kept) else null,
+        }, &buf);
+        const observed_label = row.label;
+        const shown_tool_name = row.tool_name;
         const recorded = try self.recordTracked(
             alloc,
             tool_id,
@@ -237,10 +283,10 @@ pub const ProvisionalToolStatuses = struct {
         // what it opens, runs, or searches, so its row never reads a bare
         // "Using": it stays hidden until that name streams in, or until the
         // call itself starts.
-        if (is_toolbox and argument_label == null) {
+        const label = row.text orelse {
             if (recorded) self.tracked.items[index].shown = false;
             return;
-        }
+        };
         self.tracked.items[index].shown = true;
         // A target is a fact for every client, so its secrets are masked, as the card's arguments are.
         const target = if (observed_label) |value| (try text_utils.encodeTerminalSafe(scratch.allocator(), try text_utils.maskSecrets(scratch.allocator(), value), 240)).bytes else null;
@@ -254,7 +300,7 @@ pub const ProvisionalToolStatuses = struct {
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
                 .presentation_group_id = self.presentation_group_id,
                 .tool_name = shown_tool_name,
-                .activity_kind = observed_kind,
+                .activity_kind = row.activity_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
                 .target = target,
                 .local_target = local_target,
@@ -323,10 +369,7 @@ pub const ProvisionalToolStatuses = struct {
         call: ToolCall,
     ) !void {
         const call_id = self.visibleId(call) orelse return;
-        const summary = try arena.print(
-            "{s} failed: {s}",
-            .{ fallbackToolDisplay(hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
-        );
+        const summary = (try streamedEndRow(arena, hooks.tool_registry, call.name, null, .failed, argumentsReason(call.argument_integrity) orelse .invalid_json)).?;
         try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = call_id },
@@ -648,14 +691,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
-            const encoded = try text_utils.encodeTerminalSafe(
-                arena,
-                detail,
-                diff.max_encoded_label_bytes,
-            );
-            const summary = try arena.print("Cancelled {s}", .{encoded.bytes});
+            const summary = (try streamedEndRow(arena, hooks.tool_registry, status.tool_name, status.label_value, .cancelled, null)).?;
             try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
@@ -674,7 +710,7 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         recovered_calls: []const ToolCall,
     ) !void {
-        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, "Connection interrupted before {s} ran", .connection_interrupted);
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, recovered_calls, .connection_interrupted);
     }
 
     /// Settles the row of each streamed start that none of `calls` finished:
@@ -687,7 +723,7 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         complete_calls: []const ToolCall,
     ) !void {
-        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, "Cut off at the output limit before {s} ran", .cut_off);
+        try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, complete_calls, .cut_off);
     }
 
     fn finishUnmatchedStarts(
@@ -697,7 +733,6 @@ pub const ProvisionalToolStatuses = struct {
         arena: Allocator,
         turn_id: u64,
         recovered_calls: []const ToolCall,
-        comptime summary_format: []const u8,
         reason: types.ToolOutcomeReason,
     ) !void {
         var index = self.tracked.items.len;
@@ -720,14 +755,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
-            const encoded = try text_utils.encodeTerminalSafe(
-                arena,
-                detail,
-                diff.max_encoded_label_bytes,
-            );
-            const summary = try arena.print(summary_format, .{encoded.bytes});
+            const summary = (try streamedEndRow(arena, hooks.tool_registry, status.tool_name, status.label_value, .failed, reason)).?;
             try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .failed, .summary = summary },
@@ -1325,13 +1353,8 @@ pub noinline fn startToolVisibleLifecycle(
     const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
     if (activity_kind == .ask) return false;
     const redacted_arguments = try text_utils.maskSecrets(arena, call.arguments_json);
-    const activity_line = if (call.argument_integrity == .valid) try hooks.describe_tool_action(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        advertised_dynamic_tool_names,
-    ) else null;
+    const mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names);
+    const activity_line = try startRow(.ofHooks(hooks), arena, call, display_target, mcp_tool_available);
     // A target is a fact for every client, so it is named from the masked arguments, as the
     // card's `rawInput` is, and a display target has its secrets masked too.
     var masked_call = call;
@@ -1356,7 +1379,7 @@ pub noinline fn startToolVisibleLifecycle(
         .command_placement = call.command_placement,
         .target = target,
         .local_arguments_json = call.arguments_json,
-        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        .mcp_tool_available = mcp_tool_available,
         .display_target = masked_display_target,
         .local_display_target = display_target,
         .argument_integrity = call.argument_integrity,
@@ -1449,21 +1472,20 @@ fn finishDeferredToolStatus(
     call: ToolCall,
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
-    const line = try hooks.describe_tool_action_denied(
-        hooks.ctx,
-        arena,
-        call,
-        null,
-        types.context_deferred_tool_status_label,
-        advertised_dynamic_tool_names,
-    );
+    const facts: types.ToolOutcomeFacts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) };
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .activity_kind = activityKindForCall(arena, hooks.tool_registry, call),
+        .kind = .deferred,
+        .facts = facts,
+    });
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .outcome = .{
             .kind = .deferred,
             .summary = line,
         },
-        .facts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
+        .facts = facts,
     } } } });
 }
 
@@ -1483,15 +1505,26 @@ fn finishDeniedToolStatusInternal(
     command_result_json: ?[]const u8,
 ) !void {
     if (!status_started) return;
-    const denied_line = try hooks.describe_tool_action_denied(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        label,
-        advertised_dynamic_tool_names,
-    );
-    const command_artifact_handle = if (activityKindForCall(arena, hooks.tool_registry, call) == .command)
+    const kind: types.ToolOutcomeKind = if (std.mem.eql(u8, label, "Cancelled"))
+        .cancelled
+    else if (std.mem.eql(u8, label, "Failed"))
+        .failed
+    else
+        .denied;
+    const facts: types.ToolOutcomeFacts = .{
+        .reason = reason,
+        .not_executed_cause = not_executed_cause,
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+    };
+    const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
+    const denied_line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activity_kind,
+        .kind = kind,
+        .facts = facts,
+    });
+    const command_artifact_handle = if (activity_kind == .command)
         try commandArtifactHandle(arena, command_result_json)
     else
         null;
@@ -1504,19 +1537,10 @@ fn finishDeniedToolStatusInternal(
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .outcome = .{
-                .kind = if (std.mem.eql(u8, label, "Cancelled"))
-                    .cancelled
-                else if (std.mem.eql(u8, label, "Failed"))
-                    .failed
-                else
-                    .denied,
+                .kind = kind,
                 .summary = denied_line,
             },
-            .facts = .{
-                .reason = reason,
-                .not_executed_cause = not_executed_cause,
-                .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-            },
+            .facts = facts,
             .result = safe_result,
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
@@ -1536,20 +1560,19 @@ pub fn finishCancelledToolStatus(
 ) !void {
     if (!status_started) return;
     const stopped_waiting = try isShellWaitCall(arena, call);
-    const label = if (stopped_waiting) "Stopped waiting for" else "Cancelled";
-    const line = try hooks.describe_tool_action_denied(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        label,
-        advertised_dynamic_tool_names,
-    );
-    const command_activity = activityKindForCall(
-        arena,
-        hooks.tool_registry,
-        call,
-    ) == .command;
+    const facts: types.ToolOutcomeFacts = .{
+        .reason = if (stopped_waiting) .stopped_waiting else null,
+        .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+    };
+    const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activity_kind,
+        .kind = .cancelled,
+        .facts = facts,
+    });
+    const command_activity = activity_kind == .command;
     const shell_command = command_activity and std.mem.eql(u8, call.name, "shell");
     const command_artifact_handle = if (command_activity and !shell_command)
         commandArtifactHandle(arena, result.command_result_json) catch |err| blk: {
@@ -1569,10 +1592,7 @@ pub fn finishCancelledToolStatus(
             .kind = .cancelled,
             .summary = line,
         },
-        .facts = .{
-            .reason = if (stopped_waiting) .stopped_waiting else null,
-            .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
-        },
+        .facts = facts,
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } } } });
@@ -1611,43 +1631,24 @@ pub fn publishSubagentCompletionPreview(
     advertised_dynamic_tool_names: []const []const u8,
 ) !bool {
     if (!std.mem.eql(u8, call.name, "subagent")) return false;
-    const base_line = if (try tooling_presentation.subagentStatusLine(
-        arena,
-        call,
-        result.model_output,
-    )) |line|
-        try arena.print("● {s}", .{line})
-    else switch (result.status) {
-        .success => try hooks.describe_tool_action_completed(
-            hooks.ctx,
-            arena,
-            call,
-            null,
-            advertised_dynamic_tool_names,
-        ),
-        .failure => try hooks.describe_tool_action_denied(
-            hooks.ctx,
-            arena,
-            call,
-            null,
-            try tooling_presentation.subagentFailureLabel(call, result.model_output),
-            advertised_dynamic_tool_names,
-        ),
-    };
-    const line = if (result.subagent_completion) |status|
-        renderedSubagentSummary(hooks, arena, base_line, status)
-    else
-        base_line;
-    var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
-    subagent.status = result.subagent_completion;
-    const says_something = subagent.ok != null or subagent.roster != null or subagent.delivery != null or subagent.pending or subagent.status != null;
+    const subagent = try subagentOutcomeFacts(arena, call, result);
+    const line = try subagentPreviewRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .activity_kind = activityKindForCall(arena, hooks.tool_registry, call),
+        .kind = if (result.status == .success) .completed else .failed,
+        .facts = .{
+            .subagent = subagent,
+            .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names),
+        },
+        .result_text = result.model_output,
+    });
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .text = line,
         .subagent_preview = .{
             .kind = if (result.status == .success) .completed else .failed,
             .error_code = try tooling_presentation.subagentErrorCode(arena, result.model_output),
-            .subagent = if (says_something) subagent else null,
+            .subagent = subagent,
         },
     } } } });
     return true;
@@ -1695,96 +1696,34 @@ pub fn finishExecutedToolStatus(
     } else if (terminal_action_decision != null) {
         terminalActionFacts(&facts, result_memory.terminal_action_presentation.?);
     }
-    if (std.mem.eql(u8, call.name, "subagent")) {
-        var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
-        subagent.status = result.subagent_completion;
-        if (subagent.ok != null or subagent.roster != null or subagent.delivery != null or subagent.pending or subagent.status != null) {
-            facts.subagent = subagent;
-        }
-    }
-    const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
-        line
-    else if (outcome_decision) |decision| blk: {
-        const base = try hooks.describe_tool_action_denied(
-            hooks.ctx,
-            arena,
-            call,
-            display_target,
-            decision.label,
-            advertised_dynamic_tool_names,
-        );
-        break :blk if (decision.detail) |detail|
-            try arena.print("{s}: {s}", .{ base, detail })
-        else
-            base;
-    } else switch (result.status) {
-        .success => if (file_mutation_contract.resultIsNoop(call.name, result.model_output)) noop: {
+    facts.subagent = try subagentOutcomeFacts(arena, call, result);
+    const kind: types.ToolOutcomeKind = if (outcome_decision) |decision|
+        decision.outcome
+    else if (result.status == .success)
+        .completed
+    else
+        .failed;
+    const subagent_line = if (facts.subagent) |subagent|
+        try tooling_presentation.subagentStatusLineFromFacts(arena, call, subagent)
+    else
+        null;
+    if (subagent_line == null and outcome_decision == null) switch (result.status) {
+        .success => if (file_mutation_contract.resultIsNoop(call.name, result.model_output)) {
             facts.reason = .unchanged;
             facts.message = (try text_utils.encodeTerminalSafeInline(arena, result.model_output, 256)).bytes;
-            break :noop result.model_output;
-        } else try hooks.describe_tool_action_completed(
-            hooks.ctx,
-            arena,
-            call,
-            display_target,
-            advertised_dynamic_tool_names,
-        ),
-        .failure => blk: {
-            const base = try hooks.describe_tool_action_denied(
-                hooks.ctx,
-                arena,
-                call,
-                display_target,
-                try tooling_presentation.subagentFailureLabel(call, display_result),
-                advertised_dynamic_tool_names,
-            );
-            if (std.mem.eql(u8, call.name, "shell")) {
-                if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
-                    facts.reason = .ended_with_fx;
-                    break :blk try arena.print("{s} · ended when fx exited", .{base});
-                }
-                if (try tool_result_errors.inspectTerminalActionFieldCorrection(
-                    arena,
-                    display_result,
-                )) |correction| {
-                    facts.invalid_fields = correction.invalid_field_count;
-                    break :blk try arena.print(
-                        "{s} · {d} invalid field{s}",
-                        .{
-                            base,
-                            correction.invalid_field_count,
-                            if (correction.invalid_field_count == 1) "" else "s",
-                        },
-                    );
-                }
-            }
-            const detail = (try failureStatusDetail(
-                arena,
-                call,
-                result,
-                display_result,
-                advertised_dynamic_tool_names,
-            )) orelse break :blk base;
-            if (detail.len == 0) break :blk base;
-            if (argumentsReason(call.argument_integrity)) |reason| {
-                facts.reason = reason;
-            } else {
-                facts.message = detail;
-            }
-            break :blk try arena.print("{s}: {s}", .{ base, detail });
         },
+        .failure => try failureFacts(arena, &facts, call, result, display_result, advertised_dynamic_tool_names),
     };
-    const summary_line = if (result.web_fetch_completion) |completion|
-        try formatWebFetchCompletion(arena, base_line, completion)
-    else if (result.web_search_completion) |completion|
-        try formatWebSearchCompletion(arena, base_line, completion)
-    else if (result.subagent_completion) |status|
-        renderedSubagentSummary(hooks, arena, base_line, status)
-    else
-        base_line;
-    const line = if (diff_entry) |payload| blk: {
-        break :blk try formatToolStatusWithStats(arena, summary_line, payload.additions, payload.deletions, hooks.diff_marker_styles);
-    } else summary_line;
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activity_kind,
+        .kind = kind,
+        .facts = facts,
+        .noop_text = result.model_output,
+        .result_text = display_result,
+        .diff_stats = if (diff_entry) |payload| .{ .additions = payload.additions, .deletions = payload.deletions } else null,
+    });
     const shell_command = activity_kind == .command and
         std.mem.eql(u8, call.name, "shell");
     const presentation_result = try presentedToolResult(
@@ -1813,12 +1752,7 @@ pub fn finishExecutedToolStatus(
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .outcome = .{
-                .kind = if (outcome_decision) |decision|
-                    decision.outcome
-                else if (result.status == .success)
-                    .completed
-                else
-                    .failed,
+                .kind = kind,
                 .summary = line,
             },
             .result = presentation_result,
@@ -1829,6 +1763,243 @@ pub fn finishExecutedToolStatus(
             .facts = facts,
         },
     } } });
+}
+
+/// The facts of a failed call's end that its row words after its label: a
+/// `shell` session that ended with fx, how many fields of a `shell` request
+/// were invalid, or why it failed (`failureStatusDetail`).
+fn failureFacts(
+    arena: Allocator,
+    facts: *types.ToolOutcomeFacts,
+    call: ToolCall,
+    result: ToolExecutionResult,
+    display_result: []const u8,
+    advertised_dynamic_tool_names: []const []const u8,
+) !void {
+    if (std.mem.eql(u8, call.name, "shell")) {
+        if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
+            facts.reason = .ended_with_fx;
+            return;
+        }
+        if (try tool_result_errors.inspectTerminalActionFieldCorrection(arena, display_result)) |correction| {
+            facts.invalid_fields = correction.invalid_field_count;
+            return;
+        }
+    }
+    const detail = (try failureStatusDetail(arena, call, result, display_result, advertised_dynamic_tool_names)) orelse return;
+    if (detail.len == 0) return;
+    if (argumentsReason(call.argument_integrity)) |reason| {
+        facts.reason = reason;
+    } else {
+        facts.message = detail;
+    }
+}
+
+/// What words a row beyond its call's facts: the host's describe hooks,
+/// which word a call's start, its success or a labelled end from the call
+/// alone, the
+/// renderer of a subagent's status line, and the colors of a change's
+/// line counts.
+pub const RowWords = struct {
+    ctx: *anyopaque,
+    describe_active: @FieldType(AgentRuntimeDeps, "describe_tool_action"),
+    describe_completed: @FieldType(AgentRuntimeDeps, "describe_tool_action_completed"),
+    describe_denied: @FieldType(AgentRuntimeDeps, "describe_tool_action_denied"),
+    subagent_status_renderer: ?types.SubagentStatusRenderer = null,
+    diff_marker_styles: runtime_deps.DiffMarkerStyles = .{},
+
+    pub fn ofHooks(hooks: *const AgentRuntimeDeps) RowWords {
+        return .{
+            .ctx = hooks.ctx,
+            .describe_active = hooks.describe_tool_action,
+            .describe_completed = hooks.describe_tool_action_completed,
+            .describe_denied = hooks.describe_tool_action_denied,
+            .subagent_status_renderer = hooks.subagent_status_renderer,
+            .diff_marker_styles = hooks.diff_marker_styles,
+        };
+    }
+};
+
+/// The subagent's status when its turn ended, which its row shows on a line
+/// of its own. Only the subagent tool reports one, and its call reaches core
+/// as a `subagent` call, a toolbox run of it too (`toolboxRunSubject`).
+fn subagentStatus(facts: types.ToolOutcomeFacts) ?types.SubagentStatus {
+    const subagent = facts.subagent orelse return null;
+    return subagent.status;
+}
+
+/// The lines a call's change added and removed.
+pub const DiffStats = struct {
+    additions: usize,
+    deletions: usize,
+};
+
+/// A call that ended, as a front end has it from the call's card and
+/// outcome, which its row is worded from (`outcomeRow`).
+pub const EndedCall = struct {
+    call: ToolCall,
+    display_target: ?[]const u8 = null,
+    activity_kind: types.ToolActivityKind,
+    kind: types.ToolOutcomeKind,
+    facts: types.ToolOutcomeFacts,
+    /// What the row of a file change that changed nothing reads, when
+    /// `facts.reason` is `unchanged`: the tool's result.
+    noop_text: []const u8 = "",
+    /// The result a failed `subagent` call's label reads its error code from.
+    result_text: []const u8 = "",
+    diff_stats: ?DiffStats = null,
+};
+
+/// The row of a call that starts, from its card: what the host's describe
+/// hook words for it, or null for a call whose arguments are no JSON object,
+/// which has no start row.
+pub fn startRow(words: RowWords, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) !?[]const u8 {
+    if (call.argument_integrity != .valid) return null;
+    return try words.describe_active(words.ctx, arena, call, display_target, mcp_tool_available);
+}
+
+/// The row of a call that only streamed, whose card never started, when it
+/// ends: cancelled, or cut off at the output limit or by a broken connection
+/// before it ran, naming what its streamed row named (`label`) or else its
+/// tool; or failed on arguments that are no JSON object, naming its tool.
+/// Null for any other end.
+pub fn streamedEndRow(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    tool_name: []const u8,
+    label: ?[]const u8,
+    kind: types.ToolOutcomeKind,
+    reason: ?types.ToolOutcomeReason,
+) !?[]const u8 {
+    const tool = fallbackToolDisplay(registry, tool_name);
+    if (kind == .failed) if (reason) |value| switch (value) {
+        .invalid_json => return try arena.print("{s} failed: invalid JSON arguments", .{tool}),
+        .non_object_arguments => return try arena.print("{s} failed: non-object arguments", .{tool}),
+        else => {},
+    };
+    const named = (try text_utils.encodeTerminalSafe(arena, label orelse tool, diff.max_encoded_label_bytes)).bytes;
+    return switch (kind) {
+        .cancelled => try arena.print("Cancelled {s}", .{named}),
+        .failed => if (reason) |value| switch (value) {
+            .cut_off => try arena.print("Cut off at the output limit before {s} ran", .{named}),
+            .connection_interrupted => try arena.print("Connection interrupted before {s} ran", .{named}),
+            else => null,
+        } else null,
+        .completed, .denied, .deferred => null,
+    };
+}
+
+/// The row of a call that ended, from its kind and facts: a deferred, denied
+/// or cancelled call's label (`unrunLabel`), or the row of a call that ran
+/// and completed or failed (`executedRow`). A deferred call's row names no
+/// display target.
+pub fn outcomeRow(words: RowWords, arena: Allocator, ended: EndedCall) ![]const u8 {
+    const label = unrunLabel(ended.kind, ended.facts.reason) orelse return executedRow(words, arena, ended);
+    const display_target = if (ended.kind == .deferred) null else ended.display_target;
+    return words.describe_denied(words.ctx, arena, ended.call, display_target, label, ended.facts.mcp_tool_available);
+}
+
+/// The row a finished subagent call shows before core settles its end
+/// (`publishSubagentCompletionPreview`): its end's row, with the glyph a
+/// progress row puts before the subagent's own line.
+pub fn subagentPreviewRow(words: RowWords, arena: Allocator, ended: EndedCall) ![]const u8 {
+    const subagent = ended.facts.subagent orelse return executedRow(words, arena, ended);
+    const line = (try tooling_presentation.subagentStatusLineFromFacts(arena, ended.call, subagent)) orelse
+        return executedRow(words, arena, ended);
+    const base = try arena.print("● {s}", .{line});
+    const status = subagent.status orelse return base;
+    return renderedSubagentSummary(words, arena, base, status);
+}
+
+/// The label of a deferred, denied or cancelled call's row, from its kind
+/// and reason, or null for a call that completed or failed. A cancelled
+/// `shell` action reads "Cancelled" too, as `terminalActionOutcomeDecision`
+/// words it.
+fn unrunLabel(kind: types.ToolOutcomeKind, reason: ?types.ToolOutcomeReason) ?[]const u8 {
+    return switch (kind) {
+        .deferred => types.context_deferred_tool_status_label,
+        .denied => deniedLabel(reason),
+        .cancelled => if (reason == .stopped_waiting) "Stopped waiting for" else "Cancelled",
+        .completed, .failed => null,
+    };
+}
+
+/// A denial's label, from its reason: "Not executed" for a call a check
+/// stopped, or the permission denial's own label. Core ends a call as
+/// denied only with one of these reasons (`UnrunEnd`); "Denied" stands for
+/// any other.
+fn deniedLabel(reason: ?types.ToolOutcomeReason) []const u8 {
+    const value = reason orelse return "Denied";
+    if (value == .not_executed) return types.deferred_tool_result_output;
+    const denial = runtime_tool_admission.permissionDenialOfReason(value) orelse return "Denied";
+    return runtime_tool_admission.permissionDeniedStatusLabel(denial);
+}
+
+/// The row of a call that ran and ended, from its facts: a subagent's own
+/// line, a command's or a `shell` action's end (`outcomeDecisionFromFacts`),
+/// or a plain success or failure, then a web fetch's, a web search's or a
+/// subagent's details and a change's line counts.
+fn executedRow(words: RowWords, arena: Allocator, ended: EndedCall) ![]const u8 {
+    const call = ended.call;
+    const facts = ended.facts;
+    const subagent_line = if (facts.subagent) |subagent|
+        try tooling_presentation.subagentStatusLineFromFacts(arena, call, subagent)
+    else
+        null;
+    const base_line = if (subagent_line) |line|
+        line
+    else if (try outcomeDecisionFromFacts(arena, call, ended.activity_kind, ended.kind, facts)) |decision| blk: {
+        const base = try words.describe_denied(words.ctx, arena, call, ended.display_target, decision.label, facts.mcp_tool_available);
+        break :blk if (decision.detail) |detail|
+            try arena.print("{s}: {s}", .{ base, detail })
+        else
+            base;
+    } else if (ended.kind == .completed) blk: {
+        if (facts.reason == .unchanged) break :blk ended.noop_text;
+        break :blk try words.describe_completed(words.ctx, arena, call, ended.display_target, facts.mcp_tool_available);
+    } else blk: {
+        const base = try words.describe_denied(
+            words.ctx,
+            arena,
+            call,
+            ended.display_target,
+            try tooling_presentation.subagentFailureLabel(call, ended.result_text),
+            facts.mcp_tool_available,
+        );
+        if (std.mem.eql(u8, call.name, "shell")) {
+            if (facts.reason == .ended_with_fx) break :blk try arena.print("{s} · ended when fx exited", .{base});
+            if (facts.invalid_fields) |count| {
+                break :blk try arena.print("{s} · {d} invalid field{s}", .{ base, count, if (count == 1) "" else "s" });
+            }
+        }
+        const reason_detail: ?[]const u8 = if (facts.reason) |reason| switch (reason) {
+            .invalid_json => "invalid JSON arguments",
+            .non_object_arguments => "non-object arguments",
+            else => null,
+        } else null;
+        const detail = reason_detail orelse facts.message orelse break :blk base;
+        break :blk try arena.print("{s}: {s}", .{ base, detail });
+    };
+    const summary_line = if (facts.web_fetch) |completion|
+        try formatWebFetchCompletion(arena, base_line, completion)
+    else if (facts.web_search) |completion|
+        try formatWebSearchCompletion(arena, base_line, completion)
+    else if (subagentStatus(facts)) |status|
+        renderedSubagentSummary(words, arena, base_line, status)
+    else
+        base_line;
+    const stats = ended.diff_stats orelse return summary_line;
+    return formatToolStatusWithStats(arena, summary_line, stats.additions, stats.deletions, words.diff_marker_styles);
+}
+
+/// What a `subagent` call's result says, with the subagent's status when its
+/// turn ended, or null for any other call or a result that says nothing.
+fn subagentOutcomeFacts(arena: Allocator, call: ToolCall, result: ToolExecutionResult) !?types.SubagentOutcomeFacts {
+    if (!std.mem.eql(u8, call.name, "subagent")) return null;
+    var subagent = try tooling_presentation.subagentResultFacts(arena, result.model_output);
+    subagent.status = result.subagent_completion;
+    if (subagent.ok == null and subagent.roster == null and subagent.delivery == null and !subagent.pending and subagent.status == null) return null;
+    return subagent;
 }
 
 /// Why a call's arguments failed, or null for valid arguments.
@@ -2556,10 +2727,7 @@ pub fn terminalActionOutcomeDecision(
             .condition_met => .{ .outcome = .completed, .label = "Condition met for" },
             .safety_ceiling => .{ .outcome = .completed, .label = "Wait limit reached for" },
             .cancelled => .{ .outcome = .cancelled, .label = "Cancelled" },
-            .exited => |code| .{
-                .outcome = if (code == 0) .completed else .failed,
-                .label = try arena.print("Exited {d}", .{code}),
-            },
+            .exited => |code| try exitedDecision(arena, code),
             .signal => |signal| .{
                 .outcome = .failed,
                 .label = try arena.print("Terminated by signal {d}", .{signal}),
@@ -2574,6 +2742,51 @@ pub fn terminalActionOutcomeDecision(
                 .detail = failed.detail(),
             },
     };
+}
+
+fn exitedDecision(arena: Allocator, code: i64) !ToolOutcomeDecision {
+    return .{
+        .outcome = if (code == 0) .completed else .failed,
+        .label = try arena.print("Exited {d}", .{code}),
+    };
+}
+
+/// The label and kind a command's or a `shell` action's end gives its row,
+/// from the facts core sends for it (`commandFacts`, `terminalActionFacts`),
+/// as `commandOutcomeDecision`, `runningCommandDecision` and
+/// `terminalActionOutcomeDecision` word them. A command's facts come first,
+/// as core decides a command's end before a `shell` action's. A cancelled
+/// `shell` action has no fact but its `kind`. Null when the facts name no
+/// such end, and the row reads as a plain success or failure.
+pub fn outcomeDecisionFromFacts(
+    arena: Allocator,
+    call: ToolCall,
+    activity_kind: types.ToolActivityKind,
+    kind: types.ToolOutcomeKind,
+    facts: types.ToolOutcomeFacts,
+) !?ToolOutcomeDecision {
+    if (activity_kind == .command) {
+        if (facts.exit_code) |code| return try commandOutcomeDecision(arena, .{ .exit_code = code });
+        if (facts.signal) |signal| return try commandOutcomeDecision(arena, .{ .signal = signal });
+        if (facts.reason) |reason| switch (reason) {
+            .timed_out => return try commandOutcomeDecision(arena, .timed_out),
+            .output_capture_failed => return try commandOutcomeDecision(arena, .output_capture_failed),
+            .still_running => return .{ .outcome = .completed, .label = still_running_label },
+            else => {},
+        };
+    }
+    if (!std.mem.eql(u8, call.name, "shell")) return null;
+    if (facts.terminal_failure) |failure| return try terminalActionOutcomeDecision(arena, .{ .failed = failure });
+    if (facts.reason) |reason| switch (reason) {
+        .started => return try terminalActionOutcomeDecision(arena, .{ .returned = .started }),
+        .condition_met => return try terminalActionOutcomeDecision(arena, .{ .returned = .condition_met }),
+        .wait_limit_reached => return try terminalActionOutcomeDecision(arena, .{ .returned = .safety_ceiling }),
+        else => {},
+    };
+    if (facts.exit_code) |code| return try exitedDecision(arena, code);
+    if (facts.signal) |signal| return try terminalActionOutcomeDecision(arena, .{ .returned = .{ .signal = signal } });
+    if (kind == .cancelled) return try terminalActionOutcomeDecision(arena, .{ .returned = .cancelled });
+    return null;
 }
 
 fn failureStatusDetail(
@@ -2736,20 +2949,14 @@ pub fn finishCommittedFileStatus(
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     if (!status_started) return;
-    const base_line = try hooks.describe_tool_action_completed(
-        hooks.ctx,
-        arena,
-        call,
-        display_target,
-        advertised_dynamic_tool_names,
-    );
-    const line = try formatToolStatusWithStats(
-        arena,
-        base_line,
-        preview.additions,
-        preview.deletions,
-        hooks.diff_marker_styles,
-    );
+    const line = try outcomeRow(.ofHooks(hooks), arena, .{
+        .call = call,
+        .display_target = display_target,
+        .activity_kind = activityKindForCall(arena, hooks.tool_registry, call),
+        .kind = .completed,
+        .facts = .{ .mcp_tool_available = dynamicToolAvailable(hooks, call.name, advertised_dynamic_tool_names) },
+        .diff_stats = .{ .additions = preview.additions, .deletions = preview.deletions },
+    });
     try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
@@ -2785,12 +2992,12 @@ test "a committed file change tells the transcript the file core resolved" {
 }
 
 fn renderedSubagentSummary(
-    hooks: *const AgentRuntimeDeps,
+    words: RowWords,
     arena: Allocator,
     base: []const u8,
     status: types.SubagentStatus,
 ) []const u8 {
-    const renderer = hooks.subagent_status_renderer orelse return base;
+    const renderer = words.subagent_status_renderer orelse return base;
     var buf: [256]u8 = undefined;
     const status_line = renderer.render(&buf, status);
     if (status_line.len == 0) return base;
@@ -2898,10 +3105,10 @@ const ProvisionalStatusTestCapture = struct {
     fn noopRequestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: types.PermissionMode, _: []const types.PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
         return .{ .decision = .once, .execution_authority = .ordinary };
     }
-    fn describeToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+    fn describeToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
         return arena.print("started {s}", .{call.name});
     }
-    fn describeDeniedToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
+    fn describeDeniedToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         return arena.print("{s} {s}", .{ label, call.name });
     }
     fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
@@ -4595,7 +4802,7 @@ test "terminal path scope failure appends the exact status detail" {
             _: ToolCall,
             _: ?[]const u8,
             label: []const u8,
-            _: []const []const u8,
+            _: bool,
         ) ![]const u8 {
             return target.print("{s} start", .{label});
         }
@@ -4883,6 +5090,336 @@ test "terminal action outcomes map to one typed visible decision" {
             try std.testing.expect(decision.detail == null);
         }
     }
+}
+
+test "a front end words a command's or a shell action's end from the outcome's facts as core does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const run: ToolCall = .{ .id = "r", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build\"}" };
+    const Expect = struct {
+        fn same(want: ToolOutcomeDecision, got: ?ToolOutcomeDecision) !void {
+            const decision = got orelse return error.TestExpectedDecision;
+            try std.testing.expectEqual(want.outcome, decision.outcome);
+            try std.testing.expectEqualStrings(want.label, decision.label);
+            if (want.detail) |detail| {
+                try std.testing.expectEqualStrings(detail, decision.detail orelse return error.TestExpectedDetail);
+            } else {
+                try std.testing.expect(decision.detail == null);
+            }
+        }
+    };
+    const processes = [_]types.CommandProcessPresentation{ .{ .exit_code = 0 }, .{ .exit_code = 2 }, .{ .signal = 9 }, .timed_out, .output_capture_failed };
+    for (processes) |process| {
+        var facts: types.ToolOutcomeFacts = .{};
+        commandFacts(&facts, process);
+        const want = (try commandOutcomeDecision(arena, process)).?;
+        try Expect.same(want, try outcomeDecisionFromFacts(arena, run, .command, want.outcome, facts));
+    }
+    var running: types.ToolOutcomeFacts = .{};
+    commandFacts(&running, null);
+    try Expect.same(.{ .outcome = .completed, .label = still_running_label }, try outcomeDecisionFromFacts(arena, run, .command, .completed, running));
+
+    const actions = [_]types.TerminalActionPresentation{
+        .{ .returned = .started },
+        .{ .returned = .condition_met },
+        .{ .returned = .safety_ceiling },
+        .{ .returned = .cancelled },
+        .{ .failed = .session_not_found },
+        .{ .failed = .cancelled },
+    };
+    for (actions) |action| {
+        var facts: types.ToolOutcomeFacts = .{};
+        terminalActionFacts(&facts, action);
+        const want = (try terminalActionOutcomeDecision(arena, action)).?;
+        try Expect.same(want, try outcomeDecisionFromFacts(arena, run, .command, action.outcomeKind(), facts));
+    }
+    // A command's exit and signal come first; a shell action that is no
+    // command words them as a shell action does.
+    for ([_]types.TerminalActionPresentation{ .{ .returned = .{ .exited = 0 } }, .{ .returned = .{ .exited = 7 } }, .{ .returned = .{ .signal = 9 } } }) |action| {
+        var facts: types.ToolOutcomeFacts = .{};
+        terminalActionFacts(&facts, action);
+        const want = (try terminalActionOutcomeDecision(arena, action)).?;
+        try Expect.same(want, try outcomeDecisionFromFacts(arena, run, .open, action.outcomeKind(), facts));
+    }
+    var exited: types.ToolOutcomeFacts = .{};
+    terminalActionFacts(&exited, .{ .returned = .{ .exited = 0 } });
+    try Expect.same(.{ .outcome = .completed, .label = "Ran" }, try outcomeDecisionFromFacts(arena, run, .command, .completed, exited));
+
+    const read: ToolCall = .{ .id = "f", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" };
+    try std.testing.expect((try outcomeDecisionFromFacts(arena, read, .read, .completed, .{})) == null);
+    try std.testing.expect((try outcomeDecisionFromFacts(arena, run, .command, .completed, .{})) == null);
+    try std.testing.expect((try outcomeDecisionFromFacts(arena, run, .command, .failed, .{ .reason = .ended_with_fx })) == null);
+}
+
+// The row a front end words from a finished call's outcome, its facts and
+// kind, with the host's describe hooks, is the summary core sent with them.
+test "the row worded from a finished call's outcome facts is the summary core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const run: ToolCall = .{ .id = "r", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build\"}" };
+    const check: ToolCall = .{ .id = "c", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
+    const read: ToolCall = .{ .id = "f", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" };
+    const malformed: ToolCall = .{ .id = "m", .name = "read_file", .arguments_json = "{", .argument_integrity = .malformed_json };
+    const write: ToolCall = .{ .id = "w", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" };
+    const wait: ToolCall = .{ .id = "s", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" };
+    const message: ToolCall = .{ .id = "g", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}" };
+    const cases = [_]struct { call: ToolCall, result: ToolExecutionResult, memory: types.ToolResultMemory = .{}, row: []const u8 }{
+        .{ .call = run, .result = .{ .model_output = "{\"exit_code\":0}" }, .memory = .{ .command_process_presentation = .{ .exit_code = 0 } }, .row = "Ran shell" },
+        .{ .call = run, .result = .{ .model_output = "{\"exit_code\":2}" }, .memory = .{ .command_process_presentation = .{ .exit_code = 2 } }, .row = "Exited 2 shell" },
+        .{ .call = run, .result = .{ .model_output = "{}" }, .memory = .{ .command_process_presentation = .{ .signal = 9 } }, .row = "Signaled 9 shell" },
+        .{ .call = run, .result = .{ .model_output = "{\"session_id\":\"shell-1\",\"state\":\"running\"}" }, .row = "Still running shell" },
+        .{ .call = check, .result = .{ .status = .failure, .model_output = "" }, .memory = .{ .terminal_action_presentation = .{ .failed = .session_not_found } }, .row = "Failed shell: terminal session not found" },
+        .{ .call = read, .result = .{ .model_output = "a" }, .row = "started read_file" },
+        .{ .call = read, .result = .{ .status = .failure, .model_output = "", .status_detail = "Expected 1 arguments, but got 3." }, .row = "Failed read_file: Expected 1 arguments, but got 3." },
+        .{ .call = malformed, .result = .{ .status = .failure, .model_output = "" }, .row = "Failed read_file: invalid JSON arguments" },
+        .{ .call = write, .result = .{ .model_output = "No changes to a.txt" }, .row = "No changes to a.txt" },
+        .{ .call = wait, .result = .{ .model_output = "{\"ok\":true,\"subagents\":[\"reviewer\",\"builder\"]}" }, .row = "waited for reviewer, builder" },
+        .{ .call = message, .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\"}" }, .row = "Busy subagent" },
+    };
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        try finishExecutedToolStatus(&hooks, arena, 5, case.call, true, null, case.result, case.result.model_output, case.memory, null, &.{});
+        const terminal = capture.events.items[capture.events.items.len - 1].terminal;
+        try std.testing.expectEqualStrings(case.row, terminal.outcome.summary);
+        const row = try outcomeRow(.ofHooks(&hooks), arena, .{
+            .call = case.call,
+            .activity_kind = activityKindForCall(arena, test_tool_registry, case.call),
+            .kind = terminal.outcome.kind,
+            .facts = terminal.facts,
+            .noop_text = case.result.model_output,
+            .result_text = case.result.model_output,
+        });
+        try std.testing.expectEqualStrings(terminal.outcome.summary, row);
+    }
+}
+
+// The row a front end words from the outcome of a call that did not run to
+// its end, of a committed file change, and of a subagent call's preview, is
+// the text core sent with it. The describe hooks here name the display
+// target, so a deferred row that names none is checked too.
+test "the row worded from an unrun, committed or previewed call's facts is the text core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    var hooks = capture.hooks();
+    const Words = struct {
+        fn completed(_: *anyopaque, a: Allocator, call: ToolCall, target: ?[]const u8, _: bool) ![]const u8 {
+            return a.print("done {s} @{s}", .{ call.name, target orelse "-" });
+        }
+        fn denied(_: *anyopaque, a: Allocator, call: ToolCall, target: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
+            return a.print("{s} {s} @{s}", .{ label, call.name, target orelse "-" });
+        }
+        fn expectEnd(h: *const AgentRuntimeDeps, a: Allocator, events: []const types.ToolLifecycleEvent, call: ToolCall, target: ?[]const u8, stats: ?DiffStats) !void {
+            const terminal = events[events.len - 1].terminal;
+            const row = try outcomeRow(.ofHooks(h), a, .{
+                .call = call,
+                .display_target = target,
+                .activity_kind = activityKindForCall(a, h.tool_registry, call),
+                .kind = terminal.outcome.kind,
+                .facts = terminal.facts,
+                .diff_stats = stats,
+            });
+            try std.testing.expectEqualStrings(terminal.outcome.summary, row);
+        }
+    };
+    hooks.describe_tool_action_completed = Words.completed;
+    hooks.describe_tool_action_denied = Words.denied;
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+    const wait = ToolCall{ .id = "wait", .name = "shell", .arguments_json = "{\"action\":\"wait\"}" };
+    const edit = ToolCall{ .id = "edit", .name = "edit_file", .arguments_json = "{\"path\":\"a.md\",\"old_string\":\"a\",\"new_string\":\"b\"}" };
+
+    for (std.enums.values(UnrunEnd)) |end| {
+        try finishDeniedToolStatus(&hooks, arena, 5, read, true, "a.md", end, &.{});
+        try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    }
+    for (std.enums.values(types.ToolPermissionDenialReason)) |reason| {
+        try finishPermissionDeniedToolStatus(&hooks, arena, 5, read, true, "a.md", reason, &.{});
+        try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    }
+    for (std.enums.values(types.NotExecutedCause), 0..) |cause, index| {
+        const id = try arena.print("skipped_{d}", .{index});
+        _ = try statuses.record(alloc, id);
+        const call = ToolCall{ .id = id, .name = "read_file", .arguments_json = "{\"path\":\"a.md\"}" };
+        try std.testing.expect(try statuses.settleNotExecutedCall(&hooks, alloc, arena, 5, call, cause, &.{}));
+        try Words.expectEnd(&hooks, arena, capture.events.items, call, null, null);
+    }
+    try finishCancelledToolStatus(&hooks, arena, 5, read, true, "a.md", .{ .model_output = "" }, &.{});
+    try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    try finishCancelledToolStatus(&hooks, arena, 5, wait, true, "shell-1", .{ .model_output = "" }, &.{});
+    try std.testing.expectEqualStrings("Stopped waiting for shell @shell-1", capture.events.items[capture.events.items.len - 1].terminal.outcome.summary);
+    try Words.expectEnd(&hooks, arena, capture.events.items, wait, "shell-1", null);
+    // A deferred row names no display target, though the card has one.
+    try finishDeferredToolStatus(&hooks, arena, 5, read, &.{});
+    try Words.expectEnd(&hooks, arena, capture.events.items, read, "a.md", null);
+    try finishCommittedFileStatus(&hooks, arena, 5, edit, true, "a.md", .{ .path = "a.md", .lines = &.{}, .additions = 3, .deletions = 1, .truncated = false }, "/w/a.md", &.{});
+    try Words.expectEnd(&hooks, arena, capture.events.items, edit, "a.md", .{ .additions = 3, .deletions = 1 });
+
+    const message = ToolCall{ .id = "message", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}" };
+    const previews = [_]ToolExecutionResult{
+        .{ .model_output = "{\"ok\":true,\"delivery\":\"queued\"}" },
+        .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\"}" },
+        .{ .model_output = "{\"ok\":true,\"result\":\"done\"}" },
+    };
+    for (previews) |result| {
+        try std.testing.expect(try publishSubagentCompletionPreview(&hooks, arena, 5, message, result, &.{}));
+        const progress = capture.events.items[capture.events.items.len - 1].progress;
+        const row = try subagentPreviewRow(.ofHooks(&hooks), arena, .{
+            .call = message,
+            .activity_kind = .subagent,
+            .kind = if (result.status == .success) .completed else .failed,
+            .facts = .{ .subagent = try subagentOutcomeFacts(arena, message, result) },
+            .result_text = result.model_output,
+        });
+        try std.testing.expectEqualStrings(progress.text, row);
+    }
+}
+
+// The row a front end words from a call that only streamed, when it ends,
+// and from a call's start, is the text core sent. A streamed row's label is
+// the provisional card's own (`local_target`).
+test "the row worded from a streamed call's end or a call's start is the text core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    const long_label = text_utils.repeat("x", 300);
+    const Check = struct {
+        fn ends(h: *const AgentRuntimeDeps, a: Allocator, events: []const types.ToolLifecycleEvent, from: usize) !usize {
+            var checked: usize = 0;
+            for (events[from..]) |event| switch (event) {
+                .terminal => |terminal| {
+                    var label: ?[]const u8 = null;
+                    var name: []const u8 = "";
+                    for (events) |earlier| switch (earlier) {
+                        .provisional => |provisional| if (std.mem.eql(u8, provisional.id.call_id, terminal.id.call_id)) {
+                            label = provisional.local_target;
+                            name = provisional.tool_name orelse "";
+                        },
+                        else => {},
+                    };
+                    const row = (try streamedEndRow(a, h.tool_registry, name, label, terminal.outcome.kind, terminal.facts.reason)) orelse return error.TestExpectedRow;
+                    try std.testing.expectEqualStrings(terminal.outcome.summary, row);
+                    checked += 1;
+                },
+                else => {},
+            };
+            return checked;
+        }
+    };
+
+    var cancelled = ProvisionalToolStatuses{};
+    defer cancelled.deinit(alloc);
+    try cancelled.publish(&hooks, alloc, 5, "named", "read_file", .read, "Reading", "notes.md", null);
+    try cancelled.publish(&hooks, alloc, 5, "long", "read_file", .read, "Reading", long_label, null);
+    try cancelled.publish(&hooks, alloc, 5, "unnamed", "read_file", .read, "Reading", null, null);
+    var from = capture.events.items.len;
+    try cancelled.finishTrackedCancelled(&hooks, alloc, arena, 5);
+    try std.testing.expectEqual(@as(usize, 3), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    var cut = ProvisionalToolStatuses{};
+    defer cut.deinit(alloc);
+    try cut.publish(&hooks, alloc, 5, "cut", "read_file", .read, "Reading", "notes.md", null);
+    from = capture.events.items.len;
+    try cut.finishCutStarts(&hooks, alloc, arena, 5, &.{});
+    try std.testing.expectEqual(@as(usize, 1), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    var broken = ProvisionalToolStatuses{};
+    defer broken.deinit(alloc);
+    try broken.publish(&hooks, alloc, 5, "broken", "read_file", .read, "Reading", long_label, null);
+    from = capture.events.items.len;
+    try broken.finishUnmatchedRecoveryStarts(&hooks, alloc, arena, 5, &.{});
+    try std.testing.expectEqual(@as(usize, 1), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    var malformed = ProvisionalToolStatuses{};
+    defer malformed.deinit(alloc);
+    try malformed.publish(&hooks, alloc, 5, "malformed", "read_file", .read, "Reading", null, "{");
+    from = capture.events.items.len;
+    try malformed.finishMalformedToolArguments(&hooks, arena, 5, .{ .id = "malformed", .name = "read_file", .arguments_json = "{", .argument_integrity = .malformed_json });
+    try std.testing.expectEqual(@as(usize, 1), try Check.ends(&hooks, arena, capture.events.items, from));
+
+    // A call's start: its row from the card's own facts.
+    const read = ToolCall{ .id = "start", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" };
+    from = capture.events.items.len;
+    try std.testing.expectEqual(true, try startToolVisibleLifecycle(&hooks, arena, 5, null, read, "notes.md", &.{}));
+    const started = capture.events.items[from].authoritative_started;
+    const progress = capture.events.items[from + 1].progress;
+    const call = ToolCall{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = started.local_arguments_json orelse "" };
+    try std.testing.expectEqualStrings(progress.text, (try startRow(.ofHooks(&hooks), arena, call, started.local_display_target, started.mcp_tool_available)) orelse "");
+    // A call whose arguments are no JSON object has no start row.
+    var broken_call = read;
+    broken_call.argument_integrity = .malformed_json;
+    try std.testing.expectEqual(@as(?[]const u8, null), try startRow(.ofHooks(&hooks), arena, broken_call, null, false));
+}
+
+// A front end words a streamed call's row from its streamed card as core
+// does: the tool the model invoked, the activity and action label that tool's
+// streamed row starts with, the provider's label, the arguments so far, and
+// the label the call's previous streamed row named, which it keeps itself.
+test "the row worded from a streamed call's card is the text core sent" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+    const steps = [_]struct { id: []const u8, name: []const u8, label: ?[]const u8 = null, arguments: ?[]const u8 = null, rows: usize = 1 }{
+        .{ .id = "read", .name = "read_file", .arguments = "{\"pa" },
+        .{ .id = "read", .name = "read_file", .arguments = "{\"path\":\"notes.md\"}" },
+        .{ .id = "read", .name = "read_file", .label = "notes.md", .arguments = "{\"path\":\"notes.md\"}" },
+        .{ .id = "agent", .name = "subagent", .arguments = "{\"action\":\"message\",\"agent\":\"rev" },
+        .{ .id = "agent", .name = "subagent", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\"," },
+        .{ .id = "agent", .name = "subagent", .label = "message", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}" },
+        .{ .id = "box", .name = "toolbox", .arguments = "{\"run\":\"glob" },
+        .{ .id = "box", .name = "toolbox", .arguments = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}" },
+        .{ .id = "open", .name = "toolbox", .arguments = "{\"open\":\"fixture\"}" },
+    };
+    var previous = std.StringHashMap(?[]const u8).init(arena);
+    var shown: usize = 0;
+    for (steps) |step| {
+        const metadata = switch (ProvisionalToolStatuses.preflight(hooks.tool_registry, step.name) orelse return error.TestExpectedPreflight) {
+            .eligible => |value| value,
+            .ineligible => return error.TestExpectedEligible,
+        };
+        const before = capture.events.items.len;
+        try statuses.publish(&hooks, alloc, 5, step.id, step.name, metadata.activity_kind, metadata.action_label, step.label, step.arguments);
+        // A toolbox call that names nothing yet shows no row, and no card.
+        if (capture.events.items.len == before) continue;
+        const provisional = capture.events.items[before].provisional;
+        const progress = capture.events.items[before + 1].progress;
+        const invoked = provisional.invoked_tool orelse provisional.tool_name.?;
+        const card_metadata = ProvisionalToolStatuses.preflight(hooks.tool_registry, invoked).?.eligible;
+        var buf: [512]u8 = undefined;
+        const row = try provisionalRow(arena, hooks.tool_registry, .{
+            .tool_name = invoked,
+            .activity_kind = card_metadata.activity_kind,
+            .action_label = card_metadata.action_label,
+            .label_value = provisional.local_label_value,
+            .arguments_json = provisional.local_arguments_json,
+            .previous_label = previous.get(step.id) orelse null,
+        }, &buf);
+        try std.testing.expectEqualStrings(progress.text, row.text orelse return error.TestExpectedRow);
+        try std.testing.expectEqualStrings(provisional.tool_name.?, row.tool_name);
+        try std.testing.expectEqual(provisional.activity_kind, row.activity_kind);
+        try previous.put(step.id, if (provisional.local_target) |value| try arena.dupe(u8, value) else null);
+        shown += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), shown);
 }
 
 test "cancelled command ignores malformed artifact metadata" {

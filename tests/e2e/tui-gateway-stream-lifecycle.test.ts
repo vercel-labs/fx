@@ -58,6 +58,7 @@ import {
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { ToolRows } from "./tool-rows";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
@@ -538,10 +539,19 @@ type HeldModelsGateway = GatewayHandle & {
 let session: TmuxSession | null = null;
 let gateway: GatewayHandle | null = null;
 let root: string | null = null;
+/** The byte pins of the test that runs, when it pins its rows: each fx session it starts writes
+ * its main agent's rows to a file of these (`tests/e2e/tool-rows.ts`). */
+let pinRows: ToolRows | null = null;
+
+/** `env` with a rows file of the pinned test's, when one runs. */
+function pinnedRows<T extends object>(env: T): T {
+  return pinRows ? { ...env, FX_TEST_TUI_ROWS: pinRows.file(root!) } : env;
+}
 let artifactRoot: string | null = null;
 let preserveArtifacts = false;
 
 afterEach(async () => {
+  pinRows = null;
   if (session) {
     await session.kill();
     session = null;
@@ -1827,7 +1837,7 @@ async function launchRouteRecoveryTui(
     height: 24,
     minimumHistoryLines: 200,
     stderrPath,
-    env: {
+    env: pinnedRows({
       HOME: home,
       AI_GATEWAY_API_KEY: "fake-route-recovery-key",
       VERCEL_OIDC_TOKEN: undefined,
@@ -1838,7 +1848,7 @@ async function launchRouteRecoveryTui(
       FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
       FX_MODEL: model,
-    },
+    }),
   });
   await session.waitForComposer(TIMEOUT);
   return { queuedGateway, stderrPath };
@@ -3220,6 +3230,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "a toolbox run of a built-in tool reads as a direct call of it, live and after resume",
     async () => {
+      pinRows = new ToolRows();
       const finalSentinel = "FX_TOOLBOX_RUN_VERBS_COMPLETE";
       // web_fetch refuses this address, and web_search has no provider in
       // this profile, so both runs fail; read_file completes.
@@ -3332,7 +3343,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         height: 24,
         minimumHistoryLines: 200,
         stderrPath: resumedStderr,
-        env: {
+        env: pinnedRows({
           HOME: join(root!, "home"),
           AI_GATEWAY_API_KEY: "fake-route-recovery-key",
           VERCEL_OIDC_TOKEN: undefined,
@@ -3343,7 +3354,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
           FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: MODEL,
-        },
+        }),
       });
       await session.waitForComposer(TIMEOUT);
       // The saved rows read as the live ones did.
@@ -3355,6 +3366,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expectDirectRows(resumed);
       expect(queuedGateway.requests).toHaveLength(4);
       expect(readFileSync(resumedStderr, "utf8")).toBe("");
+      pinRows.expectGolden("tui-gateway-stream-lifecycle", "a toolbox run of a built-in tool reads as a direct call of it, live and after resume");
     },
     TIMEOUT * 2,
   );
@@ -8554,6 +8566,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "searches of one saved file share one row that names the file and each search, while they stream in, once they ran, and after a resume",
     async () => {
+      pinRows = new ToolRows();
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-saved-search-rows-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -8634,7 +8647,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_TEST_GATEWAY_CHAT_URL: searchGateway.chatUrl,
         FX_MODEL: MODEL,
       };
-      session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
+      session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env: pinnedRows(env) });
       const toolRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^[●├└] /.test(line));
       const running = '● Searching reference-notes.md output for "alpha", "beta", "gamma"';
@@ -8675,13 +8688,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // A resume shows the row the live session ended with.
       const resumedStderr = join(root, "resumed-stderr.log");
-      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env: pinnedRows(env) });
       await session.waitForComposer(TIMEOUT);
       await session.waitForText(finalText, TIMEOUT);
       const resumed = toolRows(await session.captureFullScrollback());
       expect(resumed).toContain(done);
       expect(resumed.filter((row) => row.includes("/reference-notes.md") || row.includes("result-"))).toEqual([]);
       expect(readFileSync(resumedStderr, "utf8")).toBe("");
+      pinRows.expectGolden("tui-gateway-stream-lifecycle", "searches of one saved file share one row that names the file and each search, while they stream in, once they ran, and after a resume");
     },
     TIMEOUT * 3,
   );
@@ -8689,6 +8703,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "fetch rows name the page and its host or the redacted URL, and a search of web search results names them, live, after a resume, and in a narrow terminal",
     async () => {
+      pinRows = new ToolRows();
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-fetch-rows-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -8796,7 +8811,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(rows.filter((line) => line.includes('""') || line.includes("exa_search") || line.includes("saved output"))).toEqual([]);
       };
 
-      session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
+      session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env: pinnedRows(env) });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Search the protocol docs, fetch two pages, then search the saved results.");
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
@@ -8810,7 +8825,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // terminal clips each one at its end on its own line.
       for (const width of [140, 44]) {
         const resumedStderr = join(root, `resumed-${width}-stderr.log`);
-        session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width, height: 35, stderrPath: resumedStderr, env });
+        session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width, height: 35, stderrPath: resumedStderr, env: pinnedRows(env) });
         await session.waitForComposer(TIMEOUT);
         await session.waitForText(finalText, TIMEOUT);
         expectRows(toolRows(await session.captureFullScrollback()), resumedHeader, width);
@@ -8819,6 +8834,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         session = null;
       }
+      pinRows.expectGolden("tui-gateway-stream-lifecycle", "fetch rows name the page and its host or the redacted URL, and a search of web search results names them, live, after a resume, and in a narrow terminal");
     },
     TIMEOUT * 4,
   );
@@ -8826,6 +8842,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "a search of a long command's saved output names the command by the short form its own row shows",
     async () => {
+      pinRows = new ToolRows();
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-command-search-row-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -8884,7 +8901,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_TEST_GATEWAY_CHAT_URL: commandGateway.chatUrl,
         FX_MODEL: MODEL,
       };
-      session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
+      session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env: pinnedRows(env) });
       const toolRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^[●├└] /.test(line));
       const search = '└ Searched gh api output for "blob"';
@@ -8912,11 +8929,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       // A resume shows the rows the live session ended with.
       const resumedStderr = join(root, "resumed-stderr.log");
-      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env });
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume last`, cwd: workspace, width: 140, height: 35, stderrPath: resumedStderr, env: pinnedRows(env) });
       await session.waitForComposer(TIMEOUT);
       await session.waitForText(finalText, TIMEOUT);
       expect(toolRows(await session.captureFullScrollback())).toEqual(live);
       expect(readFileSync(resumedStderr, "utf8")).toBe("");
+      pinRows.expectGolden("tui-gateway-stream-lifecycle", `a search of a long command's saved output names the command by the short form its own row shows`);
     },
     TIMEOUT * 3,
   );

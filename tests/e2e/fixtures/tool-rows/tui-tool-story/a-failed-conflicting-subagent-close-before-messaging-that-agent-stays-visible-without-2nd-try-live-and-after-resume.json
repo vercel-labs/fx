@@ -1,0 +1,17 @@
+[
+  {
+    "bad_close": [
+      "progress ● closing alpha\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end failed ● couldn't close alpha\u001b[0m \u001b[38;5;245m\u001b[0m"
+    ],
+    "start_alpha": [
+      "progress ● alpha working\u001b[0m \u001b[38;5;245m· [story-child] Task A.\u001b[0m",
+      "end completed ● sent to alpha\u001b[0m \u001b[38;5;245m· [story-child] Task A.\u001b[0m"
+    ],
+    "wait_alpha": [
+      "progress ● waiting for alpha\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for alpha"
+    ]
+  },
+  {}
+]

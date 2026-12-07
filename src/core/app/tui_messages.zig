@@ -10,8 +10,11 @@
 //!
 //! With `FX_TEST_TUI_MESSAGES` set to an absolute path, each message is also
 //! written to that file as one JSON line, `{"method":...,"params":...}`, for
-//! `tests/tla/drivers/acp/tui_client/driver.ts`. The libfx artifacts and the
-//! unit tests build none of it.
+//! `tests/tla/drivers/acp/tui_client/driver.ts`. With `FX_TEST_TUI_ROWS` set
+//! to an absolute path, each row and progress text the main agent's cards
+//! show is written there with its bytes, for the row pins of
+//! `tests/e2e/tool-rows.ts`. The libfx artifacts and the unit tests build
+//! none of it.
 //!
 //! The client the messages are for lists every `sh.fx` extension that
 //! changes only what a client is shown, shows notices and takes compaction
@@ -39,6 +42,7 @@ const catalog_state = @import("../../libfx/lib.zig").catalog_state;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const fx_messages = @import("../../protocol/libfx/fx_messages.zig");
 const tui_reply_reader = @import("tui_reply_reader.zig");
+const tui_tool_reader = @import("tui_tool_reader.zig");
 const tui_served_session = @import("tui_served_session.zig");
 const frame_writer = @import("../../protocol/libfx/writer.zig");
 const session_adapter = @import("../../libfx/lib.zig").session_adapter;
@@ -70,6 +74,8 @@ pub const Reads = struct {
     session_id: *const fn (context: *anyopaque) ?[]const u8,
     /// Whether the TUI's managed executions still run the command of `call_id`'s call.
     command_running: *const fn (context: *anyopaque, call_id: []const u8) bool,
+    /// Where the main agent's tool cards are drawn (`tui_tool_reader.zig`).
+    cards: tui_tool_reader.Draw,
 };
 
 /// How the turn ended, kept from its end until its finished prompt brings the summary.
@@ -82,6 +88,10 @@ const TurnEnd = struct {
 const State = struct {
     /// The test file each message is written to, when `FX_TEST_TUI_MESSAGES` names one.
     file: ?std.Io.File = null,
+    /// The test file each card row and progress text is written to, when `FX_TEST_TUI_ROWS`
+    /// names one, with where each card event the screen draws came from. Held with `rows_mutex`.
+    rows_file: ?std.Io.File = null,
+    rows_mutex: std.Io.Mutex = .init,
     write_mutex: std.Io.Mutex = .init,
     turn_mutex: std.Io.Mutex = .init,
     /// The running turn's messages, made at its first hook.
@@ -94,6 +104,8 @@ const State = struct {
     compaction: ?compaction_activity.OperationId = null,
     /// Draws the reply from the messages. Held with `write_mutex`.
     reader: tui_reply_reader.Reader = .{},
+    /// Draws the main agent's tool cards from the messages. Held with `write_mutex`.
+    cards: tui_tool_reader.Reader = .{},
     /// The last turn's end, until its finished prompt.
     turn_end: ?TurnEnd = null,
     /// The running turn's session id, owned, made with its messages: the served session that its
@@ -106,6 +118,10 @@ const State = struct {
     /// `write_mutex`.
     held: ?*ServedSession.Entry = null,
 };
+
+/// The note of the hook this thread runs, for the card reader: each hook
+/// sends its messages on its own thread, before it returns.
+threadlocal var current_note: ?tui_tool_reader.Note = null;
 
 /// The one state, made with the process, so the TUI's reply always has its
 /// messages to come from: nothing falls back to the engine's render path.
@@ -120,14 +136,15 @@ fn active() ?*State {
     defer state_mutex.unlock(io_mod.getIo());
     if (!checked) {
         checked = true;
-        state.file = testFile();
+        state.file = testFile("FX_TEST_TUI_MESSAGES");
+        state.rows_file = testFile("FX_TEST_TUI_ROWS");
     }
     return &state;
 }
 
-/// The file `FX_TEST_TUI_MESSAGES` names, made empty, or null.
-fn testFile() ?std.Io.File {
-    const path = io_mod.getenvAbsolutePath("FX_TEST_TUI_MESSAGES") orelse return null;
+/// The file the test variable `name` names, made empty, or null.
+fn testFile(comptime name: []const u8) ?std.Io.File {
+    const path = io_mod.getenvAbsolutePath(name) orelse return null;
     return std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true }) catch |err| {
         debug_trace.logf("tui_messages", "event=open_failed err={s}", .{@errorName(err)});
         return null;
@@ -237,7 +254,10 @@ fn sinkWriteEach(context: *anyopaque, alloc: Allocator, method: []const u8, need
 /// One message, in the version the shadow's client takes.
 fn deliverToShadow(self: *State, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) !void {
     const params = if (takes(need)) with else without orelse return;
-    if (self.reads) |reads| self.reader.message(alloc, reads.draw, method, params);
+    if (self.reads) |reads| {
+        self.reader.message(alloc, reads.draw, method, params);
+        self.cards.message(std.heap.c_allocator, reads.cards, current_note, method, params);
+    }
     const file = self.file orelse return;
     const line = try alloc.print("{{\"method\":\"{s}\",\"params\":{s}}}\n", .{ method, params });
     defer alloc.free(line);
@@ -410,6 +430,62 @@ fn nextCompactionNumber(context: *anyopaque) usize {
     return latest + 1;
 }
 
+/// Writes a row or progress text the main agent's card shows, with its bytes, to the file
+/// `FX_TEST_TUI_ROWS` names: one JSON line, `{"call":...,"progress":...}` or
+/// `{"call":...,"end":...,"row":...}`. The screen thread calls it as it draws the card.
+pub fn testRow(event: types.ToolLifecycleEvent) void {
+    const self = active() orelse return;
+    const file = self.rows_file orelse return;
+    self.rows_mutex.lockUncancelable(io_mod.getIo());
+    defer self.rows_mutex.unlock(io_mod.getIo());
+    var line: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer line.deinit();
+    const written = switch (event) {
+        .progress => |progress| std.json.Stringify.value(.{ .call = progress.id.call_id, .progress = progress.text }, .{}, &line.writer),
+        .terminal => |terminal| std.json.Stringify.value(.{ .call = terminal.id.call_id, .end = @tagName(terminal.outcome.kind), .row = terminal.outcome.summary }, .{}, &line.writer),
+        .provisional, .authoritative_started, .turn_finished => return,
+    };
+    written catch |err| return traced("test_row", err);
+    line.writer.writeByte('\n') catch |err| return traced("test_row", err);
+    file.writeStreamingAll(io_mod.getIo(), line.written()) catch |err| traced("test_row", err);
+}
+
+/// Writes where a card event of the main agent's that the screen will draw
+/// came from, `source`, to the file `FX_TEST_TUI_ROWS` names: one JSON line,
+/// `{"call":...,"event":...,"source":...}`, as it is queued.
+pub fn testSource(event: types.ToolLifecycleEvent, source: []const u8) void {
+    const call_id = switch (event) {
+        .provisional => |value| value.id.call_id,
+        .authoritative_started => |value| value.id.call_id,
+        .progress => |value| value.id.call_id,
+        .terminal => |value| value.id.call_id,
+        .turn_finished => return,
+    };
+    testSourceLine(call_id, @tagName(event), source);
+}
+
+/// `testSource` for a progress text known by its call id only.
+pub fn testSourceProgress(call_id: []const u8, source: []const u8) void {
+    testSourceLine(call_id, "progress", source);
+}
+
+/// `testSource` for an edit's diff block.
+pub fn testSourceDiff(call_id: []const u8, source: []const u8) void {
+    testSourceLine(call_id, "diff_block", source);
+}
+
+fn testSourceLine(call_id: []const u8, event: []const u8, source: []const u8) void {
+    const self = active() orelse return;
+    const file = self.rows_file orelse return;
+    var line: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+    defer line.deinit();
+    std.json.Stringify.value(.{ .call = call_id, .event = event, .source = source }, .{}, &line.writer) catch |err| return traced("test_source", err);
+    line.writer.writeByte('\n') catch |err| return traced("test_source", err);
+    self.rows_mutex.lockUncancelable(io_mod.getIo());
+    defer self.rows_mutex.unlock(io_mod.getIo());
+    file.writeStreamingAll(io_mod.getIo(), line.written()) catch |err| traced("test_source", err);
+}
+
 fn traced(what: []const u8, err: anyerror) void {
     debug_trace.logf("tui_messages", "event=message_dropped hook={s} err={s}", .{ what, @errorName(err) });
 }
@@ -456,7 +532,30 @@ fn announcePromptTo(updates: *turn_updates.TurnUpdates, text: []const u8, images
 pub fn emit(reads: Reads, event: agent_runtime.TurnEvent) void {
     const self = active() orelse return;
     const updates = turnOf(self, reads) orelse return;
+    current_note = noteOf(event);
+    defer current_note = null;
     turn_messages.emit(updates, hostOf(self), event) catch |err| traced("emit", err);
+}
+
+/// The note for the messages of one of the loop's events: the drawing event
+/// they stand for, the TUI's own id for the call, and the facts only the
+/// leader's own screen shows. Null for an event whose messages draw no card.
+fn noteOf(event: agent_runtime.TurnEvent) ?tui_tool_reader.Note {
+    const worker = switch (event) {
+        .worker => |value| value,
+        else => return null,
+    };
+    return switch (worker) {
+        .tool_lifecycle => |lifecycle| switch (lifecycle) {
+            .provisional => |value| .{ .kind = .provisional, .id = value.id, .local_target = value.local_target, .local_arguments_json = value.local_arguments_json, .local_label_value = value.local_label_value },
+            .authoritative_started => |value| .{ .kind = .started, .id = value.id, .local_arguments_json = value.local_arguments_json, .local_display_target = value.local_display_target },
+            .progress => |value| if (value.subagent_preview != null) .{ .kind = .preview, .id = value.id } else null,
+            .terminal => |value| .{ .kind = .terminal, .id = value.id, .opened_target = if (value.result_memory) |memory| if (memory.opened_record) |record| record.target else null else null },
+            .turn_finished => null,
+        },
+        .command_output_complete => |id| if (id) |value| .{ .kind = .output_complete, .id = value } else null,
+        else => null,
+    };
 }
 
 /// A call that starts to run: its card and `in_progress` update. Returns the
@@ -519,9 +618,13 @@ pub fn finishUnrunCall(reads: Reads, how: turn_messages.UnrunCall, call: ToolCal
 }
 
 /// A file edit's committed diff (`turn_messages.keepCommittedDiff`).
-pub fn keepCommittedDiff(call_id: []const u8, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) void {
+pub fn keepCommittedDiff(lifecycle_id: types.ToolLifecycleId, path: []const u8, display_path: ?[]const u8, old_text: ?[]const u8, new_text: []const u8) void {
+    const call_id = lifecycle_id.call_id;
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    // The change, which the TUI shows as the edit's diff block, and its counts for the edit's row.
+    current_note = .{ .kind = .diff, .id = lifecycle_id };
+    defer current_note = null;
     _ = turn_messages.keepCommittedDiff(updates, call_id, .{ .path = path, .old_text = old_text, .new_text = new_text }, display_path);
 }
 
@@ -530,6 +633,8 @@ pub fn commandOutput(lifecycle_id: ?types.ToolLifecycleId, stream: command_outpu
     const self = active() orelse return;
     const updates = self.updates orelse return;
     const id = lifecycle_id orelse return;
+    current_note = .{ .kind = .output, .id = id };
+    defer current_note = null;
     updates.sendCommandOutput(id.call_id, stream, chunk) catch |err| traced("command_output", err);
 }
 
@@ -537,6 +642,8 @@ pub fn commandOutput(lifecycle_id: ?types.ToolLifecycleId, stream: command_outpu
 pub fn mcpProgress(lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    current_note = .{ .kind = .mcp_progress, .id = lifecycle_id };
+    defer current_note = null;
     updates.sendToolCallProgressText(lifecycle_id.call_id, text) catch |err| traced("mcp_progress", err);
 }
 
@@ -548,6 +655,8 @@ fn cardId(updates: *turn_updates.TurnUpdates, call_id: []const u8) []const u8 {
 pub fn webSearchProgress(call_id: []const u8, progress: types.WebSearchProgress) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    current_note = .{ .kind = .web_progress, .id = .{ .turn_id = 0, .call_id = call_id } };
+    defer current_note = null;
     updates.sendWebSearchProgress(cardId(updates, call_id), progress) catch |err| traced("web_search_progress", err);
 }
 
@@ -555,6 +664,8 @@ pub fn webSearchProgress(call_id: []const u8, progress: types.WebSearchProgress)
 pub fn webFetchProgress(call_id: []const u8, progress: types.WebFetchProgress) void {
     const self = active() orelse return;
     const updates = self.updates orelse return;
+    current_note = .{ .kind = .web_progress, .id = .{ .turn_id = 0, .call_id = call_id } };
+    defer current_note = null;
     updates.sendWebFetchProgress(cardId(updates, call_id), progress) catch |err| traced("web_fetch_progress", err);
 }
 
@@ -594,6 +705,13 @@ pub fn endTurn(outcome: types.TurnPresentationOutcome, disposition: ?types.Provi
     turn_messages.endTurn(updates, outcome, cancel_requested);
     updates.deinit();
     std.heap.c_allocator.destroy(updates);
+    // Every card's state goes with its turn. The turn's last messages, its open cards' final
+    // updates among them, went to the shadow and the joiners in `turn_messages.endTurn` above.
+    {
+        self.write_mutex.lockUncancelable(io_mod.getIo());
+        defer self.write_mutex.unlock(io_mod.getIo());
+        self.cards.turnEnds(std.heap.c_allocator);
+    }
     endServedTurn(self);
 }
 
@@ -659,6 +777,7 @@ const TestTurn = struct {
     fn deinit(self: *TestTurn) void {
         const alloc = std.testing.allocator;
         self.updates.deinit();
+        self.state.cards.deinit(std.heap.c_allocator);
         alloc.free(self.state.session_id.?);
         _ = self.served.retireSession(&self.handle);
         self.served.destroy();
@@ -680,7 +799,40 @@ const TestTurn = struct {
             .served = self.served,
             .session_id = sessionIdOf,
             .command_running = commandRuns,
+            .cards = testCards(self),
         };
+    }
+
+    /// Cards the tests do not look at: the reader reads each card message and draws nothing.
+    fn testCards(self: *TestTurn) tui_tool_reader.Draw {
+        return .{
+            .ctx = self,
+            .lifecycle = noCardLifecycle,
+            .command_output = noCardOutput,
+            .command_output_complete = noCardOutputComplete,
+            .mcp_progress = noCardMcpProgress,
+            .web_fetch_progress = noCardWebFetchProgress,
+            .web_search_progress = noCardWebSearchProgress,
+            .diff_block = noCardDiff,
+            .words = .{ .ctx = self, .describe_active = describeNothing, .describe_completed = describeNothing, .describe_denied = describeDeniedNothing },
+            .registry = .{ .tools = &.{} },
+        };
+    }
+
+    fn noCardLifecycle(_: *anyopaque, _: types.ToolLifecycleEvent) anyerror!void {}
+    fn noCardOutput(_: *anyopaque, _: types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    fn noCardOutputComplete(_: *anyopaque, _: types.ToolLifecycleId) anyerror!void {}
+    fn noCardMcpProgress(_: *anyopaque, _: types.ToolLifecycleId, _: []const u8) anyerror!void {}
+    fn noCardWebFetchProgress(_: *anyopaque, _: types.ToolLifecycleId, _: types.WebFetchProgress) anyerror!void {}
+    fn noCardWebSearchProgress(_: *anyopaque, _: types.ToolLifecycleId, _: types.WebSearchProgress) anyerror!void {}
+    fn noCardDiff(_: *anyopaque, _: types.ToolLifecycleId, _: tui_tool_reader.FileChangeView) anyerror!void {}
+
+    fn describeNothing(_: *anyopaque, _: Allocator, _: ToolCall, _: ?[]const u8, _: bool) anyerror![]const u8 {
+        return "";
+    }
+
+    fn describeDeniedNothing(_: *anyopaque, _: Allocator, _: ToolCall, _: ?[]const u8, _: []const u8, _: bool) anyerror![]const u8 {
+        return "";
     }
 
     fn commandRuns(context: *anyopaque, _: []const u8) bool {
