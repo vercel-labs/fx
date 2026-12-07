@@ -1194,6 +1194,41 @@ test "a journal sink keeps turns, their calls and checkpoints, and inputs and th
     try std.testing.expect(!(SessionSink{ .none = {} }).hasStore());
 }
 
+test "a snapshot sink keeps only the whole session, as the session's one store, and reads what its last save wrote" {
+    const alloc = std.testing.allocator;
+    const state: session_codec.DurableSessionState = .{
+        .id = try alloc.dupe(u8, "snapshot-1"),
+        .origin_workspace_root = try alloc.dupe(u8, "/workspace"),
+        .workspace_root = try alloc.dupe(u8, "/workspace"),
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = types.ConversationLanguage.default(),
+        .preferences = .{ .model = try alloc.dupe(u8, "openai/test"), .effort = .auto, .fast_mode = false },
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .total_input_tokens = 0,
+        .total_output_tokens = 0,
+    };
+    var sink = try SessionSink.snapshotForTest(alloc, state);
+    defer sink.close();
+    for (std.enums.values(Fact)) |fact| {
+        try std.testing.expectEqual(fact == .whole_session, sink.keeps(fact));
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), sink.id());
+    try std.testing.expectEqualStrings("snapshot-1", sink.traceId());
+    try std.testing.expectEqual(@as(?i64, 2), sink.wholeSessionSavedMs());
+    try std.testing.expectEqualStrings("openai/test", sink.savedSnapshot().?.preferences.model);
+    // A session takes one store: no journal opens beside its snapshot.
+    try std.testing.expect(sink.hasStore());
+    var wire: TestWire = .{};
+    defer wire.appended.deinit(alloc);
+    try std.testing.expectError(error.SessionHasStore, sink.openJournalForTest(alloc, "snapshot-1", wire.wire(), false));
+    try std.testing.expect(sink.keeps(.whole_session));
+    // Another store keeps no whole session, and reads none.
+    const none: SessionSink = .none;
+    try std.testing.expectEqual(@as(?*const session_codec.DurableSessionState, null), none.savedSnapshot());
+    try std.testing.expectEqual(@as(?i64, null), none.wholeSessionSavedMs());
+}
+
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {
     const alloc = std.testing.allocator;
     var wire: TestWire = .{};

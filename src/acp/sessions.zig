@@ -369,6 +369,10 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     active.turn_settings.ultrafast_mode = false;
     try commitWasmSession(&active);
     try std.testing.expect(Host.stored_ultrafast);
+    // A compaction's save takes Ultrafast from the live session instead.
+    try active.sink.wholeSessionCompacted(&active.session_rt, &.{}, liveSession(&active), active.turn_settings.ultrafast_mode);
+    try std.testing.expect(!Host.stored_ultrafast);
+    try std.testing.expect(!active.sink.savedSnapshot().?.preferences.ultrafast_mode);
 }
 
 pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
