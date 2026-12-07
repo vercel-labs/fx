@@ -13,7 +13,7 @@ const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Verb = enum { list, show, check };
+pub const Verb = enum { list, show, check, schema };
 
 pub const Options = struct {
     verb: Verb = .list,
@@ -70,6 +70,11 @@ pub const Output = struct {
 /// `setting`, found at `setting_origin`, in `arena`, and whether the verb
 /// failed.
 pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_origin: SettingOrigin) !Output {
+    if (options.verb == .schema) {
+        var text: std.Io.Writer.Allocating = .init(arena);
+        try themes.writeSchema(&text.writer);
+        return .{ .text = try text.toOwnedSlice() };
+    }
     if (options.verb == .check) {
         const snapshot = try checkSnapshot(arena, options.target);
         const fine = for ([_][]const u8{ "loads", "shipped", "reserved" }) |outcome| {
@@ -83,7 +88,7 @@ pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_
     return .{ .text = switch (options.verb) {
         .list => try (try listSnapshot(arena, &catalog, try shownName(arena, configured))).render(arena, options.format),
         .show => try (try showSnapshot(arena, &catalog, configured, setting_origin, themes.terminalModeFromEnv())).render(arena, options.format),
-        .check => unreachable,
+        .check, .schema => unreachable,
     } };
 }
 
@@ -386,6 +391,8 @@ test "fx theme reads list as the default, ls as list, and show" {
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"check"}));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "check", "a", "b" }));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "list", "geist" }));
+    try std.testing.expectEqual(Verb.schema, (try parseArgs(&.{"schema"})).verb);
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "schema", "x" }));
 }
 
 test "fx theme check names each key with the shape fx theme show uses" {

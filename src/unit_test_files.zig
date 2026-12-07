@@ -610,6 +610,7 @@ test {
     _ = @import("core/terminal/store.zig");
     _ = @import("core/terminal/ui_projection.zig");
     _ = @import("core/themes/catalog.zig");
+    _ = @import("core/themes/schema.zig");
     _ = @import("core/themes/source.zig");
     _ = @import("core/themes/themes.zig");
     _ = @import("core/tool_bridge/bridge.zig");
