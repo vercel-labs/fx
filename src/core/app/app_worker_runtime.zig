@@ -1115,20 +1115,27 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says "Cancelled" for a cancel whose transcript says "Cancelling…",
-        /// once the turn's cancel mark is synced or the worker is done with
-        /// the turn, whose own end is saved by then (D108,
-        /// `tests/tla/recovery/Resume.tla` ShownCancelKept). A turn's tools'
-        /// rows that its end already finished keep what the end showed.
+        /// once the turn's cancel mark is synced or the turn's own end is
+        /// saved (D108, `tests/tla/recovery/Resume.tla` ShownCancelKept). A
+        /// turn's tools' rows that its end already finished keep what the end
+        /// showed.
         fn finishCancelNotice(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasField(AppAgent, "cancel_notice") or
                 !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return;
             const notice = agent.cancel_notice orelse return;
-            const turn_done = !agent.worker.isProcessing() or agent.worker.activeTurnId() != notice.turn_id;
-            if (!agent.worker.cancelMarkSynced() and !turn_done) return;
+            // Read in this order: the worker pushes the turn's finish before
+            // it is done with the turn, and this loop saves the turn's end
+            // only when it commits that finish.
+            const worker_done = !agent.worker.isProcessing() or agent.worker.activeTurnId() != notice.turn_id;
+            const end_saved = worker_done and !agent.worker.hasUnsavedFinish();
+            if (!agent.worker.cancelMarkSynced() and !end_saved) return;
             agent.cancel_notice = null;
             // The line belongs to the screen that showed it; a view that
             // moved on to another agent rebuilds this one's when it comes back.
-            if (agents.screenAgentOf(app) != agent) return;
+            if (agents.screenAgentOf(app) != agent) {
+                debug_trace.logf("interrupt", "cancel notice settled off screen turn_id={d} shown_on={s} reason=view_on_another_agent", .{ notice.turn_id, @tagName(notice.shown_on) });
+                return;
+            }
             const Shell = @TypeOf(app.shell);
             switch (notice.shown_on) {
                 .tool_rows => if (comptime @hasDecl(Shell, "presentActiveToolCancellation")) {
@@ -1175,10 +1182,25 @@ pub fn Runtime(comptime App: type) type {
                     if (agent.worker.expireCompactionActivity(op.id, compaction.revision, now_ms)) app.shell.render_requests.request(.footer);
                 }
             }
+            const waited = advanceWaitBlink(app, agent, now_ms);
             const compaction_active = if (compaction.operation) |op| op.active() and op.visible(now_ms) else false;
             if (!compaction_active and !agent.stream.active and !app.pacer.hasCompletedAssistantPresentationTail()) {
-                return advanceSubagentWaitBlink(app, agent, now_ms);
+                const subagent_waited = advanceSubagentWaitBlink(app, agent, now_ms);
+                return waited or subagent_waited;
             }
+            const animated = advanceTurnAnimation(app, agent, presenter, compaction, now_ms);
+            return waited or animated;
+        }
+
+        /// Asks for the frames of the turn's own row, such as Thinking's
+        /// shimmer and the compaction row's number, at the animation rate.
+        fn advanceTurnAnimation(
+            app: *App,
+            agent: *AppAgent,
+            presenter: activity_runtime.LifecyclePresenter,
+            compaction: @import("../output/compaction_activity.zig").Snapshot,
+            now_ms: i64,
+        ) bool {
             if (agent.approval_prompt.isActive() or
                 agent.question_prompt.isActive() or
                 !app.shell.shimmer_active)
@@ -1196,6 +1218,16 @@ pub fn Runtime(comptime App: type) type {
                 .{ previous_deadline, now_ms, render_request.animation_interval_ms },
             );
             return true;
+        }
+
+        /// Asks for the frames of the wait row of the agent on screen: when
+        /// its wait changes, and on its beat, so the row shows once the wait
+        /// lasts, its seconds count, and its bullet blinks, with no frame in
+        /// between (`requestWaitRowDue`). Reads the same waits as the row
+        /// (`agents.waitsOf`).
+        fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
+            if (offScreen(app, agent)) return false;
+            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
@@ -1971,10 +2003,12 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active or update.turn_id != agent.worker.activeTurnId()) return;
             if (update.step_id < agent.stream.phase_step_id) return;
 
-            const changed = agent.stream.phase != update.phase;
             agent.stream.phase = update.phase;
             agent.stream.phase_step_id = update.step_id;
-            if (changed) app.shell.render_requests.request(.footer);
+            // Also when the phase stays: its first update follows the
+            // provider's admission of a request, which ends the turn's wait to
+            // start, so the row says Thinking at once.
+            app.shell.render_requests.request(.footer);
         }
     };
 }
@@ -6621,6 +6655,49 @@ const GateApp = struct {
         events.deinit(std.heap.c_allocator);
     }
 };
+
+test "a cancel whose mark is not synced says Cancelled only once the loop saved its turn's end (D108)" {
+    const App = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+        } = .{},
+        shell: struct {
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+
+    // The worker ended the cancelled turn and is done with it, but the loop
+    // has not drained its finish, so the turn's end is not in the log yet.
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn } });
+    agent.worker.finishProcessing();
+    try Runtime(App).finishCancelNotice(&app, agent);
+    // `tests/tla/recovery/Resume.tla` ShownCancelKept: a kill now lets the
+    // next launch continue the turn, so it still says "Cancelling…".
+    try std.testing.expect(agent.cancel_notice != null);
+
+    // The loop commits the turn's end.
+    var events = agent.worker.takeEvents();
+    for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    events.deinit(std.heap.c_allocator);
+    agent.worker.acknowledgeFinishCommitted();
+    try Runtime(App).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+}
 
 test "clearing or replacing a deferred presentation in the pacer does not drop or touch the worker commit gate" {
     const alloc = std.testing.allocator;

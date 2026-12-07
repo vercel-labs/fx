@@ -654,6 +654,12 @@ pub const Session = struct {
         return s.inner.stateCopy(gpa);
     }
 
+    /// The workspace line 1 names: where the session was made (D113). It
+    /// never changes, and the handle owns it.
+    pub fn createdIn(s: Session) []const u8 {
+        return s.inner.identity.workspace;
+    }
+
     /// Whether every turn of the session ran in `workspace`: the session was
     /// made there and never resumed from another folder, which a `set
     /// workspace` line records. A saved path relative to a turn's workspace
@@ -708,6 +714,7 @@ pub const Session = struct {
             .role = identity.role,
             .host = identity.host,
             .workspace = workspace,
+            .origin = identity.workspace,
             .title = st.title,
             .language = st.language,
             .parent = identity.parent,
@@ -1472,6 +1479,91 @@ const api_tests = struct {
         const c = try m.openResume(.{ .target = .{ .last_opened = .app }, .workspace = "/x", .host = .app });
         try testing.expectEqualStrings(id, c.id());
         c.release();
+    }
+
+    /// A root made in /w and resumed from /x, which moves it there. The
+    /// caller frees the id.
+    fn movedSession(m: *api.Manager) ![]u8 {
+        const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        errdefer gpa.free(id);
+        s.release();
+        (try m.openResume(.{ .target = .{ .id = id }, .workspace = "/x", .host = .app })).release();
+        return id;
+    }
+
+    /// The newest `put` line of `id` in the index, as it is on disk.
+    fn newestPutLine(f: *Fixture, a: std.mem.Allocator, id: []const u8) ![]const u8 {
+        var root = try f.dir();
+        defer root.close(io);
+        const index = try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20));
+        const start = try a.print("{{\"op\":\"put\",\"id\":\"{s}\",", .{id});
+        var newest: ?[]const u8 = null;
+        var lines = std.mem.splitScalar(u8, index, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, start)) newest = line;
+        }
+        return newest orelse error.TestUnexpectedResult;
+    }
+
+    test "a session resumed from another workspace lists the one it was made in as its origin (D113)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = try movedSession(m);
+        defer gpa.free(id);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try expectListedExactly(listed.items, &.{id});
+        try testing.expectEqualStrings("/x", listed.items[0].workspace);
+        try testing.expectEqualStrings("/w", listed.items[0].origin.?);
+        try testing.expect(std.mem.find(u8, try newestPutLine(&f, a, id), "\"workspace\":\"/x\",\"origin\":\"/w\",") != null);
+        // A rebuild reads it from line 1 as well.
+        _ = try m.rebuild();
+        try testing.expect(std.mem.find(u8, try newestPutLine(&f, a, id), "\"workspace\":\"/x\",\"origin\":\"/w\",") != null);
+    }
+
+    test "an entry an older fx wrote without the origin is read again once (D107, D113)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = try movedSession(m);
+        defer gpa.free(id);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        // Rewrite the entry as an older fx wrote it: the same facts, the
+        // stamp of the same log and both current rules, but no origin.
+        const entry = (try catalog_mod.decodeRecord(a, try std.mem.concat(a, u8, &.{ try newestPutLine(&f, a, id), "\n" }))).?.put;
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try a.print(
+            "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/x\",\"created\":{d},\"updated\":{d},\"turns\":{d},\"opened\":[0,0,0,0,0],\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"message\",\"turns_key\":\"ended\"",
+            .{ id, entry.created_ms, entry.updated_ms, entry.turns, entry.log.len, entry.log.mtime_ms },
+        ));
+        var root = try f.dir();
+        defer root.close(io);
+        try root.writeFile(io, .{ .sub_path = "index.jsonl", .data = older.items });
+
+        var first = try m.list(gpa, .all, null, 10);
+        defer first.deinit();
+        try expectListedExactly(first.items, &.{id});
+        try testing.expectEqualStrings("/x", first.items[0].workspace);
+        try testing.expectEqualStrings("/w", first.items[0].origin.?);
+        const repaired = try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20));
+        try testing.expect(std.mem.find(u8, repaired, "\"workspace\":\"/x\",\"origin\":\"/w\",") != null);
+
+        // Once: the entry now matches its log, so the next list writes nothing.
+        var second = try m.list(gpa, .all, null, 10);
+        defer second.deinit();
+        try testing.expectEqualStrings(repaired, try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20)));
     }
 
     test "a session ran only in its workspace until it is resumed from another" {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const toolbox = @import("toolbox.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
@@ -60,7 +61,7 @@ const tool_result_limits = @import("tool_result_limits.zig");
 const file_mutation_execution = @import("file_mutation_execution.zig");
 const tool_mcp_registry = @import("tool_mcp_registry.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const model_tool_schema = @import("model_tool_schema.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const capability_retrieval = @import("capability_retrieval.zig");
@@ -234,6 +235,7 @@ pub const Context = struct {
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
+    mcp_tool_name: ?tool_mcp_runtime.ToolNameFn = null,
     mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
     mcp_validate_tool: ?tool_mcp_runtime.ValidateToolFn = null,
     mcp_call_tool: ?tool_mcp_runtime.CallToolFn = null,
@@ -1079,7 +1081,7 @@ fn executeRegisteredTool(
 
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
-/// (`AgentBridge`) (`mcp_call_capability.zig`).
+/// (`AgentBridge`) (`src/core/tool_bridge/capability.zig`).
 const McpCallBridgeState = struct {
     runtime: Context,
     /// No person can answer this agent's prompts now, but one can in a later
@@ -1380,8 +1382,19 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
         .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
             staleViewRefusalTexts(arena, tool)
         else
-            model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)}),
+            missingToolTexts(arena, tool),
     };
+}
+
+/// Why a run of `tool` didn't run when fx holds no tool by that name: the
+/// model hears where to look, and the person reads the tool in words.
+fn missingToolTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    const model = try model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)});
+    const display = if (types.isMcpToolName(tool))
+        try mcp_tool_words.missingText(arena, tool)
+    else
+        try arena.print("fx has no tool named {f}.", .{text_utils.terminalSafe(tool)});
+    return .{ .model = model.model, .display = display };
 }
 
 /// What a subagent hears for an MCP tool its view of the session's servers no
@@ -1436,7 +1449,7 @@ fn runBridgeCall(
 }
 
 /// The row a bridge call shows in its shell call's group: the row a direct
-/// call of the same MCP tool shows, `Running MCP` and then `Ran MCP`. Only a
+/// call of the same MCP tool shows, `Using` and then `Used`. Only a
 /// host that set `nested_tool_lifecycle` shows it, and keeps its tool name
 /// and outcome for a resume when the call ends. A row it could not show or
 /// keep is logged, never a reason to fail the call.
@@ -1446,6 +1459,10 @@ const BridgeCallRow = struct {
     /// The shell call whose command made the call.
     shell_call_id: []const u8,
     tool: []const u8,
+    /// The server and name of `tool`, when the catalog has them.
+    name: ?types.McpToolName,
+    /// What the row calls `tool` (`src/core/mcp/tool_words.zig`).
+    words: []const u8,
 
     /// Arguments larger than this stay out of the row's details.
     const max_argument_bytes = 16 * 1024;
@@ -1453,11 +1470,17 @@ const BridgeCallRow = struct {
     fn start(ctx: Context, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) ?BridgeCallRow {
         const publisher = ctx.nested_tool_lifecycle orelse return null;
         const parent = ctx.output_chunk_lifecycle_id orelse return null;
+        // The row only shows the call; when its words cannot be built, it
+        // names "an MCP tool" and the call itself goes on.
+        const name = tool_mcp_runtime.callToolName(mcpRuntimeCapabilities(ctx), arena, .{ .id = request_id, .name = tool, .arguments_json = "{}" }) catch null;
+        const words = (mcp_tool_words.words(arena, tool, name, "") catch null) orelse mcp_tool_words.unnamed;
         const row: BridgeCallRow = .{
             .publisher = publisher,
             .id = .{ .turn_id = parent.turn_id, .call_id = request_id },
             .shell_call_id = parent.call_id,
             .tool = tool,
+            .name = name,
+            .words = words,
         };
         row.begin(ctx, arena, arguments_json) catch |err| {
             debug_trace.logf("mcp-call", "request={s} row not shown err={s}", .{ request_id, @errorName(err) });
@@ -1474,17 +1497,18 @@ const BridgeCallRow = struct {
             .tool_name = self.tool,
             .activity_kind = .mcp,
             .arguments_json = if (arguments_json.len <= max_argument_bytes) try execution_memory.redactToolArgumentsJson(arena, self.tool, arguments_json) else null,
-            .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.tool, .cancelled),
+            .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.words, .cancelled),
+            .mcp_tool = self.name,
         } });
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_running_label, self.tool),
+            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_using_label, self.words),
         } });
     }
 
     fn finish(self: BridgeCallRow, arena: Allocator, outcome: types.BridgeCallOutcome) void {
         const kind = outcome.toolOutcome();
-        const summary = tool_presentation.bridgeCallRowSummary(arena, self.tool, outcome) catch
+        const summary = tool_presentation.bridgeCallRowSummary(arena, self.words, outcome) catch
             tool_presentation.bridgeCallRowLabel(outcome);
         self.publisher.push(.{ .terminal = .{ .id = self.id, .outcome = .{ .kind = kind, .summary = summary } } }) catch |err| {
             // The worker's turn end closes a row whose end was lost.
@@ -2289,6 +2313,27 @@ test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the 
     try std.testing.expectEqual(@as(?[]const u8, null), same.display_output);
 }
 
+test "a toolbox run of a tool fx can't find tells the person in words, and the model where to look" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema };
+    defer rt.deinit(std.testing.allocator);
+    const cases = [_]struct { tool: []const u8, display: []const u8 }{
+        .{ .tool = "mcp_fixture_nosuch", .display = "fx can't find Fixture to nosuch." },
+        .{ .tool = "mcp___n___echo", .display = "fx can't find an MCP tool." },
+        .{ .tool = "bash", .display = "fx has no tool named bash." },
+    };
+    for (cases) |case| {
+        const arguments = try arena.print("{{\"run\":\"{s}\",\"arguments\":{{}}}}", .{case.tool});
+        const result = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = arguments });
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+        try std.testing.expectEqualStrings(try arena.print("No tool named {s} is in the toolbox. Use toolbox search to find it.", .{case.tool}), result.model_output);
+        try std.testing.expectEqualStrings(case.display, result.display_output orelse return error.TestExpectedDisplay);
+    }
+}
+
 test "a subagent whose MCP view the servers changed under names a missing non-MCP tool for toolbox run" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2705,10 +2750,18 @@ fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
     return .{
         .context = ctx.mcp_ctx,
         .has_tool = ctx.mcp_has_tool,
+        .tool_name = ctx.mcp_tool_name,
         .validate_tool = ctx.mcp_validate_tool,
         .call_tool = ctx.mcp_call_tool,
         .access = ctx.mcp_access,
     };
+}
+
+/// `call`, with the server and tool's own name of the MCP tool it runs or
+/// opens, from this context's catalog when the call does not carry them
+/// (`tool_mcp_runtime.callToolName`). Lives in `arena`.
+pub fn withMcpToolName(ctx: Context, arena: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
+    return tool_mcp_runtime.withToolName(mcpRuntimeCapabilities(ctx), arena, call);
 }
 
 pub fn withAdvertisedDynamicToolNames(ctx: Context, advertised_dynamic_tool_names: []const []const u8) Context {
@@ -10097,9 +10150,9 @@ fn echoMcpSchema(_: *anyopaque, arena: Allocator, _: []const u8, _: types.Permis
     return .{ .selected = .{ .model_output = try arena.dupe(u8, "{\"description\":\"Echoes its text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}") } };
 }
 
-const mcp_call = @import("../mcp_host/mcp_call.zig");
+const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
-const mcp_call_wire = @import("../mcp_host/mcp_call_wire.zig");
+const mcp_call_wire = @import("../tool_bridge/tool_bridge.zig").wire;
 
 test "a command's fx mcp call is checked against the approvals its agent has when the call comes" {
     if (comptime !mcp_call_capability.supported) return error.SkipZigTest;

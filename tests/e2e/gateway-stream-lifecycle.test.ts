@@ -13563,7 +13563,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10);
 
         expect(result.code).toBe(0);
-        expect(result.stderr).toContain(`Opening ${DYNAMIC_MCP_TOOL_NAME}\n`);
+        expect(result.stderr).toContain("Opening Fixture to echo\n");
         expect(json.output).toContain("MCP argument handling complete.");
         // The open, then the run. A run whose arguments don't parse never
         // reaches the tool, so it stays toolbox's; one the server refuses is
