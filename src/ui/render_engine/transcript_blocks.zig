@@ -4230,6 +4230,25 @@ test "a labeled notice link shows its URL only in the full transcript" {
     try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
 }
 
+// `bareUrlEnd` takes no URL longer than `ansi.max_link_url_bytes`, which is
+// well below what a terminal grid reads (`vt_emulator.linkFits`).
+test "a notice keeps a bare URL whose link a terminal grid could not read as text" {
+    const alloc = std.testing.allocator;
+    const url = "https://auth.example/authorize?state=" ++ text_utils.repeat("x", vt_emulator.max_string_bytes);
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Go to " ++ url ++ " now.",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "\x1b]8;") == null);
+    // Every grid that reads the transcript reads it, one that fails on a
+    // string past its limit too.
+    var grid = try vt_emulator.Grid.init(alloc, 80, 80);
+    defer grid.deinit();
+    try grid.feed(rendered);
+}
+
 test "a notice keeps a short bare URL whole and still links it" {
     const alloc = std.testing.allocator;
     const url = "https://fx.sh/feedback";
