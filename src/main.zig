@@ -5806,15 +5806,9 @@ fn expectEachStageBegins(trace: []const u8, stages: []const [2][]const u8) !void
     var line_buffer: [128]u8 = undefined;
     for (stages) |stage| {
         const begin_line = try std.mem.print(&line_buffer, "[shutdown] stage_begin name={s} ", .{stage[0]});
-        const begin_at = std.mem.findPos(u8, trace, previous_mark_at, begin_line) orelse {
-            std.debug.print("missing after the previous mark: {s}\n", .{begin_line});
-            return error.TestExpectedStageBegin;
-        };
+        const begin_at = std.mem.findPos(u8, trace, previous_mark_at, begin_line) orelse return error.TestExpectedStageBegin;
         const mark_line = try std.mem.print(&line_buffer, "[shutdown] stage name={s} ", .{stage[1]});
-        previous_mark_at = std.mem.findPos(u8, trace, begin_at, mark_line) orelse {
-            std.debug.print("missing after its begin: {s}\n", .{mark_line});
-            return error.TestExpectedStageMark;
-        };
+        previous_mark_at = std.mem.findPos(u8, trace, begin_at, mark_line) orelse return error.TestExpectedStageMark;
     }
 }
 
