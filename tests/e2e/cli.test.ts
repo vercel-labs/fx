@@ -6008,7 +6008,9 @@ describe("cli: fx ask --resume works in the session's folder", () => {
     ]);
 
   type Run = (cwd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
-  async function withProject(run: (paths: { first: string; other: string; ask: Run; fx: Run }) => Promise<void>, replies: Response[]) {
+  type RawRun = (cwd: string, args: string[], extraEnv?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string }>;
+  type Project = { first: string; other: string; ask: Run; fx: Run; raw: RawRun; requests: () => string[]; env: Record<string, string | undefined> };
+  async function withProject(run: (paths: Project) => Promise<void>, replies: Response[]) {
     const home = createIsolatedTestHome();
     const first = join(home, "first-project");
     const other = join(home, "other-project");
@@ -6026,15 +6028,19 @@ describe("cli: fx ask --resume works in the session's folder", () => {
       FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     });
-    const fx: Run = async (cwd, args) => {
-      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const raw: RawRun = async (cwd, args, extraEnv = {}) => {
+      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-      expect(await proc.exited, stderr).toBe(0);
+      return { code: await proc.exited, stdout, stderr };
+    };
+    const fx: Run = async (cwd, args) => {
+      const { code, stdout, stderr } = await raw(cwd, args);
+      expect(code, stderr).toBe(0);
       return { stdout, stderr };
     };
     const ask: Run = (cwd, args) => fx(cwd, ["ask", "--json", "--full-access", ...args]);
     try {
-      await run({ first: realpathSync(first), other: realpathSync(other), ask, fx });
+      await run({ first: realpathSync(first), other: realpathSync(other), ask, fx, raw, requests: () => gateway.requests.map((request) => request.body), env });
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);
@@ -6071,6 +6077,90 @@ describe("cli: fx ask --resume works in the session's folder", () => {
           expect(resumed.stderr).toContain(`fx ask: ${first} no longer exists · this session now works in ${other}`);
         },
         [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  /// `fx ask --json --full-access` with `args`, started in `folder` after
+  /// another process removed it: the shell keeps its folder, gone.
+  async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[]) {
+    const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, "ask", "--json", "--full-access", ...args], {
+      env: env as Record<string, string>,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    return { code: await proc.exited, stdout, stderr };
+  }
+
+  test(
+    "a resume from a folder that is gone goes back to the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, env }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, env, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.code, resumed.stderr).toBe(0);
+          expect(resumed.stdout).toContain(first);
+          expect(resumed.stderr).toContain(`fx ask: working in ${first}, this session's folder`);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a resume from a folder that is gone, of a session whose folder is gone too, reports the missing folder as JSON",
+    () =>
+      withProject(
+        async ({ first, other, ask, env }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, env, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.code).toBe(1);
+          expect(JSON.parse(resumed.stdout).error).toBe("FileNotFound");
+        },
+        [replyText("started")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a relative --add-dir names a folder under the one the resume started in, not under the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx, requests }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          mkdirSync(join(first, "extra"));
+          mkdirSync(join(other, "extra"));
+          await fx(other, ["--add-dir", "./extra", "ask", "--json", "--full-access", "--resume", created.session_id, "Which folders?"]);
+          const resumed = requests().find((body) => body.includes("Which folders?"))!;
+          expect(resumed).toContain(join(other, "extra"));
+          expect(resumed).not.toContain(join(first, "extra"));
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a session saved under a link to the folder fx runs in works there with no line",
+    () =>
+      withProject(
+        async ({ first, other, ask }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          // The session's folder becomes a link to the other folder.
+          rmSync(first, { recursive: true, force: true });
+          symlinkSync(other, first);
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stderr).not.toContain("fx ask: ");
+        },
+        [replyText("started"), replyText("done")],
       ),
     TIMEOUT,
   );
