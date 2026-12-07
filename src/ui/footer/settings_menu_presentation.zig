@@ -264,7 +264,11 @@ fn composeItemRow(
 
     var option_index: usize = 0;
     while (option_index < option_count) : (option_index += 1) {
-        if (option_index > 0) try row.appendSlice(alloc, "  ");
+        // The gap before an option stops at the row's edge, as in the
+        // compact command menu's options.
+        const before_option = display_width.visibleWidthIgnoringAnsi(row.items);
+        if (before_option >= width) break;
+        if (option_index > 0) try row.appendNTimes(alloc, ' ', @min(@as(usize, 2), @as(usize, width) - before_option));
         const option = settings_catalog.optionAt(&snapshot, item.id, option_index) orelse continue;
         const current = std.ascii.eqlIgnoreCase(option, item.value);
         try row.appendSlice(alloc, if (current) ui_render.selected_completion_style else ui_render.dim_style);
@@ -591,4 +595,23 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     text.clearRetainingCapacity();
     try grid.rowTextTrimmed(17, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "Rex session names") != null);
+}
+
+test "a settings row's options never pass the row's edge" {
+    // From #4720's review: the gap before an option took no account of the
+    // row's edge, so a row whose first option ended one column before it
+    // was a column too wide.
+    const alloc = std.testing.allocator;
+    const projection: render_input.SettingsMenuProjection = .{ .active = true, .snapshot = test_snapshot };
+    var width: u16 = 1;
+    while (width <= 100) : (width += 1) {
+        const rows = menuRowCount(projection, width, 40);
+        var row_index: u16 = 0;
+        while (row_index < rows) : (row_index += 1) {
+            var row = try composeSettingsMenuRow(alloc, projection, row_index, width, rows);
+            defer row.deinit(alloc);
+            errdefer std.debug.print("width {d} row {d}: {s}\n", .{ width, row_index, row.items });
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+        }
+    }
 }
