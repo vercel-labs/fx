@@ -7631,6 +7631,48 @@ test "shutdown writes no dropped prompt notice into a transcript for a child's p
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "had not started") == null);
 }
 
+test "a hidden instance's prompt that the off-screen pass moved on is counted once by a close and never sent after it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestAdmittedPrompt(alloc, &second.agent, 1);
+    try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
+
+    // Main is on screen; the hidden instance's prompt goes on as far as it can without its screen.
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+    try std.testing.expect(second.agent.submission.pending != null);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last 2 prompts had not started, so they were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+    // No agent is left whose prompt a later pass could send.
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+}
+
+test "a hidden subagent's prompt that the off-screen pass moved on is counted once by /new" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestAdmittedPrompt(alloc, &subagent.agent, 1);
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+
+    try app.newSession(app.screenAgent());
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last prompt had not started, so it was not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+}
+
 test "/new says in the new session how many of its subagents' prompts had not started" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
