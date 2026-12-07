@@ -200,13 +200,15 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     const session_id = try alloc.dupe(u8, durable.id);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model = try alloc.dupe(u8, durable.preferences.model);
+    // The session runs with the run's pair, which may be the environment's;
+    // its first snapshot keeps the settings' pair (`freshAcpState`).
+    const model = try alloc.dupe(u8, state.configured_model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
-    const provider = durable.preferences.provider;
+    const provider = state.provider;
     const sink = session_sink.SessionSink.createSnapshot(alloc, durable) catch
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -247,7 +249,7 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
 /// only the session's own choices.
 pub fn liveSession(session: *const server.ActiveSessionState) session_sink.LiveSession {
     return .{
-        .provider = session.provider,
+        .provider = .{ .value = session.provider, .source = session.run_sources.provider },
         .model = .{ .value = session.model, .source = session.run_sources.model },
         .effort = .{ .value = session.turn_settings.effort, .source = session.run_sources.effort },
         .fast_mode = .{ .value = session.turn_settings.fast_mode, .source = session.run_sources.fast_mode },
@@ -256,10 +258,13 @@ pub fn liveSession(session: *const server.ActiveSessionState) session_sink.LiveS
     };
 }
 
-/// Where a wasm session's speeds come from as it starts: the environment's,
-/// where the process has one, else what the session keeps.
+/// Where a wasm session's provider, model, and speeds come from as it
+/// starts: the environment's, where the process has one, else what the
+/// session keeps.
 fn startingRunSources(state: *const server.ServerState) server.RunSources {
     return .{
+        .provider = if (state.process_provider_override) .env else .session,
+        .model = if (state.process_model_override) .env else .session,
         .effort = if (state.process_effort_override != null) .env else .session,
         .fast_mode = if (state.process_fast_override != null) .env else .session,
         .ultrafast_mode = if (state.process_ultrafast_override != null) .env else .session,
@@ -331,6 +336,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .cfg = acpSessionTestConfig(),
         .writer = jsonrpc.Writer.init(),
         .configured_model = @constCast("openai/test"),
+        .seed_model = @constCast("openai/test"),
         .configured_ultrafast_mode = true,
     };
     var fresh = try freshAcpState(&state, alloc, "/workspace");
@@ -663,7 +669,13 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const model_copy = try alloc.dupe(u8, saved.preferences.model);
+    // The process's provider and model apply to the run, over the pair the
+    // session saved, as on every host.
+    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = saved.preferences.model }, .{
+        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
+        .model = if (state.process_model_override) state.selected_model else null,
+    });
+    const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -683,7 +695,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .sink = sink,
         .run_sources = startingRunSources(state),
         .model = model_copy,
-        .provider = saved.preferences.provider,
+        .provider = run_pair.provider,
         .mode = start.id,
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
@@ -898,18 +910,12 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    const effective_provider = if (state.process_provider_override)
-        state.provider
-    else
-        durable.preferences.provider;
     // A session saved with no model (`session_codec.no_model`) keeps its
     // provider and takes the model a new session takes for it: a flag or
     // FX_MODEL, else the settings' model for it, else the not-selected
     // refusal, before the session loads.
-    const effective_model = if (state.process_model_override or state.process_provider_override)
-        state.selected_model
-    else if (session_codec.isNoModel(durable.preferences.model))
-        server.settingsModelFor(state, effective_provider) catch |missing| {
+    const saved_model = if (!state.process_model_override and !state.process_provider_override and session_codec.isNoModel(durable.preferences.model))
+        server.settingsModelFor(state, durable.preferences.provider) catch |missing| {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = config_runtime.modelNotSelectedMessage(missing).?,
@@ -917,6 +923,14 @@ fn handleRestoreSession(
         }
     else
         durable.preferences.model;
+    // The process's provider and model apply to the run, over the pair the
+    // session saved, as on every host.
+    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = saved_model }, .{
+        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
+        .model = if (state.process_model_override) state.selected_model else null,
+    });
+    const effective_provider = run_pair.provider;
+    const effective_model = run_pair.model;
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
@@ -1291,7 +1305,9 @@ fn freshAcpState(
     errdefer alloc.free(origin);
     const workspace = try alloc.dupe(u8, workspace_root);
     errdefer alloc.free(workspace);
-    const model = try alloc.dupe(u8, state.configured_model);
+    // The settings' pair, or fx's default: the environment's applies to every
+    // run of the process, and a session never keeps it (R4.7).
+    const model = try alloc.dupe(u8, state.seed_model);
     errdefer alloc.free(model);
     const history = try alloc.alloc(types.HistoryTurn, 0);
     errdefer alloc.free(history);
@@ -1303,7 +1319,7 @@ fn freshAcpState(
         .updated_at_ms = now,
         .conversation_language = session_runtime.ConversationLanguage.default(),
         .preferences = .{
-            .provider = state.provider,
+            .provider = state.seed_provider,
             .model = model,
             // The settings' values: the environment's apply to every run of
             // the process, and a session never keeps them.
