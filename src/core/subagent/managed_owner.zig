@@ -1244,19 +1244,6 @@ fn waitForCancel(slot: *Slot) !void {
     }
 }
 
-/// Waits until `worker` was asked to stop, on its own signal:
-/// `WorkerRuntime.requestStop` sets `worker_stop_requested` under the
-/// worker's lock and broadcasts `worker_cond`.
-fn waitForStopRequest(worker: *worker_runtime.WorkerRuntime) !void {
-    const io = io_mod.getIo();
-    const deadline = test_wait_limit.toDeadline(io);
-    worker.worker_mutex.lockUncancelable(io);
-    defer worker.worker_mutex.unlock(io);
-    while (!worker.worker_stop_requested) {
-        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch return waitRanOut(error.StopNeverRequested, "the slot's worker was asked to stop");
-    }
-}
-
 /// Waits until `slot` has `count` waiters, on `Owner.waiters_changed`.
 fn waitForWaiters(slot: *Slot, count: usize) !void {
     const owner = slot.owner;
@@ -2436,6 +2423,21 @@ test "managed owner cancellation join stops late permission registration" {
 
 test "managed owner cancellation join reaches worker attached after cancellation" {
     try testCancellationJoin(.before_attachment, .cancel);
+}
+
+/// Waits until `worker` was asked to stop, on its own signal:
+/// `WorkerRuntime.requestStop` sets `worker_stop_requested` under the
+/// worker's lock and broadcasts `worker_cond`. It waits on the condition
+/// itself, as a test may (`scripts/check-worker-wait-boundary.sh`), so it
+/// stays below the file's first test.
+fn waitForStopRequest(worker: *worker_runtime.WorkerRuntime) !void {
+    const io = io_mod.getIo();
+    const deadline = test_wait_limit.toDeadline(io);
+    worker.worker_mutex.lockUncancelable(io);
+    defer worker.worker_mutex.unlock(io);
+    while (!worker.worker_stop_requested) {
+        worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch return waitRanOut(error.StopNeverRequested, "the slot's worker was asked to stop");
+    }
 }
 
 test "managed owner interrupts a turn that waits on an approval, which ends the work interrupted" {

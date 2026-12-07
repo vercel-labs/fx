@@ -325,6 +325,27 @@ SESSION_LOG_NAMES = (
 )
 
 
+# WorkerRuntime's wait methods, the one door to its condition: a one-thread
+# host runs its pulse there instead of waiting on a condition no other thread
+# can wake.
+WORKER_WAIT_DOOR: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/worker_runtime.zig", "waitForChange"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeTimeout"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeUntil"),
+)
+
+
+def waits_on_worker_condition(call: zig_facts.Call) -> bool:
+    """Whether `call` waits on a worker's condition, `worker_cond`: its wait,
+    waitUncancelable, or waitTimeout, or a cond_wait.waitUntil given it. The
+    check reads names, not types, so the same wait through another name
+    passes it."""
+    parts = call.callee.split(".")
+    if len(parts) > 1 and parts[-2] == "worker_cond" and parts[-1] in ("wait", "waitUncancelable", "waitTimeout"):
+        return True
+    return parts[-1] == "waitUntil" and any(arg.lstrip("&").split(".")[-1] == "worker_cond" for arg in call.args)
+
+
 def starts_thread(call: zig_facts.Call) -> bool:
     """A raw thread start or detach: std.Thread.spawn, under any name that ends
     in Thread, or a handle's detach."""
@@ -516,6 +537,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             f"std.Thread.spawn or .detach(). The sites in the rule's list predate this check, and {THREAD_START_NEXT} "
             "moves them:",
             allowed_in=THREAD_STARTS_BEFORE,
+        ),
+    ),
+    "worker-wait": (
+        CallScan(
+            "src",
+            waits_on_worker_condition,
+            "Every wait on a worker's condition goes through WorkerRuntime.waitForChange, waitForChangeTimeout, or "
+            "waitForChangeUntil: on a one-thread host, the browser terminal, no other thread can wake the condition, so "
+            "those waits run the app's pulse instead, which shows a question, takes its answer, and stops the turn. "
+            "Wait there:",
+            allowed_in=WORKER_WAIT_DOOR,
         ),
     ),
     "tmux-door": (

@@ -200,6 +200,9 @@ jobs:
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
 
+      - name: Check worker wait boundary
+        run: ./scripts/check-worker-wait-boundary.sh
+
       - name: Check capability resolver boundary
         run: ./scripts/check-capability-resolver-boundary.sh
 
@@ -1794,6 +1797,7 @@ jobs:
             scripts/check-toolbox-boundary.sh
             scripts/check-turn-settings-boundary.sh
             scripts/check-unused-imports.sh
+            scripts/check-worker-wait-boundary.sh
             scripts/ci-diff-base.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
