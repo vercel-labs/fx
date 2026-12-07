@@ -3418,6 +3418,46 @@ test "a waiting prompt says what it waits for at each step, and each wait starts
     try std.testing.expect(app.agent().submission.wait().?.started_ms >= previous.started_ms);
 }
 
+test "a hidden prompt names the same waits as one on screen, and keeps its wait while its check waits for its screen" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 653);
+    defer app.deinit();
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    app.token_pass = .pending;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expect(app.agent().submission.pending.?.credential_admitted);
+
+    // Off screen, each step it can take names its wait as it does on screen.
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(wait.Name.checking_token_pass, app.agent().submission.wait().?.name);
+    app.token_pass = .current;
+    app.skill_refresh = .pending;
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    const loading = app.agent().submission.wait().?;
+    try std.testing.expectEqual(wait.Name.loading_skills, loading.name);
+
+    // A configured check holds only on screen. Leaving the screen clears it, and the prompt keeps the wait it
+    // had, with its start, so its row names it at once when it shows again.
+    app.configured = true;
+    Runtime.noteLeftScreen(&app, (&app).agent());
+    try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(loading, app.agent().submission.wait().?);
+    try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+
+    // On screen the check runs again, and the same wait goes on from its start.
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 2), app.credential_checks);
+    try std.testing.expectEqual(loading, app.agent().submission.wait().?);
+
+    // Off screen again, with a check that holds there, the prompt goes to the worker and waits for its turn.
+    app.configured = false;
+    app.skill_refresh = .current;
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(wait.Name.starting_turn, app.agent().submission.wait().?.name);
+}
+
 test "a prompt held for a sign-in publishes no wait, since the sign-in shows its own state" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try pendingLifecycleFake(std.testing.allocator, 652);

@@ -7522,6 +7522,31 @@ test "the hidden pass visits each hidden agent's waiting prompt and leaves the o
     try std.testing.expect(app.main_agent.submission.pending.?.credential_admitted);
 }
 
+test "the row on screen never shows a hidden agent's wait, and shows it at once when that agent shows" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &second.agent, "test_cleanup");
+    try giveTestAdmittedPrompt(alloc, &second.agent, 1);
+    const now_ms = io_mod.milliTimestamp();
+    const loading: wait.Wait = .{ .name = .loading_skills, .started_ms = now_ms - 5_000 };
+    second.agent.submission.pending.?.wait = loading;
+
+    try std.testing.expect(app.screenAgent() == &app.main_agent);
+    try std.testing.expectEqual(agents.Waits{ null, null }, agents.waitsOf(app.screenAgent()));
+
+    try App.AgentsAppRuntime.show(&app, second);
+    const shown = agents.waitsOf(app.screenAgent());
+    try std.testing.expectEqual(agents.Waits{ loading, null }, shown);
+    try std.testing.expectEqual(@as(?wait.Wait, loading), wait.shown(&shown, now_ms));
+}
+
 test "a switch away and back with no hidden tick between clears a waiting prompt's check that no longer holds" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -7677,6 +7702,64 @@ test "a hidden instance's prompt that the off-screen pass moved on is counted on
     // No agent is left whose prompt a later pass could send.
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+}
+
+test "a close does not count the prompts the off-screen pass already queued as not started" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.model_cache.deinit();
+    // A credential that serves every provider, so the hidden instance's passed check holds off screen.
+    app.auth.auth_mode = .host_managed;
+    // A catalog fetched just now for this access, so queuing the prompt starts no fetch: a unit test has no network.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestAdmittedPrompt(alloc, &second.agent, 1);
+    try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
+
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+    try std.testing.expectEqual(input_submit_runtime.PendingPhase.queued, second.agent.submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), second.agent.submission.held.items.len);
+    try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    // The worker had both prompts, so neither is one that had not started.
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+}
+
+test "/new does not count the prompts the off-screen pass already queued for a subagent as not started" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.model_cache.deinit();
+    try app.shell.enableShadowVt(alloc);
+    // A credential that serves every provider, so the hidden subagent's passed check holds off screen.
+    app.auth.auth_mode = .host_managed;
+    // A catalog fetched just now for this access, so queuing the prompt starts no fetch: a unit test has no network.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestAdmittedPrompt(alloc, &subagent.agent, 1);
+    try subagent.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
+
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+    try std.testing.expectEqual(input_submit_runtime.PendingPhase.queued, subagent.agent.submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 2), subagent.agent.worker.queued_prompts.items.len);
+
+    try app.newSession(app.screenAgent());
+
+    // The subagent's worker had both prompts, so neither is one that had not started.
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
 test "a hidden subagent's prompt that the off-screen pass moved on is counted once by /new" {
