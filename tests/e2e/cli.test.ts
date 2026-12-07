@@ -6149,7 +6149,7 @@ describe("cli: fx ask --resume works in the session's folder", () => {
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     });
     const raw: RawRun = async (cwd, args, extraEnv = {}) => {
-      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const proc = bunSpawnFx(args, { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
       return { code: await proc.exited, stdout, stderr };
     };
