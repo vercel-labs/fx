@@ -218,6 +218,7 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     state.active_session = .{
         .session_id = session_id,
         .sink = sink,
+        .run_sources = startingRunSources(state),
         .model = model,
         .provider = provider,
         .mode = start.id,
@@ -241,14 +242,27 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     try writeNewSessionResponse(state, alloc, msg, session_id, observer_hooks);
 }
 
-/// What a save of the whole session takes from `session` beside its history.
+/// What a save of the whole session takes from `session` beside its history:
+/// its model and speeds, each with where it came from, so the save keeps
+/// only the session's own choices.
 pub fn liveSession(session: *const server.ActiveSessionState) session_sink.LiveSession {
     return .{
-        .model = session.model,
         .provider = session.provider,
-        .effort = session.turn_settings.effort,
-        .fast_mode = session.turn_settings.fast_mode,
+        .model = .{ .value = session.model, .source = session.run_sources.model },
+        .effort = .{ .value = session.turn_settings.effort, .source = session.run_sources.effort },
+        .fast_mode = .{ .value = session.turn_settings.fast_mode, .source = session.run_sources.fast_mode },
+        .ultrafast_mode = .{ .value = session.turn_settings.ultrafast_mode, .source = session.run_sources.ultrafast_mode },
         .now_ms = io_mod.milliTimestamp(),
+    };
+}
+
+/// Where a wasm session's speeds come from as it starts: the environment's,
+/// where the process has one, else what the session keeps.
+fn startingRunSources(state: *const server.ServerState) server.RunSources {
+    return .{
+        .effort = if (state.process_effort_override != null) .env else .session,
+        .fast_mode = if (state.process_fast_override != null) .env else .session,
+        .ultrafast_mode = if (state.process_ultrafast_override != null) .env else .session,
     };
 }
 
@@ -265,11 +279,16 @@ pub fn commitWasmSession(session: *server.ActiveSessionState) !void {
     try commitWasmSessionLocked(session);
 }
 
+/// The client turned Ultrafast to `ultrafast`, the session's own choice: the
+/// save keeps it, and the session runs with it once the save landed.
 pub fn commitWasmUltrafastPreference(session: *server.ActiveSessionState, ultrafast: bool) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    try session.sink.ultrafastChanged(&session.session_rt, liveSession(session), ultrafast);
+    var live = liveSession(session);
+    live.ultrafast_mode = .{ .value = ultrafast, .source = .flag };
+    try session.sink.wholeSessionChanged(&session.session_rt, live);
     session.turn_settings.ultrafast_mode = ultrafast;
+    session.run_sources.ultrafast_mode = .flag;
 }
 
 test "ACP ultrafast WASM saves preserve baselines and failed preference writes roll back" {
@@ -366,13 +385,26 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
     try std.testing.expect(Host.stored_ultrafast);
     Host.status = 0;
+    // The environment's Ultrafast applies to the run, and no save keeps it,
+    // a compaction's neither (FXC-3397).
     active.turn_settings.ultrafast_mode = false;
+    active.run_sources.ultrafast_mode = .env;
     try commitWasmSession(&active);
     try std.testing.expect(Host.stored_ultrafast);
-    // A compaction's save takes Ultrafast from the live session instead.
-    try active.sink.wholeSessionCompacted(&active.session_rt, &.{}, liveSession(&active), active.turn_settings.ultrafast_mode);
-    try std.testing.expect(!Host.stored_ultrafast);
-    try std.testing.expect(!active.sink.savedSnapshot().?.preferences.ultrafast_mode);
+    try active.sink.wholeSessionCompacted(&active.session_rt, &.{}, liveSession(&active));
+    try std.testing.expect(Host.stored_ultrafast);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
+    // The same for effort and Fast; a value the client chose is kept.
+    active.turn_settings.effort = .literal("high");
+    active.run_sources.effort = .env;
+    active.turn_settings.fast_mode = true;
+    active.run_sources.fast_mode = .env;
+    try commitWasmSession(&active);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.effort.eql(.auto));
+    try std.testing.expect(!active.sink.savedSnapshot().?.preferences.fast_mode);
+    active.run_sources.effort = .flag;
+    try commitWasmSession(&active);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.effort.eql(.literal("high")));
 }
 
 pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -649,6 +681,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     state.active_session = .{
         .session_id = sid_copy,
         .sink = sink,
+        .run_sources = startingRunSources(state),
         .model = model_copy,
         .provider = saved.preferences.provider,
         .mode = start.id,
@@ -658,11 +691,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
-        .turn_settings = sessionTurnSettings(state, .{
-            .fast_mode = saved.preferences.fast_mode,
-            .ultrafast_mode = restoredUltrafastMode(state, saved.preferences.ultrafast_mode),
-            .effort = saved.preferences.effort,
-        }),
+        .turn_settings = sessionTurnSettings(state, restoredRunSettings(state, saved.preferences)),
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
@@ -1276,8 +1305,10 @@ fn freshAcpState(
         .preferences = .{
             .provider = state.provider,
             .model = model,
-            .effort = state.turn_settings.effort,
-            .fast_mode = state.turn_settings.fast_mode,
+            // The settings' values: the environment's apply to every run of
+            // the process, and a session never keeps them.
+            .effort = state.configured_effort,
+            .fast_mode = state.configured_fast_mode,
             .ultrafast_mode = state.configured_ultrafast_mode,
         },
         .history = history,
@@ -1288,6 +1319,23 @@ fn freshAcpState(
 
 fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
     return state.process_ultrafast_override orelse preference;
+}
+
+/// A loaded wasm session's effort, Fast, and Ultrafast: the environment's
+/// where the process has one, else what the session saved. Fast and
+/// Ultrafast exclude each other, so the one the environment set wins over a
+/// saved one.
+fn restoredRunSettings(state: *const server.ServerState, saved: session_codec.DurableSessionPreferences) SavedTurnSettings {
+    var fast = state.process_fast_override orelse saved.fast_mode;
+    var ultrafast = restoredUltrafastMode(state, saved.ultrafast_mode);
+    if (fast and ultrafast) {
+        if (state.process_fast_override == null) fast = false else if (state.process_ultrafast_override == null) ultrafast = false;
+    }
+    return .{
+        .fast_mode = fast,
+        .ultrafast_mode = ultrafast,
+        .effort = state.process_effort_override orelse saved.effort,
+    };
 }
 
 /// What a saved session keeps of its own turn settings.
