@@ -1006,6 +1006,14 @@ class SessionStoreTests(unittest.TestCase):
                     "        inline else => |payload| _ = payload,\n"
                     "    }\n"
                     "}\n"
+                    "fn indirect(session: anytype) void {\n"
+                    "    const ptr = &session.sink;\n"
+                    "    _ = ptr.*.journal;\n"
+                    "    const maybe: ?@TypeOf(session.sink) = session.sink;\n"
+                    "    _ = maybe.?.journal;\n"
+                    '    const field_name = "journal";\n'
+                    "    _ = @field(session.sink, field_name);\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1023,6 +1031,7 @@ class SessionStoreTests(unittest.TestCase):
                     "fn kept(session: anytype) bool {\n"
                     "    return session.sink.keeps(.whole_session);\n"
                     "}\n"
+                    'const case_name = "snapshot_store";\n'
                 ),
                 # A site the rule listed until sink PR 3b.
                 "src/acp/server.zig": (
@@ -1038,9 +1047,9 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
-        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33):
+        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33, 39, 41, 42):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
-        for line in (1, 3, 4, 5, 8, 9, 11):
+        for line in (1, 3, 4, 5, 8, 9, 11, 16):
             self.assertIn(f"src/acp/snapshot.zig:{line}: ".encode(), result.stderr)
         for line in (2, 3):
             self.assertIn(f"src/acp/server.zig:{line}: ".encode(), result.stderr)

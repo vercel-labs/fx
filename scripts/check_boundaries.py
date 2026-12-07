@@ -304,31 +304,35 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 # (`session_sink.zig`): src/acp reaches a session's store through the sink,
 # never past it. A journal's file and its handle: `libfx_journal`,
 # `libfxJournal`, `Journaled`, and the sink's journal case, read, matched, or
-# built: a `.journal` field read after a name, `)` or `]`, however the sink
-# was named first (`sink.journal`, `store.journal`, `.journal.log`), a
-# `.journal =>` prong, a `.journal = .{` literal, `@field` of it, and a
-# switch over the sink itself, whose `inline else` takes any case.
+# built: a `.journal` field read after a name, `)`, `]`, `.*` or `.?`,
+# however the sink was named first (`sink.journal`, `store.journal`,
+# `ptr.*.journal`, `maybe.?.journal`, `.journal.log`), a `.journal =>` prong,
+# a `.journal = .{` literal, the case's name as a string, which `@field` takes
+# (`"journal"`), and a switch over the sink itself, whose `inline else` takes
+# any case.
 SESSION_JOURNAL_NAMES = (
     r"\blibfx_?[jJ]ournal\b",
     r"\bJournaled\b",
-    r"(?<=[\w)\]])\s*\.\s*journal\b(?!\s*\()",
+    r"(?<=[\w)\]*?])\s*\.\s*journal\b(?!\s*\()",
     r"\.\s*journal\s*\.\s*log\b",
     r"\.journal\s*=>",
     r"\.journal\s*=\s*\.\{",
     r"@field\s*\([^,]*,\s*\"(?:journal|v2)\"",
+    r"(?<!\\)\"journal\"",
     r"\bswitch\s*\([^()]*\bsink\s*\)",
 )
 
 # The snapshot store's file, its case and its struct
-# (`js_host_session_store`, `.snapshot_store`, `SnapshotStored`, and `@field`
-# of the case), and the fields the session held it in before the sink did
-# (`.wasm_state`, `.wasm_revision`).
+# (`js_host_session_store`, `.snapshot_store`, `SnapshotStored`, and the
+# case's name as a string, which `@field` takes), and the fields the session
+# held it in before the sink did (`.wasm_state`, `.wasm_revision`).
 SESSION_SNAPSHOT_NAMES = (
     r"\bjs_host_session_store\b",
     r"\.\s*snapshot_store\b",
     r"\bSnapshotStored\b",
     r"\.\s*wasm_(?:state|revision)\b",
     r"@field\s*\([^,]*,\s*\"(?:snapshot_store|wasm_state|wasm_revision)\"",
+    r"(?<!\\)\"snapshot_store\"",
 )
 
 
