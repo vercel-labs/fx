@@ -3027,16 +3027,20 @@ test "diff rows stay terminal-safe and saveable on fuzzed file text" {
     });
 }
 
-test "every saved input of the diff_rows fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").diff_rows);
+test "every saved input of the diff_rows fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").diff_rows, diff_rows_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzDiffRows` reads. A saved input past it
+/// reads as empty.
+const diff_rows_buffer_bytes = 4096;
 
 /// The input's first half is a file before an edit and its second half the
 /// file after it. Whatever the bytes, the saved rows must be valid UTF-8,
 /// both renderings must be terminal-safe, and the resumed full diff must
 /// match the live one.
 fn fuzzDiffRows(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [diff_rows_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const previous = buffer[0 .. len / 2];
     const after = buffer[len / 2 .. len];

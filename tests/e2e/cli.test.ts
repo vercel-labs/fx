@@ -2844,6 +2844,120 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  /**
+   * Runs `fx <argv>` on a terminal that is fx's controlling terminal, as a
+   * shell window's is, against a local fake whose first `/revoke` waits, and
+   * closes the window while it waits: the kernel's SIGHUP ends fx at once,
+   * before it can tell anything. Then runs `fx <argv>` again on a working
+   * terminal against the same fake, which confirms each revocation. `setup`
+   * writes the kept sign-outs and returns the record's path.
+   */
+  async function closeWindowWhileRevokeHeldThenRunAgain(opts: {
+    argv: string[];
+    cwd: string;
+    setup: (base: string) => string;
+    env: (base: string) => Record<string, string | undefined>;
+  }) {
+    const asked = settleable();
+    const held = settleable();
+    let revocations = 0;
+    const fake = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (new URL(request.url).pathname !== "/revoke") return new Response("not found", { status: 404 });
+        revocations += 1;
+        if (revocations === 1) {
+          // The first revocation waits while the window closes.
+          asked.settle();
+          await held.promise;
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    const base = `http://127.0.0.1:${fake.port}`;
+    try {
+      const record = opts.setup(base);
+      const closed = await runInPty({
+        mode: "wait_needle",
+        argv: opts.argv,
+        cwd: opts.cwd,
+        needle: "NEVER-PRINTED",
+        stdinDevNull: true,
+        closeWhen: asked.promise,
+        controllingTerminal: true,
+        env: opts.env(base),
+      });
+      const afterClose = JSON.parse(readFileSync(record, "utf8"));
+      held.settle();
+      const again = await runInPty({ mode: "open", argv: opts.argv, cwd: opts.cwd, stdinDevNull: true, env: opts.env(base) });
+      return { closed, afterClose, again, revocations, recordLeft: existsSync(record) };
+    } finally {
+      held.settle();
+      fake.stop(true);
+    }
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout that a closed window's SIGHUP ends while a kept sign-out's revocation hangs keeps the dropped count for the next logout to tell once",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-ctty-kept-")));
+      try {
+        const run = await closeWindowWhileRevokeHeldThenRunAgain({
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          setup: (base) => writeKeptMcpSignOut(home, base, 2),
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        // Killed by SIGHUP: the shell's 128 + 1, with nothing said.
+        expect(run.closed).toEqual({ status: 129, stderr: "" });
+        expect(run.afterClose.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-mcp-refresh"]);
+        // fx died before it told the person, so the record still counts them.
+        expect(run.afterClose.dropped).toBe(2);
+        expect(run.again).toEqual({
+          status: 0,
+          stderr: "fx: 2 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n",
+        });
+        // The kept sign-out went again, and nothing is left to tell.
+        expect(run.revocations).toBe(2);
+        expect(run.recordLeft).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const [provider, label, file] of [["codex", "Codex", "chatgpt-revocations.json"], ["grok", "Grok", "grok-revocations.json"]] as const) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx logout ${provider} that a closed window's SIGHUP ends while a kept sign-out's revocation hangs keeps the dropped count for the next logout to tell once`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), `fx-logout-${provider}-ctty-kept-`)));
+        try {
+          const run = await closeWindowWhileRevokeHeldThenRunAgain({
+            argv: ["logout", provider],
+            cwd: home,
+            setup: () => writeKeptSignOuts(home, file, { refresh_token: `kept-${provider}-refresh` }, 2),
+            env: (base) => localSubscriptionEnv(home, base),
+          });
+          expect(run.closed).toEqual({ status: 129, stderr: "" });
+          expect(run.afterClose.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual([`kept-${provider}-refresh`]);
+          expect(run.afterClose.dropped).toBe(2);
+          expect(run.again).toEqual({
+            status: 0,
+            stderr: `fx: 2 earlier ${label} sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n`,
+          });
+          expect(run.revocations).toBe(2);
+          expect(run.recordLeft).toBe(false);
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   // The watch looks at stdout every 50 ms. In each test below the held request
   // answers the moment the terminal closes, inside that interval: before the
   // fix, fx took the normal path, wrote to stderr, and lost the dropped count.
@@ -5006,7 +5120,7 @@ describe("cli: status", () => {
 
         const refusals: [string, string][] = [
           ["nope", "fx config: invalid value for theme: nope (use off, fx, light, dark, geist, breadbin, dotmatrix, beige, or mine)\n"],
-          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fix the file, or use another theme)\n"],
+          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fx theme check half says where, or use another theme)\n"],
         ];
         for (const [value, stderr] of refusals) {
           const result = await runFx(["config", "set", "theme", value], { cwd, env });
@@ -12940,7 +13054,7 @@ describe("cli: MCP profile", () => {
 
       const listed = await runFx(["mcp", "list"], { cwd: workspace, env });
       expect(listed.code).toBe(0);
-      expect(listed.stdout).toMatch(/fixture +~\/\.fx\/mcp\.json +stdio +not started/);
+      expect(listed.stdout).toMatch(/fixture +~\/\.fx\/mcp\.json +stdio +idle · starts on demand$/m);
       expect(existsSync(pidPath)).toBe(false);
 
       // Doctor checks each server in its own `fx mcp show` child.
@@ -12948,7 +13062,7 @@ describe("cli: MCP profile", () => {
       expect(doctor.code).toBe(1);
       const doctorJson = JSON.parse(doctor.stdout.trim());
       expect(doctorJson.mcp.connection_check).toBe("checked");
-      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready, 1 tool" });
+      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
       expect(existsSync(pidPath)).toBe(true);
 
       const shown = await runFx(
@@ -12957,7 +13071,7 @@ describe("cli: MCP profile", () => {
       );
       expect(shown.code).toBe(0);
       expect(shown.stderr).toBe("");
-      expect(shown.stdout).toContain("ready, 1 tool");
+      expect(shown.stdout).toContain("  status     ready · 1 tool\n");
       expect(existsSync(pidPath)).toBe(true);
     } catch (err) {
       bodyFailed = true;

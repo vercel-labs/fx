@@ -172,6 +172,7 @@ test {
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
+    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");
@@ -315,6 +316,7 @@ test {
     _ = @import("core/input/kill_ring.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/input/pasted_blocks.zig");
+    _ = @import("core/input/picker_columns.zig");
     _ = @import("core/input/picker_state.zig");
     _ = @import("core/input/registered_entities.zig");
     _ = @import("core/input/runtime.zig");
@@ -344,6 +346,7 @@ test {
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
+    _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/mcp_host/dropped_tools.zig");
     _ = @import("core/mcp_host/host.zig");
     _ = @import("core/mcp_host/idle_control.zig");
@@ -366,6 +369,7 @@ test {
     _ = @import("core/mcp_host/shared_servers.zig");
     _ = @import("core/mcp_host/sign_in_events.zig");
     _ = @import("core/mcp_host/slack.zig");
+    _ = @import("core/mcp_host/status_words.zig");
     _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/modes/mode_registry.zig");

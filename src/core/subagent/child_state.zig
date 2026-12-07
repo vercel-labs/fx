@@ -8,6 +8,7 @@ const reports = @import("reports.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_sink = @import("../session/session_sink.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const session_store = @import("../session/session_store.zig");
@@ -662,6 +663,14 @@ pub const V2Children = struct {
 
     pub fn init(alloc: Allocator, parent: *session_adapter.Session, workspace: []const u8) V2Children {
         return .{ .alloc = alloc, .parent = parent, .workspace = workspace };
+    }
+
+    /// The children of the session `sink` keeps, or null when its store
+    /// keeps no subagents (D22). The sink gives the parent's log, so a host
+    /// never takes the log itself.
+    pub fn forSink(alloc: Allocator, sink: session_sink.SessionSink, workspace: []const u8) ?V2Children {
+        const parent = sink.childLog() orelse return null;
+        return init(alloc, parent, workspace);
     }
 
     pub fn deinit(self: *V2Children) void {

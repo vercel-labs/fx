@@ -521,8 +521,7 @@ pub fn Runtime(comptime App: type) type {
                 .max_read_file_lines = max_read_file_lines,
                 .max_read_file_line_len = max_read_file_line_len,
                 .max_command_output_bytes = max_command_output_bytes,
-                .max_tool_result_bytes = agent_settings.max_tool_result_bytes,
-                .auto_compact_percent = agent_settings.auto_compact_percent,
+                .agent_settings = agent_settings,
                 // The call's own sign-in comes from its lease
                 // (`applyCredentialLease`): the app replaces and frees the one
                 // it holds on its own thread (`src/core/app/app_agent_runtime.zig`
@@ -544,17 +543,10 @@ pub fn Runtime(comptime App: type) type {
                 else
                     host.unavailable_secret_store,
                 .model = provider_runtime.modelOf(app, agent),
-                .reviewer_model = agent_settings.review_model,
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
                 .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
                 .agent_step_limit = app.agent_step_limit,
-                .fast_mode = agent_settings.fast_mode,
-                .ultrafast_mode = agent_settings.ultrafast_mode,
-                .effort = agent_settings.effort,
-                .provider_order = agent_settings.provider_order,
-                .provider_strict = agent_settings.provider_strict,
-                .first_call_tool_choice = agent_settings.first_call_tool_choice,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
                 .subagent_host = if (comptime agents.hasAgentField(App, "session_persistence"))
                     app_session_runtime.Runtime(App).ownSubagentHost(agent)
@@ -1180,7 +1172,7 @@ pub fn Runtime(comptime App: type) type {
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-            ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+            ctx.agent_settings = request.agent_settings;
             return tool_runtime.executeToolCallAuthorized(ctx, requestForExecution(app, agent, copy.allocator(), request));
         }
 
@@ -1273,10 +1265,7 @@ pub fn Runtime(comptime App: type) type {
         fn ownMcpCallContext(app: *App, agent: *AppAgent, arena: Allocator, base: tool_runtime.Context) !*tool_runtime.BridgeContext {
             var ctx = base;
             ctx.model = try arena.dupe(u8, ctx.model);
-            ctx.reviewer_model = try arena.dupe(u8, ctx.reviewer_model);
-            const order = try arena.alloc([]const u8, ctx.provider_order.len);
-            for (ctx.provider_order, order) |name, *copy| copy.* = try arena.dupe(u8, name);
-            ctx.provider_order = order;
+            ctx.agent_settings = try ctx.agent_settings.clone(arena);
             ctx.permission_rules = try types.dupePermissionRuleSet(arena, ctx.permission_rules);
             ctx.permission_grants = try types.dupePermissionGrantSlice(arena, ctx.permission_grants);
             // The instance's approvals now, as every direct call of the agent
@@ -2164,19 +2153,11 @@ pub fn Runtime(comptime App: type) type {
                     .{},
                 .custom_tool_guidance = tool_projection.custom_guidance,
                 .agent_step_limit = app.agent_step_limit,
-                .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes,
-                .auto_compact_percent = job.agent_settings.auto_compact_percent,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .yield_flag = agent.worker.restartFlag(),
                 .review_enabled = false,
-                .fast_mode = job.agent_settings.fast_mode,
-                .ultrafast_mode = job.agent_settings.ultrafast_mode,
-                .effort = job.agent_settings.effort,
-                .effort_if_unlisted = job.agent_settings.effort_if_unlisted,
-                .gateway_routing = .on(job.provider, job.agent_settings.provider_order, job.agent_settings.provider_strict),
-                .first_call_tool_choice = job.agent_settings.first_call_tool_choice,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
@@ -2965,7 +2946,7 @@ fn callsAgainstTurnArena(count: usize, limit: usize) !void {
             .authority = .ordinary,
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
-            .max_tool_result_bytes = 2048,
+            .agent_settings = .{ .max_tool_result_bytes = 2048 },
         });
     }
 }
@@ -2991,7 +2972,7 @@ test "the request an execution runs under holds the call's approvals, then the i
         .authority = .ordinary,
         .session_grants = &own,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 2048,
+        .agent_settings = .{ .max_tool_result_bytes = 2048 },
     };
     var copy = std.heap.ArenaAllocator.init(alloc);
     defer copy.deinit();
@@ -3001,7 +2982,7 @@ test "the request an execution runs under holds the call's approvals, then the i
     try std.testing.expect(!permissions.sessionGrantAllowed(execution.session_grants, "skill", "other"));
     // Nothing else of the request changes.
     try std.testing.expectEqualStrings("shell", execution.call.name);
-    try std.testing.expectEqual(@as(usize, 2048), execution.max_tool_result_bytes);
+    try std.testing.expectEqual(@as(usize, 2048), execution.agent_settings.max_tool_result_bytes);
     // A copy that cannot be made leaves the call's own approvals alone, so what
     // only the instance holds is asked for.
     var no_memory = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -3071,8 +3052,8 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     const alone = Runtime(FakeApp).mergeLiveGrants(&app, app.agent(), no_memory.allocator(), &own);
     try std.testing.expectEqual(@as(usize, 1), alone.len);
     try std.testing.expect(alone.ptr == &own);
-    try std.testing.expect(ctx.fast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.effort);
+    try std.testing.expect(ctx.agent_settings.fast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.agent_settings.effort);
     try std.testing.expect(!ctx.web_search_runtime_ready);
     try std.testing.expect(ctx.web_search_backend != null);
     try std.testing.expect(ctx.web_fetch_runtime.? == &app.web_fetch_runtime);
@@ -3088,8 +3069,8 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expectEqual(web_search_before.gateway_retry_count, web_search_after.gateway_retry_count);
     try std.testing.expectEqualStrings(web_search_before.gateway_chat_url, web_search_after.gateway_chat_url);
     try std.testing.expectEqualStrings("/models", ctx.gateway_models_path);
-    try std.testing.expectEqual(@as(usize, 4096), ctx.max_tool_result_bytes);
-    try std.testing.expectEqual(types.ToolChoice.none, ctx.first_call_tool_choice);
+    try std.testing.expectEqual(@as(usize, 4096), ctx.agent_settings.max_tool_result_bytes);
+    try std.testing.expectEqual(types.ToolChoice.none, ctx.agent_settings.first_call_tool_choice);
     try std.testing.expect(ctx.cancel_flag.? == &app.agent().worker.worker_cancel_requested);
     try std.testing.expectEqual(&app.agent().worker, ctx.worker);
     try std.testing.expect(!@hasField(tool_runtime.Context, "background"));
@@ -3106,7 +3087,7 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
         alloc,
         "mcp_lookup",
         "{}",
-        ctx.max_tool_result_bytes,
+        ctx.agent_settings.max_tool_result_bytes,
         .{},
     );
     defer alloc.free(result.?.model_output);
@@ -3265,7 +3246,7 @@ test "app prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 2048,
+        .agent_settings = .{ .max_tool_result_bytes = 2048 },
         .credential = .{ .direct = .{ .secret_bytes = turn_key, .source = .ai_gateway_api_key } },
     });
     {
@@ -3390,10 +3371,10 @@ test "app agent runtime tool context combines active settings with live permissi
 
     const ctx = testToolContext(&app);
 
-    try std.testing.expectEqual(@as(usize, 8192), ctx.max_tool_result_bytes);
-    try std.testing.expectEqual(types.ToolChoice.none, ctx.first_call_tool_choice);
-    try std.testing.expect(ctx.fast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.effort);
+    try std.testing.expectEqual(@as(usize, 8192), ctx.agent_settings.max_tool_result_bytes);
+    try std.testing.expectEqual(types.ToolChoice.none, ctx.agent_settings.first_call_tool_choice);
+    try std.testing.expect(ctx.agent_settings.fast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), ctx.agent_settings.effort);
     try std.testing.expectEqual(PermissionMode.auto, ctx.permission_mode);
 }
 
@@ -4565,6 +4546,29 @@ test "a command's fx mcp call of main reviews with main's sign-in and its accoun
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.ctx.permission_prompter.?.context);
 }
 
+test "a command's fx mcp call keeps its own copy of the turn's settings" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var slug = "azure".*;
+    const order = [_][]const u8{&slug};
+    var review_model = "openai/test-review-model".*;
+    var ctx = testToolContext(&app);
+    ctx.agent_settings.provider_order = &order;
+    ctx.agent_settings.provider_strict = true;
+    ctx.agent_settings.review_model = &review_model;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    // The app can change or free the turn's lists while the request runs.
+    @memset(&slug, 'x');
+    @memset(&review_model, 'x');
+    try std.testing.expectEqualStrings("azure", built.ctx.agent_settings.provider_order[0]);
+    try std.testing.expect(built.ctx.agent_settings.provider_strict);
+    try std.testing.expectEqualStrings("openai/test-review-model", built.ctx.agent_settings.review_model);
+}
+
 test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {
     const alloc = std.testing.allocator;
     const authority = @import("../subagent/authority.zig");
@@ -4721,7 +4725,7 @@ test "app agent runtime discards every snapshot in a failed multi-image prefligh
     );
 }
 
-test "app agent runtime queued prompt config uses captured job settings over stale live app state" {
+test "app agent runtime queued prompt config builds from the captured job, not stale live app state" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc);
     defer app.deinit();
@@ -4753,10 +4757,6 @@ test "app agent runtime queued prompt config uses captured job settings over sta
     defer tool_projection.deinit(alloc);
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
 
-    try std.testing.expect(config.fast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), config.effort);
-    try std.testing.expectEqual(@as(usize, 8192), config.max_tool_result_bytes);
-    try std.testing.expectEqual(types.ToolChoice.none, config.first_call_tool_choice);
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
     try std.testing.expectEqualStrings(tool_projection.custom_guidance, config.custom_tool_guidance);

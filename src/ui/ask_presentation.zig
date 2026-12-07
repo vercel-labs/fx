@@ -694,7 +694,7 @@ fn probeTerminal(
 /// The notice that says why `fx ask` shows fx's own colors in place of the
 /// configured theme, held by value so the probe needs no allocator.
 pub const ThemeNotice = struct {
-    buf: [512]u8 = undefined,
+    buf: [1024]u8 = undefined,
     len: usize = 0,
 
     fn write(self: *ThemeNotice, name: []const u8, resolved: *const themes.Resolved) void {
