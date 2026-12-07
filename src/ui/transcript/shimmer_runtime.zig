@@ -129,8 +129,14 @@ fn wrappedStaticActivityLabel(
             const drawn = row[0 .. row.len - remaining.len];
             if (preserve_trailing_context) {
                 const suffix = display_width.suffixByWidthIgnoringAnsi(remaining, content_width);
+                // This row draws only the marker and the kept end. The
+                // sequences at the end of the row above are for the text
+                // after its break, which the cut leaves out, so they stay
+                // out, and a link that the row above leaves open closes at
+                // its end, so the indent and the marker stay out of it.
+                out.shrinkRetainingCapacity(display_width.withoutTrailingSequences(out.items).len);
+                if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first);
-                if (transcript_blocks.linkOpenAfter(drawn)) try out.appendSlice(alloc, transcript_blocks.link_close);
                 try out.appendSlice(alloc, marker);
                 // The kept end starts where `row` still has a link open, which
                 // the cut left out, so it opens again after the marker. A
@@ -619,15 +625,16 @@ test "activity label cuts close a link that the cut leaves open before the marke
     try std.testing.expectEqualStrings("\u{2713} aaaa\n  " ++ link ++ "bbbb" ++ close ++ "...", closes_at_break.bytes);
 
     // The marker comes before the kept end, after a row that left the link
-    // open. The kept end is still inside the link, so it opens again.
+    // open. The link closes at that row's end, so the indent and the marker
+    // are out of it. The kept end is still inside the link, so it opens again.
     const trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
     defer trailing.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "..." ++ link ++ " ffff", trailing.bytes);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ffff", trailing.bytes);
 
     // The link closes in the kept end, so the end opens it again up to there.
     const closes_in_end = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ff" ++ close ++ "ff", 10, 2, true);
     defer closes_in_end.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "..." ++ link ++ " ff" ++ close ++ "ff", closes_in_end.bytes);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ff" ++ close ++ "ff", closes_in_end.bytes);
 
     // A link that opens in the kept end opens there, as in the label.
     const opens_in_end = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb cccc dddd eeee f" ++ link ++ "fff", 10, 2, true);
@@ -643,19 +650,19 @@ test "activity label cuts close a link that the cut leaves open before the marke
     const other = "\x1b]8;;https://other.example\x1b\\";
     const replaced_in_middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb " ++ other ++ "cccc dddd eeee ffff", 10, 2, true);
     defer replaced_in_middle.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "..." ++ other ++ " ffff", replaced_in_middle.bytes);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ other ++ " ffff", replaced_in_middle.bytes);
 
     // The link opens again with its own parameters and terminator.
     const bel_trailing_link = "\x1b]8;id=1;https://example.com\x07";
     const bel_trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ bel_trailing_link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
     defer bel_trailing.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ bel_trailing_link ++ "aaaa\n  " ++ close ++ "..." ++ bel_trailing_link ++ " ffff", bel_trailing.bytes);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ bel_trailing_link ++ "aaaa" ++ close ++ "\n  ..." ++ bel_trailing_link ++ " ffff", bel_trailing.bytes);
 
     // At 5 columns the last row has room for the marker alone, so no kept
     // end is drawn and no link opens after the marker.
     const narrow = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc", 5, 2, true);
     defer narrow.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaa\n  " ++ close ++ "...", narrow.bytes);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaa" ++ close ++ "\n  ...", narrow.bytes);
 
     // At 6 columns the kept end has room for 1 column, so a 2-column last
     // character stays out, and what comes after it draws nothing: a link
@@ -666,7 +673,7 @@ test "activity label cuts close a link that the cut leaves open before the marke
     try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ...", opens_after_wide.bytes);
     const closes_after_wide = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb \u{6f22}" ++ close, 6, 2, true);
     defer closes_after_wide.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "...", closes_after_wide.bytes);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ...", closes_after_wide.bytes);
     const mark_after_wide = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb \u{6f22}\u{0301}", 6, 2, true);
     defer mark_after_wide.deinit(alloc);
     try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ...", mark_after_wide.bytes);
@@ -675,6 +682,16 @@ test "activity label cuts close a link that the cut leaves open before the marke
     const mark_then_text = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa bbbb \u{6f22}\u{0301}x", 6, 2, true);
     defer mark_then_text.deinit(alloc);
     try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ...x", mark_then_text.bytes);
+
+    // The row above the marker ends with a link or a style that opens for
+    // the text after its break, which the cut leaves out: neither is written,
+    // so the indent and the marker stay out of them.
+    const opens_at_break = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa" ++ link ++ " bbbb cccc dddd", 10, 2, true);
+    defer opens_at_break.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ..." ++ link ++ " dddd", opens_at_break.bytes);
+    const style_at_break = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa\x1b[1m bbbb cccc dddd", 10, 2, true);
+    defer style_at_break.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{26a0} aaaa\n  ... dddd", style_at_break.bytes);
 
     // A link closed before the cut gets no second close.
     const closed = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aa" ++ close ++ " bbbbbbbbbbbb", 10);
@@ -691,7 +708,7 @@ test "activity label cuts close a link that the cut leaves open before the marke
     // where the marker goes, so it still closes before the marker.
     const middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc" ++ close ++ " dddd eeee ffff", 10, 2, true);
     defer middle.deinit(alloc);
-    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "... ffff", middle.bytes);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ... ffff", middle.bytes);
 
     // A link with parameters that ends in BEL instead of ST.
     const bel_link = "\x1b]8;id=1;https://example.com\x07";
