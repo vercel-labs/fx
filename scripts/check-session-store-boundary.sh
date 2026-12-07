@@ -3,8 +3,9 @@
 # src/core/session/session_sink.zig. The sink's journal and snapshot store
 # cases are opaque handles that only the sink opens, so the build refuses
 # every reach into them; this checks that no file in src/acp imports the
-# libfx journal, the snapshot store, or session_persistence.zig, whose
-# JsHostSessionStore also reaches the snapshot store, and that no code there
+# libfx journal, the snapshot store, session_persistence.zig, whose
+# JsHostSessionStore also reaches the snapshot store, or js_host_journal.zig,
+# the wasm host's wait for its journal, and that no code there
 # switches over the sink, takes its session log with @field, or declares an
 # extern or @extern, since a host import would reach a store with no import
 # at all.

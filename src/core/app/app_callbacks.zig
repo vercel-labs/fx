@@ -329,7 +329,7 @@ pub fn Bindings(comptime App: type) type {
 
             pub fn sink(agent: *AppAgent) session_sink.SessionSink {
                 if (comptime !agents.hasAgentField(App, "session_persistence")) return .none;
-                return if (agent.session_persistence.v2) |log| .{ .v2 = log } else .none;
+                return .ofLog(agent.session_persistence.v2);
             }
         });
 
