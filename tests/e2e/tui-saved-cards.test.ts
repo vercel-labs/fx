@@ -2,9 +2,11 @@
 // draws the cards: a command with a secret in its arguments, a command a rule
 // denied, an edit, and a command the user cancelled while it ran. The pin is
 // the session's log and blobs, with what changes from run to run taken out.
-// UPDATE_SAVED_CARDS=1 writes the golden.
+// UPDATE_SAVED_CARDS=1 writes the golden. SAVED_CARDS_REVERSE_BLOBS=1 reads the session's blob
+// folder in the reverse of the order readdirSync gives, which must not change the golden.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStoryRoot, type StoryRoot } from "./fixtures/story-model";
 import { storeRoot } from "./saved-sessions";
@@ -33,9 +35,17 @@ const TIME_KEY = /(^|_)(ts|at|ms|time|timestamp|duration|elapsed|seconds)$|At$|M
 /// sizes, tokens and times change from run to run, and no card writes them.
 const CALL_RECORDS = new Set(["tool_running", "tool_call", "tool_result", "cancelled_command", "file_review", "interruption"]);
 
+/// The order the blob folder is read in: as readdirSync gives it, or reversed.
+type BlobOrder = (blobs: string[]) => string[];
+const asListed: BlobOrder = (blobs) => blobs;
+const reversed: BlobOrder = (blobs) => [...blobs].reverse();
+
 /// The session's call records and the blobs they name, with its folders, times, durations
-/// and checksums taken out, and each blob and replay run as the order they are first named.
-function savedCalls(home: string, root: string): unknown {
+/// and checksums taken out. Each blob and command replay run is numbered where it first
+/// appears: string by string in the log's order, and by position within a string. So the
+/// numbers depend neither on the order the blob folder is read in nor on the names, and a
+/// blob that no call record names gets no number.
+function savedCalls(home: string, root: string, order: BlobOrder = asListed): unknown {
   const dirs = readdirSync(storeRoot(home)).filter((name) => existsSync(join(storeRoot(home), name, "log.jsonl")));
   expect(dirs.length).toBe(1);
   const dir = join(storeRoot(home), dirs[0]);
@@ -44,13 +54,12 @@ function savedCalls(home: string, root: string): unknown {
     if (!names.has(value)) names.set(value, `name${names.size + 1}`);
     return names.get(value)!;
   };
-  const blobs = existsSync(join(dir, "blobs")) ? readdirSync(join(dir, "blobs")) : [];
+  const blobs = order(existsSync(join(dir, "blobs")) ? readdirSync(join(dir, "blobs")) : []);
+  const escaped = [...blobs].sort((a, b) => b.length - a.length).map((blob) => blob.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const numbered = new RegExp([...escaped, "(?<=fx-command-replay-)[0-9a-f]+(?=-)"].join("|"), "g");
   const text = (value: string) => {
-    let out = value.split(root).join("<root>").split(dirs[0]).join("<session>");
-    out = out.replace(/fx-command-replay-([0-9a-f]+)-/g, (_, run) => `fx-command-replay-${nameOf(run)}-`);
-    out = out.replace(/"duration_ms":\d+/g, "\"duration_ms\":0");
-    for (const blob of blobs) out = out.split(blob).join(nameOf(blob));
-    return out;
+    const out = value.split(root).join("<root>").split(dirs[0]).join("<session>").replace(/"duration_ms":\d+/g, "\"duration_ms\":0");
+    return out.replace(numbered, (match) => nameOf(match));
   };
   const walk = (value: any, key = ""): any => {
     if (Array.isArray(value)) return value.map((item) => walk(item, key));
@@ -70,10 +79,44 @@ function savedCalls(home: string, root: string): unknown {
       return record.kind === "turn_interrupted" || (record.kind === "item" && CALL_RECORDS.has(record.type));
     });
   const log = kept.map((line) => walk(JSON.parse(line)));
-  const named = blobs.filter((blob) => kept.some((line) => line.includes(blob)));
-  const saved = Object.fromEntries(named.map((blob) => [nameOf(blob), text(readFileSync(join(dir, "blobs", blob), "utf8"))]).sort(([a], [b]) => a.localeCompare(b)));
+  // The named blobs in the order of their numbers, which is the order the map took them in.
+  const named = [...names.keys()].filter((value) => blobs.includes(value));
+  const saved = Object.fromEntries(named.map((blob) => [names.get(blob)!, text(readFileSync(join(dir, "blobs", blob), "utf8"))]));
   return { log, blobs: saved };
 }
+
+test("the saved calls name each blob and replay run by where it first appears, whatever order the blob folder is read in", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-saved-cards-names-"));
+  try {
+    const dir = join(storeRoot(home), "session1");
+    mkdirSync(join(dir, "blobs"), { recursive: true });
+    // The blob named first sorts after the second, and a third blob no call record names.
+    const first = "b".repeat(64);
+    const second = "a".repeat(64);
+    const unnamed = "c".repeat(64);
+    const records = [
+      { kind: "item", type: "tool_call", data: { call_id: "call1", blobs: [first, second] } },
+      { kind: "item", type: "tool_result", data: { call_id: "call1", artifact_ref: `result-${second}.txt`, command_replay_ref: `fx-command-replay-0005c2cfb90b-${first}.bin` } },
+      { kind: "item", type: "model_call", data: { blob: unnamed } },
+    ];
+    writeFileSync(join(dir, "log.jsonl"), records.map((record) => `${JSON.stringify(record)}\n`).join(""));
+    writeFileSync(join(dir, "blobs", first), "the first blob\n");
+    writeFileSync(join(dir, "blobs", second), `the second blob, after ${first}\n`);
+    writeFileSync(join(dir, "blobs", unnamed), "a blob no call names\n");
+
+    const expected = {
+      log: [
+        { kind: "item", type: "tool_call", data: { call_id: "call1", blobs: ["name1", "name2"] } },
+        { kind: "item", type: "tool_result", data: { call_id: "call1", artifact_ref: "result-name2.txt", command_replay_ref: "fx-command-replay-name3-name1.bin" } },
+      ],
+      blobs: { name1: "the first blob\n", name2: "the second blob, after name1\n" },
+    };
+    expect(savedCalls(home, home, asListed)).toEqual(expected);
+    expect(savedCalls(home, home, reversed)).toEqual(expected);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!tmuxAvailable())(
   "the TUI saves its main agent's calls the same way: a secret in a command, a denied command, an edit and a cancelled command",
@@ -150,7 +193,7 @@ test.skipIf(!tmuxAvailable())(
     }
     await session.kill();
 
-    const saved = savedCalls(root.home, root.root);
+    const saved = savedCalls(root.home, root.root, process.env.SAVED_CARDS_REVERSE_BLOBS === "1" ? reversed : asListed);
     const text = `${JSON.stringify(saved, null, 2)}\n`;
     if (process.env.DUMP_SAVED_CARDS === "1") console.log(text);
     if (UPDATE) {
