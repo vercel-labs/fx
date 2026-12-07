@@ -2772,9 +2772,10 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
 test "terminal-safe text shows every bidirectional control and line separator as an escape" {
     // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
-    var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202e}d\u{2066}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
+    // The deep review of #4645: all 14, not 9 of them.
+    var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
     defer encoded.deinit(alloc);
-    try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202e}d\\u{2066}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
+    try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
     // Its neighbours are Arabic punctuation and letters, which stay.
     var neighbours = try encodeTerminalSafeInline(alloc, "\u{061b}\u{061d}", std.math.maxInt(usize));
     defer neighbours.deinit(alloc);
