@@ -2239,6 +2239,15 @@ sys.stderr.write({stderr!r})""",
                     with self.assertRaisesRegex(PgsoError, "profile use wrote unexpected stderr: optimizer warning"):
                         apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode))
 
+    def test_profile_use_return_path_warnings_have_a_limit(self) -> None:
+        # Many functions losing their profile would quietly weaken the build.
+        from scripts.pgso.pipeline import MAX_RETURN_PATH_WARNINGS, check_profile_use_stderr
+
+        line = "warning: fx.bc: Profile in fn.{} partially ignored, possibly due to the lack of a return path.\n"
+        check_profile_use_stderr("".join(line.format(i) for i in range(MAX_RETURN_PATH_WARNINGS)))
+        with self.assertRaisesRegex(PgsoError, "lost part of their profile"):
+            check_profile_use_stderr("".join(line.format(i) for i in range(MAX_RETURN_PATH_WARNINGS + 1)))
+
     def test_profile_use_fails_when_compact_error_names_skips_unexpectedly(self) -> None:
         actions = self.root / "skip-actions"
         ir_size = self.write_executable(

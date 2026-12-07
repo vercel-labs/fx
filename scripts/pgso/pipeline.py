@@ -25,8 +25,11 @@ from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
 # such as a loop that only exits by returning an error. It warns and goes on, so
 # profile use allows exactly this warning; any other stderr still stops the build.
 _RETURN_PATH_WARNING = re.compile(
-    r"warning: \S+: Profile in \S+ partially ignored, possibly due to the lack of a return path\."
+    r"warning: \S+: Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
 )
+# A few such functions cost little; many would mean the profile no longer fits
+# the code, so past this the build stops instead of quietly getting worse.
+MAX_RETURN_PATH_WARNINGS = 4
 
 
 def check_profile_use_stderr(stderr: str) -> None:
@@ -37,6 +40,16 @@ def check_profile_use_stderr(stderr: str) -> None:
     ]
     if unexpected:
         raise PgsoError(f"profile use wrote unexpected stderr: {unexpected[0]}")
+    functions = sorted({
+        match.group(1)
+        for line in stderr.splitlines()
+        if (match := _RETURN_PATH_WARNING.fullmatch(line.strip())) is not None
+    })
+    if len(functions) > MAX_RETURN_PATH_WARNINGS:
+        raise PgsoError(
+            f"{len(functions)} functions lost part of their profile (limit {MAX_RETURN_PATH_WARNINGS}): "
+            + ", ".join(functions)
+        )
     for line in stderr.splitlines():
         if line.strip():
             emit_progress(f"profile use: {line.strip()}")
