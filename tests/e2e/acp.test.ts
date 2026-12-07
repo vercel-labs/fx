@@ -1297,26 +1297,43 @@ test("ACP keeps no FX_PROVIDER in a new session's log or with a model the client
         const prefs = logLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
         return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
       };
-      const turnModels = async (text: string) => {
+      const turnModels = async (on: AcpClient, text: string) => {
         const sent = fixture.requests.length;
-        const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }) as any;
+        const prompted = await on.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }) as any;
         if (prompted.error) throw new Error(JSON.stringify(prompted));
         const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
         expect(turn.length).toBeGreaterThan(0);
         return [...new Set(turn.map((request) => `${request.body?.model} ${request.authorization}`))];
       };
+      const pick = async (on: AcpClient, model: string) => {
+        const picked = await on.request("session/set_config_option", { sessionId, configId: "model", value: model }) as any;
+        if (picked.error) throw new Error(JSON.stringify(picked));
+      };
       // The first prompt writes the session's log (D24), and runs on remote.
-      expect(await turnModels("first")).toEqual(["remote-model Bearer own-provider-token"]);
+      expect(await turnModels(client, "first")).toEqual(["remote-model Bearer own-provider-token"]);
       // FX_PROVIDER is this run's: the session keeps the settings' pair.
       expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
       // A model the client picks runs on FX_PROVIDER's provider, which the
       // session does not keep, so neither is kept.
-      const picked = await client.request("session/set_config_option", { sessionId, configId: "model", value: "remote-other" }) as any;
-      if (picked.error) throw new Error(JSON.stringify(picked));
-      expect(await turnModels("second")).toEqual(["remote-other Bearer own-provider-token"]);
+      await pick(client, "remote-other");
+      expect(await turnModels(client, "second")).toEqual(["remote-other Bearer own-provider-token"]);
       expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
       client.endStdin();
       expect(await client.waitForExit()).toBe(0);
+
+      // The same after a load under FX_PROVIDER.
+      const loader = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PROVIDER: "remote" } });
+      try {
+        await loader.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const loaded = await loader.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+        if (loaded.error) throw new Error(JSON.stringify(loaded));
+        expect(await turnModels(loader, "third")).toEqual(["remote-model Bearer own-provider-token"]);
+        await pick(loader, "remote-other");
+        expect(await turnModels(loader, "fourth")).toEqual(["remote-other Bearer own-provider-token"]);
+        expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
+        loader.endStdin();
+        expect(await loader.waitForExit()).toBe(0);
+      } finally { await loader.close(); }
     } finally { await client.close(); }
   } finally { fixture.close(); }
 }, 45000);
