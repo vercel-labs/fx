@@ -976,14 +976,17 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         text[first.next..second.end]
     else
         display_width.withoutTrailingSequences(text[first.next..second.end]);
-    // A row that the marker fills has no text for the link or the styles of
-    // the row above, so its indent and marker are drawn plain.
-    var link = if (second_text.len == 0) blk: {
+    // A row that draws no text of its own, only sequences or zero-width marks,
+    // has no text for the link or the styles of the row above, so its indent
+    // and marker are drawn plain, and its marks, which would join the indent,
+    // are left out.
+    const has_text = display_width.visibleWidthIgnoringAnsi(second_text) > 0;
+    var link = if (!has_text) blk: {
         _ = try appendPlainToolStatusRowBreak(alloc, &out, text[0..first.end], continuation_indent);
         break :blk null;
     } else try appendToolStatusRowBreak(alloc, &out, text[0..first.end], continuation_indent);
     if (link) |opener| try out.appendSlice(alloc, opener);
-    try out.appendSlice(alloc, second_text);
+    if (has_text) try out.appendSlice(alloc, second_text);
     if (second_fits) {
         if (second.hard_break) try out.append(alloc, '\n');
         return out.toOwnedSlice(alloc);
@@ -991,7 +994,7 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
 
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
-    updateNoticeHyperlinkState(second_text, &link);
+    if (has_text) updateNoticeHyperlinkState(second_text, &link);
     if (link != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.appendSlice(alloc, marker);
     if (std.mem.findScalar(u8, text, 0x1b) != null) try out.appendSlice(alloc, "\x1b[0m");
@@ -4559,6 +4562,30 @@ test "tool status preview draws a row that holds only its marker plain" {
         for (1..cols + 1) |col| try std.testing.expect(!grid.cellAt(2, @intCast(col)).?.style.flags.reverse);
     }
     try std.testing.expect(marker_rows > 0);
+
+    // From #4692's deep review: a second row whose only text is a zero-width
+    // mark, before a wide character that does not fit, opened the first
+    // row's link again and drew the mark on the indent. A style that opens at
+    // the first row's break stays off the marker too.
+    const marked_inputs = [_][]const u8{
+        "\x1b]8;;https://example.com\x1b\\aaaaaa \u{0301}\u{6f22}\u{5b57}\u{6f22}",
+        "aaaaaa\x1b[1m \u{6f22}\u{5b57}\u{6f22}",
+    };
+    for (marked_inputs) |input| {
+        const out = try formatToolStatusPreview(alloc, input, 6);
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.find(u8, out, "\u{0301}") == null);
+        var grid = try vt_emulator.Grid.init(alloc, 6, 3);
+        defer grid.deinit();
+        try grid.feed(out);
+        for (1..7) |col| {
+            const cell = grid.cellAt(2, @intCast(col)).?;
+            try std.testing.expect(cell.codepoint == ' ' or cell.codepoint == '.');
+            try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+            try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+            try std.testing.expect(!cell.style.flags.bold);
+        }
+    }
 }
 
 /// Checks the cells of `row` in `grid` against `mask`, one character a cell:
