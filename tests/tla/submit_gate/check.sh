@@ -10,8 +10,10 @@
 # that does nothing while another waits. Each mutant-*.cfg plants one bug in
 # the design that its rule must catch: the held prompts sent after the
 # turn-start hold is let go, or before the pending prompt, are out of order;
-# held prompts dropped on Ctrl+C are lost; a list with no cap passes it; and a
-# close that frees the waiting prompts with no notice drops them silently.
+# held prompts dropped on Ctrl+C are lost; a list with no cap passes it; a
+# close that frees the waiting prompts with no notice drops them silently;
+# and a held prompt that takes the place of one whose sign-in the person
+# cancelled asks for that sign-in again.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
@@ -43,4 +45,5 @@ SubmitGate mutant-flush-before-finalize InOrder
 SubmitGate mutant-drop-held-on-cancel PromptKept
 SubmitGate mutant-no-cap HeldCapped
 SubmitGate mutant-close-silently NoSilentDrop
+SubmitGate mutant-promote-on-sign-in-cancel NoWaitOnCancelledSignIn
 CHECKS
