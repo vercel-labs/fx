@@ -1721,10 +1721,29 @@ describe("/mcp in the shell", () => {
       });
       const session = tui;
       // The server screen's rows between its title and the hint line, and
-      // which tool is highlighted.
+      // which tool is highlighted (drawn bold). tmux writes an attribute only
+      // where it changes, also across lines, so a row's style is the one in
+      // force where its text starts.
+      const boldAfter = (escapes: string, bold: boolean) => {
+        for (const match of escapes.matchAll(/\x1b\[([0-9;]*)m/g)) {
+          const params = match[1] === "" ? ["0"] : match[1]!.split(";");
+          for (let i = 0; i < params.length; i += 1) {
+            const param = Number(params[i]);
+            if (param === 38 || param === 48 || param === 58) i += params[i + 1] === "5" ? 2 : 4;
+            else if (param === 0 || param === 22) bold = false;
+            else if (param === 1) bold = true;
+          }
+        }
+        return bold;
+      };
       const serverRows = (escapes: string) => {
         const lines = escapes.split("\n");
         const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\][^\x1b]*\x1b\\/g, ""));
+        const boldAtStart: boolean[] = [];
+        lines.reduce((bold, line, index) => {
+          boldAtStart[index] = bold;
+          return boldAfter(line, bold);
+        }, false);
         const bottom = plain.findIndex((line) => line.includes("esc back"));
         const top = plain.slice(0, Math.max(bottom, 0)).findLastIndex((line) => line.trim() === "many");
         const rows: Array<{ text: string; selected: boolean }> = [];
@@ -1732,8 +1751,8 @@ describe("/mcp in the shell", () => {
           if (!/^ {2}\S/.test(plain[index]!)) continue;
           const text = plain[index]!.trim();
           const raw = lines[index]!;
-          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : "";
-          rows.push({ text, selected: tool !== "" && /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(tool) });
+          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : null;
+          rows.push({ text, selected: tool !== null && boldAfter(tool, boldAtStart[index]!) });
         }
         return rows;
       };
