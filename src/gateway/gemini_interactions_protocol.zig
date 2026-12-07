@@ -1883,13 +1883,14 @@ test "gemini interactions reducer wipes the unmasked detail of an error that a l
 
 test "gemini interactions consume_stream rejects closed or incomplete stream and stops at DONE" {
     const alloc = std.testing.allocator;
-    for ([_][]const []const u8{
-        &.{},
-        &.{test_created},
-        &.{ test_created, test_text_start, test_text_delta, test_stop_0 },
-        &.{ test_created, test_done },
-    }) |events| {
-        const wire = try test_wire(alloc, events);
+    for ([_]struct { name: []const u8, events: []const []const u8 }{
+        .{ .name = "no events", .events = &.{} },
+        .{ .name = "created only", .events = &.{test_created} },
+        .{ .name = "a step and no completion", .events = &.{ test_created, test_text_start, test_text_delta, test_stop_0 } },
+        .{ .name = "created, then DONE", .events = &.{ test_created, test_done } },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const wire = try test_wire(alloc, case.events);
         defer alloc.free(wire);
         try std.testing.expectError(error.IncompleteStream, test_consume(alloc, wire, test_request(), null));
     }
@@ -1904,18 +1905,19 @@ test "gemini interactions consume_stream rejects closed or incomplete stream and
 
 test "gemini interactions consume_stream rejects delta before step.start and out-of-range index" {
     const alloc = std.testing.allocator;
-    for ([_]struct { events: []const []const u8, failure: Error }{
-        .{ .events = &.{"not json"}, .failure = error.MalformedInteractionsEvent },
-        .{ .events = &.{"[]"}, .failure = error.InvalidEvent },
-        .{ .events = &.{test_text_start}, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_created }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}" }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_text_start, "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"x\"}}" }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"read_file\"}}", test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_completed, test_completed }, .failure = error.InvalidEvent },
+    for ([_]struct { name: []const u8, events: []const []const u8, failure: Error }{
+        .{ .name = "not JSON", .events = &.{"not json"}, .failure = error.MalformedInteractionsEvent },
+        .{ .name = "a JSON array", .events = &.{"[]"}, .failure = error.InvalidEvent },
+        .{ .name = "a step before the interaction", .events = &.{test_text_start}, .failure = error.InvalidEvent },
+        .{ .name = "the interaction created twice", .events = &.{ test_created, test_created }, .failure = error.InvalidEvent },
+        .{ .name = "a delta before any step", .events = &.{ test_created, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a step that skips an index", .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}" }, .failure = error.InvalidEvent },
+        .{ .name = "a delta for a step that never started", .events = &.{ test_created, test_text_start, "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"x\"}}" }, .failure = error.InvalidEvent },
+        .{ .name = "a delta after its step stopped", .events = &.{ test_created, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a text delta in a function call step", .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"read_file\"}}", test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "the interaction completed twice", .events = &.{ test_created, test_completed, test_completed }, .failure = error.InvalidEvent },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const wire = try test_wire(alloc, case.events);
         defer alloc.free(wire);
         try std.testing.expectError(case.failure, test_consume(alloc, wire, test_tool_request(), null));

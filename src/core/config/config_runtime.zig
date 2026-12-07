@@ -211,6 +211,7 @@ pub const ConfigSources = struct {
     notification_turn_end: ConfigSource = .compiled_default,
     notification_attention_required: ConfigSource = .compiled_default,
     notification_max: ConfigSource = .compiled_default,
+    theme: ConfigSource = .compiled_default,
 };
 
 pub const ProviderModelSources = struct {
@@ -1538,6 +1539,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.notification_turn_end != null) sources.notification_turn_end = source;
     if (settings.notification_attention_required != null) sources.notification_attention_required = source;
     if (settings.notification_max != null) sources.notification_max = source;
+    if (settings.theme != null) sources.theme = source;
 }
 
 const DetailedPermissionSource = enum {

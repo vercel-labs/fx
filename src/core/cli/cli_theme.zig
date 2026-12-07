@@ -86,7 +86,7 @@ pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_
     defer catalog.deinit();
     const configured = themes.configured(setting);
     return .{ .text = switch (options.verb) {
-        .list => try (try listSnapshot(arena, &catalog, configured.value)).render(arena, options.format),
+        .list => try (try listSnapshot(arena, &catalog, try shownName(arena, configured))).render(arena, options.format),
         .show => try (try showSnapshot(arena, &catalog, configured, setting_origin, themes.terminalModeFromEnv())).render(arena, options.format),
         .check, .schema => unreachable,
     } };
@@ -225,7 +225,29 @@ fn plural(count: usize, comptime word: []const u8) []const u8 {
     return if (count == 1) word else word ++ "s";
 }
 
-fn listSnapshot(arena: Allocator, catalog: *const themes.Catalog, current: themes.Value) !output_contracts.ThemeListSnapshot {
+/// The light or dark mode whose colors fx shows for `configured`: the one
+/// its value fixes, or the terminal's, or dark when nothing says.
+fn shownLight(configured: themes.Configured) bool {
+    const terminal = themes.terminalMode(configured.value, themes.terminalModeFromEnv()) orelse return false;
+    return terminal.light;
+}
+
+/// The value whose colors show, as `/theme` marks it current: the
+/// configured value, or none when a named theme does not load for this
+/// mode and fx shows its own colors in its place.
+fn shownName(arena: Allocator, configured: themes.Configured) ![]const u8 {
+    const name = switch (configured.value) {
+        .named => |name| name,
+        .off, .fx, .light, .dark => return configured.value.text(),
+    };
+    const resolved = themes.resolveNamed(arena, name, shownLight(configured), .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    return if (resolved == .theme) name else "";
+}
+
+fn listSnapshot(arena: Allocator, catalog: *const themes.Catalog, current: []const u8) !output_contracts.ThemeListSnapshot {
     const ordered = try themes.menuOrder(arena, catalog.entries);
     const rows = try arena.alloc(output_contracts.ThemeEntrySnapshot, ordered.len);
     for (ordered, rows) |entry, *row| {
@@ -237,7 +259,7 @@ fn listSnapshot(arena: Allocator, catalog: *const themes.Catalog, current: theme
             .file = if (entry.kind == .file) try filePath(arena, entry.name) else null,
             .mod = entry.mod,
             .problem = try problemText(arena, entry),
-            .current = themes.isCurrent(entry, current.text()),
+            .current = themes.isCurrent(entry, current),
         };
     }
     return .{ .themes = rows, .capped = catalog.capped, .cap = themes.max_files_per_folder };
@@ -270,10 +292,11 @@ fn showSnapshot(
     };
     // The load's own parse fills the report, so each file is read once.
     var report: themes.Report = .{ .arena = arena };
-    var resolved = themes.resolveNamed(arena, name, light, .{ .report = &report }) catch |err| switch (err) {
+    const found: themes.Found = themes.resolveNamedFound(arena, name, light, .{ .report = &report }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => themes.Resolved.missing,
+        else => .{ .resolved = .missing, .source = .none },
     };
+    var resolved = found.resolved;
     // A file /theme lists but cannot pick gets the reason the list gives.
     if (resolved == .missing) {
         if (catalog.find(value)) |entry| {
@@ -282,19 +305,10 @@ fn showSnapshot(
     }
     switch (resolved) {
         .theme => {
-            const entry = catalog.find(name) orelse {
-                // Past the list's cap of files in one folder, the loader
-                // still finds a theme: the person's file, or else a mod's.
-                if (try themes.hasProfileFile(arena, name)) {
-                    snapshot.source = "file";
-                    snapshot.file = try filePath(arena, name);
-                } else {
-                    snapshot.source = "mod";
-                }
-                return snapshot;
-            };
-            snapshot.source = @tagName(entry.kind);
-            snapshot.mod = entry.mod;
+            // The loader says where the theme is, so a theme past the
+            // list's cap of files in one folder is named right too.
+            snapshot.source = @tagName(found.source);
+            snapshot.mod = found.mod;
             // The loader reads the file whose colors show last.
             if (report.file.len > 0) snapshot.file = try safeValue(arena, report.file);
             snapshot.problems = try reportProblems(arena, &report);
@@ -455,7 +469,7 @@ test "fx theme show gives a file /theme cannot pick the reason the list gives" {
     try std.testing.expect(std.mem.find(u8, shown.problems[0].why, "has a name /theme can't take") != null);
     try std.testing.expect(std.mem.endsWith(u8, shown.problems[0].file.?, "/themes/my theme.json"));
 
-    const list = try listSnapshot(arena, &listed, .{ .named = "my theme" });
+    const list = try listSnapshot(arena, &listed, "my theme");
     const row = list.themes[list.themes.len - 1];
     try std.testing.expectEqualStrings("my theme", row.name);
     try std.testing.expect(std.mem.find(u8, row.problem.?, "has a name /theme can't take") != null);

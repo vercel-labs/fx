@@ -55,6 +55,7 @@ from scripts.pgso.qualify import (
 from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -416,12 +417,18 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
 
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
-    if path.exists():
-        if not path.is_dir():
-            raise PgsoError(f"output is not a directory: {path}")
-        if any(path.iterdir()):
-            raise PgsoError(f"output directory is not empty: {path}")
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.exists():
+            if not path.is_dir():
+                raise PgsoError(f"output is not a directory: {path}")
+            if any(path.iterdir()):
+                raise PgsoError(f"output directory is not empty: {path}")
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        # A folder that cannot be listed or made, or a path in a folder
+        # without search permission, is an error that names it, as
+        # __main__.ensure_fresh_output gives, not only the command's net.
+        raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
 
 
@@ -450,9 +457,16 @@ def _manifest_evidence(
 def _require_hash(path: pathlib.Path, expected: object, label: str) -> str:
     if not isinstance(expected, str) or len(expected) != 64:
         raise PgsoError(f"{label} has an invalid expected hash")
-    if not path.is_file() or path.stat().st_size == 0:
+    try:
+        # Before Python 3.14, is_file() raises PermissionError for a file in a
+        # folder without search permission; that, and a file that cannot be
+        # read for its hash, is an error that names it.
+        missing = not path.is_file() or path.stat().st_size == 0
+        actual = "" if missing else sha256_file(path)
+    except OSError as error:
+        raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
+    if missing:
         raise PgsoError(f"{label} is missing or empty: {path}")
-    actual = sha256_file(path)
     if actual != expected:
         raise PgsoError(f"{label} hash mismatch: expected {expected}, got {actual}")
     return actual
@@ -760,6 +774,32 @@ def _artifact_document_paths(
     root: pathlib.Path,
     filename: str = "manifest.json",
 ) -> tuple[pathlib.Path, ...]:
+    try:
+        return _artifact_documents_under(root, filename)
+    except OSError as error:
+        # A shard folder that cannot be listed, or one in a folder without
+        # search permission, is an error that names the artifacts' root.
+        raise PgsoError(f"could not read shard artifacts under {display(str(root))}: {error.strerror or error}") from error
+
+
+def _documents_in(directory: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
+    """Every entry named `filename` in `directory` and the folders under it,
+    as `directory.glob(f"**/{filename}")` finds them: hidden folders count,
+    and a symlinked folder is not entered. Path.glob skips a folder that it
+    cannot list without a word, so a locked shard was dropped and failed
+    later as a missing scenario; this walk raises that folder's OSError."""
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    found = []
+    for folder, folders, files in os.walk(directory, onerror=stop):
+        if filename in files or filename in folders:
+            found.append(pathlib.Path(folder) / filename)
+    return tuple(found)
+
+
+def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
     if not root.is_dir():
         raise PgsoError(f"no shard manifests found under {root}")
     selected: dict[str, tuple[int, pathlib.Path]] = {}
@@ -784,7 +824,7 @@ def _artifact_document_paths(
     for attempt, directory in selected.values():
         if attempt and (directory.is_symlink() or not directory.is_dir()):
             raise PgsoError(f"unsafe artifact directory: {directory}")
-        documents = tuple(directory.glob(f"**/{filename}"))
+        documents = _documents_in(directory, filename)
         if attempt and not documents:
             raise PgsoError(f"latest artifact has no {filename}: {directory}")
         paths.extend(documents)
