@@ -44,6 +44,9 @@ pub const ExitCause = enum {
 };
 
 pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventLoopCallbacks) !?ExitCause {
+    // As `run` checks after its facts: an exit a step before the pump asked
+    // for, such as a replayed `/exit`, handles no further byte.
+    if (should_exit.*) return .requested_exit;
     var buf: [128]u8 = undefined;
     var handled_input = false;
 
@@ -340,6 +343,34 @@ test "cooperative input pump is idle when no input is ready" {
     try std.testing.expectEqual(@as(?ExitCause, null), exit_cause);
     try std.testing.expect(!should_exit);
     try std.testing.expectEqual(@as(usize, 0), trace.len);
+}
+
+test "cooperative input pump handles no byte once an exit was asked" {
+    const Terminal = struct {
+        fn pollInput(_: @This(), _: i32) !shell_runtime.PollResult {
+            return error.UnexpectedPoll;
+        }
+
+        fn read(_: @This(), _: []u8) !usize {
+            return error.UnexpectedRead;
+        }
+    };
+
+    var should_exit = true;
+    var trace = EventLoopTestTrace{ .should_exit = &should_exit };
+    trace.collected[0] = 'x';
+    trace.collected_len = 1;
+    const exit_cause = try pump_ready_input(Terminal{}, &should_exit, .{
+        .ctx = &trace,
+        .collect_facts = collectEventLoopTestFacts,
+        .next_collected_byte = nextCollectedEventLoopByte,
+        .handle_byte = rejectUnexpectedEventLoopByte,
+        .settle_delivery_epoch = rejectUnexpectedEventLoopCommit,
+        .commit_frame = rejectUnexpectedEventLoopCommit,
+    });
+
+    try std.testing.expectEqual(@as(?ExitCause, .requested_exit), exit_cause);
+    try std.testing.expectEqual(@as(usize, 0), trace.collected_index);
 }
 
 test "event loop settles a facts-only delivery epoch before committing" {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("core/agents/agents.zig");
+const wait = @import("core/wait/wait.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
@@ -562,6 +563,11 @@ const App = struct {
 
     pub fn cooperativeTransportPulse(self: *Self, agent: *agents.Agent) !void {
         if (comptime !host_target.is_wasm) return;
+        // The turn runs on this stack, so fx exits only once it returns. Each
+        // step below can ask to exit, by input or by a command it replays,
+        // so the turn stops whichever step asked, as a native exit's
+        // `requestShutdown` does.
+        defer if (self.should_exit) agent.worker.requestShutdown();
         try self.endHeldTerminalReplies();
         if (try event_loop.pump_ready_input(
             self.terminal,
@@ -569,15 +575,16 @@ const App = struct {
             RenderAppRuntime.eventLoopCallbacks(self),
         )) |exit_cause| {
             if (exit_cause == .input_closed) self.should_exit = true;
-            // The turn runs on this stack, so fx exits only once it returns:
-            // stop it here, as a native exit's `requestShutdown` does.
-            agent.worker.requestShutdown();
             return;
         }
-        // The decoder ends a quiet sequence, such as a lone Esc, after its timeout.
+        // As the loop's fact collection does: armed gestures expire, a stalled
+        // paste ends, and the decoder ends a quiet sequence, such as a lone Esc.
+        const input_now_ms = io_mod.milliTimestamp();
+        try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
+        try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
         try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
             self,
-            io_mod.milliTimestamp(),
+            input_now_ms,
             input_escape_timeout_ms,
         ));
         try WorkerAppRuntime.tick(
@@ -1535,6 +1542,9 @@ const App = struct {
         self.credits_lookup.deinit();
         self.token_pass_check.deinit();
         _ = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
+        // Before the children close, as process exit does: a child its slot thread keeps is closed but never
+        // freed, and its prompts and their image snapshots go here (R3.9).
+        _ = AgentsAppRuntime.discardChildSubmissions(self);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
@@ -1793,6 +1803,7 @@ const App = struct {
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
+            .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3182,14 +3193,30 @@ const App = struct {
     }
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        {
+            const hold = holdModelListWait(self, agent);
+            defer agent.worker.releaseTurnWait(hold);
+            _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        }
         return self.resolvedModelCapabilitiesOf(agent, model);
+    }
+
+    /// While the model cache fetches the list, the turn's wait for it shows
+    /// over the turn's row (`WorkerRuntime.holdTurnWait`) until the caller
+    /// gives back the hold it returns. A subagent's model check on a tool's
+    /// thread holds it too, and holds given back in any order leave no wait
+    /// behind. A read that does not wait holds nothing.
+    fn holdModelListWait(self: *App, agent: *agents.Agent) ?wait.TurnWait.Hold {
+        if (!self.model_cache.fetchPending()) return null;
+        return agent.worker.holdTurnWait(.loading_models);
     }
 
     /// `model`'s capabilities for a turn that checks a launch `--effort`,
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        const hold = holdModelListWait(self, agent);
+        defer agent.worker.releaseTurnWait(hold);
         const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
@@ -7444,7 +7471,7 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     const child = try addTestChildAgent(&app, "child-1");
 
     try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &child.agent, .notice));
-    App.AgentsAppRuntime.dropHosted(&app, child);
+    _ = App.AgentsAppRuntime.dropHosted(&app, child);
 
     app.clipboard_read.waitFinished(subagent_tool_host.test_wait_limit) catch return error.ReadNeverFinished;
     var owned = app.clipboard_read.take() orelse return error.ReadNeverStarted;
@@ -7470,7 +7497,7 @@ test "closing a subagent frees its waiting prompt and the prompts held behind it
     try child.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "[Image #1] held"), .images = images, .skill_display_spans = &.{} });
     try child.agent.submission.held.append(alloc, .{ .turn_id = 3, .prompt = try alloc.dupe(u8, "held plain"), .images = &.{}, .skill_display_spans = &.{} });
 
-    App.AgentsAppRuntime.dropHosted(&app, child);
+    _ = App.AgentsAppRuntime.dropHosted(&app, child);
 
     // The testing allocator fails the test on any prompt left unfreed.
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "held-snapshot.bin", .{}));
@@ -7561,6 +7588,82 @@ test "shutdown writes no dropped prompt notice into a transcript for a child's p
     App.AgentsAppRuntime.shutdownChildren(&app);
 
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "had not started") == null);
+}
+
+test "/new says in the new session how many of its subagents' prompts had not started" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestUnsentPrompts(alloc, &subagent.agent, 1);
+
+    try app.newSession(app.screenAgent());
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last 2 prompts had not started, so they were not sent.") != null);
+}
+
+test "/new counts a subagent's unsent prompts with the agent's own in one notice" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestUnsentPrompts(alloc, &subagent.agent, 0);
+    try giveTestUnsentPrompts(alloc, &app.main_agent, 1);
+
+    try app.newSession(app.screenAgent());
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last 3 prompts had not started, so they were not sent.") != null);
+}
+
+test "closing an instance whose subagent also holds prompts says once how many the close dropped" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    // A test subagent belongs to the first instance's tree.
+    const subagent = try addTestChildAgent(&app, "beta");
+    try giveTestUnsentPrompts(alloc, &subagent.agent, 0);
+    try giveTestUnsentPrompts(alloc, &app.main_agent, 0);
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last 2 prompts had not started, so they were not sent.") != null);
+}
+
+test "app teardown frees the prompts of a child its slot thread keeps" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    const kept = try addTestChildAgent(&app, "kept");
+    try giveTestUnsentPrompts(alloc, &kept.agent, 1);
+    // The run's slot thread holds the child's worker, so the teardown closes the child but keeps it whole.
+    kept.bound.hold();
+    app_agents_runtime.test_release_timeout_ms = 20;
+    defer app_agents_runtime.test_release_timeout_ms = null;
+
+    app.deinit();
+
+    try std.testing.expect(kept.agent.submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 0), kept.agent.submission.held.items.len);
+    // Once the slot lets go, what the teardown kept is freed as `deinitChildren` frees a child; the testing
+    // allocator then finds any prompt the teardown left.
+    kept.bound.release();
+    kept.screen.deinit(alloc);
+    alloc.free(kept.id);
+    alloc.destroy(kept);
 }
 
 test "exit counts the prompts that no worker had of every instance and subagent" {
@@ -10368,7 +10471,7 @@ test "the agent list's highlight stays on its agent as rows change, and moves to
     // puts the highlight back on the agent on screen before it frees the
     // agent, so no later agent at that address inherits it.
     try runtime.show(&app, null);
-    runtime.dropHosted(&app, second);
+    _ = runtime.dropHosted(&app, second);
     try std.testing.expect(menu.highlight == .on_screen);
     _ = runtime.menuProjection(&app);
     try std.testing.expectEqual(@as(usize, 0), menu.selected);
@@ -10504,7 +10607,7 @@ fn fuzzAgentsMenu(_: void, smith: *std.testing.Smith) !void {
                     try runtime.show(&app, order.items[indexOfAgent(order.items, child).? - 1]);
                     screen_may_change = true;
                 }
-                runtime.dropHosted(&app, child);
+                _ = runtime.dropHosted(&app, child);
                 if (expected == child) expected = app.agent_on_screen;
                 if (origin == child) origin_open = false;
             },
@@ -11648,7 +11751,7 @@ test "closing a subagent whose slot thread does not let go closes its session bu
     child.bound.hold();
     app_agents_runtime.test_release_timeout_ms = 20;
     defer app_agents_runtime.test_release_timeout_ms = null;
-    App.AgentsAppRuntime.dropHosted(&app, child);
+    _ = App.AgentsAppRuntime.dropHosted(&app, child);
 
     // It left the list and its session is closed, but its agent is not freed,
     // since the slot thread may still read its worker. Its warmer is closed,
@@ -12368,7 +12471,7 @@ test "dropping a closed subagent frees its own images and keeps the image in mai
     try app.input_runtime.entities.image_tokens.append(alloc, .{ .span = .{ .raw_start = 5, .raw_end = 15 }, .id = 1 });
     try app.main_agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/main.png"), .media_type = try alloc.dupe(u8, "image/png") });
 
-    App.AgentsAppRuntime.dropHosted(&app, child);
+    _ = App.AgentsAppRuntime.dropHosted(&app, child);
 
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
     try std.testing.expectEqualStrings("look [Image #1]", app.input_runtime.edit_state.input.items);
@@ -13968,7 +14071,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
 
     // The person leaves the picker without a choice: Esc dismisses it this
     // way, and the card returns with the choices its own screen offers.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -15344,7 +15447,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
 
     // And the same when the person leaves the picker without a choice.
     try app.openModelPickerFor(&refuser.agent);
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 5), app.input_runtime.edit_state.cursor);
@@ -15409,7 +15512,7 @@ test "wait card: the picker the out-of-credits answer opens keeps the view's dra
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 
     // Closing the picker without a choice gives the draft back exactly.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings("keep me", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.edit_state.cursor);
@@ -15528,7 +15631,7 @@ test "wait card: the view lends the oldest item again once the picker closes" {
     try std.testing.expect(app.wait_card_lender == null);
 
     // Closed without a choice: the oldest item is lent again.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == payer);
@@ -15934,7 +16037,7 @@ const HookHeldFixture = struct {
     /// which frees it and its own state: the test must not read `payer` after
     /// this.
     fn closePayer(self: *HookHeldFixture) void {
-        App.AgentsAppRuntime.dropHosted(&self.app, self.payer);
+        _ = App.AgentsAppRuntime.dropHosted(&self.app, self.payer);
         self.payer = undefined;
     }
 

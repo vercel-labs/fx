@@ -2019,6 +2019,81 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Starting until its turn sends a request, and Thinking only once the model runs", async () => {
+    // The activity row names the wait after its grace (`src/core/wait/wait.zig`
+    // wait_grace_ms); no model runs yet, so it never says Thinking.
+    let release: () => void = () => {};
+    const held_reply = new Promise<void>(resolve => { release = resolve; });
+    const f = fixture(async body => {
+      await held_reply;
+      return completion(body.model, "locked reply 1");
+    });
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      const waiting = await waitForPane(held.session, p => /Loading skills \(\d+s\)/.test(p));
+      expect(waiting).toMatch(/Loading skills \(\d+s\)/);
+      expect(waiting).not.toContain("Thinking");
+      // Its seconds go on while it waits.
+      const later = await waitForPane(held.session, p => /Loading skills \([2-9]s\)/.test(p));
+      expect(later).toMatch(/Loading skills \([2-9]s\)/);
+      expect(later).not.toContain("Thinking");
+      expect(f.requests.length).toBe(first);
+
+      // Past the refresh limit the prompt goes and its turn starts. The turn lists the profiles, which the same
+      // locks hold, so no request goes out yet: the row says Starting, never Thinking.
+      const starting = await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      expect(starting).toMatch(/Starting \(\d+s\)/);
+      expect(starting).not.toContain("Thinking");
+      expect(chatMessagesSince(f, first).length).toBe(0);
+
+      // Once the request goes out, the model runs and the row says Thinking.
+      expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
+      const running = await waitForPane(held.session, p => p.includes("Thinking"));
+      expect(running).toContain("Thinking");
+      expect(running).not.toMatch(/Loading skills|Starting/);
+      release();
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+    } finally {
+      release();
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
+    // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
+    // worker's profile listing, which the same locks hold, still runs.
+    const f = fixture(body => completion(body.model, "never sent"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "cancel me while starting");
+      await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      await held.session.sendInterruptEscapePair();
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("cancel requested processing=true"), TIMEOUT_MS)).toBe(true);
+      // The bullet blinks, so a row without it counts too.
+      const busyRow = /^[• ] ?(Starting|Thinking|Loading skills|Loading models)\b/m;
+      expect(await waitForPane(held.session, p => !busyRow.test(p), 1_000)).not.toMatch(busyRow);
+      // Until the turn ends, no frame says the turn starts or thinks.
+      const ended = () => readFileSync(tracePath, "utf8").includes("event=processing_finished");
+      expect(await waitForPane(held.session, p => busyRow.test(p) || ended())).not.toMatch(busyRow);
+      expect(ended()).toBe(true);
+      expect(await held.session.capturePane()).not.toMatch(busyRow);
+      expect(chatMessagesSince(f, first).length).toBe(0);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("a second Ctrl+C quits with the prompt that took the first one's place, and fx says it was not sent", async () => {
     // Each Ctrl+C arms the exit, so the second one quits while the promoted prompt waits. It never reached the
     // worker, so fx says so after the terminal is restored, next to the resume line (R3.8).

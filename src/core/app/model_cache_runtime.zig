@@ -1055,6 +1055,19 @@ pub const Runtime = struct {
         }
     }
 
+    /// Whether a request's read of the catalog would wait for a fetch now
+    /// (`resolveForRequest`), so the turn can say it waits for the list.
+    pub fn fetchPending(self: *Self) bool {
+        self.finishThreadIfDone();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return fetchPendingLocked(self.state, self.fetch_in_flight);
+    }
+
+    fn fetchPendingLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
+        return state == .loading or (state == .failed and fetch_in_flight);
+    }
+
     pub fn resolveForRequest(
         self: *Self,
         model: []const u8,
@@ -1085,7 +1098,7 @@ pub const Runtime = struct {
             // or a failed catalog's retry such as the one a submitted prompt
             // starts, so a fetch that lands quickly gives this request its
             // limits. A slow fetch, as on a slow link, never holds it longer.
-            const fetch_pending = state == .loading or (state == .failed and self.fetch_in_flight);
+            const fetch_pending = fetchPendingLocked(state, self.fetch_in_flight);
             self.mutex.unlock(io_mod.getIo());
             if (fetch_pending) {
                 if (cancel_flag.load(.seq_cst)) {
