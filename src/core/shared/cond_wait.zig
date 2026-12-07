@@ -45,18 +45,22 @@ test "waitUntil returns at once when the state already holds" {
 
 /// Test builds only: sets `waiting` each time a wait on `condition` is about
 /// to wait (`watch`), so a test can act once the wait waits. Started, it also
-/// broadcasts the condition each time, until stopped or after `max_wakes`,
-/// and counts the wakes. A wait whose limit counted from each wake would
-/// outlast these wakes, so it would end only once the waker gave up
-/// (`wakes == max_wakes`).
+/// broadcasts the condition each time, and counts the wakes, until stopped
+/// or until `give_up_after` has passed. A wait whose limit counted from each
+/// wake would outlast these wakes, so it would end only once the waker gave
+/// up (`gave_up`). The waker stops on time, not after a number of wakes,
+/// because a faster runner wakes the wait more often within the same limit.
 pub const TestWaker = if (builtin.is_test) struct {
-    pub const max_wakes = 100_000;
+    /// Far past every limit a test gives the wait it wakes.
+    pub const give_up_after: std.Io.Clock.Duration = .{ .raw = .fromSeconds(10), .clock = .awake };
 
     condition: *std.Io.Condition,
     mutex: *std.Io.Mutex,
     waiting: std.Io.Event = .unset,
     stop: std.atomic.Value(bool) = .init(false),
     wakes: std.atomic.Value(usize) = .init(0),
+    /// Set when `give_up_after` passed before the waker was stopped.
+    gave_up: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
     var watched: std.atomic.Value(?*TestWaker) = .init(null);
@@ -95,10 +99,21 @@ pub const TestWaker = if (builtin.is_test) struct {
 
     fn run(self: *TestWaker) void {
         const io = std.testing.io;
-        while (!self.stop.load(.seq_cst) and self.wakes.load(.seq_cst) < max_wakes) {
+        const give_up_at: std.Io.Clock.Timestamp = .fromNow(io, give_up_after);
+        while (!self.stop.load(.seq_cst)) {
+            if (std.Io.Clock.Timestamp.now(io, give_up_after.clock).compare(.gte, give_up_at)) {
+                self.gave_up.store(true, .seq_cst);
+                return;
+            }
             // The wait set this under the mutex just before it waits, and the
             // waker takes the mutex to broadcast, so the wait is waiting.
-            self.waiting.wait(io) catch return;
+            self.waiting.waitTimeout(io, .{ .deadline = give_up_at }) catch |err| switch (err) {
+                error.Timeout => {
+                    self.gave_up.store(true, .seq_cst);
+                    return;
+                },
+                error.Canceled => return,
+            };
             self.waiting.reset();
             if (self.stop.load(.seq_cst)) return;
             self.mutex.lockUncancelable(io);
@@ -167,5 +182,5 @@ test "waitUntil counts its limit from the call, not from each wake" {
     }
     // The waker was still waking the wait when its limit ran out.
     try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
-    try std.testing.expect(waker.wakes.load(.seq_cst) < TestWaker.max_wakes);
+    try std.testing.expect(!waker.gave_up.load(.seq_cst));
 }

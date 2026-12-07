@@ -21,9 +21,9 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const slack = @import("slack.zig");
 const login_words = @import("login_words.zig");
+const status_words = @import("status_words.zig");
 const menu = @import("menu.zig");
 const runtime_mod = @import("runtime.zig");
-const mcp = @import("../../mcp/mcp.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const login_flow = @import("../auth/login_flow.zig");
@@ -837,85 +837,6 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     return 0;
 }
 
-/// The status in words, as `list` and `show` say it. An idle server that holds a saved login says "saved login":
-/// nothing has asked its server to take that login, so it is not "signed in".
-pub fn statusText(arena: Allocator, s: Status) Allocator.Error![]const u8 {
-    return switch (s.state) {
-        .disabled => "disabled",
-        .waiting_for_approval => "waiting for approval",
-        .rejected => "rejected",
-        .unsupported => "not supported",
-        .missing_env => try fmt_rt.allocPrint(arena, "needs ${s}", .{s.missing orelse "a variable"}),
-        .invalid_env => try fmt_rt.allocPrint(arena, "can't use ${s}", .{s.missing orelse "a variable"}),
-        else => if (s.needs_login) "needs login" else switch (s.state) {
-            .ready => if (s.tools_error == null)
-                try fmt_rt.allocPrint(arena, "ready, {d} tool{s}", .{ s.tools, if (s.tools == 1) "" else "s" })
-            else if (s.tools == 0)
-                try fmt_rt.allocPrint(arena, "ready, {s}", .{faultText(s, .tool_list, .whole)})
-            else
-                try fmt_rt.allocPrint(arena, "ready, {d} tool{s}, {s}", .{ s.tools, if (s.tools == 1) "" else "s", faultText(s, .newer_list, .whole) }),
-            .connecting => "connecting",
-            .retrying => "retrying",
-            .failed => "failed",
-            .idle => if (s.signed_in) "saved login" else "not started",
-            else => unreachable,
-        },
-    };
-}
-
-/// The status as the `/mcp` menu and its completions say it: how a server runs. A saved login is no part of that,
-/// so an idle server says "not started" whether or not it holds one. `statusText` is what `list` and `show` say.
-pub fn runStatusText(arena: Allocator, s: Status) Allocator.Error![]const u8 {
-    var running = s;
-    running.signed_in = false;
-    return statusText(arena, running);
-}
-
-/// What a refused tool list is called, by the kind of answer, behind `subject`: "refused", or, for a status that says
-/// the server can't answer now (`mcp.tools.temporary_statuses`), "unavailable (HTTP n)", or in fewer words
-/// "unavailable (n)" and "unavailable". The words of every place that says a list's refusal come from here, spelled
-/// out at compile time.
-fn faultText(s: Status, comptime subject: enum { none, tool_list, newer_list }, comptime form: enum { whole, number, bare }) []const u8 {
-    const lead = switch (subject) {
-        .none => "",
-        .tool_list => "tool list ",
-        .newer_list => "newer list ",
-    };
-    if (s.tools_unavailable == 0) return lead ++ "refused";
-    inline for (mcp.tools.temporary_statuses) |status| {
-        if (s.tools_unavailable == status) return lead ++ switch (form) {
-            .whole => std.fmt.comptimePrint("unavailable (HTTP {d})", .{status}),
-            .number => std.fmt.comptimePrint("unavailable ({d})", .{status}),
-            .bare => "unavailable",
-        };
-    }
-    return lead ++ "unavailable";
-}
-
-/// The status of a refused-list row for a place `width` columns wide: all of it, else the longest of the same facts
-/// in fewer words that fits (`tool list refused`, `list refused`, `refused`; `unavailable (HTTP 503)`, `unavailable`),
-/// so a cut never takes the word that says it. The shortest is returned when none fits.
-pub fn statusThatFits(arena: Allocator, s: Status, width: usize) Allocator.Error![]const u8 {
-    const whole = try runStatusText(arena, s);
-    if (s.tools_error == null or whole.len <= width) return whole;
-    var forms: [4][]const u8 = undefined;
-    var n: usize = 0;
-    forms[n] = if (s.tools == 0) faultText(s, .tool_list, .whole) else faultText(s, .newer_list, .whole);
-    n += 1;
-    if (s.tools_unavailable == 0) {
-        forms[n] = "list refused";
-        forms[n + 1] = "refused";
-        n += 2;
-    } else {
-        forms[n] = faultText(s, .none, .whole);
-        forms[n + 1] = faultText(s, .none, .number);
-        forms[n + 2] = faultText(s, .none, .bare);
-        n += 3;
-    }
-    for (forms[0..n]) |form| if (form.len <= width) return form;
-    return forms[n - 1];
-}
-
 /// Why fx left tools out of a server's list, in words: the one reason they share, or that there is more than one.
 /// `show`, its JSON and the `/mcp` screen all say it this way.
 fn droppedWhy(d: @FieldType(Status, "dropped")) []const u8 {
@@ -939,32 +860,12 @@ fn writeListRefusal(w: *Writer, s: Status) !void {
     try fmt_rt.print(w, "  tool list  newer list {s}: {s}. fx still uses the older list of {d} tool{s}.\n", .{ kind, why, s.tools, if (s.tools == 1) "" else "s" });
 }
 
-/// The `status` word of `list --json` and `show --json`, which `fx doctor` reads from each check child (`src/core/cli/doctor_probes.zig`).
-pub fn statusToken(s: Status) []const u8 {
-    return switch (s.state) {
-        .disabled => "disabled",
-        .waiting_for_approval => "waiting_for_approval",
-        .rejected => "rejected",
-        .unsupported => "not_supported",
-        .missing_env => "missing_env",
-        .invalid_env => "invalid_env",
-        else => if (s.needs_login) "needs_login" else switch (s.state) {
-            .ready => "ready",
-            .connecting => "connecting",
-            .retrying => "retrying",
-            .failed => "failed",
-            .idle => if (s.signed_in) "saved_login" else "not_started",
-            else => unreachable,
-        },
-    };
-}
-
 fn writeList(w: *Writer, arena: Allocator, statuses: []const Status) !void {
     const headers = [_][]const u8{ "NAME", "SOURCE", "TRANSPORT", "STATUS" };
     const rows = try arena.alloc([4][]const u8, statuses.len);
     var widths: [3]usize = .{ headers[0].len, headers[1].len, headers[2].len };
     for (statuses, rows) |s, *row| {
-        row.* = .{ try safe(arena, s.name), try sourceLabel(arena, s), @tagName(s.transport), try statusText(arena, s) };
+        row.* = .{ try safe(arena, s.name), try sourceLabel(arena, s), @tagName(s.transport), try status_words.row(arena, s) };
         for (0..3) |k| widths[k] = @max(widths[k], text_utils.terminalSafeVisibleWidth(row[k]));
     }
     try writeRow(w, headers, widths);
@@ -986,7 +887,7 @@ fn writeListJson(w: *Writer, arena: Allocator, statuses: []const Status, p: Path
         if (i > 0) try w.writeByte(',');
         try j.beginObj();
         try writeStatusFields(&j, arena, s, p);
-        try j.optUint("tools", if (s.state == .ready) s.tools else null);
+        try j.optUint("tools", status_words.toolCount(s));
         try j.endObj();
     }
     try w.writeAll("]}\n");
@@ -998,7 +899,8 @@ noinline fn writeStatusFields(j: *JsonOut, arena: Allocator, s: Status, p: Paths
     if (s.source == .mod) try j.optStr("mod", s.mod_name);
     try j.str("file", try sourceFilePath(arena, s, p));
     try j.str("transport", @tagName(s.transport));
-    try j.str("status", statusToken(s));
+    try j.str("status", status_words.token(s));
+    try j.optStr("login", status_words.login(s));
     try j.optStr("error", s.last_error);
     try j.optStr("tools_error", s.tools_error);
     // Null when fx kept every tool of the list; else how many it left out and the one reason they share, or that
@@ -1078,7 +980,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     } else {
         const w = c.out;
         try fmt_rt.print(w, "{s}\n", .{try safe(arena, name)});
-        try fmt_rt.print(w, "  status     {s}\n", .{try statusText(arena, status)});
+        try fmt_rt.print(w, "  status     {s}\n", .{try status_words.row(arena, status)});
         try writeListRefusal(w, status);
         if (try droppedText(arena, status)) |left_out| try fmt_rt.print(w, "  left out   {s}\n", .{left_out});
         if (status.version) |v| try fmt_rt.print(w, "  version    {s}\n", .{try safe(arena, v)});
@@ -1503,7 +1405,7 @@ fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config
     host.runtime.login(name, open) catch |err| switch (err) {
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
-            try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try statusText(arena, status) });
+            try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });
             if (status.state == .waiting_for_approval) try fmt_rt.print(c.err, ": {s} approve {s}", .{ c.surface.prog(), try safe(arena, name) });
             try c.err.writeAll(".\n");
             return 1;
@@ -1876,41 +1778,6 @@ test "parse turns mistakes into usage, and old verbs into pointers" {
     try testing.expectEqualStrings("'nope' isn't a /mcp command.", (try parse(a, .shell, &.{"nope"})).usage.message);
 }
 
-test "status words: an idle server says a saved login only when it holds one, held states first" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const base: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle };
-    var s = base;
-    try testing.expectEqualStrings("not started", try statusText(a, s));
-    s.signed_in = true;
-    try testing.expectEqualStrings("saved login", try statusText(a, s));
-    s = base;
-    s.state = .ready;
-    s.tools = 1;
-    try testing.expectEqualStrings("ready, 1 tool", try statusText(a, s));
-    // fx refused the server's newest tool list: a ready server says so, with or without an older list still served.
-    s.tools_error = "a field is written twice";
-    try testing.expectEqualStrings("ready, 1 tool, newer list refused", try statusText(a, s));
-    s.tools = 2;
-    try testing.expectEqualStrings("ready, 2 tools, newer list refused", try statusText(a, s));
-    s.tools = 0;
-    try testing.expectEqualStrings("ready, tool list refused", try statusText(a, s));
-    try testing.expectEqualStrings("ready", statusToken(s));
-    s.tools_error = null;
-    s.tools = 1;
-    s.needs_login = true;
-    try testing.expectEqualStrings("needs login", try statusText(a, s));
-    try testing.expectEqualStrings("needs_login", statusToken(s));
-    s = base;
-    s.state = .missing_env;
-    s.missing = "TOKEN";
-    s.needs_login = true;
-    try testing.expectEqualStrings("needs $TOKEN", try statusText(a, s));
-    s.state = .waiting_for_approval;
-    try testing.expectEqualStrings("waiting for approval", try statusText(a, s));
-}
-
 test "fx mcp add help names the profile folder that FX_HOME can move" {
     const alloc = std.testing.allocator;
     var out: Writer.Allocating = .init(alloc);
@@ -1998,7 +1865,7 @@ test "list lines up its columns and keeps hostile names inert" {
     try writeList(&out.writer, a, &statuses);
     try testing.expectEqualStrings(
         \\NAME      SOURCE          TRANSPORT  STATUS
-        \\context7  ~/.fx/mcp.json  http       ready, 2 tools
+        \\context7  ~/.fx/mcp.json  http       ready · 2 tools
         \\x\x1b[2J  .mcp.json       stdio      waiting for approval
         \\
     , out.written());
@@ -2006,7 +1873,7 @@ test "list lines up its columns and keeps hostile names inert" {
     var json: Writer.Allocating = .init(a);
     try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
-        \\{"servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
+        \\{"servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","login":null,"error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
         \\
     , json.written());
 }
@@ -2025,9 +1892,9 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     try writeList(&out.writer, a, &statuses);
     try testing.expectEqualStrings(
         \\NAME   SOURCE          TRANSPORT  STATUS
-        \\none   ~/.fx/mcp.json  stdio      ready, tool list refused
-        \\older  ~/.fx/mcp.json  stdio      ready, 3 tools, newer list refused
-        \\fine   ~/.fx/mcp.json  stdio      ready, 3 tools
+        \\none   ~/.fx/mcp.json  stdio      ready · tool list refused
+        \\older  ~/.fx/mcp.json  stdio      ready · 3 tools · newer list refused
+        \\fine   ~/.fx/mcp.json  stdio      ready · 3 tools
         \\
     , out.written());
 
@@ -2035,7 +1902,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     var json: Writer.Allocating = .init(a);
     try writeListJson(&json.writer, a, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
-        \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
+        \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
         \\
     , json.written());
 
@@ -2048,7 +1915,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     , lines.written());
 }
 
-test "a tool list answered with a temporary status is unavailable, in the status, the show line and every narrower form" {
+test "a tool list answered with a temporary status is unavailable in the show line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2059,13 +1926,6 @@ test "a tool list answered with a temporary status is unavailable, in the status
     var refused = none;
     refused.tools_error = "the server answered the list with HTTP 403";
     refused.tools_unavailable = 0;
-    var older_refused = refused;
-    older_refused.tools = 3;
-
-    try testing.expectEqualStrings("ready, tool list unavailable (HTTP 503)", try statusText(a, none));
-    try testing.expectEqualStrings("ready, 3 tools, newer list unavailable (HTTP 503)", try statusText(a, older));
-    try testing.expectEqualStrings("ready, tool list refused", try statusText(a, refused));
-    try testing.expectEqualStrings("ready", statusToken(none));
 
     var lines: Writer.Allocating = .init(a);
     for ([_]Status{ none, older, refused }) |s| try writeListRefusal(&lines.writer, s);
@@ -2075,23 +1935,6 @@ test "a tool list answered with a temporary status is unavailable, in the status
         \\  tool list  refused: the server answered the list with HTTP 403
         \\
     , lines.written());
-
-    // The status in a place `width` columns wide: all of it, else the longest fewer words that fit.
-    const cases = [_]struct { s: Status, width: usize, want: []const u8 }{
-        .{ .s = none, .width = 80, .want = "ready, tool list unavailable (HTTP 503)" },
-        .{ .s = none, .width = 38, .want = "tool list unavailable (HTTP 503)" },
-        .{ .s = none, .width = 31, .want = "unavailable (HTTP 503)" },
-        .{ .s = none, .width = 21, .want = "unavailable (503)" },
-        .{ .s = none, .width = 16, .want = "unavailable" },
-        .{ .s = none, .width = 5, .want = "unavailable" },
-        .{ .s = older, .width = 40, .want = "newer list unavailable (HTTP 503)" },
-        .{ .s = refused, .width = 24, .want = "ready, tool list refused" },
-        .{ .s = refused, .width = 23, .want = "tool list refused" },
-        .{ .s = refused, .width = 16, .want = "list refused" },
-        .{ .s = refused, .width = 11, .want = "refused" },
-        .{ .s = older_refused, .width = 20, .want = "newer list refused" },
-    };
-    for (cases) |case| try testing.expectEqualStrings(case.want, try statusThatFits(a, case.s, case.width));
 }
 
 test "a name that only a misspelled key holds gets a line with the key and the fix, and no other name does" {
@@ -2167,65 +2010,6 @@ test "an MCP file fx can't read gets fx's words, and only mcp.json's own errors 
     try testing.expectEqualStrings("an MCP config file is over 1 MB, the most fx reads; make it smaller", describe(error.StreamTooLong));
     try testing.expectEqualStrings("it is a link that loops or passes through too many links; replace it with a plain file", try whyNot(a, error.SymLinkLoop, "/example/.mcp.json"));
     try testing.expectEqualStrings("it is over 1 MB, the most fx reads; make it smaller", try whyNot(a, error.StreamTooLong, "/example/.mcp.json"));
-}
-
-test "a saved login is said by an idle server only, in words and in JSON, and a connected one says it is ready" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const base: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle };
-    try testing.expectEqualStrings("not started", try statusText(a, base));
-    try testing.expectEqualStrings("not_started", statusToken(base));
-    var saved = base;
-    saved.signed_in = true;
-    try testing.expectEqualStrings("saved login", try statusText(a, saved));
-    try testing.expectEqualStrings("saved_login", statusToken(saved));
-    // A server fx connected and that accepted the login is ready; it is not "saved login".
-    var connected = saved;
-    connected.state = .ready;
-    connected.tools = 2;
-    try testing.expectEqualStrings("ready, 2 tools", try statusText(a, connected));
-    try testing.expectEqualStrings("ready", statusToken(connected));
-    // Every other state keeps its own words with a login kept.
-    const others = [_]struct { state: runtime_mod.State, text: []const u8, token: []const u8 }{
-        .{ .state = .connecting, .text = "connecting", .token = "connecting" },
-        .{ .state = .retrying, .text = "retrying", .token = "retrying" },
-        .{ .state = .failed, .text = "failed", .token = "failed" },
-    };
-    for (others) |o| {
-        var s = saved;
-        s.state = o.state;
-        try testing.expectEqualStrings(o.text, try statusText(a, s));
-        try testing.expectEqualStrings(o.token, statusToken(s));
-    }
-    // A login the server refused is not a saved one, whatever the flag says.
-    var refused = saved;
-    refused.needs_login = true;
-    try testing.expectEqualStrings("needs login", try statusText(a, refused));
-    try testing.expectEqualStrings("needs_login", statusToken(refused));
-}
-
-test "the menu's words for a status are the list's, except that an idle server never says it holds a login" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var s: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle, .signed_in = true };
-    try testing.expectEqualStrings("saved login", try statusText(a, s));
-    try testing.expectEqualStrings("not started", try runStatusText(a, s));
-    const states = [_]runtime_mod.State{ .idle, .connecting, .ready, .retrying, .failed, .disabled, .waiting_for_approval, .rejected, .unsupported };
-    for (states) |state| {
-        for ([_]bool{ false, true }) |held| {
-            s.state = state;
-            s.signed_in = held;
-            s.tools = 2;
-            const menu_words = try runStatusText(a, s);
-            if (state == .idle) {
-                try testing.expectEqualStrings("not started", menu_words);
-            } else {
-                try testing.expectEqualStrings(try statusText(a, s), menu_words);
-            }
-        }
-    }
 }
 
 test "tools fx left out are said once, in the same words, by show's line and the JSON, and kept tools say nothing" {
@@ -2316,16 +2100,16 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     const statuses = [_]Status{
         .{ .name = "srv", .source = .profile, .transport = .http, .state = .ready, .tools = 2, .last_error = "warn" },
         .{ .name = "m1", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle, .dropped = dropped },
+        .{ .name = "web", .source = .profile, .transport = .http, .state = .idle, .signed_in = true, .tools = 4, .tools_known = true },
     };
     var lj: Writer.Allocating = .init(a);
     try writeListJson(&lj.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
     try testing.expectEqualStrings(
-        "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"mod\",\"mod\":\"alpha\",\"file\":\"/h/.fx/mods/alpha/mod.json\",\"transport\":\"stdio\",\"status\":\"not_started\",\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null}]}\n",
+        "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"login\":null,\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"mod\",\"mod\":\"alpha\",\"file\":\"/h/.fx/mods/alpha/mod.json\",\"transport\":\"stdio\",\"status\":\"idle\",\"login\":null,\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null},{\"name\":\"web\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"idle\",\"login\":\"saved\",\"error\":null,\"tools_error\":null,\"tools_left_out\":null,\"tools\":4}]}\n",
         lj.written(),
     );
 
-    // 3. statusText, droppedText, writeListRefusal
-    try testing.expectEqualStrings("ready, 2 tools", try statusText(a, statuses[0]));
+    // 3. droppedText, writeListRefusal
     try testing.expectEqualStrings("1 tool: a name or schema is missing", (try droppedText(a, statuses[1])).?);
     var lr: Writer.Allocating = .init(a);
     try writeListRefusal(&lr.writer, .{ .name = "x", .source = .profile, .transport = .http, .state = .ready, .tools = 1, .tools_error = "bad schema" });
