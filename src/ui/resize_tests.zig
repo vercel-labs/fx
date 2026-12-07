@@ -11550,7 +11550,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                     reset_frame = true;
                     try live.note("grow_back", .{});
                 } else cut: {
-                    for (0..2 * @as(usize, cols)) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
+                    for (0..2 * @as(usize, cols)) |_| try input.insertionState().insertByte(alloc, 'k');
                     live.long_draft = true;
                     try live.note("long_draft", .{});
                     const cut = in.next();
@@ -13561,7 +13561,7 @@ test "a resumed fill whose deferred frames are cut inside the area's top row, th
                 input.deinit(alloc);
                 input = InputRuntime{};
             } else {
-                for (0..60) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
+                for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
             }
             drafted = !drafted;
         } else if (!tearing and drafted) {
@@ -13613,7 +13613,7 @@ test "a recovery whose deferred frame painted past its progress, after the area 
     h.shell.test_frame_sink = null;
     try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
 
-    for (0..100) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
+    for (0..100) |_| try input.insertionState().insertByte(alloc, 'k');
     try fillFrame(&h, &screen, &input, &approval);
     try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
 
@@ -13700,7 +13700,7 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     h.shell.test_frame_sink = null;
 
     // A draft makes the area a row shorter, and the deferred frame is cut.
-    for (0..60) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
+    for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
     var cut_defer = PartialFrameSink{ .file = h.file, .accept = accept, .owed = &h.shell.terminal_owed };
     const progress = h.shell.transcriptCommitDiagnostic().visual_offset;
     h.shell.test_frame_sink = cut_defer.sink();
