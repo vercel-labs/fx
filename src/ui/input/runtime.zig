@@ -997,18 +997,23 @@ pub const consumeInputEscapeByte = escape_parser.consumeInputEscapeByte;
 pub const consumeInputEscapeByteWithMouse = escape_parser.consumeInputEscapeByteWithMouse;
 pub const controlByteFeatureAction = escape_parser.controlByteFeatureAction;
 
-test "editing input resets the model picker highlights" {
+test "an edit keeps the model picker highlights until the text is no longer the command" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    runtime.picker.beginModelPickerColumns(3, true, false);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model ");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
     try runtime.insertionState().insertByte(std.testing.allocator, 'x');
+    try std.testing.expect(runtime.picker.effort_highlight != null);
+    try std.testing.expect(runtime.picker.speed_highlight != null);
 
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.model_picker_effort_index);
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.model_picker_fast_index);
+    _ = runtime.edit_state.setCursor(0);
+    try runtime.insertionState().insertByte(std.testing.allocator, 'x');
+    try std.testing.expect(runtime.picker.effort_highlight == null);
+    try std.testing.expect(runtime.picker.speed_highlight == null);
 }
 
 /// The column of the `/model` command in `runtime`, for a catalog that names
@@ -4554,18 +4559,19 @@ test "line deletion no-op preserves input state and metadata" {
     try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
     try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
     try appendImageBlockForTest(&runtime, &images, alloc, 8);
-    runtime.picker.beginModelPickerColumns(3, true, false);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     runtime.picker.slash_completion_index = 4;
-    runtime.picker.model_completion_index = 5;
+    try runtime.picker.highlightModel(alloc, "a/model");
     runtime.picker.file_completion_index = 6;
     try std.testing.expect(!try runtime.killRingState(&images).delete(alloc, .line_start));
     try std.testing.expectEqualStrings("alpha\n[Pasted text #7, 1 line]\n[Image #8]", runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
     try std.testing.expectEqual(@as(usize, 1), runtime.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), images.items.len);
-    try std.testing.expectEqual(@as(usize, 3), runtime.picker.model_picker_effort_index);
+    try std.testing.expect(runtime.picker.effort_highlight != null);
     try std.testing.expectEqual(@as(usize, 4), runtime.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 5), runtime.picker.model_completion_index);
+    try std.testing.expect(runtime.picker.modelHighlight() != null);
     try std.testing.expectEqual(@as(usize, 6), runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
@@ -4615,10 +4621,11 @@ test "successful line deletion resets picker state and preserves history draft" 
     try primeComposerHistoryDraftForTest(&runtime, alloc, "draft");
     try runtime.textReplacementState().replace(alloc, "alpha\nleftMIDright\ngamma");
     runtime.edit_state.cursor = "alpha\nleftMID".len;
-    runtime.picker.beginModelPickerColumns(3, true, false);
+    runtime.picker.effort_highlight = .auto;
+    runtime.picker.speed_highlight = "fast";
     runtime.picker.file_completion_index = 6;
     try std.testing.expect(try runtime.killRingState(null).delete(alloc, .line_start));
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.model_picker_effort_index);
+    try std.testing.expect(runtime.picker.effort_highlight == null);
     try std.testing.expectEqual(@as(usize, 0), runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);

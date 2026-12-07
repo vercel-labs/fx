@@ -14340,6 +14340,84 @@ test "a row the cancel key showed cancelled names its call and never changes" {
     }
 }
 
+test "late starts and progress leave a row the cancel key showed cancelled as it is" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |streaming_at_cancel| {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+
+        const streamed = lifecycleId(1, "streamed");
+        const started = lifecycleId(1, "call");
+        if (streaming_at_cancel) {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = streamed,
+                .tool_name = "read_file",
+                .activity_kind = .read,
+                .cancelled_summary = "Cancelled notes.md",
+            } });
+        } else {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = started,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "read_file",
+                .activity_kind = .read,
+                .arguments_json = "{\"path\":\"notes.md\"}",
+                .cancelled_summary = "Cancelled notes.md",
+            } });
+        }
+        try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+        const entry_id = runtime.toolActivityRecord(if (streaming_at_cancel) streamed else started).?.entry_id;
+        const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "Cancelled notes.md") != null);
+        const shown_tool = try alloc.dupe(u8, runtime.toolDetailForEntry(entry_id).?.tool_name);
+        defer alloc.free(shown_tool);
+        const entry_count = runtime.notebook.entries.items.len;
+
+        if (streaming_at_cancel) {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = streamed,
+                .tool_name = "grep_files",
+                .activity_kind = .list,
+                .arguments_json = "{\"pattern\":\"LATE\"}",
+                .cancelled_summary = "Cancelled LATE",
+            } });
+            try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+        }
+        // The real start, renamed from the streamed one when there was one.
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = started,
+            .reconciles_provisional_call_id = if (streaming_at_cancel) streamed.call_id else null,
+            .tool_name = "grep_files",
+            .activity_kind = .list,
+            .arguments_json = "{\"pattern\":\"LATE\"}",
+            .mcp_tool = .{ .server = "late_server", .tool = "late_tool" },
+            .cancelled_summary = "Cancelled LATE",
+        } });
+        try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+        _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = started, .text = "● Searching LATE" } });
+        try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+
+        // The call's own end still finds the row, and keeps it too.
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = started,
+            .outcome = .{ .kind = .completed, .summary = "Searched LATE" },
+        } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .interrupted } });
+
+        errdefer std.debug.print("streaming_at_cancel={}\n", .{streaming_at_cancel});
+        try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+        try std.testing.expectEqual(entry_count, runtime.notebook.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 0), runtime.activeToolActivityCount());
+        const detail = runtime.toolDetailForEntry(entry_id).?;
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+        try std.testing.expectEqualStrings(shown_tool, detail.tool_name);
+        try std.testing.expectEqual(types.ToolActivityKind.read, detail.activity_kind.?);
+        try std.testing.expect(detail.mcp_server == null);
+        try std.testing.expectEqualStrings("Cancelled notes.md", detail.cancelled_summary.?);
+    }
+}
+
 fn rawEntryBytesForTest(runtime: *const TranscriptRuntime, entry_id: u32) []const u8 {
     for (runtime.notebook.entries.items) |entry| {
         if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return entry.raw_bytes.bytes;

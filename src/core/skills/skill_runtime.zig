@@ -514,6 +514,13 @@ pub fn failNextRefreshStartForTest() void {
     test_fail_refresh_start = true;
 }
 
+/// Tests only: clears a failure `failNextRefreshStartForTest` set that no
+/// start took, so it never reaches a later test. Call it with `defer`.
+pub fn resetRefreshStartFailureForTest() void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    test_fail_refresh_start = false;
+}
+
 pub fn loadVisibleSkills(
     alloc: Allocator,
     workspace_root: ?[]const u8,
@@ -2245,6 +2252,27 @@ const PendingRefreshAction = struct {
     }
 };
 
+/// Why a refresh's result or a queued folder was dropped, as its trace line says.
+const RefreshDrop = enum {
+    /// A newer folder took its place.
+    rebound,
+    /// The newest folder is the one the running scan reads, so the folder
+    /// queued behind that scan is not read.
+    returned_to_active_folder,
+    /// The task stopped before it reached the queued folder.
+    cancelled,
+};
+
+/// Traces a refresh that will not be adopted: its generation, why, and the
+/// generation that is kept, if any.
+fn traceRefreshDrop(reason: RefreshDrop, dropped_generation: u64, kept_generation: ?u64) void {
+    debug_trace.logf(
+        "skills",
+        "refresh dropped reason={s} dropped_generation={d} kept_generation={?d}",
+        .{ @tagName(reason), dropped_generation, kept_generation },
+    );
+}
+
 const CatalogRefreshTask = struct {
     alloc: Allocator,
     thread: ?std.Thread = null,
@@ -2349,7 +2377,10 @@ const CatalogRefreshTask = struct {
         defer self.chain_mutex.unlock(io);
         if (self.done.load(.acquire)) return false;
         if (std.mem.eql(u8, self.workspace_root, workspace_root) and std.mem.eql(u8, self.home, home)) {
-            if (self.chained) |*older| older.deinit(self.alloc);
+            if (self.chained) |*older| {
+                traceRefreshDrop(.returned_to_active_folder, older.generation, generation);
+                older.deinit(self.alloc);
+            }
             self.chained = null;
             self.generation = generation;
             return true;
@@ -2363,7 +2394,10 @@ const CatalogRefreshTask = struct {
             self.alloc.free(next.workspace_root);
             return err;
         };
-        if (self.chained) |*older| older.deinit(self.alloc);
+        if (self.chained) |*older| {
+            traceRefreshDrop(.rebound, older.generation, generation);
+            older.deinit(self.alloc);
+        }
         self.chained = next;
         return true;
     }
@@ -2374,16 +2408,23 @@ const CatalogRefreshTask = struct {
         const io = io_mod.getIo();
         self.chain_mutex.lockUncancelable(io);
         defer self.chain_mutex.unlock(io);
+        // Read under the lock: `chain` may move `generation` on.
+        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s}", .{
+            self.generation,
+            if (self.failure != null) "failed" else "ok",
+        });
         var next = self.chained orelse {
             self.done.store(true, .release);
             return false;
         };
         self.chained = null;
         if (self.cancel_requested.load(.acquire)) {
+            traceRefreshDrop(.cancelled, next.generation, null);
             next.deinit(self.alloc);
             self.done.store(true, .release);
             return false;
         }
+        traceRefreshDrop(.rebound, self.generation, next.generation);
         if (self.catalog) |*catalog| catalog.deinit(self.alloc);
         self.catalog = null;
         self.unchanged = false;
@@ -2694,10 +2735,13 @@ pub const Runtime = struct {
         const generation = self.nextGeneration();
         if (self.refresh_task) |task| {
             if (try task.chain(generation, workspace_root, configured_home)) return generation;
+            // Done, so its generation no longer moves.
+            traceRefreshDrop(.rebound, task.generation, generation);
             self.refresh_task = null;
             task.deinit();
         }
         if (self.refresh_pending) |*pending| {
+            traceRefreshDrop(.rebound, pending.generation, generation);
             pending.deinit();
             self.refresh_pending = null;
         }
@@ -4584,7 +4628,7 @@ test "a queued refresh whose thread cannot start stays queued, and the next wait
     defer alloc.free(managed);
     var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
     defer runtime.deinit(alloc);
-    defer test_fail_refresh_start = false;
+    defer resetRefreshStartFailureForTest();
 
     _ = try runtime.requestRefresh(alloc, launch, home, test_root_policy);
     // The rebound folder's load waits behind the launch folder's.
@@ -4678,6 +4722,91 @@ test "a rebind back to the folder a scan still reads keeps that scan, and reads 
     try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.pollRefresh(alloc, launch, test_root_policy));
     try std.testing.expect(hasSkillForTest(&runtime, "launch-skill"));
     try std.testing.expect(!hasSkillForTest(&runtime, "other-skill"));
+}
+
+test "a rebind back to the folder a scan reads traces the queued folder it drops" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+    defer alloc.free(launch);
+    const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+    defer alloc.free(other);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "skills-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "skills");
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    // Runs before `runtime.deinit`, which ends a scan the directory still holds.
+    defer slow.release();
+
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    const dropped = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
+    const kept = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    const trace = try tmp.dir.readFileAlloc(io, "home/skills-trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    const want = try alloc.print("refresh dropped reason=returned_to_active_folder dropped_generation={d} kept_generation={d}", .{ dropped, kept });
+    defer alloc.free(want);
+    try std.testing.expect(std.mem.find(u8, trace, want) != null);
+}
+
+test "deinit while a folder waits behind a held scan stops the scan and frees both" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+    defer alloc.free(launch);
+    const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+    defer alloc.free(other);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    var freed = false;
+    defer if (!freed) runtime.deinit(alloc);
+    defer slow.release();
+
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
+    // The launch folder's scan is held in its discovery before `deinit`
+    // begins; a scan that has not started yet would end at once instead.
+    while (slow.holds.load(.acquire) == 0) std.atomic.spinLoopHint();
+    // The directory answers only once `deinit` has asked the scan to stop,
+    // so the other folder still waits behind it when `deinit` begins.
+    const Releaser = struct {
+        fn run(task: *CatalogRefreshTask, gate: *SlowDiscovery) void {
+            while (!task.cancel_requested.load(.acquire)) std.atomic.spinLoopHint();
+            gate.release();
+        }
+    };
+    var releaser: std.Io.Group = .init;
+    releaser.concurrent(io, Releaser.run, .{ runtime.refresh_task.?, &slow }) catch return error.SkipZigTest;
+    runtime.deinit(alloc);
+    freed = true;
+    releaser.await(io) catch {}; // The releaser returns no error; this only waits for it.
+    try std.testing.expect(!slow.timed_out.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), slow.holds.load(.acquire));
 }
 
 test "a skill refresh takes over while turns still hold two older catalogs" {

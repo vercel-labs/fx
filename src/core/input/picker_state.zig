@@ -172,18 +172,22 @@ pub const State = struct {
     copy_snapshot_count: ?usize = null,
     copy_snapshot_agent: usize = 0,
     copy_snapshot_stale: bool = false,
-    model_completion_index: usize = 0,
+    /// The model the person moved the `/model` column's highlight to, or
+    /// empty for the model in use (`picker_columns.highlightRow`). Owned.
+    model_highlight: std.ArrayList(u8) = .empty,
     model_completion_window_start: usize = 0,
-    model_completion_anchor_current: bool = false,
-    model_picker_effort_index: usize = 0,
-    /// The effort step's preselected index, the level the model runs at for
-    /// the saved effort, while that level is still the one shown and the
-    /// person typed none; null once a level is typed or completed. A pick of
-    /// it keeps the saved effort.
-    model_picker_effort_preselect: ?usize = null,
+    /// The level the person moved the effort column's highlight to, or null
+    /// for the level in use.
+    effort_highlight: ?types.ReasoningEffort = null,
     model_picker_effort_window_start: usize = 0,
-    model_picker_fast_index: usize = 0,
+    /// The speed, one of `model_picker_speed_options`, the person moved the
+    /// speed column's highlight to, or null for the speed in use.
+    speed_highlight: ?[]const u8 = null,
     model_picker_fast_window_start: usize = 0,
+    /// The level an Enter in the effort column wrote while nothing was moved
+    /// or typed there: the level in use. A pick that still holds it keeps
+    /// the saved effort, which this model may not offer.
+    untouched_effort: ?types.ReasoningEffort = null,
     provider_picker_stage: ProviderPickerStage = .provider,
     provider_picker_pending_provider: std.ArrayList(u8) = .empty,
     provider_picker_pending_method: std.ArrayList(u8) = .empty,
@@ -218,6 +222,7 @@ pub const State = struct {
         self.copy_completion_labels.deinit(alloc);
         self.provider_picker_pending_provider.deinit(alloc);
         self.provider_picker_pending_method.deinit(alloc);
+        self.model_highlight.deinit(alloc);
         const state_info = @typeInfo(State).@"struct";
         inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
             // The child's owner already restored its defaults.
@@ -267,6 +272,9 @@ pub const State = struct {
     pub fn reconcileInlinePickerAfterEdit(self: *State, editor: *const editor_state.State) void {
         self.slash_completion_index = 0;
         self.slash_completion_window_start = 0;
+        // The highlights belong to the `/model` or `/effort ` command they
+        // were made in, so a text that is no longer one forgets them.
+        if (rawModelCommand(editor) == null) self.clearModelPickerFlow();
         self.reconcileProviderPickerAfterEdit(editor);
         self.inline_picker_suppression = suppressionAfterEdit(
             self.inline_picker_suppression,
@@ -495,43 +503,36 @@ pub const State = struct {
         return isBareModelCommandAtCursor(editor) or rawModelCommand(editor) != null;
     }
 
-    /// An edit changed the query, so no row of the `/model` and `/effort `
-    /// columns is the one the person moved to. The text says which column is
-    /// open, so every column starts over.
+    /// An edit changed the query, so each `/model` and `/effort ` column
+    /// scrolls to its highlighted value again. The values stay: the
+    /// highlight follows a value, not a row.
     fn resetActiveModelPickerIndex(self: *State) void {
-        self.model_completion_index = 0;
         self.model_completion_window_start = 0;
-        self.model_completion_anchor_current = false;
-        self.model_picker_effort_index = 0;
         self.model_picker_effort_window_start = 0;
-        self.model_picker_fast_index = 0;
         self.model_picker_fast_window_start = 0;
     }
 
-    /// Highlights the rows a `/model` pick opens on: the effort level at
-    /// `effort_index` and the speed the modes name.
-    pub fn beginModelPickerColumns(
-        self: *State,
-        effort_index: usize,
-        fast_mode: bool,
-        ultrafast_mode: bool,
-    ) void {
-        self.model_picker_effort_index = effort_index;
-        self.model_picker_effort_preselect = null;
-        self.model_picker_effort_window_start = 0;
-        self.model_picker_fast_index = if (ultrafast_mode) 2 else if (fast_mode) 1 else 0;
-        self.model_picker_fast_window_start = 0;
+    /// The model the person moved the `/model` column's highlight to, or null.
+    pub fn modelHighlight(self: *const State) ?[]const u8 {
+        if (self.model_highlight.items.len == 0) return null;
+        return self.model_highlight.items;
     }
 
+    /// Highlights `model` in the `/model` column, whatever the filter.
+    pub fn highlightModel(self: *State, alloc: Allocator, model: []const u8) Allocator.Error!void {
+        self.model_highlight.clearRetainingCapacity();
+        try self.model_highlight.appendSlice(alloc, model);
+    }
+
+    /// Every `/model` and `/effort ` column highlights the value in use again.
     pub fn clearModelPickerFlow(self: *State) void {
-        self.model_picker_effort_index = 0;
-        self.model_picker_effort_preselect = null;
-        self.model_picker_effort_window_start = 0;
-        self.model_picker_fast_index = 0;
-        self.model_picker_fast_window_start = 0;
-        self.model_completion_index = 0;
+        self.model_highlight.clearRetainingCapacity();
         self.model_completion_window_start = 0;
-        self.model_completion_anchor_current = false;
+        self.effort_highlight = null;
+        self.model_picker_effort_window_start = 0;
+        self.speed_highlight = null;
+        self.model_picker_fast_window_start = 0;
+        self.untouched_effort = null;
     }
 };
 
@@ -737,7 +738,9 @@ test "picker deinit releases owned text and restores declared defaults" {
     defer state.deinit(alloc);
     try state.provider_picker_pending_provider.appendSlice(alloc, "provider");
     try state.provider_picker_pending_method.appendSlice(alloc, "method");
-    state.model_picker_fast_index = 2;
+    try state.highlightModel(alloc, "a/model");
+    state.effort_highlight = .auto;
+    state.speed_highlight = "fast";
     state.provider_picker_stage = .api_key;
     state.slash_completion_index = 7;
     state.inline_picker_suppression = .{ .history_recall_until_edit = .slash };

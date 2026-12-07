@@ -1,6 +1,8 @@
 //! Which column of the `/model` picker the composer text is in. The text is
 //! the only record of what was picked: a column follows from the words before
-//! it, so every edit, from any key, shows the column its text names.
+//! it, so every edit, from any key, shows the column its text names. A column
+//! highlights a value, not a row number, so a filter never moves it to
+//! another value (`highlightRow`).
 //! Pure: the caller looks each word up in the catalog and passes the facts in.
 
 const std = @import("std");
@@ -76,6 +78,19 @@ pub fn modelPlace(args_start: usize, words: []const Word, facts: ModelWordFacts)
     return .{ .stage = .fast, .query_start = words[2].start };
 }
 
+/// The row a column highlights. The value the person moved to with the
+/// arrows stays highlighted while a row shows it. With no such row, the value
+/// in use is highlighted while the query is empty, so Enter keeps it. Else
+/// the first row, the best match for the query.
+/// `highlighted_row` and `current_row` are the rows that show those values.
+pub fn highlightRow(highlighted_row: ?usize, current_row: ?usize, query_empty: bool) usize {
+    if (highlighted_row) |row| return row;
+    if (query_empty) {
+        if (current_row) |row| return row;
+    }
+    return 0;
+}
+
 fn isSpace(byte: u8) bool {
     return byte == ' ' or byte == '\t';
 }
@@ -143,6 +158,15 @@ test "a word the catalog does not name keeps its column open with the whole tail
     const unknown_level = placeOf("/model a/b turbo fast", facts);
     try std.testing.expectEqual(ModelPickerStage.effort, unknown_level.stage);
     try std.testing.expectEqual("/model a/b ".len, unknown_level.query_start);
+}
+
+test "the highlight follows the person's value, then the value in use, then the best match" {
+    try std.testing.expectEqual(@as(usize, 3), highlightRow(3, 1, false));
+    try std.testing.expectEqual(@as(usize, 3), highlightRow(3, 1, true));
+    try std.testing.expectEqual(@as(usize, 1), highlightRow(null, 1, true));
+    // A typed query ranks its rows, so the best match comes first.
+    try std.testing.expectEqual(@as(usize, 0), highlightRow(null, 1, false));
+    try std.testing.expectEqual(@as(usize, 0), highlightRow(null, null, true));
 }
 
 test "a model offers only the columns it has" {
