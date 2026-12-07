@@ -253,19 +253,46 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
         if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = kept.len, .skip_bytes = sp + 1 };
     }
 
-    // Force one display unit when no break point fits so the loop advances.
-    if (prefix.len == 0) {
-        var end: usize = 0;
-        while (end < text.len and text[end] == 0x1b) {
-            end = display_width.ansiSequenceEnd(text, end);
-        }
-        const unit = display_width.displayUnitAt(text, end);
+    // Force one display unit, with the sequences before it, when no break
+    // point fits so the loop advances. A row that starts with the sequences
+    // before a character wider than it holds only them in its prefix.
+    var first: usize = 0;
+    while (first < text.len and text[first] == 0x1b) {
+        first = display_width.ansiSequenceEnd(text, first);
+    }
+    if (first >= prefix.len) {
+        const unit = display_width.displayUnitAt(text, first);
         if (unit.byte_len == 0) return .{ .keep_bytes = 0, .skip_bytes = text.len };
-        return .{ .keep_bytes = end + unit.byte_len, .skip_bytes = end + unit.byte_len };
+        return .{ .keep_bytes = first + unit.byte_len, .skip_bytes = first + unit.byte_len };
     }
     // An indentation wider than the row is a wrap point itself.
     if (!hasVisibleText(prefix)) return .{ .keep_bytes = 0, .skip_bytes = prefix.len };
-    return .{ .keep_bytes = prefix.len, .skip_bytes = prefix.len };
+    const end = hardCutEnd(text, prefix.len);
+    return .{ .keep_bytes = end, .skip_bytes = end };
+}
+
+/// Where a row cut inside a word ends, for a cut at `prefix_len`, the end of
+/// `prefixByWidthIgnoringAnsi`: the sequences right before the character
+/// that does not fit go to the next row with it, so a skill token's color or
+/// a badge's link that opens for it starts that row and does not end this
+/// one. The link closes among them end the text before the cut, so they stay
+/// on this row. A zero-width mark after the sequences marks the character
+/// before them, so it keeps them on this row too.
+fn hardCutEnd(text: []const u8, prefix_len: usize) usize {
+    var index: usize = 0;
+    var sequences_start: ?usize = null;
+    while (index < prefix_len) {
+        if (text[index] == 0x1b) {
+            if (sequences_start == null) sequences_start = index;
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        sequences_start = null;
+        index += display_width.displayUnitAt(text, index).byte_len;
+    }
+    var end = sequences_start orelse return prefix_len;
+    while (std.mem.startsWith(u8, text[end..prefix_len], osc8_close)) end += osc8_close.len;
+    return end;
 }
 
 pub fn buildUserPromptCard(
@@ -1545,6 +1572,52 @@ test "a wrapped prompt row never ends in the spaces of its wrap point" {
     try std.testing.expectEqual(WrapCut{ .keep_bytes = 2, .skip_bytes = 4 }, wrapCut("aa  bbbbbb", 7));
     // A tab before the break stays off the row too.
     try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 6 }, wrapCut("aaaa\t bbbb", 5));
+}
+
+test "a row cut inside a word leaves the sequences before the cut to the next row" {
+    // From #4663's deep review: a hard wrap kept the sequences right before
+    // the character that does not fit, so a skill token's color ended the row
+    // above its name, and a badge's link opened and closed with no text.
+    const accent = "\x1b[38;5;252m";
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 4 }, wrapCut("aaaa" ++ accent ++ "skill", 4));
+    const opener = osc8_prefix ++ "file:///tmp/x.png" ++ osc8_terminator;
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 4 }, wrapCut("aaaa" ++ opener ++ "[Image", 4));
+    // A link that closes before the cut closes on the row, and the next row
+    // opens no link only to close it.
+    const linked = opener ++ "abcd" ++ osc8_close;
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = linked.len, .skip_bytes = linked.len }, wrapCut(linked ++ accent ++ "efgh", 4));
+    // A zero-width mark after the sequences marks the character before them,
+    // so they stay on the row.
+    const marked = "abcd\x1b[1m\u{0301}";
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = marked.len, .skip_bytes = marked.len }, wrapCut(marked ++ "ef", 4));
+    // A row that starts with the sequences before a character wider than it
+    // takes the character with them; before, the sequences were dropped.
+    const wide = accent ++ "\u{6f22}";
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = wide.len, .skip_bytes = wide.len }, wrapCut(wide ++ "x", 1));
+}
+
+test "a skill token at a cut inside a word keeps its color on the row with its name" {
+    setStyle(false, null);
+    const alloc = std.testing.allocator;
+    const styles = currentStyles();
+    for ([_]u16{ 9, 10, 14 }) |cols| {
+        // The text before the token fills its row, and no space comes before
+        // the token, so the row is cut right before it.
+        const window = cardTextWidth(cols, styles.filled and cardTextWidth(cols, true) > 0);
+        const text = try std.mem.concat(alloc, u8, &.{ "aaaaaaaaaaaaaaaa"[0..window], "$review" });
+        defer alloc.free(text);
+        const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = window, .raw_end = window + "$review".len, .name = "review", .path = "/tmp/review" }};
+        const card = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, cols, &tokens);
+        defer alloc.free(card);
+        var rows = std.mem.splitScalar(u8, card, '\n');
+        var accented: usize = 0;
+        while (rows.next()) |row| {
+            const at = std.mem.find(u8, row, styles.accent) orelse continue;
+            accented += 1;
+            try std.testing.expect(std.mem.find(u8, row[at..], "review") != null);
+        }
+        try std.testing.expectEqual(@as(usize, 1), accented);
+    }
 }
 
 test "a space at the wrap point never makes a row of its own, with the fill on and off" {
