@@ -1921,7 +1921,7 @@ def _read_exclude_functions(path: pathlib.Path | None) -> frozenset[str]:
 
 
 def _display_rule() -> Callable[[str], str]:
-    """The rule for showing outside text on one line, `zig_imports.display`, as
+    """The rule for showing outside text on one line, `runner.display_line`, as
     in ir_size.py. The error names outside text, such as the --libllvm path,
     and the pipeline copies this script's stderr to the terminal as it comes,
     so a line break in it must not start a line of its own. The script runs by
@@ -1930,9 +1930,9 @@ def _display_rule() -> Callable[[str], str]:
     root = str(pathlib.Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from scripts.zig_imports import display
+    from scripts.pgso.runner import display_line
 
-    return display
+    return display_line
 
 
 def main(argv: list[str] | None = None) -> int:

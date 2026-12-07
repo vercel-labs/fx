@@ -92,13 +92,29 @@ class _BoundedCapture:
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
 
 
+# GitHub Actions also reads the older "##[command]" form of a workflow
+# command, and finds it anywhere in a line, not only at its start, so no
+# gutter can stop it. The runner looks for these exact three characters.
+LEGACY_COMMAND_MARKER = "##["
+
+
+def display_line(text: str) -> str:
+    """`text` made safe to print on one line, as `display` makes it, and safe
+    in a CI log too: the "[" of every LEGACY_COMMAND_MARKER is written as
+    \\x5b, as display() writes a byte it escapes, so outside text such as a
+    path cannot start a "##[add-mask]" or "##[error]" command. The result
+    holds no marker, so it stays the same when it is shown again."""
+    return display(text).replace(LEGACY_COMMAND_MARKER, "##\\x5b")
+
+
 def display_text(text: str) -> str:
-    """`text` made safe to print, as `display` makes it, but with its line
-    breaks and tabs kept: an error can hold outside text of several lines,
-    such as git's advice or a tool's stderr, and it must stay readable. Each
-    line, and each part between tabs, is escaped on its own, so a carriage
-    return or any other control byte still cannot drive the terminal."""
-    return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in text.split("\n"))
+    """`text` made safe to print, as `display_line` makes it, but with its
+    line breaks and tabs kept: an error can hold outside text of several
+    lines, such as git's advice or a tool's stderr, and it must stay readable.
+    Each line, and each part between tabs, is escaped on its own, so a
+    carriage return or any other control byte still cannot drive the
+    terminal."""
+    return "\n".join("\t".join(display_line(part) for part in line.split("\t")) for line in text.split("\n"))
 
 
 PROGRESS_PREFIX = "[pgso] "

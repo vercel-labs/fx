@@ -408,6 +408,22 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("", stdout.getvalue())
         self.assertEqual("[pgso] retrying: a\n     | b\\x1b\n", stderr.getvalue())
 
+    def test_outside_text_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4730: the runner also reads "##[command]"
+        # anywhere in a line, so the gutter cannot stop it.
+        for text in ("##[add-mask]x", "mid ##[error title=forged]x", "a\n##[warning]b", "###[set-output name=a]b", "#\t#[error]x"):
+            with self.subTest(text=text):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    runner.emit_progress(f"command started: {text}")
+                self.assertNotIn("##[", stdout.getvalue())
+                self.assertNotIn("##[", runner.entry_text(text))
+                self.assertNotIn("##[", runner.display_line(text))
+        self.assertEqual("a ##\\x5badd-mask]x", runner.display_line("a ##[add-mask]x"))
+        shown = runner.display_line("##[error]x\x1b")
+        self.assertEqual(shown, runner.display_line(shown))
+        self.assertEqual("plain # [x] #x [y]", runner.display_line("plain # [x] #x [y]"))
+
     def test_a_line_break_in_a_command_or_log_path_stays_behind_the_gutter(self) -> None:
         # The deep review of #4698: run_checked's own lines, with a line feed
         # in the command and in the log path.
