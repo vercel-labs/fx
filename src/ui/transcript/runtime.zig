@@ -6467,7 +6467,10 @@ pub const TranscriptRuntime = struct {
             return err;
         };
         switch (event) {
-            .provisional => |provisional| try self.nameMcpTool(alloc, provisional.id, provisional.mcp_tool),
+            .provisional => |provisional| {
+                try self.nameMcpTool(alloc, provisional.id, provisional.mcp_tool);
+                try self.keepCancelledSummary(alloc, provisional.id, provisional.cancelled_summary);
+            },
             .authoritative_started => |started| {
                 try self.nameMcpTool(alloc, started.id, started.mcp_tool);
                 try self.keepCancelledSummary(alloc, started.id, started.cancelled_summary);

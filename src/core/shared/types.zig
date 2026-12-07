@@ -331,6 +331,9 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// As `authoritative_started.cancelled_summary`, for a call that a
+        /// cancel stops before it starts (`finishTrackedCancelled`).
+        cancelled_summary: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,

@@ -246,6 +246,7 @@ pub const ProvisionalToolStatuses = struct {
             return;
         }
         self.tracked.items[index].shown = true;
+        const tracked = self.tracked.items[index];
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
@@ -253,6 +254,7 @@ pub const ProvisionalToolStatuses = struct {
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
+                .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked.tool_name, tracked.label_value),
             },
         }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -572,14 +574,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
-            const encoded = try text_utils.encodeTerminalSafe(
-                arena,
-                detail,
-                diff.max_encoded_label_bytes,
-            );
-            const summary = try fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
+            const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.tool_name, status.label_value);
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
@@ -1444,6 +1439,20 @@ pub fn finishCancelledToolStatus(
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
     } });
+}
+
+/// What a streaming call's row reads once a cancel stops it before it
+/// starts: the start sends these words and `finishTrackedCancelled` writes
+/// them. Lives in `arena`.
+fn trackedCancelledSummary(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    tool_name: []const u8,
+    label_value: ?[]const u8,
+) Allocator.Error![]u8 {
+    const detail = label_value orelse fallbackToolDisplay(registry, tool_name);
+    const encoded = try text_utils.encodeTerminalSafe(arena, detail, diff.max_encoded_label_bytes);
+    return fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
 }
 
 /// The verb a cancelled call's row starts with: the start sends the words
@@ -3338,6 +3347,12 @@ test "tracked provisional cancellation retains labels without exposing registere
         if (event != .terminal) continue;
         terminal_count += 1;
         try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, event.terminal.outcome.kind);
+        // The last start of the call sent the words its cancelled end writes.
+        var started_summary: ?[]const u8 = null;
+        for (capture.events.items) |start| {
+            if (start == .provisional and std.mem.eql(u8, start.provisional.id.call_id, event.terminal.id.call_id)) started_summary = start.provisional.cancelled_summary;
+        }
+        try std.testing.expectEqualStrings(event.terminal.outcome.summary, started_summary.?);
         if (std.mem.eql(u8, event.terminal.id.call_id, "read_1")) {
             try std.testing.expectEqualStrings("Cancelled src/main.zig", event.terminal.outcome.summary);
         } else if (std.mem.eql(u8, event.terminal.id.call_id, "command_1")) {
