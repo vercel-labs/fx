@@ -2665,10 +2665,11 @@ pub fn Runtime(comptime App: type) type {
                 session_rt.answerFolderQuestion(app, agent, chosen);
                 return true;
             }
-            // Ctrl+V reads the clipboard into the search, Tab completes, and
-            // Ctrl+J and Ctrl+K move the list behind the question.
+            // Ctrl+V reads the clipboard into the search, and Ctrl+J and
+            // Ctrl+K move the list behind the question. Tab changes the
+            // scope, which goes back to the list, as Shift+Tab does.
             switch (byte) {
-                ctrl_v_byte, '\t', 10, 11 => {},
+                ctrl_v_byte, 10, 11 => {},
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "folder_question");
