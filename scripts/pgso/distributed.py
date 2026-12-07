@@ -782,6 +782,23 @@ def _artifact_document_paths(
         raise PgsoError(f"could not read shard artifacts under {display(str(root))}: {error.strerror or error}") from error
 
 
+def _documents_in(directory: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
+    """Every entry named `filename` in `directory` and the folders under it,
+    as `directory.glob(f"**/{filename}")` finds them: hidden folders count,
+    and a symlinked folder is not entered. Path.glob skips a folder that it
+    cannot list without a word, so a locked shard was dropped and failed
+    later as a missing scenario; this walk raises that folder's OSError."""
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    found = []
+    for folder, folders, files in os.walk(directory, onerror=stop):
+        if filename in files or filename in folders:
+            found.append(pathlib.Path(folder) / filename)
+    return tuple(found)
+
+
 def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
     if not root.is_dir():
         raise PgsoError(f"no shard manifests found under {root}")
@@ -807,7 +824,7 @@ def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathli
     for attempt, directory in selected.values():
         if attempt and (directory.is_symlink() or not directory.is_dir()):
             raise PgsoError(f"unsafe artifact directory: {directory}")
-        documents = tuple(directory.glob(f"**/{filename}"))
+        documents = _documents_in(directory, filename)
         if attempt and not documents:
             raise PgsoError(f"latest artifact has no {filename}: {directory}")
         paths.extend(documents)
