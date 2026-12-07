@@ -1483,8 +1483,8 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true);
         }
 
-        fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !usize {
-            if (comptime !@hasField(App, "child_agents")) return 0;
+        fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !@import("app_agents_runtime.zig").SwitchStop {
+            if (comptime !@hasField(App, "child_agents")) return .{};
             return @import("app_agents_runtime.zig").Runtime(App).stopSubagentsForSwitch(app, agent);
         }
 
@@ -1651,7 +1651,12 @@ pub fn Runtime(comptime App: type) type {
             // The session's subagents stop before its host joins their slot
             // threads, as /close and quit stop them (D97;
             // `tests/tla/session_manager/Wiring.tla` SwitchEnds).
-            agent.session_persistence.switch_stopped_tasks = try stopSubagentsForSwitch(app, agent);
+            const stopped = try stopSubagentsForSwitch(app, agent);
+            agent.session_persistence.switch_stopped_tasks = stopped.working;
+            // Said in the new session with the agent's own, after the transcript below is cleared (R3.8).
+            if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts")) {
+                agent.session_persistence.switch_dropped_unstarted_prompts += stopped.unsent_prompts;
+            }
             closeWritableSession(app, agent);
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);
