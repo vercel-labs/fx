@@ -562,6 +562,11 @@ const App = struct {
 
     pub fn cooperativeTransportPulse(self: *Self, agent: *agents.Agent) !void {
         if (comptime !host_target.is_wasm) return;
+        // The turn runs on this stack, so fx exits only once it returns. Each
+        // step below can ask to exit, by input or by a command it replays,
+        // so the turn stops whichever step asked, as a native exit's
+        // `requestShutdown` does.
+        defer if (self.should_exit) agent.worker.requestShutdown();
         try self.endHeldTerminalReplies();
         if (try event_loop.pump_ready_input(
             self.terminal,
@@ -569,15 +574,16 @@ const App = struct {
             RenderAppRuntime.eventLoopCallbacks(self),
         )) |exit_cause| {
             if (exit_cause == .input_closed) self.should_exit = true;
-            // The turn runs on this stack, so fx exits only once it returns:
-            // stop it here, as a native exit's `requestShutdown` does.
-            agent.worker.requestShutdown();
             return;
         }
-        // The decoder ends a quiet sequence, such as a lone Esc, after its timeout.
+        // As the loop's fact collection does: armed gestures expire, a stalled
+        // paste ends, and the decoder ends a quiet sequence, such as a lone Esc.
+        const input_now_ms = io_mod.milliTimestamp();
+        try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
+        try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
         try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
             self,
-            io_mod.milliTimestamp(),
+            input_now_ms,
             input_escape_timeout_ms,
         ));
         try WorkerAppRuntime.tick(
