@@ -531,6 +531,9 @@ pub const ResumeHandoff = struct {
 pub const ShutdownOutcome = struct {
     handoff: ?ResumeHandoff = null,
     failure: ?anyerror = null,
+    /// Prompts the exit dropped before the worker had them, which no session
+    /// keeps, so the exit says they were not sent (R3.8).
+    unsent_prompts: usize = 0,
 
     pub fn deinit(self: *ShutdownOutcome, alloc: Allocator) void {
         if (self.handoff) |*handoff| handoff.deinit(alloc);

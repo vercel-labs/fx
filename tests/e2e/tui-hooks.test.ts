@@ -1130,6 +1130,53 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// A full list of prompts held behind a waiting one takes only a few rows (`src/ui/footer/render_input.zig`
+// max_banner_messages), so in 120x40 the waiting prompt's card and the cap notice stay on screen and in the scrollback.
+test.skipIf(!tmuxAvailable())(
+  "a full list of held prompts shows its newest few and a count, and the card and the cap notice stay",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "tall-gate-open");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const { session, gateway } = await launchFastCapable(
+      fixture,
+      [fakeGatewayFinalText("tall answer 1"), fakeGatewayFinalText("tall answer 2")],
+      { FX_TRACE_LOG: trace },
+    );
+    await session.waitForText("full access ·", TIMEOUT);
+
+    await session.sendText("/fast");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    await session.sendText("tall first");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    const cap = 64;
+    for (let i = 1; i <= cap; i++) await session.sendText(`row-${String(i).padStart(2, "0")}`);
+    await session.waitForText("┋ row-64", TIMEOUT);
+    // One more than the cap stays in the composer, and its notice shows.
+    await session.sendText("one too many");
+    const notice = `${cap} prompts already wait behind one that has not started, so this one stays in the composer.`;
+    const held = await session.waitForPane((pane) => pane.includes(notice), TIMEOUT);
+    expect(held).toContain("┃ tall first");
+    expect(held).toMatch(/┋ … \d+ more queued/);
+    expect(held).toContain("┋ row-64");
+    expect(held).not.toContain("┋ row-01");
+    const rows = held.split("\n");
+    const count = rows.findIndex((row) => /┋ … \d+ more queued/.test(row));
+    expect(rows.findIndex((row) => row.includes("┃ tall first"))).toBeLessThan(count);
+    expect(rows.findIndex((row) => row.includes(notice))).toBeLessThan(count);
+    expect(gateway.requestCount()).toBe(0);
+
+    writeFileSync(gate, "");
+    await session.waitForText("tall answer 1", TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).toContain("┃ tall first");
+    expect(scrollback).toContain(notice);
+  },
+  TEST_TIMEOUT,
+);
+
 test.skipIf(!tmuxAvailable())(
   "a prompt held for a /fast hook check that refuses is sent with fast mode still off",
   async () => {

@@ -691,14 +691,40 @@ pub fn steering_message_layout(
     return layout;
 }
 
+/// How many waiting messages the banner shows, the newest ones. One row
+/// above them counts the rest, so a long list never covers the rows above
+/// it, such as a waiting prompt's card and its notices.
+pub const max_banner_messages: usize = 3;
+
+pub const BannerMessages = struct {
+    /// The newest messages, oldest first.
+    shown: []const []const u8,
+    /// How many older messages the count row stands for.
+    hidden: usize,
+};
+
+pub fn bannerMessages(messages: []const []const u8) BannerMessages {
+    const shown_count = @min(messages.len, max_banner_messages);
+    return .{ .shown = messages[messages.len - shown_count ..], .hidden = messages.len - shown_count };
+}
+
+/// Room for the count row's text with any count.
+pub const hidden_count_buf_len = 48;
+
+/// The count row's text, such as `… 61 more queued`. Borrows `buf`.
+pub fn hiddenCountText(buf: *[hidden_count_buf_len]u8, hidden: usize) []const u8 {
+    return std.mem.print(buf, "… {d} more queued", .{hidden}) catch "… more queued";
+}
+
 pub fn steeringBannerRowsForMessages(
     messages: []const []const u8,
     waits_for_boundary: bool,
     width: u16,
 ) u16 {
     if (messages.len == 0 or !waits_for_boundary) return 0;
-    var rows: u16 = 0;
-    for (messages) |message| {
+    const banner = bannerMessages(messages);
+    var rows: u16 = @intFromBool(banner.hidden > 0);
+    for (banner.shown) |message| {
         rows +|= steering_message_layout(message, width, waits_for_boundary, max_steering_message_rows).row_count;
     }
     return rows +| steering_composer_gap_rows;
@@ -728,6 +754,22 @@ test "steering banner reserves message rows and one composer gap" {
         @as(u16, 5),
         steeringBannerRowsForMessages(&.{ "first steering message", "second steering message" }, true, 12),
     );
+}
+
+test "a long waiting list takes the rows of its newest few messages and one count row" {
+    const many = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten" };
+    // The newest messages, one row each, the count row, and the composer gap.
+    try std.testing.expectEqual(@as(u16, max_banner_messages + 2), steeringBannerRowsForMessages(&many, true, 80));
+    const banner = bannerMessages(&many);
+    try std.testing.expectEqual(@as(usize, many.len - max_banner_messages), banner.hidden);
+    try std.testing.expectEqualStrings("ten", banner.shown[banner.shown.len - 1]);
+    try std.testing.expectEqual(max_banner_messages, banner.shown.len);
+    var buf: [hidden_count_buf_len]u8 = undefined;
+    try std.testing.expectEqualStrings("… 7 more queued", hiddenCountText(&buf, banner.hidden));
+    // A list that fits shows every message and no count row.
+    const few = many[0..max_banner_messages];
+    try std.testing.expectEqual(@as(usize, 0), bannerMessages(few).hidden);
+    try std.testing.expectEqual(@as(u16, max_banner_messages + 1), steeringBannerRowsForMessages(few, true, 80));
 }
 
 test "steering preview layout retains prefix slices at row boundaries" {
