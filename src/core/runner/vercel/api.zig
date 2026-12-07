@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
+const secret = @import("../../auth/secret.zig");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
 const reply = @import("reply.zig");
@@ -259,7 +260,8 @@ fn isUnreserved(byte: u8) bool {
 // --- Requests and outcomes -------------------------------------------------
 
 const Fetched = union(enum) {
-    body: []const u8,
+    /// A 2xx body. `settle` wipes it once it is parsed.
+    body: []u8,
     rejected,
     not_found,
     conflict,
@@ -306,8 +308,9 @@ fn fetch(
             .request_deadline_ms = link.request_deadline_ms,
         });
         switch (next) {
-            .done => return fetchedOf(step, sent),
+            .done => return fetchedOf(arena, step, sent),
             .send_again => |again| {
+                if (sent) |response| response.deinit(arena) else |_| {}
                 if (!waitUnlessCanceled(link.cancel_flag, again.wait_ms)) return .canceled;
                 traceSendAgain(link.trace, step, sends + 1);
                 deadline_ms = again.deadline_ms;
@@ -337,10 +340,13 @@ fn traceSendAgain(trace: credentials.Trace, step: []const u8, send_number: u8) v
     trace.write(text);
 }
 
-/// The outcome of a send fx keeps. The arena owns the reply body.
-fn fetchedOf(step: []const u8, sent: transport.RequestError!transport.Response) Allocator.Error!Fetched {
+/// The outcome of a send fx keeps. A reply can quote the token the request sent, and the arena
+/// gives its blocks back as they are, so every body is wiped once fx is done with it: here for
+/// any status but 2xx, and in `settle` for a 2xx body (R4.8).
+fn fetchedOf(arena: Allocator, step: []const u8, sent: transport.RequestError!transport.Response) Allocator.Error!Fetched {
     const response = sent catch |err| return requestFailure(step, err);
     if (response.status >= 200 and response.status <= 299) return .{ .body = response.body };
+    response.deinit(arena);
     return switch (response.status) {
         401, 403 => .rejected,
         404 => .not_found,
@@ -377,6 +383,8 @@ fn settle(
 ) Allocator.Error!Outcome(T) {
     switch (fetched) {
         .body => |bytes| {
+            // Every value a parse returns is copied out of the reply, so the reply can be wiped.
+            defer secret.zeroAndFree(arena, bytes);
             const value = parse(arena, bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadReply => return failedAs(T, step, .bad_reply),
@@ -581,6 +589,41 @@ test "getUser reads the user id from the reply, and the token stays off the trac
     try std.testing.expect(user.default_team_id == null);
     try std.testing.expectEqualStrings("GET /v2/user HTTP/1.1", server.line(0));
     try std.testing.expect(std.mem.find(u8, capture.captured(), "vca_fake_api_token") == null);
+}
+
+test "setup replies that quote the token are wiped before the arena gives them back" {
+    // The arena gives its blocks back on `deinit` without the overwrite that
+    // `free` does in safe build modes, so a reply left in it shows in every
+    // build mode: a retried 503, a 401 refusal, and a 200 with a field fx skips.
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    const filler: [3000]u8 = @splat('x');
+    const quoted = "invalid token " ++ transport.test_token ++ " " ++ filler[0..];
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .status = "503 Service Unavailable", .body = "{\"error\":{\"message\":\"" ++ quoted ++ "\"}}" },
+        .{ .status = "401 Unauthorized", .body = "{\"error\":{\"message\":\"" ++ quoted ++ "\"}}" },
+        .{ .body = "{\"user\":{\"id\":\"user_fake_1\",\"note\":\"" ++ quoted ++ "\"}}" },
+    } };
+    try server.listen();
+    defer server.close();
+    try server.start();
+    var origin_buffer: [64]u8 = undefined;
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    // While the override is honored, every request carries the test token.
+    const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const refused = try getUser(arena_state.allocator(), link);
+    const accepted = try getUser(arena_state.allocator(), link);
+    const kept_id = switch (accepted) {
+        .ok => |user| std.mem.eql(u8, "user_fake_1", user.id),
+        else => false,
+    };
+    arena_state.deinit();
+
+    try std.testing.expect(refused == .rejected);
+    try std.testing.expect(kept_id);
+    try scan.expectWiped();
 }
 
 test "getUser decodes optional defaultTeamId when present and ignores null" {
