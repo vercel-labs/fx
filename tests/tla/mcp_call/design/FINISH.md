@@ -52,6 +52,6 @@ The bridge is built. An item stays open until its own done criterion has evidenc
 
 A command asks about its own session: `hello`, `info`, and `status` (DESIGN.md, Context requests).
 
-- [x] **F1** Model: `McpCall.tla` has `ContextRequest`, a session on each registration, and each owner's status, with L22 to L26. Done when the `model check MCContext.cfg` stage and the `spec mutations` stage, with S34 to S39, print PASS.
-- [ ] **F2** Core: `core.zig` takes `context_request` with its token, version, and op, keeps the session `owner_added` names and each owner's status, and `abstract` shows both; the harness prints them, both drivers walk `MCContext.cfg`, and code mutations plant the bugs S34 to S39 plant in the model. Done when `spec to code MCContext.cfg` prints PASS and each new code mutation is caught.
+- [x] **F1** Model: `McpCall.tla` has `ContextRequest`, a session on each registration, and each owner's status, with L22 to L27. Done when the `model check MCContext.cfg` stage and the `spec mutations` stage, with S34 to S40, print PASS.
+- [ ] **F2** Core: `core.zig` takes `context_request` with its token, version, and op, keeps the session `owner_added` names and each owner's status, and `abstract` shows both; the harness prints them, both drivers walk `MCContext.cfg`, and code mutations plant the bugs S34 to S40 plant in the model. Done when `spec to code MCContext.cfg` prints PASS and each new code mutation is caught.
 - [ ] **F3** Bridge and client: the wire takes the three ops, and `fx session info` and `fx session status TEXT` send them. Done when the E2E tests in `tests/e2e/mcp-stdio.test.ts` cover each op, a refused one, and two ACP sessions in one process.

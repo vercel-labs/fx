@@ -283,6 +283,14 @@
       "replace": "            /\\ statuses' = IF op = \"status\" THEN [statuses EXCEPT ![TokenOwner(t)] = 1] ELSE statuses\n       ELSE LET o == TokenOwner(t) IN",
       "expect": "RefusedContextChangesNothing",
       "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S40",
+      "breaks": "A context request skips the version check, so a client of another protocol version is answered.",
+      "find": "LET reason == FirstRefusal(t, v) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
+      "replace": "LET reason == FirstRefusal(t, 1) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
+      "expect": "ContextAnswersOnlyValid",
+      "cfg": "MCContext.cfg"
     }
   ],
   "code": [

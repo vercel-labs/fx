@@ -76,13 +76,14 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/McpCal
 - **L20 WorkConserving**: while a request is queued, every call in flight is taken: room never idles while a request waits (bounds, liveness).
 - **L21 GoneLetsGo**: after its client leaves, a request no longer waits for a prompt, a call, or room, so no call runs for a client that left (ownership).
 
-L22 to L26 are laws of context requests, which the model has and the core does not take yet (Context requests, below). TLC checks them on `MCContext.cfg`; the drivers walk the core along them once it takes the event (`finish:F2`).
+L22 to L27 are laws of context requests, which the model has and the core does not take yet (Context requests, below). TLC checks them on `MCContext.cfg`; the drivers walk the core along them once it takes the event (`finish:F2`).
 
 - **L22 ContextNeverWaits**: a context request (`hello`, `info`, or `status`) with a token in force and the supported version, on an open bridge, is answered in its own step. It waits for no room and no turn, and is never refused busy, however full the table is (bounds, liveness).
 - **L23 ContextNamesOwnSession**: an answer names exactly the session and agent of the token's owner, so two sessions in one process each hear about their own (ownership).
 - **L24 ContextNeverActs**: a context request starts no permission check and no call, adds no entry, and takes no id (ownership).
 - **L25 StatusBounded**: each owner holds at most one status, the latest it set, and none once it is not registered: a command's end, a stop, and a new process take it away (bounds, ownership).
 - **L26 RefusedContextChangesNothing**: a refused context request (a closed bridge, a token not in force, another version) changes no status (ownership).
+- **L27 ContextAnswersOnlyValid**: as L1 admits a request, a context request is answered only on an open bridge, with a token in force and the supported version (ownership).
 
 ## Enforcement
 
@@ -132,6 +133,7 @@ L22 to L26 are laws of context requests, which the model has and the core does n
 | L24 | A context request never acts | `prop:ContextNeverActs`, `mutation:S36`, `finish:F2` |
 | L25 | One status per owner, gone with the owner | `inv:StatusBounded`, `mutation:S37`, `mutation:S38`, `finish:F2` |
 | L26 | A refused context request changes nothing | `prop:RefusedContextChangesNothing`, `mutation:S39`, `finish:F2` |
+| L27 | Answer only a valid context request | `prop:ContextAnswersOnlyValid`, `mutation:S40`, `finish:F2` |
 
 ## Final design
 
@@ -151,7 +153,7 @@ L22 to L26 are laws of context requests, which the model has and the core does n
 
 A command may ask about its own session: `hello`, `info`, or `status`. The model has them (`ContextRequest` in `spec/McpCall.tla`); the core gets them in a later change (`finish:F2`).
 
-- **Checks**: a request's checks in the same order, closed, token, version, and not load (`ContextRefusal`), since a context request takes no entry. It holds no room, waits for no turn, and never reaches the permission check or a call (L22, L24).
+- **Checks**: a request's checks in the same order, closed, token, version, and not load (`ContextRefusal`), since a context request takes no entry. It holds no room, waits for no turn, and never reaches the permission check or a call (L22, L24); one that fails a check gets no answer (L27).
 - **Answer**: one `answer` effect with the op and the session and agent of the token's owner. A registration carries its session, set by `owner_added`, so two sessions in one process, as in ACP, each hear about their own (L23).
 - **Status**: `status` sets the owner's one status; the latest replaces the one before. A command's end, a stop, and a new process take it away, and a refused request changes none (L25, L26).
 - **Configs**: `MCContext.cfg` has all three ops and two sessions. The other configs send no context request and run one session, so the drivers walk their graphs against today's core unchanged.

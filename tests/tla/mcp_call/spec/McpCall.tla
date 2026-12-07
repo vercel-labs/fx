@@ -643,6 +643,15 @@ StatusBounded ==
 RefusedContextChangesNothing ==
     [][(act'.name = "ContextRequest" /\ \E e \in out' : e.kind = "refuse") => statuses' = statuses]_vars
 
+\* L27: as L1 admits a request, a context request is answered only on an
+\* open bridge, with a token in force and the supported version.
+ContextAnswersOnlyValid ==
+    [][(\E e \in out' : e.kind = "answer") =>
+          /\ act'.name = "ContextRequest"
+          /\ open
+          /\ \E r \in registered : r.token = act'.token
+          /\ act'.version = 1]_vars
+
 -----------------------------------------------------------------------------
 \* MCQueue.cfg's environment. Its three entries let two requests wait at once,
 \* which FifoPromotion needs, and it keeps only the events that move the queue:
