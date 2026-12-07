@@ -915,7 +915,7 @@ pub fn frameOwnedActivityProjection(
     if (approval != null or ctx.question != null) return .none;
     const compaction = activity_status.compactionProjection(buf, ctx.compaction, ctx.now_ms);
     if (compaction == .none) {
-        if (ctx.shown_wait) |shown| return activity_status.waitProjection(buf, shown, ctx.now_ms);
+        if (rowWait(ctx)) |shown| return activity_status.waitProjection(buf, shown, ctx.now_ms);
         // A prompt whose wait has not lasted the grace keeps the row with only
         // its bullet, so the row does not move when the wait shows.
         if (!ctx.stream.active and ctx.pending_prompt_activity) {
@@ -973,7 +973,7 @@ pub fn frameActivityBlink(ctx: RenderContext) ?bool {
             return activity_status.activityBlinkVisible(activity_status.compactionClock(op), ctx.now_ms);
         }
     }
-    if (ctx.shown_wait) |shown| {
+    if (rowWait(ctx)) |shown| {
         return activity_status.activityBlinkVisible(.{ .turn_started_ms = shown.started_ms }, ctx.now_ms);
     }
     if (subagentWaitShown(ctx)) {
@@ -982,6 +982,21 @@ pub fn frameActivityBlink(ctx: RenderContext) ?bool {
         return activity_status.activityBlinkVisible(.{ .turn_started_ms = ctx.subagent_wait_since_ms }, ctx.now_ms);
     }
     return activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms);
+}
+
+/// The wait the activity row names, unless a compaction takes the row or a
+/// running turn shows its own status, such as a retry, which says more.
+/// With no turn running, a waiting prompt's wait takes the row from a status
+/// the last turn left.
+fn rowWait(ctx: RenderContext) ?wait.Wait {
+    const shown = ctx.shown_wait orelse return null;
+    if (ctx.stream.active) {
+        switch (ctx.activity) {
+            .turn_thinking => |thinking| if (thinking.tone != .thinking) return null,
+            .none, .tool_slot => {},
+        }
+    }
+    return shown;
 }
 
 /// Whether the activity row is the "waiting on N subagents" one: nothing of
@@ -1381,6 +1396,34 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
     // Once the model list is in, the model runs and the row says Thinking.
     ctx.shown_wait = null;
     try std.testing.expectEqualStrings("• Thinking (3s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+}
+
+test "a running turn's own status keeps the row while it waits for the model list, and a waiting prompt's wait replaces a leftover status" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [128]u8 = undefined;
+    const retrying: ActivityProjection.TurnThinking = .{ .label = "• Gateway error · retrying (try 2)", .tone = .live };
+    var ctx: RenderContext = .{
+        .stream = .{ .active = true, .turn_started_ms = 10_000 },
+        .activity = .{ .turn_thinking = retrying },
+        .shown_wait = .{ .name = .loading_models, .started_ms = 18_000 },
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 20_000,
+    };
+    // The retry's own row says more than the wait, so it stays, and its bullet keeps the turn's clock.
+    try std.testing.expectEqualStrings(retrying.label, frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqual(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms), frameActivityBlink(ctx));
+
+    // No turn runs: the waiting prompt's wait takes the row from a status the last turn left.
+    ctx.stream = .{};
+    ctx.pending_prompt_activity = true;
+    ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
+    ctx.shown_wait = .{ .name = .loading_skills, .started_ms = 18_000 };
+    try std.testing.expectEqualStrings("• Loading skills (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
 }
 
 test "frame-owned activity renders the thinking elapsed counter from the frame clock" {
