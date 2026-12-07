@@ -4,61 +4,68 @@
 # default shard, so a new one always runs. A name on two lines, or a name that
 # `--ci` does not run, makes check.sh refuse the shards.
 #
-# The split balances the seconds that each entry took in CI's unsplit job on
-# group I's head (Dec 5, 2026), shown after each name: about 1181 seconds in
-# each shard. Rebalance from a new run when a shard grows well past the other.
+# The split balances the seconds that each entry took in CI's two jobs at
+# 8353930186 (Dec 7, 2026), shown after each name: about 1543 seconds in shard
+# 1 and 1576 in shard 2. One config, AcpJoin-write-under-hold-others, takes 847
+# of MCAcpJoin's 1030 seconds, and a spec's configs share one shard, so shard 2
+# holds MCAcpJoin with little else. Rebalance from a new run when a shard grows
+# well past the other.
 shards 2
 default 1
 
-1 spec AcpTakeover            # 341
-1 spec MCAcpSessions          # 176
-1 spec MCAcpSubagents         # 164
-1 spec MCAcpSharedInput       # 119
-1 spec AcpCommandOutput       # 66
-1 spec MCAcpSessionReaders    # 48
-1 spec AcpNotices             # 30
-1 spec MCAcpTurnEvents        # 16
-1 spec MCAcpLeader            # 7
-1 spec MCAcpToolDiffs         # 7
-1 spec AcpStopReasons         # 6
+1 spec MCAcpTuiLeader         # 454
+1 spec AcpTakeover            # 287
+1 spec MCAcpSharedInput       # 96
+1 spec MCAcpSessionState      # 88
+1 spec AcpCommandOutput       # 55
+1 spec MCAcpSessionReaders    # 37
+1 spec AcpApprovals           # 34
+1 spec AcpNotices             # 24
+1 spec MCAcpPromptDelivery    # 18
+1 spec AcpCatalogLoad         # 16
+1 spec MCAcpTurnEvents        # 13
+1 spec MCAcpCompactionAudience # 12
+1 spec MCAcpTuiClient         # 10
+1 spec MCAcpToolDiffs         # 6
+1 spec AcpStopReasons         # 5
+1 spec MCAcpLeader            # 5
+1 spec MCAcpFollow            # 5
+1 spec MCAcpSessionTarget     # 5
 1 spec MCAcpSystemPrompt      # 3
 1 spec MCAcpForkRewind        # 3
+1 spec MCAcpPermissionModes   # 3
+1 spec MCAcpDisconnect        # 3
 1 spec AcpConfigCategories    # 2
-1 driver notices              # 36
-1 driver permission_modes     # 34
-1 driver shared_input         # 29
-1 driver turn_events          # 25
-1 driver system_prompt        # 20
-1 driver conformance          # 19
-1 driver compaction_audience  # 11
-1 driver approvals            # 11
-1 driver disconnect           # 7
+1 spec MCAcpConfigTurn        # 1
+1 spec MCAcpSpeed             # 1
+1 driver tui_leader           # 68
+1 driver notices              # 30
+1 driver shared_input         # 26
+1 driver permission_modes     # 25
+1 driver speed                # 22
+1 driver session_target       # 20
+1 driver turn_events          # 19
+1 driver takeover             # 19
+1 driver join                 # 15
+1 driver system_prompt        # 14
+1 driver conformance          # 14
+1 driver prompt_delivery      # 14
+1 driver sessions             # 13
+1 driver approvals            # 9
+1 driver compaction_audience  # 8
+1 driver tui_leader/publish   # 8
+1 driver tui_leader/join      # 6
+1 driver session_state        # 6
+1 driver disconnect           # 6
+1 driver tui_client           # 5
+1 driver tool_diffs           # 4
+1 driver leader               # 3
 1 driver config_turn          # 2
+1 driver follow               # 1
 
-2 spec AcpSessionStaysOpen    # 335
-2 spec MCAcpTuiLeader         # 273
-2 spec MCAcpSessionState      # 153
-2 spec AcpApprovals           # 55
-2 spec MCAcpSharedSession     # 41
-2 spec MCAcpPromptDelivery    # 30
-2 spec MCAcpCompactionAudience # 21
-2 spec MCAcpJoin              # 15
-2 spec MCAcpSessionTarget     # 7
-2 spec MCAcpFollow            # 7
-2 spec MCAcpPermissionModes   # 4
-2 spec MCAcpDisconnect        # 3
-2 spec MCAcpConfigTurn        # 2
-2 spec MCAcpSpeed             # 1
-2 driver shared_session       # 69
-2 driver speed                # 35
-2 driver session_target       # 30
-2 driver takeover             # 25
-2 driver prompt_delivery      # 20
-2 driver sessions             # 18
-2 driver join                 # 17
-2 driver session_state        # 8
-2 driver tool_diffs           # 7
-2 driver leader               # 4
-2 driver follow               # 3
-2 driver tui_leader/join      # with publish, 14 in the light tla-tui-leader job
-2 driver tui_leader/publish
+2 spec MCAcpJoin              # 1030
+2 spec AcpSessionStaysOpen    # 188
+2 spec MCAcpSessions          # 141
+2 spec MCAcpSubagents         # 123
+2 spec MCAcpSharedSession     # 27
+2 driver shared_session       # 67
