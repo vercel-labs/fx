@@ -9323,10 +9323,8 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
     app.shell.render_requests.request(.transcript);
     var frames: usize = 0;
     while (app.shell.render_requests.hasPending() or app.shell.terminal_owed.len > 0) : (frames += 1) {
-        if (frames >= max_frames) {
-            std.debug.print("rows never finished: {d} frames, {d} bytes\n", .{ frames, try file.length(std.testing.io) - before });
-            return error.TestBusyRowsNeverFinished;
-        }
+        // The frames never finish when each one sends the whole band again.
+        if (frames >= max_frames) return error.TestBusyRowsNeverFinished;
         tty.budget = budget;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     }
@@ -9344,10 +9342,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
         const at = std.mem.find(u8, row, "row 0") orelse continue;
         var want_buf: [1024]u8 = undefined;
         const want = try std.mem.print(&want_buf, "row {d:0>5} {s}", .{ next, content });
-        if (!std.mem.eql(u8, row[at..], want)) {
-            std.debug.print("row {d} reached the terminal as: {s}\n", .{ next, row });
-            return error.TestBusyRowDamaged;
-        }
+        try std.testing.expectEqualStrings(want, row[at..]);
         next += 1;
     }
     try std.testing.expectEqual(rows + 1, next);
