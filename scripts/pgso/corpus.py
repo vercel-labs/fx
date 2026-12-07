@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
 
@@ -310,9 +310,9 @@ def load_corpus(
 ) -> Corpus:
     path = path.resolve()
     try:
-        # is_file() is inside: before Python 3.14 it raises PermissionError
-        # for a file in a folder without search permission.
-        if not path.is_file():
+        # A manifest in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(path):
             raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
