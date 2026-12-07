@@ -1765,7 +1765,7 @@ describe("mods change a running fx", () => {
 
   // The same hold as the test above: a prompt sent now waits about 5 s for its
   // skill refresh, in the adopted phase. Returns once the composer shows.
-  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
     for (let i = 1; i <= 4; i++) {
       const name = `locked-${i}`;
@@ -1779,7 +1779,7 @@ describe("mods change a running fx", () => {
     let session: TmuxSession | null = null;
     try {
       for (const mod of mods) rmSync(mod.link);
-      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
       await session.waitForComposer(TIMEOUT_MS);
       writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
       for (const mod of mods) symlinkSync(mod.target, mod.link);
@@ -1853,6 +1853,34 @@ describe("mods change a running fx", () => {
       const sent = sentSince(f, first);
       expect(sent).toContain("second in the new session");
       expect(sent).not.toContain("first under locked pins");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a second Ctrl+C quits with the prompt that took the first one's place, and fx says it was not sent", async () => {
+    // Each Ctrl+C arms the exit, so the second one quits while the promoted prompt waits. It never reached the
+    // worker, so fx says so after the terminal is restored, next to the resume line (R3.8).
+    const f = fixture(body => completion(body.model, "locked reply"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { remainOnExit: true });
+      const session = held.session;
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(session, tracePath, "first under locked pins");
+      await session.sendText("second under locked pins");
+      await waitForPane(session, p => p.includes("┋ second under locked pins"));
+      await session.sendKeys("C-c");
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=held_prompt_promoted"), TIMEOUT_MS)).toBe(true);
+      await session.sendKeys("C-c");
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT_MS)).toBe(true);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(printed).toContain("1 prompt had not started, so it was not sent.");
+      expect(f.requests.length).toBe(first);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_cleared turn_id=\d+ reason=shutdown/);
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();

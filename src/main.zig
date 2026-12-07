@@ -1309,7 +1309,7 @@ const App = struct {
         // The Token Pass check never renews a sign-in, so stopping it
         // returns at once.
         self.token_pass_check.deinit();
-        InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
+        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -1357,7 +1357,7 @@ const App = struct {
         if (comptime !build_options.libfx) command_auth.shutdown();
         shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
-        return .{ .handoff = resume_handoff, .failure = shutdown_failure };
+        return .{ .handoff = resume_handoff, .failure = shutdown_failure, .unsent_prompts = unsent_prompts };
     }
 
     pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
@@ -1416,7 +1416,7 @@ const App = struct {
         self.usage_dashboard.deinit();
         self.credits_lookup.deinit();
         self.token_pass_check.deinit();
-        InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
+        _ = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
@@ -7231,6 +7231,30 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     var owned = app.clipboard_read.take() orelse return error.ReadNeverStarted;
     defer owned.outcome.deinit(alloc);
     try std.testing.expect(owned.requester == null);
+}
+
+test "closing a subagent frees its waiting prompt and the prompts held behind it, and drops their image snapshots" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "held-snapshot.bin", .data = "snapshot" });
+    const snapshot_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "held-snapshot.bin");
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+
+    child.agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
+    const images = try alloc.alloc(types.ImageAttachment, 1);
+    images[0] = .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/held.png"), .media_type = try alloc.dupe(u8, "image/png"), .snapshot_path = snapshot_path };
+    try child.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "[Image #1] held"), .images = images, .skill_display_spans = &.{} });
+    try child.agent.submission.held.append(alloc, .{ .turn_id = 3, .prompt = try alloc.dupe(u8, "held plain"), .images = &.{}, .skill_display_spans = &.{} });
+
+    App.AgentsAppRuntime.dropHosted(&app, child);
+
+    // The testing allocator fails the test on any prompt left unfreed.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "held-snapshot.bin", .{}));
 }
 
 /// Hands back a PNG in a temp folder, as osascript leaves one.

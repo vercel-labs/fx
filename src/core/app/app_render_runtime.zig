@@ -4010,6 +4010,59 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
     }
 }
 
+test "a long list of held prompts shows its newest few and a count, so the card and the notices above it stay" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tall-held-prompts.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    const rows: u16 = 40;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    var physical = try vt_emulator.Grid.init(alloc, 80, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+    app.shell.render_requests.request(.first_frame);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(first);
+    try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+    const held_count = 45;
+    for (0..held_count) |index| {
+        const prompt = try alloc.print("held prompt {d:0>2}", .{index + 1});
+        try app.agent().submission.held.append(alloc, .{ .turn_id = index + 2, .prompt = prompt, .images = &.{}, .skill_display_spans = &.{} });
+    }
+    try app.shell.writeNotice(alloc, &app.metrics, .{ .topic = "prompt", .tone = .@"error", .body = "64 prompts already wait behind one that has not started, so this one stays in the composer." }, true);
+
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    const card = (try findGridRow(alloc, &physical, "┃ the waiting prompt")) orelse return error.PendingCardNotPainted;
+    const notice = (try findGridRow(alloc, &physical, "64 prompts already wait")) orelse return error.NoticeNotPainted;
+    const count_text = std.fmt.comptimePrint("┋ … {d} more queued", .{held_count - render_input.max_banner_messages});
+    const count = (try findGridRow(alloc, &physical, count_text)) orelse return error.HeldCountNotPainted;
+    const newest = (try findGridRow(alloc, &physical, "┋ held prompt 45")) orelse return error.HeldPromptNotPainted;
+    try std.testing.expect(card < notice);
+    try std.testing.expect(notice < count);
+    try std.testing.expect(count < newest);
+    // Only the newest few show: the oldest of them is right under the count.
+    const oldest_shown = std.fmt.comptimePrint("┋ held prompt {d:0>2}", .{held_count - render_input.max_banner_messages + 1});
+    try std.testing.expectEqual(@as(?u16, count + 1), try findGridRow(alloc, &physical, oldest_shown));
+    try std.testing.expectEqual(@as(?u16, null), try findGridRow(alloc, &physical, "┋ held prompt 01"));
+}
+
 /// Shows `messages` as pending steering above the thinking row in the frame
 /// that resets the terminal. The reset puts the shell's cursor back at 1,1,
 /// as a resize or Ctrl+L does, while the transcript it reprints ends mid-row.

@@ -195,10 +195,17 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         const PromptAdmission = enum {
             rejected,
+            /// Refused: `submission_state.held_prompt_cap` prompts already wait behind the pending one. The
+            /// caller says why, in its own words for where the prompt goes.
+            held_list_full,
             pending,
             /// Waits behind the pending prompt until the worker has that one.
             held,
             enqueued,
+
+            fn refused(admission: PromptAdmission) bool {
+                return admission == .rejected or admission == .held_list_full;
+            }
         };
 
         const PendingInstall = enum {
@@ -586,13 +593,21 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
 
         /// Frees the pending prompt and the prompts held behind it, as at shutdown. The worker never had them,
-        /// so they live only in memory and are lost, as a pending prompt is (R3.4).
-        pub fn discardSubmissions(app: *App, agent: *AppAgent, reason: []const u8) void {
+        /// so they live only in memory and are lost, as a pending prompt is (R3.4). Returns how many it dropped
+        /// that the worker never had, so the caller says they were not sent (R3.8); a queued prompt is the
+        /// worker's.
+        pub fn discardSubmissions(app: *App, agent: *AppAgent, reason: []const u8) usize {
+            var dropped: usize = 0;
             if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.pending) |pending| {
+                    if (pending.phase != .queued) dropped += 1;
+                }
+                dropped += agent.submission.held.items.len;
                 discardHeldDrafts(app, agent.submission.held.items, reason);
                 agent.submission.held.clearAndFree(app.alloc);
             }
             clearPendingSubmission(app, agent, reason);
+            return dropped;
         }
 
         /// Returns how many prompts it dropped that the worker never had: the
@@ -937,7 +952,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
             if (trimmed.len == 0) {
                 const admission = try enqueuePromptForSubmit(app, agents.screenAgentOf(app), "", &.{});
-                if (admission == .rejected) return;
+                if (try composerKeepsPrompt(app, admission)) return;
                 if (own_turn) app.openSubagentTurnWork();
                 releasePendingImages(app, agents.screenAgentOf(app));
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -1064,7 +1079,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     visual_text.text,
                     display_skill_tokens,
                 );
-            if (admission == .rejected) return;
+            if (try composerKeepsPrompt(app, admission)) return;
             if (own_turn) app.openSubagentTurnWork();
             commitStableExtractedImageIds(app, agents.screenAgentOf(app), extracted.images);
             commitRemappedImageIds(app, agents.screenAgentOf(app), visual_text.next_image_id);
@@ -1212,13 +1227,15 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }, true);
                 return;
             }
-            const admission = try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{});
-            if (admission != .rejected) return;
-            try app.writeDomainNotice(.{
-                .topic = "",
-                .tone = .@"error",
-                .body = "Your message wasn't sent. Run the command again to retry.",
-            }, true);
+            switch (try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{})) {
+                .pending, .held, .enqueued => {},
+                .held_list_full => try writeHeldListFullNotice(app, "was not sent. Run the command again to retry."),
+                .rejected => try app.writeDomainNotice(.{
+                    .topic = "",
+                    .tone = .@"error",
+                    .body = "Your message wasn't sent. Run the command again to retry.",
+                }, true),
+            }
         }
 
         /// Whether the composer holds exactly `/quit` (or an alias of it),
@@ -1420,10 +1437,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
                 .installed => return .pending,
                 .held => return .held,
-                .held_list_full => {
-                    try writeHeldListFullNotice(app);
-                    return .rejected;
-                },
+                .held_list_full => return .held_list_full,
                 .unavailable => {},
             }
             if (!try preflightQueuedPrompt(app, agent)) return .rejected;
@@ -1525,11 +1539,18 @@ pub fn SubmitRuntime(comptime App: type) type {
             return .held;
         }
 
-        fn writeHeldListFullNotice(app: *App) !void {
-            var body_buf: [128]u8 = undefined;
-            const body = std.mem.print(&body_buf, "{d} prompts already wait behind one that has not started, so this one stays in the composer.", .{submission_state.held_prompt_cap}) catch
-                "Too many prompts already wait behind one that has not started, so this one stays in the composer.";
+        /// Says the held list is full, then `outcome`: what happens to the refused prompt.
+        fn writeHeldListFullNotice(app: *App, outcome: []const u8) !void {
+            var body_buf: [192]u8 = undefined;
+            const body = std.mem.print(&body_buf, "{d} prompts already wait behind one that has not started, so this one {s}", .{ submission_state.held_prompt_cap, outcome }) catch
+                "Too many prompts already wait behind one that has not started.";
             try app.writeDomainNotice(.{ .topic = "prompt", .tone = .neutral, .body = body }, true);
+        }
+
+        /// Whether Enter keeps the composer's text: the prompt was refused. A full held list says why.
+        fn composerKeepsPrompt(app: *App, admission: PromptAdmission) !bool {
+            if (admission == .held_list_full) try writeHeldListFullNotice(app, "stays in the composer.");
+            return admission.refused();
         }
 
         fn enqueuePromptWithStagedImages(
@@ -1553,7 +1574,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 prompt,
                 skill_tokens,
             );
-            if (admission == .rejected) {
+            if (admission.refused()) {
                 staged_images.* = agent.pending_images;
                 agent.pending_images = original_images;
                 return admission;
@@ -2696,7 +2717,7 @@ const PendingLifecycleFake = struct {
     };
 
     fn deinit(self: *PendingLifecycleFake) void {
-        SubmitRuntime(PendingLifecycleFake).discardSubmissions(self, self.agent(), "test_deinit");
+        _ = SubmitRuntime(PendingLifecycleFake).discardSubmissions(self, self.agent(), "test_deinit");
         self.agent().pending_images.deinit(self.alloc);
     }
 
@@ -2716,6 +2737,10 @@ const PendingLifecycleFake = struct {
 
     pub fn enqueuePrompt(_: *PendingLifecycleFake, _: []const u8) !bool {
         return true;
+    }
+
+    pub fn subagentOnScreen(_: *const PendingLifecycleFake) bool {
+        return false;
     }
 
     fn lastNotice(self: *const PendingLifecycleFake) []const u8 {
@@ -3042,6 +3067,36 @@ test "a session change counts the prompts it dropped that the worker never had" 
     try std.testing.expectEqual(@as(usize, 0), Runtime.clearPendingSubmissionForSessionTransition(&none, (&none).agent()));
 }
 
+test "dropping the submissions at exit counts the prompts the worker never had" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    const alloc = std.testing.allocator;
+
+    var single = try pendingLifecycleFake(alloc, 661);
+    defer single.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Runtime.discardSubmissions(&single, (&single).agent(), "shutdown"));
+    try std.testing.expect(single.agent().submission.pending == null);
+
+    var with_held = try pendingLifecycleFake(alloc, 662);
+    defer with_held.deinit();
+    _ = try holdPrompt(&with_held, "second");
+    _ = try holdPrompt(&with_held, "third");
+    try std.testing.expectEqual(@as(usize, 3), Runtime.discardSubmissions(&with_held, (&with_held).agent(), "shutdown"));
+    try std.testing.expect(with_held.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 0), with_held.agent().submission.held.items.len);
+
+    // A queued prompt is the worker's, which keeps it.
+    var queued = try pendingLifecycleFake(alloc, 663);
+    defer queued.deinit();
+    Runtime.noteCommittedFrame(&queued, (&queued).agent());
+    Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
+    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), Runtime.discardSubmissions(&queued, (&queued).agent(), "shutdown"));
+
+    var none: PendingLifecycleFake = .{ .alloc = alloc };
+    defer none.deinit();
+    try std.testing.expectEqual(@as(usize, 0), Runtime.discardSubmissions(&none, (&none).agent(), "shutdown"));
+}
+
 /// Sends `text` as a prompt while the fake's prompt waits, and returns the turn id of the draft held behind it.
 fn holdPrompt(app: *PendingLifecycleFake, text: []const u8) !u64 {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
@@ -3155,14 +3210,31 @@ test "a waiting prompt that fails to queue puts the first prompt held behind it 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
 }
 
+test "past the held prompt cap, /sandbox setup writes one notice that says why and how to try again" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 633);
+    defer app.deinit();
+    for (0..submission_state.held_prompt_cap) |_| _ = try holdPrompt(&app, "held");
+
+    // The command cleared the composer, so its prompt does not stay there.
+    try Runtime.submitUserPrompt(&app, "Help me choose where fx runs remote shell commands.");
+    try std.testing.expectEqual(submission_state.held_prompt_cap, app.agent().submission.held.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("64 prompts already wait behind one that has not started, so this one was not sent. Run the command again to retry.", app.lastNotice());
+}
+
 test "past the held prompt cap a prompt stays in the composer with a notice that says why" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try pendingLifecycleFake(std.testing.allocator, 631);
     defer app.deinit();
     for (0..submission_state.held_prompt_cap) |_| _ = try holdPrompt(&app, "held");
 
-    try std.testing.expectEqual(Runtime.PromptAdmission.rejected, try Runtime.enqueuePromptForSubmit(&app, (&app).agent(), "one too many", &.{}));
+    const admission = try Runtime.enqueuePromptForSubmit(&app, (&app).agent(), "one too many", &.{});
+    try std.testing.expectEqual(Runtime.PromptAdmission.held_list_full, admission);
     try std.testing.expectEqual(submission_state.held_prompt_cap, app.agent().submission.held.items.len);
+    // Enter keeps the text in the composer and says why.
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+    try std.testing.expect(try Runtime.composerKeepsPrompt(&app, admission));
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqualStrings("64 prompts already wait behind one that has not started, so this one stays in the composer.", app.lastNotice());
 }

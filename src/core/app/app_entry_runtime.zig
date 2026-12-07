@@ -354,6 +354,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             var shutdown = app.shutdownForProcessExit();
             defer shutdown.deinit(alloc);
+            writeUnsentPrompts(deps, shutdown.unsent_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
@@ -445,6 +446,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.deinit();
         break :blk .{};
     } else app.shutdownForProcessExit();
+    writeUnsentPrompts(deps, shutdown.unsent_prompts);
     const handoff_value = shutdown.handoff;
     if (shutdown.failure) |err| {
         if (handoff_value) |value| {
@@ -504,6 +506,18 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
     return .returned;
+}
+
+/// Says how many prompts the exit dropped before they started, on the resume
+/// line's stream and before it, so none is dropped in silence (R3.8).
+fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
+    if (count == 0) return;
+    var buffer: [96]u8 = undefined;
+    const text = if (count == 1)
+        "1 prompt had not started, so it was not sent.\n"
+    else
+        std.mem.print(&buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch return;
+    deps.write_stdout(deps.stdout_ctx, text) catch {};
 }
 
 fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
@@ -981,6 +995,8 @@ const TestCapture = struct {
     crash_report_error: ?anyerror = null,
     crash_report_synced: bool = true,
     resume_handoff_id: ?[]const u8 = null,
+    /// The prompts `TestApp`'s shutdown says it dropped before they started.
+    unsent_prompts: usize = 0,
     shutdown_failure: ?anyerror = null,
     raise_sigint_during_deinit: bool = false,
     upgrade_relaunch_path: ?[]const u8 = null,
@@ -1155,7 +1171,7 @@ const TestApp = struct {
             _ = std.c.raise(std.posix.SIG.INT);
         }
         self.deinit();
-        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure };
+        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure, .unsent_prompts = active_capture.?.unsent_prompts };
     }
 
     pub fn takeUpgradeRelaunchRequest(_: *TestApp) ?auto_upgrade.RelaunchRequest {
@@ -1586,6 +1602,29 @@ test "app entry never relaunches without a validated handoff" {
         "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor`.\n",
         capture.stderr.written(),
     );
+}
+
+test "app entry says how many prompts had not started, before the resume line" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { count: usize, handoff: ?[]const u8, stdout: []const u8 }{
+        .{ .count = 1, .handoff = "session-123", .stdout = "1 prompt had not started, so it was not sent.\nResume this session with:\nfx --resume session-123\n" },
+        .{ .count = 3, .handoff = "session-123", .stdout = "3 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n" },
+        // A session with no saved turn has no resume line, and the prompt still is not dropped in silence.
+        .{ .count = 1, .handoff = null, .stdout = "1 prompt had not started, so it was not sent.\n" },
+        .{ .count = 0, .handoff = "session-123", .stdout = "Resume this session with:\nfx --resume session-123\n" },
+    };
+    for (cases) |case| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = case.handoff;
+        capture.unsent_prompts = case.count;
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(RunOutcome.returned, outcome);
+        try std.testing.expectEqualStrings(case.stdout, capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
 }
 
 test "app entry ignores resume handoff stdout failures" {
