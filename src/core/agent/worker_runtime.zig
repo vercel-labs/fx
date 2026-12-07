@@ -4865,6 +4865,51 @@ fn recoveryContinuationAdmission(
     return queued_count == 0 and !processing;
 }
 
+fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime) !void {
+    try runtime.postMail(alloc, .{
+        .author = .parent,
+        .prompt = try alloc.dupe(u8, "work"),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "test-model"),
+        .api_key = try alloc.dupe(u8, "test-key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+    });
+}
+
+test "a stop of a work whose turn has not begun stops the next prompt turn from its start, however it begins, and nothing once it began (R2.4, D108)" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+
+    // A direct turn, as a plain subagent run begins one.
+    try std.testing.expect(runtime.stopTurnIfNotBegun(runtime.promptTurnsBegun(), true));
+    try std.testing.expect(runtime.beginDirectProcessing(1));
+    try std.testing.expect(runtime.isCancelRequested() and runtime.isTurnCancelRequested());
+    try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
+    runtime.finishProcessing();
+
+    // A queued prompt taken for a turn, and a shutdown's stop, which the
+    // turn's log does not keep.
+    try queueTestPrompt(alloc, &runtime);
+    try std.testing.expectEqual(runtime.promptTurnsBegun(), runtime.queuedPromptTurnsBegun());
+    try std.testing.expect(runtime.stopTurnIfNotBegun(runtime.queuedPromptTurnsBegun(), false));
+    const prompt = runtime.takeQueuedPromptForTurn(alloc, 2) orelse return error.TestExpectedQueuedWork;
+    freeQueuedPrompt(alloc, prompt);
+    try std.testing.expect(runtime.isCancelRequested());
+    try std.testing.expect(!runtime.cancel_intent.load(.seq_cst));
+
+    // Once the worker took every prompt, the work's turn has begun: the
+    // stop is the caller's to send to the running turn.
+    try std.testing.expect(!runtime.stopTurnIfNotBegun(runtime.queuedPromptTurnsBegun(), true));
+    runtime.finishProcessing();
+    // A stop that found its turn begun leaves the next turn alone.
+    try std.testing.expect(runtime.beginDirectProcessing(3));
+    try std.testing.expect(!runtime.isCancelRequested());
+    runtime.finishProcessing();
+}
+
 test "a person's cancel sets the flag the turn's session marks by, a shutdown never does, and the next turn starts without it (D108)" {
     const alloc = std.testing.allocator;
     var shut = WorkerRuntime{};

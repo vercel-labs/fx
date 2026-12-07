@@ -220,6 +220,7 @@ test("the model's shown-cancel verdicts", async () => {
   expect({ exitCode: design.exitCode, violated: design.violated }).toEqual({ exitCode: 0, violated: null });
   expect((await run("at-esc", "resume-mutation-shows-cancelled-at-esc.cfg")).violated).toBe("ShownCancelKept");
   expect((await run("when-done", "resume-mutation-shows-cancelled-when-done.cfg")).violated).toBe("ShownCancelKept");
+  expect((await run("when-end-unsaved", "resume-mutation-shows-cancelled-when-end-unsaved.cfg")).violated).toBe("ShownCancelKept");
 }, TIMEOUT * 4);
 
 test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a close then writes the mark, which no later start continues", async () => {
