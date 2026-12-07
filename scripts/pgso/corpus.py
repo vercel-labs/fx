@@ -481,12 +481,11 @@ def _cleanup_tmux(
     ):
         raise PgsoError(f"refusing to remove unowned tmux directory: {tmux_dir}")
 
-    # Each test process runs its own server (tests/e2e/tmux-helpers.ts
-    # TEST_TMUX_SERVER), with its socket under tmux_dir, so each socket there
-    # is stopped by its path, as tests/e2e/ci-run-files.sh reset_tmux does;
-    # then the default server of tmux_dir.
+    # Each server started under tmux_dir, the default one included, has its
+    # socket there, so each is stopped by its path, as
+    # tests/e2e/ci-run-files.sh reset_tmux does. A bare `tmux kill-server`
+    # would follow a linked tmux-<uid>/default to a server outside it.
     commands = [("tmux", "-S", str(socket), "kill-server") for socket in _tmux_sockets(tmux_dir)]
-    commands.append(("tmux", "kill-server"))
     cleanup_failure: tuple[str, BaseException] | None = None
     for command in commands:
         try:
