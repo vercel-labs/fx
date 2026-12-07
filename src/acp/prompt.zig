@@ -1176,8 +1176,7 @@ const AcpContext = struct {
             .max_read_file_lines = self.state.cfg.max_read_file_lines,
             .max_read_file_line_len = self.state.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.state.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = route.turn_settings.max_tool_result_bytes,
-            .auto_compact_percent = route.turn_settings.auto_compact_percent,
+            .agent_settings = route.turn_settings,
             .api_key = sign_in.api_key,
             .agent_stream_provider = server.streamProviderFor(self.state, route.provider),
             .credential_source = sign_in.credential_source,
@@ -1188,17 +1187,10 @@ const AcpContext = struct {
             .secret_store = self.state.cfg.secret_store,
             .gateway_team = sign_in.gateway_team,
             .model = route.model,
-            .reviewer_model = route.turn_settings.review_model,
             .gateway_retry_count = self.state.cfg.gateway_retry_count,
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
             .agent_step_limit = session.agent_step_limit,
-            .fast_mode = route.turn_settings.fast_mode,
-            .ultrafast_mode = route.turn_settings.ultrafast_mode,
-            .effort = route.turn_settings.effort,
-            .provider_order = route.turn_settings.provider_order,
-            .provider_strict = route.turn_settings.provider_strict,
-            .first_call_tool_choice = route.turn_settings.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
@@ -4491,7 +4483,7 @@ fn executeToolCall(
     );
     tool_ctx.session_grants = execution_request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-    tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
         tool_runtime.executeHostToolCallAuthorized(tool_ctx, execution_request)
     else
@@ -6494,7 +6486,7 @@ test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be an
         .session_grants = &.{},
         .live_authority = null,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     }));
 }
 
@@ -7951,7 +7943,7 @@ test "a gateway turn's request and tool context carry the session's provider rou
     const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.gatewayRouting().order);
     try std.testing.expect(gateway_tools.gatewayRouting().strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.reviewer_model);
+    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.agent_settings.review_model);
 
     // Another provider's requests send no gateway routing, as in the
     // terminal and `fx ask`.
@@ -7962,11 +7954,11 @@ test "a gateway turn's request and tool context carry the session's provider rou
     const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqual(@as(usize, 0), codex_tools.gatewayRouting().order.len);
     try std.testing.expect(!codex_tools.gatewayRouting().strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.reviewer_model);
+    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.agent_settings.review_model);
     // The context keeps the session's settings, so a subagent on AI Gateway
     // that this turn messages still sends them.
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), codex_tools.provider_order);
-    try std.testing.expect(codex_tools.provider_strict);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), codex_tools.agent_settings.provider_order);
+    try std.testing.expect(codex_tools.agent_settings.provider_strict);
 }
 
 test "a refresh and a tool call share the server's sign-in" {
@@ -9235,7 +9227,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes },
     });
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,
@@ -9775,7 +9767,7 @@ test "ACP prompt agent config carries request options from active session" {
         try std.testing.expectEqualStrings(state.cfg.gateway_chat_url, live.gateway_chat_url);
     }
     try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
-    try std.testing.expect(tool_ctx.ultrafast_mode);
+    try std.testing.expect(tool_ctx.agent_settings.ultrafast_mode);
 }
 
 test "ACP returns a tool-call write the session refuses to the runtime" {
@@ -10872,7 +10864,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .session_grants = &.{},
         .live_authority = live_auth,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     });
     try std.testing.expectEqual(@as(@TypeOf(read_res.status), .success), read_res.status);
     try std.testing.expectError(error.LiveToolAuthorityUnavailable, executeToolCall(&ctx, .{
@@ -10884,7 +10876,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .session_grants = &.{},
         .live_authority = live_auth,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
 }
