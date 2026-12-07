@@ -695,6 +695,46 @@ test "a client whose frame write times out gets its connection ended, and no fra
     stopped = true;
 }
 
+/// How long `stop` may take with a client that never reads: a few `poll_ms`, well under one
+/// `max_write_wait_ms`, since a stop must not wait for a write that the client blocks (R2.5).
+const stop_bound_ms = 300;
+
+test "stop ends a write that a client blocks at once: with a client that never reads it returns within 300 ms" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    // One answer larger than any socket buffer, so the drain's write of it blocks on the client.
+    const payload = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(payload);
+    @memset(payload, 'a');
+    payload[0] = '"';
+    payload[payload.len - 1] = '"';
+    var flood: FloodRunner = .{ .payload = payload };
+    const leader = try Leader.start(alloc, io, null, .{ .context = &flood, .run = FloodRunner.run });
+    var stopped = false;
+    defer if (!stopped) leader.stop(io);
+    const address = try std.Io.net.UnixAddress.init(leader.socket_path);
+    const client = try address.connect(io);
+    defer client.close(io);
+    try sendLine(io, client, request_line);
+
+    // The answer's first bytes reach the client, so the drain is inside that frame's write, which
+    // the client's full buffer now blocks.
+    var fds = [_]posix.pollfd{.{ .fd = client.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(usize, 1), try posix.poll(&fds, 5000));
+
+    const started = io_mod.milliTimestamp();
+    leader.stop(io);
+    stopped = true;
+    try expectStopWithinBound(io_mod.milliTimestamp() - started);
+}
+
+/// Fails with the time `stop` took, so a slow stop says how slow in the test log.
+fn expectStopWithinBound(elapsed_ms: i64) !void {
+    if (elapsed_ms < stop_bound_ms) return;
+    std.debug.print("stop took {d} ms, more than {d} ms\n", .{ elapsed_ms, stop_bound_ms });
+    return error.TestUnexpectedResult;
+}
+
 test "stop does not wait for the accept loop's poll: with a 10 s poll it returns within 1 s" {
     const io = testing.io;
     const alloc = testing.allocator;
