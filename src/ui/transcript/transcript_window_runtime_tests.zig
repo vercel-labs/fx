@@ -1681,7 +1681,7 @@ test "freed tool_details.result with result_handle keeps resize reprint and rare
             .name = "mcp_github_get_issue",
             .kind = .mcp,
             .args = "{}",
-            .label = "Ran MCP mcp_github_get_issue",
+            .label = "Used Github to get issue",
             .status = .completed,
             .outcome = .completed,
             .result = "{\"server\":\"github\",\"output\":\"ok\"}",

@@ -38,6 +38,7 @@ const transcript_viewport_runtime = @import("viewport_runtime.zig");
 const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const types = @import("../../core/shared/types.zig");
+const mcp_tool_words = @import("../../core/mcp/tool_words.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -1044,6 +1045,15 @@ fn lifecycleStartLine(
     alloc: Allocator,
     tool_name: ?[]const u8,
 ) ![]u8 {
+    // An MCP tool's call names it in words until core's own line arrives,
+    // which can wait on an approval.
+    if (tool_name) |name| if (types.isMcpToolName(name)) {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        if (try mcp_tool_words.words(scratch.allocator(), name, null, "")) |words| {
+            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
+        }
+    };
     var label_buf: [512]u8 = undefined;
     const label = std.mem.print(
         &label_buf,
@@ -1054,6 +1064,16 @@ fn lifecycleStartLine(
         "{s}{s}\n",
         .{ label, ui_render.reset_style },
     );
+}
+
+test "an MCP call's line names its tool in words before core's line arrives" {
+    const alloc = std.testing.allocator;
+    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo");
+    defer alloc.free(mcp);
+    try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
+    const builtin_line = try lifecycleStartLine(alloc, "read_file");
+    defer alloc.free(builtin_line);
+    try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
