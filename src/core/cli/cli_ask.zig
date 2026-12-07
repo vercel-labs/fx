@@ -1713,7 +1713,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
 /// Returns the folder the run started in when the run moved away from it,
 /// so paths the person typed keep naming what they named there; the caller
 /// owns it.
-fn enterSessionFolder(alloc: Allocator, id: []const u8, deps: RunDeps) !?[]u8 {
+fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bool, deps: RunDeps) !?[]u8 {
     const home = io_mod.homeDir() orelse return null;
     const saved = session_adapter.sessionFolderInProfile(alloc, home, id) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -1742,6 +1742,10 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, deps: RunDeps) !?[]u8 {
             return null;
         },
         .elsewhere => |folder| {
+            // From a folder that is gone, a relative --add-dir names nothing,
+            // and the run reports it as before, never finds it in the
+            // session's folder.
+            if (here == null and relative_directories) return null;
             std.process.setCurrentPath(io_mod.getIo(), folder) catch |err| {
                 debug_trace.logf("session", "event=resume_folder_enter_failed err={s}", .{@errorName(err)});
                 if (here) |current| {
@@ -1753,13 +1757,6 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, deps: RunDeps) !?[]u8 {
                 return null;
             };
             try resume_folder.writeWentBack(&line.writer, folder);
-            // From a folder that is gone, the shell's own path for it still
-            // keeps a relative --add-dir out of the session's folder.
-            if (here == null) if (io_mod.getenv("PWD")) |pwd| if (std.Io.Dir.path.isAbsolute(pwd)) {
-                try line.writer.writeByte('\n');
-                try deps.write_stderr(deps.stderr_ctx, line.written());
-                return try alloc.dupe(u8, pwd);
-            };
         },
         // `choose` names a gone folder only while fx runs in one that exists.
         .gone => |folder| {
@@ -1795,6 +1792,13 @@ fn directoriesFrom(alloc: Allocator, launch_folder: []const u8, directories: []c
     return resolved;
 }
 
+fn hasRelativePath(paths: []const []const u8) bool {
+    for (paths) |path| {
+        if (!std.Io.Dir.path.isAbsolute(path)) return true;
+    }
+    return false;
+}
+
 fn freeDirectories(alloc: Allocator, directories: [][]const u8) void {
     for (directories) |path| alloc.free(path);
     alloc.free(directories);
@@ -1823,7 +1827,7 @@ fn runWithParsedOptions(
         if (!try preflightAskImages(alloc, workspace_root, options, deps)) return 1;
     }
     const launch_folder: ?[]u8 = if (options.resume_target) |target| switch (target) {
-        .id => |id| try enterSessionFolder(alloc, id, deps),
+        .id => |id| try enterSessionFolder(alloc, id, hasRelativePath(cfg.additional_directories), deps),
         // The newest session of this folder already works here.
         .last => null,
     } else null;

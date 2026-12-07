@@ -6088,8 +6088,8 @@ describe("cli: fx ask --resume works in the session's folder", () => {
 
   /// `fx ask --json --full-access` with `args`, started in `folder` after
   /// another process removed it: the shell keeps its folder, gone.
-  async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[]) {
-    const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, "ask", "--json", "--full-access", ...args], {
+  async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
+    const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, ...launchArgs, "ask", "--json", "--full-access", ...args], {
       env: env as Record<string, string>,
       stdin: "ignore",
       stdout: "pipe",
@@ -6147,6 +6147,25 @@ describe("cli: fx ask --resume works in the session's folder", () => {
           const resumed = requests().find((body) => body.includes("Which folders?"))!;
           expect(resumed).toContain(join(other, "extra"));
           expect(resumed).not.toContain(join(first, "extra"));
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a relative --add-dir from a folder that is gone is not looked for in the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, env, requests }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          mkdirSync(join(first, "extra"));
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, { ...env, PWD: undefined }, ["--resume", created.session_id, "Which folders?"], ["--add-dir", "./extra"]);
+          expect(resumed.code).toBe(1);
+          expect(JSON.parse(resumed.stdout).error).toBe("FileNotFound");
+          expect(requests().some((body) => body.includes("Which folders?"))).toBe(false);
         },
         [replyText("started"), replyText("done")],
       ),
