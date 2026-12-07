@@ -12,8 +12,8 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
 const json_depth = @import("shared").json_depth;
-const configured_provider = @import("../core/config/configured_provider.zig");
-const model_provider = @import("../core/config/model_provider.zig");
+const configured_provider = @import("../libfx/model/model.zig").configured_provider;
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
 

@@ -12,7 +12,7 @@ const managed_owner = @import("../../libfx/subagent/subagent.zig").managed_owner
 const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 const agent_frame = @import("shared").agent_frame;
 const live_metrics = @import("../../libfx/subagent/subagent.zig").live_metrics;
-const activity_status = @import("../../core/output/activity_status.zig");
+const activity_status = @import("../../libfx/activity/activity.zig").activity_status;
 const quiet_notice = @import("shared").quiet_notice;
 const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
 const model_contract = @import("../../libfx/subagent/subagent.zig").model_contract;
@@ -21,7 +21,7 @@ const start_test_controls = @import("../../libfx/subagent/subagent.zig").start_t
 const end_test_controls = @import("../../libfx/subagent/subagent.zig").end_test_controls;
 const close_test_controls = @import("../../libfx/subagent/subagent.zig").close_test_controls;
 const publish_test_controls = @import("../../libfx/subagent/subagent.zig").publish_test_controls;
-const model_capabilities = @import("../../core/config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const debug_trace = @import("shared").debug_trace;
 const execution_memory = @import("../../libfx/agent/agent.zig").execution_memory;
 const io_mod = @import("shared").io;
@@ -31,7 +31,7 @@ const profiles = @import("../profiles/profile_loader.zig");
 const started_with_mod = profiles.started_with;
 const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
 const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
 const session = @import("../../libfx/session/session.zig");
@@ -15753,4 +15753,44 @@ test "FXC-2422: leftovers dropped trace counts only the leftovers dropped, and i
         defer alloc.free(trace);
         try std.testing.expect(std.mem.find(u8, trace, "leftovers dropped") == null);
     }
+}
+
+test "the host, the decoder and the provider name no code outside Refusal unless it carries its own text" {
+    // A code written as a string at a call site skips `sentence`. These carry
+    // a sentence or a report of their own, so they stay where they are built.
+    const own_text = [_][]const u8{
+        "feedback_capacity",
+        "close_not_saved",
+        "start_failed",
+        "profile_unavailable",
+        "ambiguous_model",
+        "unknown_model",
+        "child_result_unavailable",
+        "child_failed",
+        "child_cancelled",
+        "child_interrupted",
+        "child_lost",
+        "approval_not_answered",
+    };
+    const needle = "error_code" ++ " = \"";
+    var found: usize = 0;
+    var bare: std.ArrayList(u8) = .empty;
+    defer bare.deinit(std.testing.allocator);
+    for ([_][]const u8{ @embedFile("tool_host.zig"), @embedFile("../../tools/agent/subagent.zig"), @embedFile("../tools/tool_runtime.zig") }) |source| {
+        var rest: []const u8 = source;
+        while (std.mem.find(u8, rest, needle)) |at| {
+            const start = at + needle.len;
+            const end = std.mem.findScalarPos(u8, rest, start, '"') orelse return error.TestUnexpectedResult;
+            const named = rest[start..end];
+            const allowed = for (own_text) |known| {
+                if (std.mem.eql(u8, known, named)) break true;
+            } else false;
+            if (!allowed) try bare.print(std.testing.allocator, "the code {s} is a string at a call site; make it a Refusal\n", .{named});
+            found += 1;
+            rest = rest[end..];
+        }
+    }
+    try std.testing.expectEqualStrings("", bare.items);
+    // The scan reads the files, so a renamed field would otherwise pass it.
+    try std.testing.expect(found > 0);
 }

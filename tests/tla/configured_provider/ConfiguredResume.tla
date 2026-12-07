@@ -1,11 +1,11 @@
 --------------------------- MODULE ConfiguredResume ---------------------------
 (***************************************************************************)
 (* Resuming a saved session whose custom connection the person edited in   *)
-(* settings since (src/core/config/model_provider.zig `bind`,              *)
+(* settings since (src/libfx/model/model_provider.zig `bind`,              *)
 (* src/core/auth/credentials.zig `resolveForProvider`).                    *)
 (*                                                                         *)
 (* A session saves its connection's binding: the protocol, base_url, and   *)
-(* auth (src/core/config/configured_provider.zig `binding_identity`). Its  *)
+(* auth (src/libfx/model/configured_provider.zig `binding_identity`). Its  *)
 (* history may go only to that binding, so a resume on a changed binding   *)
 (* sends nothing and says what changed and what to do. Edits outside the   *)
 (* binding, such as timeouts, effort levels, and headers, do not stop a     *)

@@ -66,7 +66,7 @@ const MODEL_KINDS = [...KINDS, "cut_bad_id"];
 const LIMITS = [0, 1, 2];
 const MODEL = "google/gemini-4-carbon";
 // fx's bound on a catalog limit that fills the context window, and the limit
-// a cut reply raises it to (src/core/config/model_capabilities.zig).
+// a cut reply raises it to (src/libfx/model/model_capabilities.zig).
 const BOUND = 32768;
 const RAISED = 65536;
 // What fx sends back and shows (src/libfx/agent/runtime/orchestrator.zig).

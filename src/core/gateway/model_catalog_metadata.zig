@@ -1,5 +1,5 @@
 const std = @import("std");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const model_catalog = @import("model_catalog.zig");
 const types = @import("shared").types;
 

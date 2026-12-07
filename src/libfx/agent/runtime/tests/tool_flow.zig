@@ -12,7 +12,7 @@ const continuation = @import("../../../continuation/continuation.zig");
 const session_child_store = @import("../../../session/session.zig").session_child_store;
 const result_store = @import("../../../session/session.zig").result_store;
 const debug_trace = @import("shared").debug_trace;
-const image_attachments = @import("../../../../core/images/image_attachments.zig");
+const image_snapshots = @import("../../../../builtins/image_snapshots.zig");
 const io_mod = @import("shared").io;
 const diff = @import("shared").diff;
 const file_mutation = @import("../../../../host/tools/file_mutation.zig");
@@ -128,7 +128,7 @@ fn makeOwnedVisionCatalog(
     defer alloc.free(root);
     const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
     defer alloc.free(snapshot_dir);
-    try image_attachments.captureImageSnapshot(alloc, &catalog[0], snapshot_dir);
+    try image_snapshots.host.capture(alloc, &catalog[0], snapshot_dir);
     return catalog;
 }
 

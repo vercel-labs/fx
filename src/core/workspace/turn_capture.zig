@@ -55,6 +55,7 @@
 //! begun after the cancel is recorded as cancelled without running, so a
 //! cancelled turn's end capture is too.
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("shared").io;
@@ -931,7 +932,7 @@ const MaintenanceTask = struct {
             task.done.set(io);
         }
         const arena = task.arena.allocator();
-        var store = session_adapter.Store.open(std.heap.c_allocator, task.home) catch |err| {
+        var store = session_adapter.Store.open(std.heap.c_allocator, task.home, image_snapshots.host) catch |err| {
             debug_trace.logf("workspace", "event=workspace_capture_maintenance_failed reason=sessions err={s}", .{@errorName(err)});
             return;
         };
@@ -1032,7 +1033,7 @@ const TestSession = struct {
         errdefer t.tmp.cleanup();
         t.home = try io_mod.dirRealpathAlloc(std.testing.allocator, t.tmp.dir, ".");
         errdefer std.testing.allocator.free(t.home);
-        t.store = try session_adapter.Store.open(std.testing.allocator, t.home);
+        t.store = try session_adapter.Store.open(std.testing.allocator, t.home, image_snapshots.host);
         errdefer t.store.deinit(std.testing.allocator);
         t.model = "m".*;
         t.session = try Session.create(std.testing.allocator, &t.store, "/w", .ask, .{

@@ -35,6 +35,8 @@
 #   engine-reviews         the engine makes a review record itself     ReviewThroughSocket
 #   engine-reads-profile   the engine reads a profile's files itself   ProfilesThroughSocket
 #   core-owns-trace        the MCP core traces to a sink of its own    TraceThroughSocket
+#   engine-reads-snapshot  the engine reads an image snapshot itself   ImagesThroughSocket
+#   engine-renders         the engine renders a reply for its host     RenderedByFrontEnd
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
@@ -48,7 +50,9 @@
 # sockets-mutation-engine-walks-change-others.cfg for WorkspaceThroughSocket,
 # sockets-mutation-engine-reviews-others.cfg for ReviewThroughSocket, and
 # sockets-mutation-engine-reads-profile-others.cfg for ProfilesThroughSocket,
-# and sockets-mutation-core-owns-trace-others.cfg for TraceThroughSocket.
+# sockets-mutation-core-owns-trace-others.cfg for TraceThroughSocket,
+# sockets-mutation-engine-reads-snapshot-others.cfg for ImagesThroughSocket, and
+# sockets-mutation-engine-renders-others.cfg for RenderedByFrontEnd.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -90,6 +94,19 @@
 # sockets-mcp-trace.cfg and the core-owns-trace configs run the MCP trace part
 # (MCSocketsMcpTrace.tla): each MCP core trace step goes to the writer its
 # owner handed in. It has no history config: the code before L18f already did.
+#
+# sockets-images.cfg, sockets-images-today.cfg and the engine-reads-snapshot
+# configs run the images part (MCSocketsImages.tla): a verified snapshot
+# before a request, a saved session's snapshot, and the unreferenced
+# snapshots at a turn's end. sockets-images-today.cfg is the code before
+# L18g-6 (history): the engine read the snapshot files itself, so
+# ImagesThroughSocket must fail there.
+#
+# sockets-render.cfg, sockets-render-today.cfg and the engine-renders configs
+# run the render part (MCSocketsRender.tla): each reply the front end renders
+# from its source, and the engine's text facts of it read from the source.
+# sockets-render-today.cfg is fx ask on a terminal before L18g-8 (history):
+# the engine rendered the reply for it, so RenderedByFrontEnd must fail there.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -178,6 +195,14 @@ MCSocketsProfiles sockets-mutation-engine-reads-profile-others -
 MCSocketsMcpTrace sockets-mcp-trace -
 MCSocketsMcpTrace sockets-mutation-core-owns-trace TraceThroughSocket
 MCSocketsMcpTrace sockets-mutation-core-owns-trace-others -
+MCSocketsImages sockets-images -
+MCSocketsImages sockets-images-today ImagesThroughSocket
+MCSocketsImages sockets-mutation-engine-reads-snapshot ImagesThroughSocket
+MCSocketsImages sockets-mutation-engine-reads-snapshot-others -
+MCSocketsRender sockets-render -
+MCSocketsRender sockets-render-today RenderedByFrontEnd
+MCSocketsRender sockets-mutation-engine-renders RenderedByFrontEnd
+MCSocketsRender sockets-mutation-engine-renders-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins

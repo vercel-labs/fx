@@ -5,12 +5,15 @@
 //! History is never changed.
 const std = @import("std");
 const types = @import("shared").types;
-const image_attachments = @import("../../../core/images/image_attachments.zig");
-const image_data = @import("../../../core/images/image_data.zig");
-const utf8PrefixLength = @import("../../../core/config/context_limits.zig").utf8PrefixLength;
+const SnapshotHost = @import("../../images/images.zig").SnapshotHost;
+const attachment_rules = @import("../../images/images.zig").attachment_rules;
+const image_data = @import("../../images/images.zig").image_data;
+const utf8PrefixLength = @import("../../model/model.zig").context_limits.utf8PrefixLength;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../../builtins/image_snapshots.zig").host else {};
 
 /// Claude routes reject request bodies over 32 MiB, the strictest limit
 /// measured through AI Gateway. Gemini and OpenAI routes accept larger ones.
@@ -58,11 +61,12 @@ pub const Projection = struct {
 pub fn withholdOldestImages(
     arena: Allocator,
     messages: []const ChatMessage,
+    snapshots: SnapshotHost,
     request_bytes: usize,
     limits: Limits,
     tool_text_limit: usize,
 ) Allocator.Error!Projection {
-    const sizes = try imageSizes(arena, messages);
+    const sizes = try imageSizes(arena, messages, snapshots);
     return withhold(arena, messages, oldestImagesToWithhold(sizes, request_bytes, limits), tool_text_limit);
 }
 
@@ -110,10 +114,11 @@ pub fn largestRequestBytes(learned: ?usize) usize {
 pub fn withholdImagesPastLimit(
     arena: Allocator,
     messages: []const ChatMessage,
+    snapshots: SnapshotHost,
     max_request_bytes: usize,
     tool_text_limit: usize,
 ) Allocator.Error!Projection {
-    const sizes = try imageSizes(arena, messages);
+    const sizes = try imageSizes(arena, messages, snapshots);
     var images_bytes: usize = 0;
     for (sizes) |size| images_bytes +|= size;
     const withheld = oldestImagesToWithhold(sizes, images_bytes, .{ .max_request_bytes = max_request_bytes });
@@ -121,13 +126,13 @@ pub fn withholdImagesPastLimit(
 }
 
 /// Each image's serialized size, oldest first, allocated in `arena`.
-pub fn imageSizes(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const usize {
+pub fn imageSizes(arena: Allocator, messages: []const ChatMessage, snapshots: SnapshotHost) Allocator.Error![]const usize {
     var sizes: std.ArrayList(usize) = .empty;
     for (messages) |message| {
         for (message.images) |image| {
             // An unreadable attachment cannot be serialized either; it
             // still counts toward the image limit.
-            try sizes.append(arena, image_attachments.attachmentEncodedBytes(image) orelse 0);
+            try sizes.append(arena, snapshots.encodedBytes(image) orelse 0);
         }
         if (message.tool_result_memory) |memory| {
             for (memory.tool_images) |image| try sizes.append(arena, image.data.len);
@@ -167,7 +172,7 @@ pub fn withhold(arena: Allocator, messages: []const ChatMessage, withheld: usize
 
 fn writeAttachmentNotice(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
     try writer.print("[Image #{d} not sent to keep the request under the provider's size limit.", .{image.id});
-    if (image_attachments.savedImagePath(image)) |path| try writer.print(" The original is saved at {s}; read_file it to see it again.", .{path});
+    if (attachment_rules.savedImagePath(image)) |path| try writer.print(" The original is saved at {s}; read_file it to see it again.", .{path});
     try writer.writeAll("]\n");
 }
 
@@ -330,7 +335,7 @@ test "withholding keeps history and names how to reload each image" {
     };
 
     // 12,500 bytes against 9,000: the attachment (4,000 encoded) is enough.
-    const first = try withholdOldestImages(arena, &messages, 12_500, .{ .max_request_bytes = 9000 }, 4096);
+    const first = try withholdOldestImages(arena, &messages, test_snapshots, 12_500, .{ .max_request_bytes = 9000 }, 4096);
     try std.testing.expectEqual(@as(usize, 1), first.withheld);
     try std.testing.expectEqual(@as(usize, 0), first.messages[0].images.len);
     try std.testing.expect(std.mem.startsWith(u8, first.messages[0].content.?, "[Image #1 not sent to keep the request under the provider's size limit.]\n"));
@@ -338,7 +343,7 @@ test "withholding keeps history and names how to reload each image" {
     try std.testing.expectEqual(@as(usize, 2), first.messages[1].tool_result_memory.?.tool_images.len);
 
     // Against 5,000 every image leaves, oldest first.
-    const second = try withholdOldestImages(arena, &messages, 12_500, .{ .max_request_bytes = 5000 }, 4096);
+    const second = try withholdOldestImages(arena, &messages, test_snapshots, 12_500, .{ .max_request_bytes = 5000 }, 4096);
     try std.testing.expectEqual(@as(usize, 3), second.withheld);
     try std.testing.expectEqual(@as(usize, 0), second.messages[1].tool_result_memory.?.tool_images.len);
     try std.testing.expectEqualStrings(
@@ -352,7 +357,7 @@ test "withholding keeps history and names how to reload each image" {
     try std.testing.expectEqualStrings("compare these", messages[0].content.?);
 
     // A request that already fits is returned as is.
-    const unchanged = try withholdOldestImages(arena, &messages, 9000, .{ .max_request_bytes = 9000 }, 4096);
+    const unchanged = try withholdOldestImages(arena, &messages, test_snapshots, 9000, .{ .max_request_bytes = 9000 }, 4096);
     try std.testing.expectEqual(@as(usize, 0), unchanged.withheld);
     try std.testing.expectEqual(@as([*]const ChatMessage, &messages), unchanged.messages.ptr);
 }
@@ -370,7 +375,7 @@ test "images no request can carry leave before it is built, and none it can" {
 
     // 24,000 bytes of images against 10,000: the oldest four leave, whatever
     // the text adds, and the newest two stay for the exact fit.
-    const before = try withholdImagesPastLimit(arena, &messages, 10_000, 4096);
+    const before = try withholdImagesPastLimit(arena, &messages, test_snapshots, 10_000, 4096);
     try std.testing.expectEqual(@as(usize, 4), before.withheld);
     try std.testing.expectEqual(@as(usize, 0), before.messages[0].tool_result_memory.?.tool_images.len);
     try std.testing.expectEqual(@as(usize, 2), before.messages[1].tool_result_memory.?.tool_images.len);
@@ -381,7 +386,7 @@ test "images no request can carry leave before it is built, and none it can" {
     }
 
     // Images that fit by size stay for the exact fit to decide.
-    const fits = try withholdImagesPastLimit(arena, &messages, 30_000, 4096);
+    const fits = try withholdImagesPastLimit(arena, &messages, test_snapshots, 30_000, 4096);
     try std.testing.expectEqual(@as(usize, 0), fits.withheld);
     try std.testing.expectEqual(@as([*]const ChatMessage, &messages), fits.messages.ptr);
 
@@ -418,18 +423,18 @@ test "a prompt image left out for size names its session's blob (D89)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var image = try image_attachments.captureInlineImageBytesInMemory(arena, 1, "image/png", &image_data.testPngHeader(10, 10));
+    var image = try attachment_rules.captureInlineImageBytesInMemory(arena, 1, "image/png", &image_data.testPngHeader(10, 10));
     image.snapshot_path = try arena.dupe(u8, "/tmp/fx-image-snapshots-0123456789abcdef/image-1.bin");
     image.blob_path = try arena.dupe(u8, "/Users/example/.fx/sessions/v2/s/blobs/0123abcd");
     const in_blob = [_]ChatMessage{.{ .role = .user, .content = "look", .images = &.{image} }};
-    const named = try withholdImagesPastLimit(arena, &in_blob, 1, 4096);
+    const named = try withholdImagesPastLimit(arena, &in_blob, test_snapshots, 1, 4096);
     try std.testing.expectEqual(@as(usize, 1), named.withheld);
     try std.testing.expect(std.mem.find(u8, named.messages[0].content.?, "The original is saved at /Users/example/.fx/sessions/v2/s/blobs/0123abcd;") != null);
     // Inline bytes without a blob have no saved file to name.
     var unsaved = image;
     unsaved.blob_path = null;
     const inline_only = [_]ChatMessage{.{ .role = .user, .content = "look", .images = &.{unsaved} }};
-    const unnamed = try withholdImagesPastLimit(arena, &inline_only, 1, 4096);
+    const unnamed = try withholdImagesPastLimit(arena, &inline_only, test_snapshots, 1, 4096);
     try std.testing.expect(std.mem.find(u8, unnamed.messages[0].content.?, "saved at") == null);
 }
 

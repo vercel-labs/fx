@@ -18,7 +18,7 @@ const builtin_modes = @import("../../builtins/modes.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 
 /// The TUI's leader where this target has leader sockets. Elsewhere the TUI has
 /// no leader, and both calls do nothing.

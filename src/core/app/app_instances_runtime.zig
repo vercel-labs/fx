@@ -5,6 +5,7 @@
 //! or another subagent starts them.
 
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -14,7 +15,7 @@ const host_record = @import("host_record.zig");
 const profiles = @import("../../host/profiles/profile_loader.zig");
 const profile_paths = @import("shared").profile_paths;
 const config_runtime = @import("../config/config_runtime.zig");
-const model_provider = @import("../config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const io_mod = @import("shared").io;
 const debug_trace = @import("shared").debug_trace;
@@ -274,6 +275,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
             app_session_runtime.Persistence.initInto(&agent.session_persistence);
+            agent.session_persistence.snapshots = image_snapshots.host;
             agent.session_persistence.workspace_capture = seed.workspace_capture;
             const name = profile_name orelse seed.profile_name;
             if (name) |value| try app.applyInstanceProfile(agent, value);

@@ -39,7 +39,7 @@
 (* limit is the step limit (FX_MAX_AGENT_STEPS), 0 for none. A step starts *)
 (* with a request that carries "prompt" or "tools", and fx may start step  *)
 (* n + 1 only when limit = 0 or n < limit                                  *)
-(* (src/core/config/agent_steps.zig allowsStep). Feedback and resends stay *)
+(* (src/libfx/model/agent_steps.zig allowsStep). Feedback and resends stay *)
 (* in their step.                                                          *)
 (*                                                                         *)
 (* evidence is what the step's failed attempts showed about tool calls,    *)

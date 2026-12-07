@@ -4,7 +4,7 @@
 //! is no longer needed.
 
 const std = @import("std");
-const configured_provider = @import("../config/configured_provider.zig");
+const configured_provider = @import("../../libfx/model/model.zig").configured_provider;
 const debug_trace = @import("shared").debug_trace;
 const io_mod = @import("shared").io;
 const bounded_process = @import("shared").bounded_process;

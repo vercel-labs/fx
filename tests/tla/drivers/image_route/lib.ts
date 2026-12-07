@@ -7,7 +7,7 @@ import { REPO_ROOT, TLA_ROOT, runTlc, tlcToolchain, type TlcRun } from "../lib/t
 
 export const SPEC_DIR = join(TLA_ROOT, "image_route", "spec");
 export const MODEL_DIR = join(TLA_ROOT, "image_route");
-export const CORE_SOURCE = join(REPO_ROOT, "src", "core", "images", "image_route.zig");
+export const CORE_SOURCE = join(REPO_ROOT, "src", "libfx", "model", "image_route.zig");
 export const HARNESS_SOURCE = join(import.meta.dirname, "harness.zig");
 
 // TLC 1.7.4 (TLC2 2.19 of 08 August 2024, rev 5a47802), from

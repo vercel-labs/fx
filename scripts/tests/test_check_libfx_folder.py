@@ -275,6 +275,75 @@ class CheckLibfxFolderTests(unittest.TestCase):
         ]
         self.assertEqual(["src/libfx/socket.zig -> src/core/config/config.zig"], lines)
 
+    def test_a_planted_path_import_of_the_hooks_engine_fails_even_with_a_baseline_line(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/libfx/socket.zig": 'const hooks = @import("../hooks/hooks.zig");\n',
+                "src/hooks/hooks.zig": "",
+                "scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/hooks/hooks.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:1 imports src/hooks/hooks.zig", err)
+
+    def test_a_planted_test_import_of_the_host_output_folder_fails_even_with_a_baseline_line(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/libfx/socket.zig": 'test "x" {\n    _ = @import("../core/output/full_transcript_metadata.zig");\n}\n',
+                "src/core/output/full_transcript_metadata.zig": "",
+                "scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/core/output/full_transcript_metadata.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 imports src/core/output/full_transcript_metadata.zig", err)
+
+    def test_a_planted_test_import_of_the_host_image_folder_fails_even_with_a_baseline_line(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/libfx/socket.zig": 'test "x" {\n    _ = @import("../core/images/image_attachments.zig");\n}\n',
+                "src/core/images/image_attachments.zig": "",
+                "scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/core/images/image_attachments.zig\n",
+            }
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 imports src/core/images/image_attachments.zig", err)
+
+    def test_a_planted_embed_of_a_host_file_fails(self) -> None:
+        code, err, _ = self.run_check(
+            {"src/libfx/socket.zig": 'test "x" {\n    _ = @embedFile("../core/config/config.zig");\n}\n'}
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 embeds src/core/config/config.zig", err)
+
+    def test_an_embed_inside_libfx_passes(self) -> None:
+        code, err, _ = self.run_check({"src/libfx/socket.zig": 'const own = @embedFile("recovery/own.zig");\n'})
+        self.assertEqual(0, code, err)
+
+    def test_a_planted_use_of_the_shared_theme_fails(self) -> None:
+        code, err, _ = self.run_check({"src/libfx/socket.zig": 'const std = @import("std");\nconst theme = @import("shared").theme;\n'})
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:2 uses shared.theme", err)
+
+    def test_a_use_of_the_shared_theme_through_the_module_s_const_fails_in_test_code_too(self) -> None:
+        code, err, _ = self.run_check(
+            {"src/libfx/socket.zig": 'const shared = @import("shared");\ntest "x" {\n    _ = shared.theme_retint;\n}\n'}
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:3 uses shared.theme_retint", err)
+
+    def test_other_names_of_shared_and_a_commented_theme_pass(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/libfx/socket.zig": (
+                    'const shared = @import("shared");\n'
+                    'const text_utils = @import("shared").text_utils;\n'
+                    'const themes = shared.themes_list;\n'
+                    '// const theme = @import("shared").theme;\n'
+                )
+            }
+        )
+        self.assertEqual(0, code, err)
+
     def test_the_repository_passes(self) -> None:
         err = io.StringIO()
         with redirect_stderr(err):

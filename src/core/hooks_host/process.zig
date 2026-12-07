@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const hooks = @import("../../hooks/hooks.zig");
+const hooks = @import("hooks");
 const io_mod = @import("shared").io;
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("shared").debug_trace;

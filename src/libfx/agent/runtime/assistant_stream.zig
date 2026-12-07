@@ -1233,6 +1233,71 @@ test "source-only consumers preserve bytes without Markdown work across restart"
     try std.testing.expect(std.mem.find(u8, capture.text_spans.items[0], "Restarted the answer") != null);
 }
 
+/// One piece of a streamed reply for the text facts pin: a chunk of its
+/// source, or the start of a read call.
+const FactStep = union(enum) { text: []const u8, tool };
+
+/// The engine's text facts of a reply streamed as `steps`, with the engine
+/// rendering it as for fx ask on a terminal (`render`) or sending only its
+/// source, as for every other host.
+fn replyTextFacts(steps: []const FactStep, render: bool) !struct { visible: bool, after_tool: bool } {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    hook_set.render_assistant_text = render;
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .semantic_presentation = if (render) capture.semanticPresentationSink() else null,
+        .turn_id = 1,
+        .step_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+    for (steps, 0..) |step, index| switch (step) {
+        .text => |chunk| try streamAssistantChunk(&stream_ctx, chunk),
+        .tool => {
+            var id_buf: [16]u8 = undefined;
+            onStreamToolStart(&stream_ctx, try std.mem.print(&id_buf, "read_{d}", .{index}), "read_file", null, null);
+        },
+    };
+    try flushAssistantStream(&stream_ctx);
+    return .{ .visible = stream_ctx.saw_visible_text, .after_tool = stream_ctx.saw_visible_text_after_tool_start };
+}
+
+// Pins the two text facts of a reply that decide its step's tool row group,
+// on both paths, before the engine stops rendering for fx ask on a terminal
+// (plan row L18g-8): whether the reply showed visible text, and whether text
+// or a block showed after a tool started. A row's own newline before a tool
+// row counts as text after it on both paths. The paths differ in two cases.
+// When the engine renders, a line it still held when the tool started goes
+// out at that start and counts as text after the tool; on the source path,
+// which every host but fx ask on a terminal takes, it does not. On the
+// source path, text that is only whitespace after a tool started counts;
+// the renderer shows none of it, so it does not count there.
+test "a reply's text facts with no renderer and with the renderer fx ask on a terminal had" {
+    const cases = [_]struct { steps: []const FactStep, visible: bool, after_tool: bool, source_after_tool: ?bool = null }{
+        .{ .steps = &.{.{ .text = "Hello" }}, .visible = true, .after_tool = false },
+        .{ .steps = &.{.{ .text = " \t\n" }}, .visible = false, .after_tool = false },
+        .{ .steps = &.{ .{ .text = "Plan:\n" }, .tool, .{ .text = "Done.\n" } }, .visible = true, .after_tool = true },
+        .{ .steps = &.{ .{ .text = "**Plan** first" }, .tool }, .visible = true, .after_tool = true },
+        .{ .steps = &.{ .{ .text = "Plan:\n" }, .tool }, .visible = true, .after_tool = true, .source_after_tool = false },
+        .{ .steps = &.{ .tool, .{ .text = "After the read." } }, .visible = true, .after_tool = true },
+        .{ .steps = &.{ .{ .text = "Table:\n" }, .tool, .{ .text = "| a | b |\n|---|---|\n| 1 | 2 |\n" } }, .visible = true, .after_tool = true },
+        .{ .steps = &.{ .{ .text = "Code:\n" }, .tool, .{ .text = "```zig\nconst a = 1;\n```\n" } }, .visible = true, .after_tool = true },
+        .{ .steps = &.{ .{ .text = "Rule:\n" }, .tool, .{ .text = "---\n" } }, .visible = true, .after_tool = true },
+        .{ .steps = &.{ .tool, .{ .text = " \n" } }, .visible = false, .after_tool = false, .source_after_tool = true },
+    };
+    for (cases) |case| {
+        const rendered = try replyTextFacts(case.steps, true);
+        const source = try replyTextFacts(case.steps, false);
+        try std.testing.expectEqual(case.visible, rendered.visible);
+        try std.testing.expectEqual(case.after_tool, rendered.after_tool);
+        try std.testing.expectEqual(case.visible, source.visible);
+        try std.testing.expectEqual(case.source_after_tool orelse case.after_tool, source.after_tool);
+    }
+}
+
 test "recovery starts a fresh response while retaining interrupted evidence" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};

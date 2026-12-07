@@ -17,9 +17,18 @@ the branch of `if (builtin.is_test) @import(...)` that runs in test builds.
 
 The folders in CLOSED are closed: the engine reaches the workspace (plan row
 L18c) and agent profiles (plan row L18e) through their sockets, and the MCP
-engine in src/mcp/ uses the MCP core, never the other way (plan row L18f), so
+engine in src/mcp/ uses the MCP core, never the other way (plan row L18f), and
+the hooks engine in src/hooks/ is the named module `hooks` (plan row L18g), and
+the host's output code in src/core/output/ is the host's alone (plan row L18g), and
+the engine reaches image snapshots in src/core/images/ only through the snapshot
+socket (plan row L18g), so
 no code under src/libfx/, product or test, imports them, whatever the
 baseline says.
+A file under src/libfx/ embeds (@embedFile) only files under src/libfx/,
+product or test code: libfx's module refuses a file outside its folder.
+No file under src/libfx/, product or test code, names the theme of the
+`shared` module (SHARED_REFUSED): the engine words a row with no style, and
+the front end styles it with its own theme (plan row L18g-7).
 Only the pairs in CLOSED_STILL_ALLOWED stay, each until the slice it names
 removes the import and the entry in one commit; an entry whose import is gone
 fails, so the list only shrinks.
@@ -39,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import pathlib
+import posixpath
 import re
 import sys
 from dataclasses import dataclass
@@ -57,10 +67,22 @@ CLOSED: dict[str, str] = {
     "src/core/profiles/": "agent profiles through the profiles socket",
     "src/host/profiles/": "agent profiles through the profiles socket",
     "src/mcp/": "the MCP engine only from the host; the MCP core's trace writer comes from its owner",
+    "src/hooks/": "the hooks engine by its module name, `hooks`",
+    "src/core/output/": "nothing: output contracts and transcript text are host code, and the activity files moved to src/libfx/activity/",
+    "src/core/images/": "image snapshots through the snapshot socket, `lib.images.SnapshotHost`",
 }
 # The imports of a closed folder that stay until their slice removes them.
 # The slice that removes the last entry leaves this list empty.
 CLOSED_STILL_ALLOWED: dict[str, str] = {}
+# The names of the `shared` module that no file under src/libfx/ uses, with why.
+SHARED_REFUSED: dict[str, str] = {
+    "theme": "the front end's theme: the engine words a row with no style, and the front end styles it",
+    "theme_retint": "the front end's theme: the engine words a row with no style, and the front end styles it",
+}
+SHARED_IMPORT = re.compile(r'@import\(\s*"shared"\s*\)')
+SHARED_ALIAS = re.compile(r'\bconst\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*@import\(\s*"shared"\s*\)\s*;')
+# A file read into another at build time, by a path from the reading file.
+EMBED = re.compile(r'@embedFile\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
@@ -107,6 +129,8 @@ class Report:
     stale_pending: list[str]
     closed: list[HostImport]
     stale_closed: list[str]
+    embeds: list[HostImport]
+    shared_refused: list[HostImport]
 
 
 def read_lines(repo: pathlib.Path, path: str) -> list[str]:
@@ -247,6 +271,35 @@ def closed_imports(repo: pathlib.Path) -> list[HostImport]:
     return [HostImport(source, found.line, found.target) for source, found in libfx_imports(repo) if found.target.startswith(tuple(CLOSED))]
 
 
+def outside_embeds(repo: pathlib.Path) -> list[HostImport]:
+    """Each @embedFile in a file under src/libfx/ of a file outside src/libfx/, test code included."""
+    found = []
+    for source in src_files(repo):
+        if not (source.startswith(LIBFX) and source.endswith(".zig")):
+            continue
+        code = "\n".join(code_of(line) for line in (repo / source).read_text(encoding="utf-8").splitlines())
+        for match in EMBED.finditer(code):
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(source), string_value(match.group(1))))
+            if not target.startswith(LIBFX):
+                found.append(HostImport(source, code.count("\n", 0, match.start()) + 1, target))
+    return found
+
+
+def shared_refused(repo: pathlib.Path) -> list[HostImport]:
+    """Each use of a SHARED_REFUSED name of `shared` in a file under src/libfx/, test code included,
+    as `@import("shared").<name>` or through a const that holds `@import("shared")`."""
+    found = []
+    names = "|".join(re.escape(name) for name in SHARED_REFUSED)
+    for source in src_files(repo):
+        if not (source.startswith(LIBFX) and source.endswith(".zig")):
+            continue
+        code = "\n".join(code_of(line) for line in (repo / source).read_text(encoding="utf-8").splitlines())
+        holders = [SHARED_IMPORT.pattern] + [rf"\b{re.escape(alias)}" for alias in SHARED_ALIAS.findall(code)]
+        for match in re.finditer(rf"(?:{'|'.join(holders)})\s*\.\s*({names})\b", code):
+            found.append(HostImport(source, code.count("\n", 0, match.start()) + 1, f"shared.{match.group(1)}"))
+    return found
+
+
 def report(repo: pathlib.Path, still_allowed: dict[str, str]) -> Report:
     pending = read_pending(repo)
     imports = host_imports(repo, pending)
@@ -262,6 +315,8 @@ def report(repo: pathlib.Path, still_allowed: dict[str, str]) -> Report:
         stale_pending(repo, pending),
         [found for found in closed if f"{found.source} -> {found.target}" not in still_allowed],
         sorted(set(still_allowed) - closed_pairs),
+        outside_embeds(repo),
+        shared_refused(repo),
     )
 
 
@@ -282,8 +337,28 @@ def main(argv: list[str] | None = None, still_allowed: dict[str, str] = CLOSED_S
         print(f"wrote {count} lines to {BASELINE}", file=sys.stderr)
         return 0
     found = report(args.repo, still_allowed)
-    if not found.pack and not found.new and not found.stale_baseline and not found.stale_pending and not found.closed and not found.stale_closed:
+    if not (
+        found.pack
+        or found.new
+        or found.stale_baseline
+        or found.stale_pending
+        or found.closed
+        or found.stale_closed
+        or found.embeds
+        or found.shared_refused
+    ):
         return 0
+    for name, why in SHARED_REFUSED.items():
+        items = [item for item in found.shared_refused if item.target == f"shared.{name}"]
+        if not items:
+            continue
+        print(f"Files under {LIBFX} never use shared.{name}, {why}:", file=sys.stderr)
+        for item in items:
+            print(f"  {item.source}:{item.line} uses {item.target}", file=sys.stderr)
+    if found.embeds:
+        print(f"Files under {LIBFX} embed only files under {LIBFX}; libfx's module refuses a file outside its folder:", file=sys.stderr)
+        for item in found.embeds:
+            print(f"  {item.source}:{item.line} embeds {item.target}", file=sys.stderr)
     for folder, reached in CLOSED.items():
         items = [item for item in found.closed if item.target.startswith(folder)]
         if not items:

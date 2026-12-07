@@ -2,6 +2,7 @@
 //! `vt_emulator.Grid` without a TTY or signals.
 
 const std = @import("std");
+const image_snapshots = @import("../builtins/image_snapshots.zig");
 const testing_allocator = @import("shared").testing_allocator;
 
 const question_prompt = @import("agent/question_prompt.zig");
@@ -25,7 +26,7 @@ const interaction_state = @import("footer/interaction_state.zig");
 const approval_prompt = @import("permissions/approval_prompt.zig");
 const render_input = @import("footer/render_input.zig");
 const footer_viewport = @import("footer/viewport.zig");
-const activity_runtime = @import("../core/output/activity_runtime.zig");
+const activity_runtime = @import("../libfx/activity/activity.zig").activity_runtime;
 const core_input_runtime = @import("../core/input/runtime.zig");
 const ui_render = @import("render.zig");
 const render_engine = @import("render_engine.zig");
@@ -11409,7 +11410,7 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
         const ws = try io_mod.dirRealpathAlloc(alloc, h.tmp.dir, "ws");
         defer alloc.free(ws);
 
-        var store = try session_adapter.Store.open(alloc, home);
+        var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
         defer store.deinit(alloc);
         const sid = blk: {
             var model = "test-model".*;
@@ -11458,6 +11459,7 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
         try vt_app.agent().session_persistence.pending_input_restore.queue(
             reopened.id(),
             reopened.pendingInputsReader(),
+            image_snapshots.host,
         );
 
         var approval = approval_prompt.ApprovalPrompt{};

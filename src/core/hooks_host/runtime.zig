@@ -2,7 +2,7 @@
 //! they change, and the one call every fx event makes.
 
 const std = @import("std");
-const hooks = @import("../../hooks/hooks.zig");
+const hooks = @import("hooks");
 const loader = @import("loader.zig");
 const NativeHost = @import("native.zig").NativeHost;
 const io_mod = @import("shared").io;

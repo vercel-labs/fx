@@ -1,6 +1,6 @@
 const std = @import("std");
 const debug_trace = @import("shared").debug_trace;
-const image_attachments = @import("../../core/images/image_attachments.zig");
+const attachment_rules = @import("../images/images.zig").attachment_rules;
 const io_mod = @import("shared").io;
 const session = @import("session.zig");
 const text_utils = @import("shared").text_utils;
@@ -104,7 +104,7 @@ fn isCanonicalImageOnlyText(text: []const u8, images: []const session.ImageAttac
             if (text_offset >= text.len or text[text_offset] != '\n') return false;
             text_offset += 1;
         }
-        const placeholder = image_attachments.matchImagePlaceholder(text, text_offset) orelse return false;
+        const placeholder = attachment_rules.matchImagePlaceholder(text, text_offset) orelse return false;
         if (placeholder.id != image.id) return false;
         text_offset += placeholder.length;
     }

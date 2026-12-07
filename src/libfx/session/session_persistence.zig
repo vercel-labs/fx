@@ -4,12 +4,14 @@
 //! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../builtins/image_snapshots.zig").host else {};
 const build_options = @import("build_options");
 const builtin = @import("builtin");
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_provider = @import("../model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const host_target = @import("shared").target;
-const image_attachments = @import("../../core/images/image_attachments.zig");
+const SnapshotHost = @import("../images/images.zig").SnapshotHost;
 const io_mod = @import("shared").io;
 const list_window = @import("shared").list_window;
 const session_catalog = @import("session_catalog.zig");
@@ -1510,6 +1512,7 @@ pub const PendingInputRestore = struct {
     pub const Queued = struct {
         session_id: []u8,
         reader: session_adapter.PendingInputsReader,
+        snapshots: SnapshotHost,
 
         pub fn deinit(self: *Queued) void {
             alloc.free(self.session_id);
@@ -1524,6 +1527,8 @@ pub const PendingInputRestore = struct {
         cancel_requested: std.atomic.Value(bool) = .init(false),
         session_id: []u8,
         reader: session_adapter.PendingInputsReader,
+        /// Checks each restored prompt's image snapshots.
+        snapshots: SnapshotHost,
         pending: ?session_adapter.Session.PendingAcceptedInputs = null,
         image_verified: [][]bool = &.{},
         failure: ?anyerror = null,
@@ -1536,7 +1541,7 @@ pub const PendingInputRestore = struct {
                 return;
             };
             errdefer pending.deinit(alloc);
-            const verified = verifyAcceptedImages(pending.images, &self.cancel_requested) catch |err| {
+            const verified = verifyAcceptedImages(pending.images, &self.cancel_requested, self.snapshots) catch |err| {
                 self.failure = err;
                 return;
             };
@@ -1659,6 +1664,7 @@ pub const PendingInputRestore = struct {
         self: *PendingInputRestore,
         session_id: []const u8,
         reader: session_adapter.PendingInputsReader,
+        snapshots: SnapshotHost,
     ) !void {
         if (comptime !build_options.durable_sessions) return;
         var owned_reader = reader;
@@ -1667,7 +1673,7 @@ pub const PendingInputRestore = struct {
             owned_reader.deinit();
             return err;
         };
-        self.state = .{ .queued = .{ .session_id = id_copy, .reader = owned_reader } };
+        self.state = .{ .queued = .{ .session_id = id_copy, .reader = owned_reader, .snapshots = snapshots } };
     }
 
     pub fn startQueued(self: *PendingInputRestore) !void {
@@ -1681,7 +1687,7 @@ pub const PendingInputRestore = struct {
             queued.deinit();
             return err;
         };
-        task.* = .{ .session_id = queued.session_id, .reader = queued.reader };
+        task.* = .{ .session_id = queued.session_id, .reader = queued.reader, .snapshots = queued.snapshots };
         if (comptime builtin.single_threaded or host_target.is_wasm) {
             task.run();
         } else {
@@ -1783,6 +1789,7 @@ pub const PendingInputRestore = struct {
     fn verifyAcceptedImages(
         images: []const []const session_adapter.Session.PendingAcceptedImage,
         cancel_requested: *const std.atomic.Value(bool),
+        snapshots: SnapshotHost,
     ) ![][]bool {
         if (images.len == 0) return &.{};
         const out = try alloc.alloc([]bool, images.len);
@@ -1804,7 +1811,7 @@ pub const PendingInputRestore = struct {
             built += 1;
             for (prompt_images, row) |img, *ok| {
                 if (cancel_requested.load(.acquire)) return error.PendingInputRestoreCancelled;
-                const valid = image_attachments.verifySnapshotFile(
+                const valid = snapshots.verifyFile(
                     img.snapshot_path,
                     img.snapshot_sha256,
                     img.media_type,
@@ -1886,6 +1893,9 @@ pub const Persistence = struct {
     /// The deferred, off-main-thread restore of undelivered accepted prompts.
     pending_input_restore: PendingInputRestore = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
+    /// Makes and removes `image_snapshot_temp_dir`, and checks the snapshots
+    /// of restored prompts. The host sets it after `initInto`.
+    snapshots: SnapshotHost = .{},
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
     pending_live_session_wait: ?LiveSessionWait = null,
@@ -1912,7 +1922,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 43) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 44) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1950,6 +1960,7 @@ pub const Persistence = struct {
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
         storage.image_snapshot_temp_dir = null;
+        storage.snapshots = .{};
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
         storage.pending_live_session_wait = null;
@@ -1985,7 +1996,7 @@ pub const Persistence = struct {
         }
         if (self.pending_cancelled_command) |*pending| pending.discard(alloc);
         if (self.image_snapshot_temp_dir) |path| {
-            image_attachments.cleanupSnapshotDir(path);
+            self.snapshots.cleanupDir(path);
             alloc.free(path);
         }
         if (self.subagent_host) |host| host.deinit();
@@ -2070,7 +2081,7 @@ const ArchiveReadTestHome = struct {
         errdefer self.tmp.cleanup();
         self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
         errdefer alloc.free(self.home);
-        self.store = try session_adapter.Store.open(alloc, self.home);
+        self.store = try session_adapter.Store.open(alloc, self.home, test_snapshots);
         errdefer self.store.deinit(alloc);
         self.session = try session_adapter.Session.create(alloc, &self.store, "/w", .ask, .{
             .preferences = .{ .model = &self.model, .effort = .auto, .fast_mode = false },
@@ -2184,7 +2195,7 @@ const OpenTestHome = struct {
         errdefer self.tmp.cleanup();
         self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
         errdefer alloc.free(self.home);
-        self.store = try session_adapter.Store.open(alloc, self.home);
+        self.store = try session_adapter.Store.open(alloc, self.home, test_snapshots);
         errdefer self.store.deinit(alloc);
         const session = try session_adapter.Session.create(alloc, &self.store, "/w", .app, .{
             .preferences = .{ .model = &self.model, .effort = .auto, .fast_mode = false },

@@ -10,11 +10,11 @@ const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
 const builtin_tools_built = build_options.builtin_tools;
-const agent_steps = @import("../../../core/config/agent_steps.zig");
-const context_limits = @import("../../../core/config/context_limits.zig");
-const model_capabilities = @import("../../../core/config/model_capabilities.zig");
-const model_provider = @import("../../../core/config/model_provider.zig");
-const served_model = @import("../../../core/config/served_model.zig");
+const agent_steps = @import("../../model/model.zig").agent_steps;
+const context_limits = @import("../../model/model.zig").context_limits;
+const model_capabilities = @import("../../model/model.zig").model_capabilities;
+const model_provider = @import("../../model/model.zig").model_provider;
+const served_model = @import("../../model/model.zig").served_model;
 const model_catalog = @import("../../../core/gateway/model_catalog.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
@@ -68,14 +68,17 @@ const runtime_context_state = @import("runtime_context.zig");
 const effort_anchor_state = @import("effort_anchor.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const runtime_text_completion = @import("text_completion.zig");
-const compaction_activity = @import("../../../core/output/compaction_activity.zig");
+const compaction_activity = @import("../../activity/activity.zig").compaction_activity;
 const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 const runtime_vision_contracts = @import("vision_contracts.zig");
-const image_attachments = @import("../../../core/images/image_attachments.zig");
-const image_route = @import("../../../core/images/image_route.zig");
-const image_data = @import("../../../core/images/image_data.zig");
+const SnapshotHost = @import("../../images/images.zig").SnapshotHost;
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../../builtins/image_snapshots.zig").host else {};
+const attachment_rules = @import("../../images/images.zig").attachment_rules;
+const image_route = @import("../../model/model.zig").image_route;
+const image_data = @import("../../images/images.zig").image_data;
 const runtime_assistant_stream = @import("assistant_stream.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
 const runtime_execution_memory = @import("execution_memory.zig");
@@ -6343,6 +6346,7 @@ fn loweredRequestByteLimit(rejected_bytes: usize) usize {
 fn fitRequestImages(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
+    snapshots: SnapshotHost,
     request: *agent_stream_provider.RequestData,
     first_body: []const u8,
     limits: request_image_budget.Limits,
@@ -6351,7 +6355,7 @@ fn fitRequestImages(
 ) ![]const u8 {
     var body = first_body;
     while (true) {
-        const projection = try request_image_budget.withholdOldestImages(arena, request.messages, body.len, limits, tool_text_limit);
+        const projection = try request_image_budget.withholdOldestImages(arena, request.messages, snapshots, body.len, limits, tool_text_limit);
         if (projection.withheld == 0) return body;
         var smaller = request.*;
         smaller.messages = projection.messages;
@@ -6376,6 +6380,7 @@ fn fitRequestImages(
 fn holdImagesToBlocks(
     arena: Allocator,
     provider: agent_stream_provider.Provider,
+    snapshots: SnapshotHost,
     request: *agent_stream_provider.RequestData,
     body: []const u8,
     sizes: []const usize,
@@ -6383,7 +6388,7 @@ fn holdImagesToBlocks(
     tool_text_limit: usize,
     trace_ctx: TraceContext,
 ) ![]const u8 {
-    const kept = (try request_image_budget.imageSizes(arena, request.messages)).len;
+    const kept = (try request_image_budget.imageSizes(arena, request.messages, snapshots)).len;
     const cut = sizes.len -| kept;
     const rounded_cut = request_image_budget.blockCut(sizes, cut, limits);
     if (rounded_cut <= cut) return body;
@@ -6460,12 +6465,12 @@ test "a session past its size limit leaves images out a block at a time" {
             .tool_choice = .auto,
             .provider_options = .{},
         };
-        const sizes = try request_image_budget.imageSizes(arena, request.messages);
+        const sizes = try request_image_budget.imageSizes(arena, request.messages, test_snapshots);
         const first = (try provider.buildRequest(arena, request)).?;
-        const fitted = try fitRequestImages(arena, provider, &request, first, limits, 4096, .{});
-        const minimal = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
-        const body = try holdImagesToBlocks(arena, provider, &request, fitted, sizes, limits, 4096, .{});
-        const cut = sizes.len - (try request_image_budget.imageSizes(arena, request.messages)).len;
+        const fitted = try fitRequestImages(arena, provider, test_snapshots, &request, first, limits, 4096, .{});
+        const minimal = sizes.len - (try request_image_budget.imageSizes(arena, request.messages, test_snapshots)).len;
+        const body = try holdImagesToBlocks(arena, provider, test_snapshots, &request, fitted, sizes, limits, 4096, .{});
+        const cut = sizes.len - (try request_image_budget.imageSizes(arena, request.messages, test_snapshots)).len;
 
         try std.testing.expect(body.len <= limits.max_request_bytes);
         try std.testing.expect(cut >= minimal and cut >= previous_cut);
@@ -7856,10 +7861,10 @@ fn processQueuedPromptInner(
 
     if (job.recovery_checkpoint) |checkpoint| {
         for (checkpoint.user.images) |attachment| {
-            var verified = image_attachments.loadVerifiedSnapshot(
+            var verified = deps.snapshots.loadVerified(
                 std.heap.c_allocator,
                 attachment,
-                .{ .cancel_flag = config.cancel_flag },
+                config.cancel_flag,
             ) catch |err| {
                 debug_trace.logf("images", "recovery_snapshot_unavailable image_id={d} reason={s}", .{ attachment.id, @errorName(err) });
                 return if (err == error.FileNotFound) error.MissingImageSnapshot else err;
@@ -8090,7 +8095,7 @@ fn processQueuedPromptInner(
             job.images = images;
             // The tools' catalog names the same saved files, so a message to
             // a subagent can name the image the note names.
-            job.authorized_image_catalog = try image_attachments.withSavedFiles(arena, job.authorized_image_catalog, images);
+            job.authorized_image_catalog = try attachment_rules.withSavedFiles(arena, job.authorized_image_catalog, images);
         }
     }
     // Every save of the turn carries the effort it asked for and the update
@@ -8298,7 +8303,7 @@ fn appendAuthorizedVisionAttemptIds(
     };
     defer request.deinit(alloc);
     const image_ids = request.image_ids() orelse return false;
-    const authorized = image_attachments.resolve_authorized_images(
+    const authorized = attachment_rules.resolve_authorized_images(
         alloc,
         catalog,
         image_ids,
@@ -8443,7 +8448,7 @@ fn visionToolMode(mode: image_route.VisionMode) runtime_gateway_step.VisionToolM
 
 /// The user images a request carries that the session still keeps, split at
 /// the turn's own user message: those before it came from earlier turns, and
-/// the rest arrived this turn. `image_attachments.withholdDroppedImages` turns
+/// the rest arrived this turn. `attachment_rules.withholdDroppedImages` turns
 /// the others into notes.
 const RequestUserImages = struct { this_turn: bool, earlier: bool };
 
@@ -8648,7 +8653,7 @@ test "catalogDownNotice names a failed connection in one line and keeps the othe
 }
 
 /// Whether a tool image in `messages` still reaches the request: one the
-/// session keeps, or a handle to materialize. `image_attachments.withholdDroppedImages`
+/// session keeps, or a handle to materialize. `attachment_rules.withholdDroppedImages`
 /// turns the others into notes.
 fn requestHasToolImages(messages: []const ChatMessage) bool {
     for (messages) |message| {
@@ -9585,7 +9590,7 @@ fn processQueuedPromptLoop(
     const initial_pending_image_ids = try arena.alloc(usize, job.images.len);
     for (job.images, 0..) |attachment, index| initial_pending_image_ids[index] = attachment.id;
     if (initial_pending_image_ids.len > 0) {
-        try image_attachments.validate_image_ids(initial_pending_image_ids);
+        try attachment_rules.validate_image_ids(initial_pending_image_ids);
     }
     var pending_image_ids: []const usize = initial_pending_image_ids;
     var configured_first_tool_choice_pending = true;
@@ -9622,7 +9627,7 @@ fn processQueuedPromptLoop(
     var ignored_effort_notified = false;
     // Attachment pixel sizes probed during this turn, so each step does not
     // reread every attachment snapshot. Entries live in the turn arena.
-    var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
+    var attachment_dimensions: attachment_rules.AttachmentDimensionCache = .empty;
     const response_language_expectation = if (config.enforce_response_language and
         config.origin == .root and
         job.recovery_checkpoint == null)
@@ -10113,7 +10118,7 @@ fn processQueuedPromptLoop(
                 // from earlier turns. They stay in the history and leave this
                 // request as notes (ImageRoute.tla NoSilentWithhold).
                 if (image_choice.route == .unavailable) {
-                    break :blk try image_attachments.withholdEarlierImages(overlay_arena, recovery_source_messages, image_choice.earlier_images);
+                    break :blk try attachment_rules.withholdEarlierImages(overlay_arena, recovery_source_messages, image_choice.earlier_images);
                 }
                 if (job.authorized_image_catalog.len == 0 and job.images.len == 0) {
                     break :blk recovery_source_messages;
@@ -10172,7 +10177,7 @@ fn processQueuedPromptLoop(
                 });
             }
             // Images the session dropped leave every request as notes.
-            const result_request_messages = try image_attachments.withholdDroppedImages(overlay_arena, try project_read_tool_result_request_messages(
+            const result_request_messages = try attachment_rules.withholdDroppedImages(overlay_arena, try project_read_tool_result_request_messages(
                 overlay_arena,
                 request_unwrap,
                 subagent_request_messages,
@@ -10181,7 +10186,7 @@ fn processQueuedPromptLoop(
                 const loaded_messages = try runtime_execution_memory.materializeToolImages(overlay_arena, config, result_request_messages);
                 const max_dimension = image_data.requestMaxDimension(image_data.countRequestImages(loaded_messages));
                 const safe_tool_messages = try runtime_execution_memory.withholdRequestToolImages(overlay_arena, loaded_messages, max_dimension, config.max_tool_result_bytes);
-                const projection = try image_attachments.withholdOversizedAttachments(
+                const projection = try deps.snapshots.withholdOversized(
                     overlay_arena,
                     arena,
                     &attachment_dimensions,
@@ -10196,7 +10201,7 @@ fn processQueuedPromptLoop(
             const steering_messages = try runtime_execution_memory.rewrapRestoredSteering(overlay_arena, image_projection.messages);
             // After the steering rewrap, which recognizes a parent's steering
             // by how its text starts.
-            const located_messages = try image_attachments.noteAttachmentLocations(overlay_arena, steering_messages);
+            const located_messages = try attachment_rules.noteAttachmentLocations(overlay_arena, steering_messages);
             // The one place context notes join their tool results, before
             // anything measures, observes, or sends the request (D93).
             const noted_messages = try agent_stream_provider.carryContextNotes(overlay_arena, located_messages);
@@ -10308,10 +10313,11 @@ fn processQueuedPromptLoop(
             // Images that pass every limit by their own size leave before the
             // build; `fitRequestImages` fits the rest to this model's limit,
             // and `holdImagesToBlocks` rounds what it left out to a block.
-            const request_image_sizes = try request_image_budget.imageSizes(overlay_arena, request_data.messages);
+            const request_image_sizes = try request_image_budget.imageSizes(overlay_arena, request_data.messages, deps.snapshots);
             const past_limit = try request_image_budget.withholdImagesPastLimit(
                 overlay_arena,
                 request_data.messages,
+                deps.snapshots,
                 request_image_budget.largestRequestBytes(agent.requestByteLimit(gateway_model)),
                 config.max_tool_result_bytes,
             );
@@ -10333,6 +10339,7 @@ fn processQueuedPromptLoop(
                 const fitted_body = try fitRequestImages(
                     overlay_arena,
                     deps.agent_stream_provider,
+                    deps.snapshots,
                     &request_data,
                     built_request_body,
                     image_limits,
@@ -10342,6 +10349,7 @@ fn processQueuedPromptLoop(
                 const request_body = try holdImagesToBlocks(
                     overlay_arena,
                     deps.agent_stream_provider,
+                    deps.snapshots,
                     &request_data,
                     fitted_body,
                     request_image_sizes,

@@ -32,7 +32,7 @@ const checkpoint = @import("checkpoint.zig");
 const records = @import("records.zig");
 const settings = @import("settings.zig");
 const trace = @import("trace.zig");
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_provider = @import("../model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const types = @import("shared").types;
 const text_utils = @import("shared").text_utils;
@@ -429,7 +429,7 @@ fn compactWithProvider(
     };
     trace.info(trace_ctx, .provider_start, "model={s} path=provider_block whole={} older_messages={any}", .{ caller.model, older == null, if (older) |messages| messages.len else null });
     // The row moves while the provider writes its block, as it does while a
-    // summary request waits (`src/core/output/compaction_progress.zig`).
+    // summary request waits (`src/libfx/activity/compaction_progress.zig`).
     if (request.progress) |reported| if (reported.asked_fn) |asked| asked(reported.context);
     const reply = try caller.vtable.compact_with_provider.?(caller.context, out, .{ .older = older, .cancel_flag = request.cancel_flag, .trace_ctx = trace_ctx });
     const block = switch (reply) {
@@ -650,7 +650,7 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
 
 test "fx's own summary counts the raw turns it keeps, as a resumed session counts them" {
     const Refusing = struct {
-        fn capabilities(_: *anyopaque, _: []const u8) @import("../../core/config/model_capabilities.zig").Capabilities {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../model/model.zig").model_capabilities.Capabilities {
             return .{};
         }
 
@@ -709,7 +709,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
 
 test "a provider's block counts the raw turns it keeps, as fx's own summary does" {
     const Provider = struct {
-        fn capabilities(_: *anyopaque, _: []const u8) @import("../../core/config/model_capabilities.zig").Capabilities {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../model/model.zig").model_capabilities.Capabilities {
             return .{};
         }
 

@@ -9,7 +9,7 @@ const list_window = @import("shared").list_window;
 const model_context_encoding = @import("shared").model_context_encoding;
 const workspace_path = @import("shared").workspace_path;
 const skill_contract = @import("skill_contract.zig");
-const context_limits = @import("../../core/config/context_limits.zig");
+const context_limits = @import("../model/model.zig").context_limits;
 const build_options = @import("build_options");
 const mods = if (build_options.libfx) struct {} else @import("../../core/mods/mods.zig");
 

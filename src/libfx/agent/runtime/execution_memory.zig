@@ -3,7 +3,7 @@ const agent_frame = @import("shared").agent_frame;
 const recovery_prompt = @import("shared").recovery_prompt;
 const debug_trace = @import("shared").debug_trace;
 const types = @import("shared").types;
-const image_data = @import("../../../core/images/image_data.zig");
+const image_data = @import("../../images/images.zig").image_data;
 const execution_memory_helpers = @import("../execution_memory.zig");
 const result_store = @import("../../session/session.zig").result_store;
 const command_replay_store = @import("../../session/session.zig").command_replay_store;
@@ -1166,7 +1166,7 @@ pub fn retainToolImages(arena: Allocator, config: Config, call: ToolCall, prepar
     memory.tool_image_handle = handle;
     const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
     const limit = config.max_tool_result_bytes -| notice.len;
-    const keep = @import("../../../core/config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
+    const keep = @import("../../model/model.zig").context_limits.utf8PrefixLength(prepared.model_output, limit);
     if (keep < prepared.model_output.len) memory.truncated = true;
     prepared.model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
 }
@@ -1250,7 +1250,7 @@ pub fn withholdRequestToolImages(arena: Allocator, messages: []const ChatMessage
 }
 
 fn prependImageNotice(alloc: Allocator, notice: []const u8, content: []const u8, limit: usize) Allocator.Error![]u8 {
-    const utf8_prefix_length = @import("../../../core/config/context_limits.zig").utf8PrefixLength;
+    const utf8_prefix_length = @import("../../model/model.zig").context_limits.utf8PrefixLength;
     const notice_keep = utf8_prefix_length(notice, limit);
     const keep = utf8_prefix_length(content, limit -| notice.len);
     return std.mem.concat(alloc, u8, &.{ notice[0..notice_keep], content[0..keep] });

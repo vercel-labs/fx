@@ -1,7 +1,7 @@
 const std = @import("std");
 const agent_stream_provider = @import("../stream_provider.zig");
-const model_capabilities = @import("../../../core/config/model_capabilities.zig");
-const image_route = @import("../../../core/images/image_route.zig");
+const model_capabilities = @import("../../model/model.zig").model_capabilities;
+const image_route = @import("../../model/model.zig").image_route;
 const types = @import("shared").types;
 const debug_trace = @import("shared").debug_trace;
 const gateway_error_format = @import("shared").gateway_error_format;
@@ -558,7 +558,7 @@ pub const ToolImageProjection = struct {
 };
 
 /// Projects stored tool images into the request as `disposition` says, which
-/// the image route core decided (`src/core/images/image_route.zig`). Withheld
+/// the image route core decided (`src/libfx/model/image_route.zig`). Withheld
 /// images stay in the session image store, and each tool message that held
 /// one says why and what the model can do instead, so the next step is never
 /// a dead end.
@@ -582,7 +582,7 @@ pub fn projectToolImageMessages(
         projected = out;
         memory.tool_images = &.{};
         const content = message.content orelse "";
-        const keep = @import("../../../core/config/context_limits.zig").utf8PrefixLength(content, text_limit -| notice.len);
+        const keep = @import("../../model/model.zig").context_limits.utf8PrefixLength(content, text_limit -| notice.len);
         memory.truncated = memory.truncated or keep < content.len;
         out[index].tool_result_memory = memory;
         out[index].content = try std.mem.concat(alloc, u8, &.{ notice[0..@min(notice.len, text_limit)], content[0..keep] });

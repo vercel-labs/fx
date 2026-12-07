@@ -1,5 +1,5 @@
 const std = @import("std");
-const model_capabilities = @import("../../../core/config/model_capabilities.zig");
+const model_capabilities = @import("../../model/model.zig").model_capabilities;
 const types = @import("shared").types;
 const token_estimate = @import("shared").token_estimate;
 const debug_trace = @import("shared").debug_trace;
@@ -9,7 +9,7 @@ const io_mod = @import("shared").io;
 const testing_allocator = @import("shared").testing_allocator;
 
 const runtime_tool_contracts = @import("tool_contracts.zig");
-const configured_provider = @import("../../../core/config/configured_provider.zig");
+const configured_provider = @import("../../model/model.zig").configured_provider;
 
 comptime {
     // A custom connection's id is never cut in the trace.

@@ -326,7 +326,7 @@ pub const Reader = struct {
             .label_value = stringOf(facts.get("providerLabel")),
             .local_label_value = note.local_label_value,
         } });
-        if (row.text) |text| try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = text } });
+        if (row.text) |text| try draw.lifecycle(draw.ctx, .{ .progress = .{ .id = note.id, .text = text, .words = row.words } });
         try replaceOwned(alloc, &card.previous_label, note.local_target);
         // A streamed call that runs without a start of its own, such as a web fetch, ends with
         // the row core words from the call the model made (`finishExecutedToolStatus`).

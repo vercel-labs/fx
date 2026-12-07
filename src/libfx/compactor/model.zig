@@ -10,8 +10,8 @@ const std = @import("std");
 const summarize = @import("summarize.zig");
 const progress = @import("progress.zig");
 const trace = @import("trace.zig");
-const model_capabilities = @import("../../core/config/model_capabilities.zig");
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_capabilities = @import("../model/model.zig").model_capabilities;
+const model_provider = @import("../model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const types = @import("shared").types;
 

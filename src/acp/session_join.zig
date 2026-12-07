@@ -15,9 +15,9 @@ const debug_trace = @import("shared").debug_trace;
 const session_info = @import("../protocol/libfx/session_info.zig");
 const host_target = @import("shared").target;
 const types = @import("shared").types;
-const model_provider = @import("../core/config/model_provider.zig");
-const configured_provider = @import("../core/config/configured_provider.zig");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_provider = @import("../libfx/model/model.zig").model_provider;
+const configured_provider = @import("../libfx/model/model.zig").configured_provider;
+const model_capabilities = @import("../libfx/model/model.zig").model_capabilities;
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 

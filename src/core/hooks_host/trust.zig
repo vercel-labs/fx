@@ -2,7 +2,7 @@
 //! digest that names what was trusted: the hook and the files it runs.
 
 const std = @import("std");
-const hooks = @import("../../hooks/hooks.zig");
+const hooks = @import("hooks");
 const io_mod = @import("shared").io;
 const profile_paths = @import("shared").profile_paths;
 const debug_trace = @import("shared").debug_trace;

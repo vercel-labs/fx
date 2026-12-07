@@ -1,14 +1,14 @@
 const std = @import("std");
 const observation = @import("runtime/observation.zig");
 const testing_allocator = @import("shared").testing_allocator;
-const model_capabilities = @import("../../core/config/model_capabilities.zig");
-const image_attachments = @import("../../core/images/image_attachments.zig");
+const model_capabilities = @import("../model/model.zig").model_capabilities;
+const attachment_rules = @import("../images/images.zig").attachment_rules;
 const debug_trace = @import("shared").debug_trace;
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
 const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
 const model_tool_schema = @import("../tools/tools.zig").model_tool_schema;
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_provider = @import("../model/model.zig").model_provider;
 const credential_authority = @import("../../core/auth/credential_authority.zig");
 const model_context_encoding = @import("shared").model_context_encoding;
 const request_deadlines = @import("../../gateway/request_deadlines.zig");
@@ -305,7 +305,7 @@ pub const RequestData = struct {
     provider_options: model_capabilities.ResolvedProviderOptions,
     max_output_tokens: ?u32 = null,
     budget: ?BuildBudget = null,
-    verified_images: ?[]const image_attachments.VerifiedSnapshot = null,
+    verified_images: ?[]const attachment_rules.VerifiedSnapshot = null,
     response_format: ?StructuredResponseFormat = null,
 
     pub fn validatePrompt(self: RequestData) error{InvalidProviderPrompt}!void {
@@ -520,7 +520,7 @@ pub const ModelRequest = struct {
     provider_options: model_capabilities.ResolvedProviderOptions,
     max_output_tokens: ?u32 = null,
     budget: ?BuildBudget = null,
-    verified_images: ?[]const image_attachments.VerifiedSnapshot = null,
+    verified_images: ?[]const attachment_rules.VerifiedSnapshot = null,
     response_format: ?StructuredResponseFormat = null,
     /// Exact provider body already built for capacity measurement. Borrowed
     /// for this call and valid until `stream` returns.

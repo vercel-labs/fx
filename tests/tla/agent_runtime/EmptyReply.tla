@@ -24,7 +24,7 @@
 (*                                                                         *)
 (* limit is the step limit (FX_MAX_AGENT_STEPS), 0 for none: fx may send   *)
 (* request n + 1 only when limit = 0 or n < limit                          *)
-(* (src/core/config/agent_steps.zig allowsStep).                           *)
+(* (src/libfx/model/agent_steps.zig allowsStep).                           *)
 (*                                                                         *)
 (* Bug plants one defect; check.sh names the rule that must catch each.    *)
 (***************************************************************************)

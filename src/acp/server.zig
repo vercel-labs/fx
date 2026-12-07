@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../builtins/image_snapshots.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const testing_allocator = @import("shared").testing_allocator;
@@ -42,13 +43,13 @@ const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
-const model_provider = @import("../core/config/model_provider.zig");
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const token_pass = @import("shared").token_pass;
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_capabilities = @import("../libfx/model/model.zig").model_capabilities;
 const hooks = @import("../libfx/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
@@ -559,7 +560,7 @@ pub const ActiveSessionState = struct {
     workspace: *Workspace = undefined,
     own_workspace: Workspace = .{},
     /// The session's subagent mail: reports and messages its turns run next.
-    worker: worker_runtime.WorkerRuntime = .{},
+    worker: worker_runtime.WorkerRuntime = .{ .snapshots = image_snapshots.host },
     /// What each report queued in `worker` answers, oldest first, so the
     /// prompt can show it on the subagent call that sent the work (decision
     /// 26). Guarded by `report_mutex`, which also covers posting the report,
@@ -933,7 +934,7 @@ pub const ServerState = struct {
     }
 
     /// This connection's configured providers, borrowed while it lives.
-    pub fn configuredProviders(self: *const ServerState) @import("../core/config/configured_provider.zig").Registry {
+    pub fn configuredProviders(self: *const ServerState) @import("../libfx/model/model.zig").configured_provider.Registry {
         return configured_providers.registryOf(self.providers);
     }
 
@@ -6656,7 +6657,7 @@ fn loadConfiguredStartupState(state: *ServerState, alloc: Allocator) !startup_st
         );
         errdefer startup.deinit(alloc);
         if (state.host.cfg.configured_providers_json) |json| {
-            startup.configured_providers = try @import("../core/config/configured_provider.zig").Registry.parse_json(alloc, json);
+            startup.configured_providers = try @import("../libfx/model/model.zig").configured_provider.Registry.parse_json(alloc, json);
         }
         return startup;
     }
@@ -10362,7 +10363,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     const v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
         .preferences = .{ .model = @constCast("old-model"), .effort = .auto, .fast_mode = false },
@@ -14220,7 +14221,7 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_path);
 
-    var store = try session_adapter.Store.open(alloc, home_path);
+    var store = try session_adapter.Store.open(alloc, home_path, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "m".*;
     const v2 = try session_adapter.Session.create(alloc, &store, "/tmp", .acp, .{
@@ -14512,7 +14513,7 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_path);
 
-    var store = try session_adapter.Store.open(alloc, home_path);
+    var store = try session_adapter.Store.open(alloc, home_path, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "m".*;
     const v2 = try session_adapter.Session.create(alloc, &store, "/tmp", .acp, .{
@@ -14569,7 +14570,7 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_path);
 
-    var store = try session_adapter.Store.open(alloc, home_path);
+    var store = try session_adapter.Store.open(alloc, home_path, image_snapshots.host);
     defer store.deinit(alloc);
     var model = "m".*;
     const v2 = try session_adapter.Session.create(alloc, &store, "/tmp", .acp, .{
@@ -14647,7 +14648,7 @@ test "a session opens with its store's home as its capture home while workspace 
     defer alloc.free(home);
     var test_host = testHost(alloc);
     defer test_host.deinit();
-    test_host.store = try session_adapter.Store.open(alloc, home);
+    test_host.store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     for ([_]bool{ true, false }) |captures| {
         var state = ServerState{
             .alloc = alloc,
@@ -14677,7 +14678,7 @@ const LockTestLog = struct {
         self.tmp = std.testing.tmpDir(.{});
         try self.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
         self.home_path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "home");
-        self.store = try session_adapter.Store.open(alloc, self.home_path);
+        self.store = try session_adapter.Store.open(alloc, self.home_path, image_snapshots.host);
         var model = "m".*;
         self.v2 = try session_adapter.Session.create(alloc, &self.store, "/tmp", .acp, .{
             .preferences = .{ .provider = .gateway, .model = &model, .effort = .auto, .fast_mode = false },

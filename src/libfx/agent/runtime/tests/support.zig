@@ -17,13 +17,14 @@ const builtin_context = @import("../../../../builtins/context.zig");
 const builtin_gateway = @import("../../../../builtins/gateway.zig");
 const gateway_client = @import("../../../../gateway/client.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
+const image_snapshots = @import("../../../../builtins/image_snapshots.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session.zig").session_codec;
-const model_provider = @import("../../../../core/config/model_provider.zig");
+const model_provider = @import("../../../model/model.zig").model_provider;
 const command_replay_store = @import("../../../session/session.zig").command_replay_store;
 const session_child_store = @import("../../../session/session.zig").session_child_store;
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
-const model_capabilities = @import("../../../../core/config/model_capabilities.zig");
+const model_capabilities = @import("../../../model/model.zig").model_capabilities;
 const model_catalog = @import("../../../../core/gateway/model_catalog.zig");
 const provider_set = @import("../../../../core/gateway/provider_set.zig");
 const file_mutation = @import("../../../../host/tools/file_mutation.zig");
@@ -939,6 +940,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .context_registry = self.context_registry,
             .context_enabled = self.context_enabled,
             .image_folder_rules = self.image_folder_rules,
+            .snapshots = image_snapshots.host,
             .snapshot_root_permission_mode = if (self.root_permission_mode != null)
                 snapshotRootPermissionMode
             else

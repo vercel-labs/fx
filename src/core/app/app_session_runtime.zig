@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const testing_allocator = @import("shared").testing_allocator;
@@ -9,7 +10,7 @@ const build_options = @import("build_options");
 const input_restore_test_controls = @import("input_restore_test_controls.zig");
 const question_answer = @import("../../libfx/lib.zig").question_answer;
 const config_runtime = @import("../config/config_runtime.zig");
-const model_provider = @import("../config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
 const tool_admission = @import("../../libfx/lib.zig").agent_tool_admission;
 const tool_presentation = @import("../../libfx/lib.zig").agent_tool_presentation;
@@ -43,6 +44,7 @@ const result_store = @import("../../libfx/lib.zig").result_store;
 const command_replay_store = @import("../../libfx/lib.zig").command_replay_store;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tooling_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const tool_args = @import("../../libfx/lib.zig").tool_args;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const toolbox = @import("../../libfx/lib.zig").toolbox;
@@ -650,7 +652,7 @@ pub fn Runtime(comptime App: type) type {
         fn imageSnapshotStorageDir(app: *App, agent: *AppAgent) ![]u8 {
             // Captured into the process's temporary folder; the turn keeps
             // the bytes (D44).
-            return session_store.imageSnapshotTempDir(app.alloc, &agent.session_persistence.image_snapshot_temp_dir);
+            return session_store.imageSnapshotTempDir(app.alloc, &agent.session_persistence.image_snapshot_temp_dir, agent.session_persistence.snapshots);
         }
 
         pub fn configureStartupPreferences(
@@ -769,7 +771,7 @@ pub fn Runtime(comptime App: type) type {
             required: bool,
         ) !void {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
-            const opened = session_adapter.Store.openFromEnv(app.alloc) catch |err| {
+            const opened = session_adapter.Store.openFromEnv(app.alloc, image_snapshots.host) catch |err| {
                 if (required) return err;
                 return;
             };
@@ -2223,7 +2225,7 @@ pub fn Runtime(comptime App: type) type {
         fn schedulePendingAcceptedInputsRestore(agent: *AppAgent, v2: *session_adapter.Session) !void {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
             const reader = v2.pendingInputsReader();
-            try agent.session_persistence.pending_input_restore.queue(v2.id(), reader);
+            try agent.session_persistence.pending_input_restore.queue(v2.id(), reader, agent.session_persistence.snapshots);
         }
 
         fn resumeHandoffPending(app: *const App) bool {
@@ -6613,7 +6615,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             for (records) |record| {
                 if (!std.mem.eql(u8, record.call_id, call_id)) continue;
-                const status = try tooling_presentation.bridgeCallRowSummary(app.alloc, record.tool, record.outcome);
+                const status = try tool_row_style.bridgeCallRowSummary(app.alloc, record.tool, record.outcome);
                 defer app.alloc.free(status);
                 const kind = record.outcome.toolOutcome();
                 const entry_id = try writeCompletedToolStatus(sink, kind, status);
@@ -7578,7 +7580,7 @@ test "session transition retires queued and running compaction only after worker
         app.agent().worker.waitUntilIdle();
         const terminal = app.agent().worker.compactionActivitySnapshot();
         try std.testing.expect(!terminal.operation.?.active());
-        try std.testing.expectEqual(@import("../output/compaction_activity.zig").Outcome.cancelled, terminal.operation.?.phase.terminal.outcome);
+        try std.testing.expectEqual(@import("../../libfx/activity/activity.zig").compaction_activity.Outcome.cancelled, terminal.operation.?.phase.terminal.outcome);
         Runtime(App).retireLiveSessionCompaction((&app).agent());
         const retired = app.agent().worker.compactionActivitySnapshot();
         try std.testing.expectEqual(old.operation.?.id, retired.operation.?.id);
@@ -7609,7 +7611,7 @@ test "session transition retires queued and running compaction only after worker
 }
 
 test "session transition retirement preserves a newer compaction snapshot race" {
-    const compaction_activity = @import("../output/compaction_activity.zig");
+    const compaction_activity = @import("../../libfx/activity/activity.zig").compaction_activity;
     const App = struct {
         main_agent: struct {
             worker: struct {
@@ -8337,7 +8339,7 @@ test "js-host resume restores transcript context preferences and revision" {
 /// is a turn a previous process stopped after one finished tool step.
 fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !void {
     const persistence = &agent.session_persistence;
-    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
+    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc, image_snapshots.host));
     var model = "test-model".*;
     persistence.v2 = try session_adapter.Session.create(alloc, persistence.v2_store.?, workspace, .app, .{
         .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
@@ -8784,7 +8786,7 @@ test "session runtime owns temporary interactive image snapshot capture" {
     const SnapshotCaptureApp = struct {
         alloc: Allocator,
         main_agent: struct {
-            session_persistence: Persistence = .{},
+            session_persistence: Persistence = .{ .snapshots = image_snapshots.host },
         } = .{},
 
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -9393,7 +9395,7 @@ test "a resume shows each saved fx mcp call row right after its shell call's row
     // The test app names every command row the same way.
     try std.testing.expectEqualStrings("● Ran pwd\n", statuses[0]);
     for (statuses[1..4], [_][]const u8{ "Ran MCP", "Ran MCP", "Failed" }) |status, label| {
-        const want = try tooling_presentation.formatToolActionValue(alloc, label, "mcp_fixture_echo");
+        const want = try tool_row_style.formatToolActionValue(alloc, label, "mcp_fixture_echo");
         defer alloc.free(want);
         try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, status, "\n"));
     }
@@ -9419,7 +9421,7 @@ test "a resumed MCP call names the server and tool its session recorded, and a f
     var app = try TestApp.init(alloc, paths.workspace);
     defer app.deinit();
     const persistence = &app.agent().session_persistence;
-    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
+    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc, image_snapshots.host));
     var model = "test-model".*;
     persistence.v2 = try session_adapter.Session.create(alloc, persistence.v2_store.?, paths.workspace, .app, .{
         .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
@@ -9505,7 +9507,7 @@ test "a resumed cancelled MCP call names the server and tool its session recorde
     var app = try TestApp.init(alloc, paths.workspace);
     defer app.deinit();
     const persistence = &app.agent().session_persistence;
-    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
+    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc, image_snapshots.host));
     var model = "test-model".*;
     persistence.v2 = try session_adapter.Session.create(alloc, persistence.v2_store.?, paths.workspace, .app, .{
         .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
@@ -14227,7 +14229,7 @@ const TitleGenerationFakeApp = struct {
 
 /// Opens a new session for the title tests, as a first prompt finds it.
 fn initTitleTestSession(app: *TitleGenerationFakeApp, alloc: Allocator, root: []const u8) !void {
-    _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
+    _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc, image_snapshots.host));
     var model = "test-model".*;
     app.agent().session_persistence.v2 = try session_adapter.Session.create(alloc, app.agent().session_persistence.v2_store.?, root, .app, .{
         .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
@@ -15747,6 +15749,7 @@ test "eb03-b4d: restore of only unreadable prompts leaves history browsing as it
     var task: session_persistence.PendingInputRestore.Task = .{
         .session_id = @constCast(app.agent().session_persistence.v2.?.id()),
         .reader = undefined,
+        .snapshots = image_snapshots.host,
         .pending = .{ .ids = &.{}, .texts = &.{}, .images = &.{}, .unreadable_ids = &unreadable },
     };
     try Runtime(TestApp).applyPendingInputRestore(&app, (&app).agent(), &task);
@@ -15864,6 +15867,7 @@ test "eb03-b4d: restore of only unreadable prompts leaves an open help menu as i
     var task: session_persistence.PendingInputRestore.Task = .{
         .session_id = @constCast(app.agent().session_persistence.v2.?.id()),
         .reader = undefined,
+        .snapshots = image_snapshots.host,
         .pending = .{ .ids = &.{}, .texts = &.{}, .images = &.{}, .unreadable_ids = &unreadable },
     };
     try Runtime(TestApp).applyPendingInputRestore(&app, (&app).agent(), &task);

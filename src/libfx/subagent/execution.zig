@@ -138,7 +138,7 @@ test "child compaction preserves work identity and permits final commit" {
 }
 
 pub const TurnPreferences = struct {
-    provider: @import("../../core/config/model_provider.zig").ProviderId = .gateway,
+    provider: @import("../model/model.zig").model_provider.ProviderId = .gateway,
     model: []const u8,
     effort: types.ReasoningEffort,
     /// The durable child preference wins when work resumes. Parent defaults are

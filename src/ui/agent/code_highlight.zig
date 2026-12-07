@@ -1,6 +1,7 @@
 const std = @import("std");
 const display_width = @import("shared").display_width;
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const languages = @import("code_highlight_languages.zig");
 
 const Allocator = std.mem.Allocator;
@@ -16,7 +17,7 @@ const dark_palette: Palette = shared_theme.fx_dark.syntax;
 const light_palette: Palette = shared_theme.fx_light.syntax;
 
 fn paletteForTheme(theme: Theme) Palette {
-    const active = shared_theme.current();
+    const active = active_theme.current();
     // When the requested variant matches the active theme, custom themes
     // contribute their syntax palette; otherwise render the builtin variant.
     if (active.light == (theme == .light)) return active.syntax;
@@ -574,13 +575,13 @@ test "profiles use configured block comments and case-insensitive keywords" {
 
 test "themed attribute slots close fully without bleeding into later text" {
     const alloc = std.testing.allocator;
-    const previous = shared_theme.current();
-    defer shared_theme.activate(previous);
+    const previous = active_theme.current();
+    defer active_theme.activate(previous);
 
     var custom = shared_theme.fx_dark;
     custom.syntax.comment_style = "\x1b[3;38;2;106;153;85m";
     custom.syntax.keyword_style = "\x1b[1;38;2;130;210;206m";
-    shared_theme.activate(custom);
+    active_theme.activate(custom);
 
     const styled = try highlight(alloc, "const x = 1; // note\n", languages.resolve("zig").?, .dark, null);
     defer alloc.free(styled);
@@ -609,9 +610,9 @@ test "a theme with syntax disabled passes the source through" {
     var no_syntax = shared_theme.fx_dark;
     no_syntax.syntax.enabled = false;
 
-    const previous = shared_theme.current();
-    defer shared_theme.activate(previous);
-    shared_theme.activate(no_syntax);
+    const previous = active_theme.current();
+    defer active_theme.activate(previous);
+    active_theme.activate(no_syntax);
 
     const plain = try highlight(alloc, "echo 'hi there' 42", languages.resolve("sh").?, .dark, null);
     defer alloc.free(plain);
@@ -790,9 +791,9 @@ test "diff lines paint with the caller's marker colors" {
 
     var no_syntax = shared_theme.fx_dark;
     no_syntax.syntax.enabled = false;
-    const previous = shared_theme.current();
-    defer shared_theme.activate(previous);
-    shared_theme.activate(no_syntax);
+    const previous = active_theme.current();
+    defer active_theme.activate(previous);
+    active_theme.activate(no_syntax);
     const plain = try highlightDiff(alloc, patch, .dark, "<added>", "<removed>");
     defer alloc.free(plain);
     try std.testing.expectEqualStrings(patch, plain);
@@ -817,9 +818,9 @@ test "split slots let themes color commands variables and operators apart" {
     themed.syntax.operator_style = "\x1b[38;5;203m";
     themed.syntax.keyword_style = "\x1b[38;5;204m";
 
-    const previous = shared_theme.current();
-    defer shared_theme.activate(previous);
-    shared_theme.activate(themed);
+    const previous = active_theme.current();
+    defer active_theme.activate(previous);
+    active_theme.activate(themed);
 
     const styled = try highlight(alloc, "while true; do echo $HOME | head -2; done", languages.resolve("sh").?, .dark, null);
     defer alloc.free(styled);

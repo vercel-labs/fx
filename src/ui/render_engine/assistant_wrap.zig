@@ -1,7 +1,7 @@
 const std = @import("std");
 const build_checkpoint = @import("build_checkpoint.zig");
 const display_width = @import("shared").display_width;
-const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1132,7 +1132,7 @@ fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
     const dim_open = "\x1b[2m";
     // Recognize both builtin variants plus whatever the active theme set, so
     // completed markers keep measuring correctly under custom themes.
-    const completed_opens = [_][]const u8{ "\x1b[38;5;252m", "\x1b[38;5;238m", shared_theme.current().task_completed_open };
+    const completed_opens = [_][]const u8{ "\x1b[38;5;252m", "\x1b[38;5;238m", active_theme.current().task_completed_open };
     const completed_close = "\x1b[39m";
     const completed = "\xe2\x9c\x93";
 
@@ -1780,7 +1780,7 @@ test "wrapLiteralCommandOutput preserves and rows a pathological zero width run"
 
 test "a link opening a guttered row keeps its theme color" {
     const alloc = std.testing.allocator;
-    const link_style = shared_theme.current().link_style;
+    const link_style = active_theme.current().link_style;
     const input = try alloc.print("\x1b]8;id=fx-1;https://example.com\x1b\\{s}\x1b[4mdocs\x1b[24m\x1b[39m\x1b]8;;\x1b\\", .{link_style});
     defer alloc.free(input);
     const out = try wrapAssistantTextWithBaseGutter(alloc, input, 40, 2, false, .prose, null, null, null);

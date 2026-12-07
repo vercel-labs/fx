@@ -3,8 +3,8 @@ const builtin = @import("builtin");
 const credentials = @import("../auth/credentials.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const secret = @import("../auth/secret.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
-const model_provider = @import("../config/model_provider.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
 const io_mod = @import("shared").io;
 const output_contracts = @import("../output/output_contracts.zig");
@@ -74,6 +74,10 @@ pub const CreditsLookupInput = struct {
     /// Setting it ends an in-flight lookup early with an error snapshot.
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
+
+/// What a credits lookup answers. libfx hosts name it here, since the
+/// output contracts it comes from are host code.
+pub const CreditsSnapshot = output_contracts.CreditsSnapshot;
 
 pub const FetchCreditsFn = *const fn (
     ?*anyopaque,

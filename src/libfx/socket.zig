@@ -49,6 +49,9 @@ pub const Core = struct {
     reach_workspace: Field("reach_workspace") = null,
     available_model_capabilities: Field("available_model_capabilities"),
     resolve_model_capabilities: Field("resolve_model_capabilities"),
+    /// No default: every root names its snapshot host, and only one that
+    /// never touches snapshots names the empty one.
+    snapshots: Field("snapshots"),
 };
 
 /// What the host's configuration gives each socket.
@@ -201,6 +204,7 @@ pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
         .reach_workspace = core.reach_workspace,
         .available_model_capabilities = core.available_model_capabilities,
         .resolve_model_capabilities = core.resolve_model_capabilities,
+        .snapshots = core.snapshots,
 
         .agent_stream_provider = cfg.agent_stream_provider,
         .tool_registry = cfg.tool_registry,

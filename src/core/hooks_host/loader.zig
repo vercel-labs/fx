@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const Sha256 = std.crypto.hash.sha2.Sha256;
-const hooks = @import("../../hooks/hooks.zig");
+const hooks = @import("hooks");
 const trust = @import("trust.zig");
 const io_mod = @import("shared").io;
 const profile_paths = @import("shared").profile_paths;

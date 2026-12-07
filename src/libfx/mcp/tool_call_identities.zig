@@ -8,6 +8,8 @@
 //! the client system prompt; an unreadable record is dropped.
 
 const std = @import("std");
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../builtins/image_snapshots.zig").host else {};
 const io_mod = @import("shared").io;
 const debug_trace = @import("shared").debug_trace;
 const catalog_state = @import("catalog_state.zig");
@@ -226,7 +228,7 @@ test "a session record names the calls of the session fx has open, after a resum
     try environ.put("HOME", home);
     io_mod.setEnvironMap(&environ);
     defer io_mod.resetEnvironForTest();
-    var store = try session_adapter.Store.openFromEnv(alloc);
+    var store = try session_adapter.Store.openFromEnv(alloc, test_snapshots);
     defer store.deinit(alloc);
     var model = "m".*;
     const seed: session_adapter.Seed = .{

@@ -175,7 +175,7 @@ Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "drop_on_failure", "own_credential", "authority_kept", "engine_hooks",
          "engine_stats", "engine_resolves", "engine_grant_stat",
          "engine_walks_change", "engine_reviews", "engine_reads_profile",
-         "core_owns_trace"}
+         "core_owns_trace", "engine_reads_snapshot", "engine_renders"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -217,7 +217,10 @@ VARIABLES
     wsReads,        \* history: who read the workspace for the engine, "host" or "engine"
     reviewHands,    \* history: who made an automatic review or its record, "host" or "engine"
     profileReads,   \* history: who read an agent profile's files for the engine, "host" or "engine"
-    traceSinks      \* history: who owned the sink each MCP core trace step went to, "host" or "core"
+    traceSinks,     \* history: who owned the sink each MCP core trace step went to, "host" or "core"
+    snapshotReads,  \* history: who loaded, wrote or deleted an image snapshot for the engine, "host" or "engine"
+    renders,        \* history: who rendered a reply's text for a screen, "front_end" or "engine"
+    factSources     \* history: what the engine's text facts of a reply were read from, "source" or "rendered"
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
@@ -226,7 +229,7 @@ hookVars == <<hooksOn, hookLog, req, stepCalls>>
 leaseVars == <<lease, tracked, write, writes, turn>>
 providerVars == <<via, refused, reads>>
 authVars == <<holds, authAsked>>
-wsVars == <<wsReads, reviewHands, profileReads, traceSinks>>
+wsVars == <<wsReads, reviewHands, profileReads, traceSinks, snapshotReads, renders, factSources>>
 vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The lease part runs only when a config overrides these (MCSocketsLease.tla).
@@ -274,6 +277,20 @@ EngineReadsProfileToday == FALSE
 \* (MCSocketsMcpTrace.tla). It has no history config: before L18f too, the
 \* MCP core wrote each step only to the trace writer its owner handed in.
 McpTraceOn == FALSE
+\* The images part runs only when a config overrides ImagesOn
+\* (MCSocketsImages.tla). EngineReadsSnapshotToday is the engine's own load,
+\* write and delete of image snapshots, through the host's
+\* image_attachments.zig that the agent loop, the worker and the session files
+\* imported, as the code did it before L18g-6 (sockets-images-today.cfg).
+ImagesOn == FALSE
+EngineReadsSnapshotToday == FALSE
+\* The render part runs only when a config overrides RenderOn
+\* (MCSocketsRender.tla). EngineRendersToday is fx ask on a terminal before
+\* L18g-8: the engine rendered the reply's markdown for it
+\* (render_assistant_text) and read its text facts from what it rendered
+\* (sockets-render-today.cfg).
+RenderOn == FALSE
+EngineRendersToday == FALSE
 
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
@@ -345,6 +362,9 @@ TypeOK ==
     /\ reviewHands \subseteq {"host", "engine"}
     /\ profileReads \subseteq {"host", "engine"}
     /\ traceSinks \subseteq {"host", "core"}
+    /\ snapshotReads \subseteq {"host", "engine"}
+    /\ renders \subseteq {"front_end", "engine"}
+    /\ factSources \subseteq {"source", "rendered"}
 
 Init ==
     /\ registry = InitRegistry
@@ -385,6 +405,9 @@ Init ==
     /\ reviewHands = {}
     /\ profileReads = {}
     /\ traceSinks = {}
+    /\ snapshotReads = {}
+    /\ renders = {}
+    /\ factSources = {}
 
 HostRegister(t) ==
     /\ t \in Names
@@ -737,7 +760,7 @@ StampSource ==
     /\ power = "on"
     /\ nextId > 0
     /\ wsReads' = wsReads \cup {IF Bug = "engine_stats" \/ EngineStatsToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks, snapshotReads, renders, factSources>>
 
 \* Before a ready call runs, the engine needs the paths it acts on, resolved
 \* on disk, and asks the host for them through the socket. The planted defect
@@ -749,7 +772,7 @@ ResolveTargets(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_resolves" \/ EngineResolvesToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks, snapshotReads, renders, factSources>>
 
 \* When the engine offers an always grant for a path outside the workspace,
 \* the grant's root depends on whether the target is an existing folder, which
@@ -762,7 +785,7 @@ GrantRoot(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_grant_stat" \/ EngineGrantStatToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks, snapshotReads, renders, factSources>>
 
 \* Before a typed file change (write_file, edit_file) runs, the engine needs
 \* the host's walk of its target on disk, and asks for it through the socket
@@ -775,7 +798,7 @@ PrepareChange(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ wsReads' = wsReads \cup {IF Bug = "engine_walks_change" \/ EngineWalksChangeToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks>>
+    /\ UNCHANGED <<NotWorkspace, reviewHands, profileReads, traceSinks, snapshotReads, renders, factSources>>
 
 \* The review part. An automatic review runs only in the host's answer to a
 \* permission question (Socket.request_tool_permission), so the engine never
@@ -790,7 +813,7 @@ ReuseReviewHold(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ reviewHands' = reviewHands \cup {IF Bug = "engine_reviews" \/ EngineReviewsToday THEN "engine" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, wsReads, profileReads, traceSinks>>
+    /\ UNCHANGED <<NotWorkspace, wsReads, profileReads, traceSinks, snapshotReads, renders, factSources>>
 
 \* The profiles part. A subagent call runs under the child's agent profile.
 \* The first time its authority is resolved, the engine needs the profile the
@@ -815,7 +838,7 @@ CoreTraceStep(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ traceSinks' = traceSinks \cup {IF Bug = "core_owns_trace" THEN "core" ELSE "host"}
-    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, profileReads>>
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, profileReads, snapshotReads, renders, factSources>>
 
 LoadChildProfile(c) ==
     /\ ProfilesOn
@@ -823,7 +846,7 @@ LoadChildProfile(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ profileReads' = profileReads \cup {ProfileRead}
-    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, traceSinks>>
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, traceSinks, snapshotReads, renders, factSources>>
 
 RestoreChildProfile(c) ==
     /\ ProfilesOn
@@ -831,7 +854,57 @@ RestoreChildProfile(c) ==
     /\ c \in pending
     /\ Ready(c)
     /\ profileReads' = profileReads \cup {ProfileRead}
-    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, traceSinks>>
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, traceSinks, snapshotReads, renders, factSources>>
+
+\* The images part. A user image reaches a model request as a snapshot that
+\* is checked against its saved digest before the request goes
+\* (LoadVerifiedSnapshot), a saved session keeps its images as snapshots in
+\* its folder (SaveSessionSnapshot), and a turn's end deletes the snapshots no
+\* turn refers to (DeleteUnreferencedSnapshots). Each goes through the host's
+\* snapshot functions on the socket (images.SnapshotHost), which every root
+\* fills. The planted defect engine_reads_snapshot makes the engine read the
+\* snapshot files itself, as it did through image_attachments.zig before
+\* L18g-6 (EngineReadsSnapshotToday).
+SnapshotHand == IF Bug = "engine_reads_snapshot" \/ EngineReadsSnapshotToday THEN "engine" ELSE "host"
+
+LoadVerifiedSnapshot ==
+    /\ ImagesOn
+    /\ power = "on"
+    /\ req = "idle"
+    /\ snapshotReads' = snapshotReads \cup {SnapshotHand}
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, profileReads, traceSinks, renders, factSources>>
+
+SaveSessionSnapshot ==
+    /\ ImagesOn
+    /\ power = "on"
+    /\ snapshotReads' = snapshotReads \cup {SnapshotHand}
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, profileReads, traceSinks, renders, factSources>>
+
+DeleteUnreferencedSnapshots ==
+    /\ ImagesOn
+    /\ req = "idle"
+    /\ snapshotReads' = snapshotReads \cup {SnapshotHand}
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, profileReads, traceSinks, renders, factSources>>
+
+\* The render part. A reply reaches the engine as source text, and the
+\* engine sends every host that source (ReplyChunk). A screen shows the reply
+\* rendered: the TUI and fx ask on a terminal render it from the source with
+\* the front end's reader, and fx acp and the SDK hosts draw it themselves.
+\* The engine's own text facts of the reply, whether it showed visible text
+\* and whether that came after a tool started (which decide the step's tool
+\* row group), are read from the source on every host. The planted defect
+\* engine_renders makes the engine render the reply for the host and read its
+\* facts from what it rendered, as it did for fx ask on a terminal before
+\* L18g-8 (EngineRendersToday).
+EngineRenders == Bug = "engine_renders" \/ EngineRendersToday
+
+ReplyChunk ==
+    /\ RenderOn
+    /\ power = "on"
+    /\ HooksRun => req = "open"
+    /\ renders' = renders \cup {IF EngineRenders THEN "engine" ELSE "front_end"}
+    /\ factSources' = factSources \cup {IF EngineRenders THEN "rendered" ELSE "source"}
+    /\ UNCHANGED <<NotWorkspace, wsReads, reviewHands, profileReads, traceSinks, snapshotReads>>
 
 PowerOff ==
     /\ power = "on"
@@ -877,6 +950,10 @@ Next ==
     \/ \E c \in Ids : LoadChildProfile(c)
     \/ \E c \in Ids : RestoreChildProfile(c)
     \/ \E c \in Ids : CoreTraceStep(c)
+    \/ LoadVerifiedSnapshot
+    \/ SaveSessionSnapshot
+    \/ DeleteUnreferencedSnapshots
+    \/ ReplyChunk
 
 \* ToolError is weakly fair, so an unknown call is eventually answered. With
 \* hooks, the hooks before a step's calls are weakly fair too, so that call's
@@ -1013,5 +1090,18 @@ ProfilesThroughSocket == profileReads \subseteq {"host"}
 \* 17. The MCP core writes its trace only to the writer its owner handed in.
 \* The planted defect core_owns_trace breaks it and no other rule.
 TraceThroughSocket == traceSinks \subseteq {"host"}
+
+\* 18. The engine loads, writes and deletes image snapshots only through the
+\* socket: a verified snapshot before a request, a saved session's snapshot,
+\* and the unreferenced snapshots at a turn's end come from the host's
+\* snapshot functions. The planted defect engine_reads_snapshot breaks it and
+\* no other rule.
+ImagesThroughSocket == snapshotReads \subseteq {"host"}
+
+\* 19. The front end renders a reply, and the engine reads its own text
+\* facts of the reply from the source: the engine never renders a reply for
+\* a screen, so every host gets the same facts. The planted defect
+\* engine_renders breaks it and no other rule.
+RenderedByFrontEnd == renders \subseteq {"front_end"} /\ factSources \subseteq {"source"}
 
 ====

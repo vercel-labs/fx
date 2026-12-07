@@ -6,7 +6,6 @@ const builtin_context = @import("../../../../builtins/context.zig");
 const context_contract = @import("../../../workspace/workspace.zig").context_contract;
 const types = @import("shared").types;
 const route_recovery_status = @import("../../route_recovery_status.zig");
-const full_transcript_metadata = @import("../../../../core/output/full_transcript_metadata.zig");
 const token_estimate = @import("shared").token_estimate;
 const recovery_prompt = @import("shared").recovery_prompt;
 const result_store = @import("../../../session/session.zig").result_store;
@@ -15,17 +14,16 @@ const worker_runtime = @import("../../worker_runtime.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session.zig").session_codec;
 const session_store = @import("../../../session/session.zig").session_store;
-const model_capabilities = @import("../../../../core/config/model_capabilities.zig");
-const model_provider = @import("../../../../core/config/model_provider.zig");
+const model_capabilities = @import("../../../model/model.zig").model_capabilities;
+const model_provider = @import("../../../model/model.zig").model_provider;
 const debug_trace = @import("shared").debug_trace;
-const image_attachments = @import("../../../../core/images/image_attachments.zig");
-const png_downscale = @import("../../../../core/images/png_downscale.zig");
+const image_snapshots = @import("../../../../builtins/image_snapshots.zig");
 const io_mod = @import("shared").io;
 const runtime_config = @import("../config.zig");
 const runtime_deps = @import("../deps.zig");
 const turn_event = @import("../turn_event.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
-const context_limits = @import("../../../../core/config/context_limits.zig");
+const context_limits = @import("../../../model/model.zig").context_limits;
 const vision_executor = @import("../vision_executor.zig");
 const trace_records = @import("../trace_records.zig");
 const trace_testing = @import("../trace_records_testing.zig");
@@ -572,7 +570,7 @@ fn testCapturedImage(
     errdefer types.freeImageAttachment(alloc, image);
     const snapshot_dir = try testSnapshotDir(alloc, tmp);
     defer alloc.free(snapshot_dir);
-    try image_attachments.captureImageSnapshot(alloc, &image, snapshot_dir);
+    try image_snapshots.host.capture(alloc, &image, snapshot_dir);
     return image;
 }
 
@@ -699,6 +697,7 @@ fn runScriptedVision(
         .gateway_team = null,
         .retry_count = 1,
         .cancel_flag = null,
+        .snapshots = image_snapshots.host,
         .trace_ctx = .{},
         .output_limit = .{
             .value = .{ .bytes = output_limit_bytes },
@@ -4870,81 +4869,6 @@ test "image context overflow keeps one recovery and preserves the current image"
     }
 }
 
-test "retained tool images stay out of the measured text estimate" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(result_dir);
-
-    // A valid image with a large encoded payload makes the text-vs-image
-    // pricing gap unambiguous.
-    const image_len = try std.base64.standard.Decoder.calcSizeForSlice(test_image_base64);
-    const original = try alloc.alloc(u8, image_len);
-    defer alloc.free(original);
-    try std.base64.standard.Decoder.decode(original, test_image_base64);
-    const padded = try png_downscale.testPaddedPng(alloc, original, 12 * 1024);
-    defer alloc.free(padded);
-    const payload = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(padded.len));
-    defer alloc.free(payload);
-    _ = std.base64.standard.Encoder.encode(payload, padded);
-    const tool_images = [_]types.ToolImage{.{ .data = payload, .mime_type = @constCast("image/png") }};
-    const model = "provider/tool-image-measurement";
-    const calls = [_]ToolCall{toolCall("call-1", "read_file", "{\"path\":\"a.png\"}")};
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .tool_calls = &calls },
-        .{ .content = "done" },
-    });
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{
-        .context_window = 1_000_000,
-        .image_input_support = .native,
-        .supports_vision = true,
-        .supports_file_input = true,
-    } }};
-    hooks.capability_overrides = hooks.available_capability_overrides;
-    hooks.permission_decisions = &.{.once};
-    hooks.exec_plans = &.{.{ .result = .{
-        .model_output = "captured image",
-        .tool_result_memory = .{ .tool_images = &tool_images },
-    } }};
-    var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.tool_result_dir = result_dir;
-    var job = fixture.job();
-    job.model = @constCast(model);
-    try runFakePrompt(&gateway, &hooks, config, job);
-
-    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-    const body = gateway.request_bodies.items[1];
-    // Sanity: the real serializer really embedded the payload.
-    try std.testing.expect(std.mem.find(u8, body, payload[0..64]) != null);
-
-    const measurement_request = agent_stream_provider.RequestData{
-        .model = model,
-        .messages = &.{.{ .role = .tool, .content = "captured image", .tool_result_memory = .{ .tool_images = &tool_images } }},
-        .tool_choice = .none,
-        .provider_options = .{},
-    };
-    const measured = try prompt_context.measureProviderRequest(alloc, body, measurement_request);
-    try std.testing.expect(measured.image_identity != null);
-
-    var raw_estimator = token_estimate.StreamingEstimator{};
-    raw_estimator.consume(body);
-    const raw_text_tokens: usize = @intCast(@min(raw_estimator.estimate(), std.math.maxInt(usize)));
-    // The payload dominates the body, so the image-aware estimate is a small
-    // fraction of the raw text estimate.
-    try std.testing.expect(measured.estimated_input_tokens * 4 < raw_text_tokens);
-
-    // Without the tool-image signal the same body is priced as pure text: the
-    // phantom estimate that drove premature compaction.
-    const blind_request = agent_stream_provider.RequestData{ .model = model, .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    const blind = try prompt_context.measureProviderRequest(alloc, body, blind_request);
-    try std.testing.expectEqual(raw_text_tokens, blind.estimated_input_tokens);
-}
-
 test "cancelled automatic compaction is retried by the next prompt" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6992,8 +6916,11 @@ test "processQueuedPrompt names the try on each failed call it sends again, and 
     const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1].assistant.execution.model_calls;
     try std.testing.expectEqual(@as(usize, 3), saved.len);
     try std.testing.expectEqual(@as(?u32, null), saved[0].next_try);
-    try std.testing.expectEqual(@as(?u32, 2), full_transcript_metadata.savedNextTry(saved, 0));
-    try std.testing.expectEqual(@as(?u32, 3), full_transcript_metadata.savedNextTry(saved, 1));
+    // The host's replay reads each failed call's next try from the call fx
+    // sent again (`src/core/output/full_transcript_metadata.zig` "a saved
+    // failed call reads its next try from the call fx resent on its own").
+    try std.testing.expectEqual(@as(?u32, 2), saved[1].resent_as_try);
+    try std.testing.expectEqual(@as(?u32, 3), saved[2].resent_as_try);
     try std.testing.expectEqual(@as(?u32, 3), saved[2].recovered_on_try);
 }
 

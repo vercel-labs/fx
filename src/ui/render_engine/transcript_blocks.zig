@@ -4,6 +4,7 @@ const build_checkpoint = @import("build_checkpoint.zig");
 const debug_trace = @import("shared").debug_trace;
 const display_width = @import("shared").display_width;
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
@@ -5958,7 +5959,7 @@ test "wrapTableCell breaks at the column edge and never emits a blank line" {
     try std.testing.expectEqualStrings("wraps", lines.items[2].text);
 
     // A code span ending in a space breaks after its last word.
-    const cell = try alloc.print("{s}foo \x1b[39m bar", .{shared_theme.current().inline_code_open});
+    const cell = try alloc.print("{s}foo \x1b[39m bar", .{active_theme.current().inline_code_open});
     defer alloc.free(cell);
     try wrapTableCell(alloc, cell, 3, &lines);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
@@ -5968,7 +5969,7 @@ test "wrapTableCell breaks at the column edge and never emits a blank line" {
 
     // A code span that starts with spaces drops them at the first break and
     // keeps its style on every line.
-    const leading = try alloc.print("{s}  configuration\x1b[39m", .{shared_theme.current().inline_code_open});
+    const leading = try alloc.print("{s}  configuration\x1b[39m", .{active_theme.current().inline_code_open});
     defer alloc.free(leading);
     try wrapTableCell(alloc, leading, 7, &lines);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
@@ -6024,7 +6025,7 @@ test "wrapTableCell breaks a path after a path mark instead of inside a name" {
     try expectTableCellLines("/usr/local/share/applications", 10, &.{ "/usr/", "local/", "share/", "applicatio", "ns" });
 
     const alloc = std.testing.allocator;
-    const open = shared_theme.current().inline_code_open;
+    const open = active_theme.current().inline_code_open;
     const styled = try alloc.print("{s}src/board-agent/github-writes.ts\x1b[39m", .{open});
     defer alloc.free(styled);
     const first = try alloc.print("{s}src/board-agent/", .{open});

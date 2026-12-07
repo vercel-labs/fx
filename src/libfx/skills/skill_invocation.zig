@@ -7,7 +7,7 @@ const skill_runtime = @import("skill_runtime.zig");
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
 const tool_result_limits = @import("../tools/tools.zig").tool_result_limits;
-const context_limits = @import("../../core/config/context_limits.zig");
+const context_limits = @import("../model/model.zig").context_limits;
 const test_debug_trace = if (@import("builtin").is_test)
     @import("shared").debug_trace
 else

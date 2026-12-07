@@ -4,7 +4,7 @@
 //! `--tool-placement` flag set it. fx resolves it once at startup, so a
 //! conversation's tools never change while it runs.
 const std = @import("std");
-const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
+const toolbox = @import("../tools/tools.zig").toolbox;
 
 pub const Placement = enum {
     toolbox,

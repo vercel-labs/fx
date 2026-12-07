@@ -1,5 +1,5 @@
 const std = @import("std");
-const model_provider = @import("../config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const types = @import("shared").types;
 
 pub const Entry = struct {

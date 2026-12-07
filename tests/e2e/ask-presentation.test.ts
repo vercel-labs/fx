@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -10,13 +11,13 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import {
   FAKE_GATEWAY_MODEL,
@@ -70,7 +71,6 @@ const sessions: TmuxSession[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) await session.kill();
   for (const gateway of gateways.splice(0)) gateway.stop();
-  for (const watcher of openOutputWatchers.splice(0)) watcher.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -151,27 +151,16 @@ function directCommand(args: string[]): string {
   return [FX_BIN, ...args].map(shellQuote).join(" ");
 }
 
-const openOutputWatchers: Array<ReturnType<typeof watch>> = [];
-
 /**
- * Resolves with the raw pane output once it holds `needle`. The pipe copies the
- * output to the file asynchronously, so each write to the folder checks the file
- * again. The test's own timeout ends a wait that never sees `needle`; afterEach
- * closes any watcher still open.
+ * The raw pane output once it holds `needle`. The pipe copies the output to
+ * the file on its own time, and a watcher of the folder does not see every
+ * write to it, so the file is read again until it holds `needle`, up to
+ * TIMEOUT.
  */
-function readOutputUntil(path: string, needle: string): Promise<string> {
-  return new Promise((resolve) => {
-    let watcher: ReturnType<typeof watch> | undefined;
-    const check = (): void => {
-      const text = existsSync(path) ? readFileSync(path, "utf8") : "";
-      if (!text.includes(needle)) return;
-      watcher?.close();
-      resolve(text);
-    };
-    watcher = watch(dirname(path), check);
-    openOutputWatchers.push(watcher);
-    check();
-  });
+async function readOutputUntil(path: string, needle: string): Promise<string> {
+  const found = await waitForCondition(() => existsSync(path) && readFileSync(path, "utf8").includes(needle), TIMEOUT);
+  if (!found) throw new Error(`the pane output in ${path} never held ${JSON.stringify(needle)}`);
+  return readFileSync(path, "utf8");
 }
 
 function fakeGatewayStreamingText(lines: string[], delayMs: number) {
@@ -204,6 +193,28 @@ function fakeGatewayStreamingText(lines: string[], delayMs: number) {
     }),
     { headers: { "content-type": "text/event-stream" } },
   );
+}
+
+/**
+ * A gateway whose first reply streams a read of notes.md: its arguments stream in, then the
+ * reply waits for `gate` before the whole call; its second reply ends the turn.
+ */
+function streamedReadGateway(gate: Promise<void>) {
+  const encoder = new TextEncoder();
+  const line = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const read = () => new Response(new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(line({ type: "tool-input-start", id: "pin_read", toolName: "read_file" }));
+      controller.enqueue(line({ type: "tool-input-delta", id: "pin_read", delta: JSON.stringify({ path: "notes.md" }) }));
+      await gate;
+      controller.enqueue(line({ type: "tool-call", toolCallId: "pin_read", toolName: "read_file", input: { path: "notes.md" } }));
+      controller.enqueue(line({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+  const replies = [read, () => fakeGatewayFinalText("The notes are read.")];
+  return startDynamicFakeGateway(async () => replies.shift()?.() ?? new Response("unexpected request", { status: 500 }));
 }
 
 /** A profile whose MCP fixture asks for one form field with the given schema. */
@@ -680,6 +691,67 @@ describe("fx ask presentation", () => {
     },
     TIMEOUT,
   );
+
+  // The streaming row of a call whose arguments still stream in keeps its
+  // bytes, styles included (plan row L18g-7): the row fx draws on a terminal
+  // while the call waits for the rest of its stream, and the row text it
+  // writes to stderr when output is not a terminal.
+  test.skipIf(!tmuxAvailable())(
+    "a streaming row in a terminal keeps its bytes while its call's arguments stream in",
+    async () => {
+      const root = createRoot();
+      writeFileSync(join(root.workspace, "notes.md"), "one line\n");
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const gateway = streamedReadGateway(gate);
+      gateways.push(gateway);
+      // fx starts once the pipe logs the pane, so the log holds every byte it writes.
+      const go = join(root.root, "go");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: `/bin/sh -c ${shellQuote(`while [ ! -e ${shellQuote(go)} ]; do sleep 0.05; done; exec ${terminalCommand(["ask", "--yolo", "--no-save", "Read the notes."])}`)}`,
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 110,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      const log = join(root.root, "pty.log");
+      execFileSync("tmux", (session as any).tmuxArgs(["pipe-pane", "-o", "-t", session.name, `cat >> '${log}'`]), { stdio: "pipe" });
+      writeFileSync(go, "");
+      const streaming = await readOutputUntil(log, "notes.md");
+      release();
+      await session.waitForPane((pane) => /__FX_EXIT_\d+__/.test(pane), TIMEOUT);
+      expect(await session.captureFullScrollback()).toContain("__FX_EXIT_0__");
+
+      expect([...new Set(streaming.split(/\u001b\[\d+;\d+H/).filter((piece) => piece.includes("notes.md")))]).toEqual([
+        "\u001b[0m\u001b[38;5;255m●\u001b[0m \u001b[0m\u001b[38;5;245mReading notes.md\u001b[0m",
+      ]);
+    },
+    TIMEOUT,
+  );
+
+  test("a streaming row's text on stderr keeps its bytes when output is not a terminal", async () => {
+    for (const flags of [[], ["--json"]]) {
+      const root = createRoot();
+      writeFileSync(join(root.workspace, "notes.md"), "one line\n");
+      const gateway = streamedReadGateway(Promise.resolve());
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--yolo", "--no-save", ...flags, "Read the notes."], {
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stderr.split("\n").filter((line) => line.includes("Reading"))).toEqual([
+        "● Reading\u001b[0m",
+        "● Reading\u001b[0m \u001b[38;5;245mnotes.md\u001b[0m",
+        "● Reading\u001b[0m \u001b[38;5;245mnotes.md\u001b[0m",
+        "Reading notes.md",
+      ]);
+    }
+  }, TIMEOUT);
 
   test.skipIf(!tmuxAvailable())(
     "ask in a terminal stream error after a partial line keeps the committed text once",

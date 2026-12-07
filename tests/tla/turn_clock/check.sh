@@ -15,7 +15,7 @@
 #   turn-clock-mutation-stale-applies  a late count for an older compaction counts        CountIsThisCompactions
 #   turn-clock-mutation-keeps-old      a new compaction starts from the last one's count  CountIsThisCompactions
 #
-# Then run the driver, which walks src/core/output/turn_clock.zig along the
+# Then run the driver, which walks src/libfx/activity/turn_clock.zig along the
 # model's graph: bun tests/tla/drivers/turn_clock/driver.ts --self-check
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.

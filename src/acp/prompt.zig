@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../builtins/image_snapshots.zig");
 const observation = @import("../libfx/agent/agent.zig").runtime_observation;
 const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
@@ -10,7 +11,7 @@ const command_admission = @import("../libfx/permissions/permissions.zig").comman
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
-const model_provider = @import("../core/config/model_provider.zig");
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const host_module = @import("../libfx/lib.zig").host;
 const host_target = @import("shared").target;
 const session_title_generation = @import("../libfx/session/session.zig").session_title_generation;
@@ -36,7 +37,7 @@ const io_mod = @import("shared").io;
 const select_watch = @import("shared").select_watch;
 const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const image_attachments = @import("../core/images/image_attachments.zig");
-const image_data = @import("../core/images/image_data.zig");
+const image_data = @import("../libfx/images/images.zig").image_data;
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const acp_types = @import("../protocol/acp/types.zig");
@@ -92,7 +93,7 @@ const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const skill_invocation = @import("../libfx/skills/skills.zig").skill_invocation;
 const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const config_runtime = @import("../core/config/config_runtime.zig");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_capabilities = @import("../libfx/model/model.zig").model_capabilities;
 const provider_set = @import("../core/gateway/provider_set.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const debug_trace = @import("shared").debug_trace;
@@ -122,8 +123,8 @@ const types = @import("shared").types;
 const route_recovery_status = @import("../libfx/lib.zig").route_recovery_status;
 const history_range = @import("shared").history_range;
 const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
-const compaction_activity = @import("../core/output/compaction_activity.zig");
-const activity_status = @import("../core/output/activity_status.zig");
+const compaction_activity = @import("../libfx/activity/activity.zig").compaction_activity;
+const activity_status = @import("../libfx/activity/activity.zig").activity_status;
 const agent_stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
 const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
 const runtime_gateway_step = @import("../libfx/agent/agent.zig").runtime_gateway_step;
@@ -697,6 +698,7 @@ const AcpContext = struct {
         const session = self.session;
         const provider_capabilities = self.turn.providerSet(self.host).select(self.turn.provider).capabilities;
         var tc: tool_runtime.Context = .{
+            .review_recorder = self.host.cfg.review_recorder,
             .observer = self.observer,
             .workspace_root = session.workspace_root,
             .sandbox_policy = if (comptime !host_target.is_wasm) self.host.sandbox_policy else null,
@@ -1470,7 +1472,7 @@ pub fn handlePromptWithInputId(
             defer if (temporary_snapshot_dir) |path| alloc.free(path);
             // Captured into a temporary folder; the turn keeps the bytes
             // (D44).
-            const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir);
+            const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir, image_snapshots.host);
             defer alloc.free(snapshot_dir);
             prompt_input.captureImages(alloc, snapshot_dir) catch |err| {
                 withdrawUnusedV2Input(session, unused_v2_input_id);
@@ -2942,6 +2944,7 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -7235,7 +7238,7 @@ const ProviderProfileFixture = struct {
         return self.seen_id[0..self.seen_len];
     }
 
-    fn noteDefinition(raw: ?*anyopaque, definition: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+    fn noteDefinition(raw: ?*anyopaque, definition: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
         const self: *ProviderProfileFixture = @ptrCast(@alignCast(raw.?));
         const len = @min(definition.id.len, self.seen_id.len);
         @memcpy(self.seen_id[0..len], definition.id[0..len]);
@@ -7380,7 +7383,7 @@ const TurnReader = struct {
 
     /// Reads the definition it is handed, as a custom provider's factory does,
     /// for a provider whose catalog answers at once.
-    fn readDefinition(_: ?*anyopaque, definition: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+    fn readDefinition(_: ?*anyopaque, definition: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
         var sum: u8 = 0;
         for (definition.id) |byte| sum +%= byte;
         std.mem.doNotOptimizeAway(sum);
@@ -7398,7 +7401,7 @@ test "a turn keeps the custom providers it started with while session/set_config
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"provider":"local","models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     fixture.host.cfg.provider_set.configured_fn = TurnReader.readDefinition;
     var state: server.ServerState = undefined;
     try fixture.connect(alloc, &state);
@@ -7530,7 +7533,7 @@ const FrameCaptureForCatalogTest = struct {
 /// The configured provider the catalog-wait tests switch to: its catalog answers
 /// with a model name no gated load returns.
 const ConfiguredCatalogForTest = struct {
-    fn bundle(_: ?*anyopaque, _: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+    fn bundle(_: ?*anyopaque, _: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
         return .{ .model_catalog = .{ .fetch_fn = fresh, .reports_connection = true, .refresh_interval_ms = 0 } };
     }
 
@@ -7548,7 +7551,7 @@ const ConfiguredCatalogForTest = struct {
 
 /// The configured provider whose catalog fetch is gated, so a switch to it waits on the fetch.
 const GatedConfiguredForTest = struct {
-    fn bundle(raw: ?*anyopaque, _: *const @import("../core/config/configured_provider.zig").Definition) provider_set.Bundle {
+    fn bundle(raw: ?*anyopaque, _: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
         return .{ .model_catalog = .{ .context = raw, .fetch_fn = GatedCatalogForTest.fetch, .reports_connection = true, .refresh_interval_ms = 0 } };
     }
 };
@@ -7581,7 +7584,7 @@ test "an unrelated request on another connection does not wait for a catalog loa
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7695,7 +7698,7 @@ test "a catalog load whose thread cannot start is fetched by its own request, an
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7746,7 +7749,7 @@ test "a config change joins a cold catalog load in flight and lists its models" 
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7798,7 +7801,7 @@ test "an unrelated request answers while initialize waits for the first catalog 
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7846,7 +7849,7 @@ test "an unrelated request answers while a turn waits for its model capabilities
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7903,7 +7906,7 @@ test "a provider switch during a catalog load neither waits for the load nor is 
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7971,7 +7974,7 @@ test "a provider switch that fetches its catalog does not hold its session's set
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -8066,7 +8069,7 @@ test "a follower connection's session/load does not wait for a provider switch's
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     // Only the switch's fetch is gated. The Gateway catalog has its own gate,
     // which stays open: the session's first load and the follower's due
     // refresh of it answer at once, whenever their threads run.
@@ -8241,7 +8244,7 @@ test "another client's session/new waits for the catalog's first load under the 
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var first: server.ServerState = undefined;
     try fixture.connect(alloc, &first);
     defer first.deinit();
@@ -9182,6 +9185,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,
@@ -9239,6 +9243,8 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
 /// from the hand-built one.
 fn expectAcpSocketIsBuilders(ctx: *AcpContext) !void {
     try libfx.socket.expectSameSocket(handBuiltAcpSocket(ctx), agentRuntimeDeps(ctx));
+    // fx's own binary hands the engine every snapshot function (R-L18g-6).
+    try std.testing.expect(agentRuntimeDeps(ctx).snapshots.filled());
     try libfx.socket.expectSameSocket(
         handBuiltAcpSocket(ctx),
         libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx)),
@@ -9253,7 +9259,7 @@ test "ACP's socket is the shared builder's, field for field, with no saved sessi
     defer alloc.free(home);
 
     // Declared before the state, so the state closes its session before the store ends.
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     var test_host = server.testHost(alloc);
     defer test_host.deinit();
@@ -13489,7 +13495,7 @@ test "fx acp names the subagents a call that concerns them all works on, as the 
     defer alloc.free(home);
 
     // Declared before the state, so the state closes its session before the store ends.
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     var test_host = server.testHost(alloc);
     defer test_host.deinit();
@@ -13540,7 +13546,7 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
     defer alloc.free(home);
 
     // Declared before the state, so the state closes its session before the store ends.
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     var test_host = server.testHost(alloc);
     defer test_host.deinit();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const testing_allocator = @import("shared").testing_allocator;
@@ -44,7 +45,7 @@ const config_runtime = @import("../config/config_runtime.zig");
 const text_utils = @import("shared").text_utils;
 const image_attachments = @import("../images/image_attachments.zig");
 const image_commands = @import("../images/image_commands.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const model_cache_runtime = @import("model_cache_runtime.zig");
 const permission_request = @import("../../libfx/lib.zig").permission_request;
 const approval_decision = @import("../../ui/permissions/approval_decision.zig");
@@ -4377,7 +4378,7 @@ const RoutingUpgradeStatus = struct {
 };
 
 const RoutingWorker = struct {
-    compaction: @import("../output/compaction_activity.zig").State = .{},
+    compaction: @import("../../libfx/activity/activity.zig").compaction_activity.State = .{},
 
     submitted_permission: ?ToolPermissionDecision = null,
     submitted_permission_feedback: [64]u8 = undefined,
@@ -4402,11 +4403,11 @@ const RoutingWorker = struct {
     permission_mode_sync_count: usize = 0,
     agent_turn_settings: worker_runtime.AgentTurnSettings = .{},
 
-    pub fn compactionActivitySnapshot(self: *RoutingWorker) @import("../output/compaction_activity.zig").Snapshot {
+    pub fn compactionActivitySnapshot(self: *RoutingWorker) @import("../../libfx/activity/activity.zig").compaction_activity.Snapshot {
         return self.compaction.snapshot;
     }
 
-    pub fn dismissCompactionActivity(self: *RoutingWorker, id: @import("../output/compaction_activity.zig").OperationId, revision: u64) bool {
+    pub fn dismissCompactionActivity(self: *RoutingWorker, id: @import("../../libfx/activity/activity.zig").compaction_activity.OperationId, revision: u64) bool {
         return self.compaction.dismiss(id, revision);
     }
 
@@ -6321,7 +6322,7 @@ test "app_input_runtime Tab toggles session picker scope before autocomplete" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.workspace_root = workspace;
-    _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home));
+    _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home, image_snapshots.host));
     app.agent().session_persistence.session_picker.active = true;
     app.agent().session_persistence.session_picker.scope = .current_workspace;
     try app.input_runtime.textReplacementState().replace(alloc, "/sk");

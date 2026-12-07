@@ -7,6 +7,7 @@
 //! which moves by value. A load builds its answer before the join takes the audience lock, so no
 //! lock is held across a catalog read and a replay at once.
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const jsonrpc = @import("../../protocol/jsonrpc.zig");
 const acp_types = @import("../../protocol/acp/types.zig");
 const sh_fx = @import("../../protocol/fx/sh_fx.zig");
@@ -508,7 +509,7 @@ const TestServed = struct {
         self.session_arena = .init(alloc);
         errdefer self.session_arena.deinit();
         const session_alloc = self.session_arena.allocator();
-        self.store = try session_adapter.Store.open(session_alloc, self.root);
+        self.store = try session_adapter.Store.open(session_alloc, self.root, image_snapshots.host);
         errdefer self.store.deinit(session_alloc);
         self.v2 = try session_adapter.Session.create(session_alloc, &self.store, self.root, .app, .{
             .preferences = .{ .provider = .gateway, .model = @constCast("m"), .effort = .auto, .fast_mode = false },

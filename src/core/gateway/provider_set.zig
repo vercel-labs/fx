@@ -1,7 +1,7 @@
 const std = @import("std");
 const stream_provider = @import("../../libfx/agent/agent.zig").stream_provider;
-const model_provider = @import("../config/model_provider.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const gateway_provider = @import("gateway_provider.zig");
 const web_search_provider = @import("../../host/tools/web_search_provider.zig");
@@ -67,9 +67,9 @@ pub const Set = struct {
     codex: Bundle,
     grok: Bundle,
     google: Bundle,
-    definitions: []const @import("../config/configured_provider.zig").Definition = &.{},
+    definitions: []const @import("../../libfx/model/model.zig").configured_provider.Definition = &.{},
     /// Builds a configured provider's bundle; `configured_context` is passed through.
-    configured_fn: ?*const fn (?*anyopaque, *const @import("../config/configured_provider.zig").Definition) Bundle = null,
+    configured_fn: ?*const fn (?*anyopaque, *const @import("../../libfx/model/model.zig").configured_provider.Definition) Bundle = null,
     configured_context: ?*anyopaque = null,
 
     pub fn select(self: Set, provider: model_provider.ProviderId) Bundle {
@@ -81,7 +81,7 @@ pub const Set = struct {
             .google => named(self.google, provider.label()),
             .configured => blk: {
                 const factory = self.configured_fn orelse break :blk .{};
-                const registry = @import("../config/configured_provider.zig").Registry{ .definitions = self.definitions };
+                const registry = @import("../../libfx/model/model.zig").configured_provider.Registry{ .definitions = self.definitions };
                 const bound = model_provider.bind(provider, registry) catch break :blk .{};
                 const definition = registry.get(bound.label()).?;
                 // The id is borrowed from `definitions`, which outlive the bundle.
@@ -215,7 +215,7 @@ test "provider set selects each provider's complete route" {
 }
 
 test "a custom connection's stream carries its id for the trace" {
-    const configured_provider = @import("../config/configured_provider.zig");
+    const configured_provider = @import("../../libfx/model/model.zig").configured_provider;
     const Fake = struct {
         fn bundle(_: ?*anyopaque, _: *const configured_provider.Definition) Bundle {
             return .{ .agent_stream = stream_provider.unavailable_provider };

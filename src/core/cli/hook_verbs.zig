@@ -15,7 +15,7 @@ const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
-const hook_engine = @import("../../hooks/hooks.zig");
+const hook_engine = @import("hooks");
 
 const Allocator = std.mem.Allocator;
 

@@ -421,6 +421,14 @@ pub const CommandPlacement = enum {
     }
 };
 
+/// The words of a tool row the engine writes for a front end, which styles
+/// them: fx's own action label, such as `Reading`, and the value the row
+/// names as the engine shows it, or null while the call names none yet.
+pub const ToolRowWords = struct {
+    label: []const u8,
+    value: ?[]const u8 = null,
+};
+
 pub const ToolLifecycleEvent = union(enum) {
     provisional: struct {
         id: ToolLifecycleId,
@@ -524,7 +532,13 @@ pub const ToolLifecycleEvent = union(enum) {
     },
     progress: struct {
         id: ToolLifecycleId,
+        /// The row's text. When the engine words the row, it holds the
+        /// words in `words` with no style.
         text: []const u8,
+        /// The words of a row the engine wrote for a front end to style
+        /// (plan row L18g-7); null for a row whose `text` the host wrote
+        /// with its styles. Borrowed for this push only.
+        words: ?ToolRowWords = null,
         /// What a finished `subagent` call's result says, when this row
         /// shows it before core settles the call's end. Borrowed for this
         /// push only.

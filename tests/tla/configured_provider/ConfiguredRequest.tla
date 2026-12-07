@@ -1,7 +1,7 @@
 --------------------------- MODULE ConfiguredRequest ---------------------------
 (***************************************************************************)
 (* What fx sends to a custom model connection                              *)
-(* (src/core/config/configured_provider.zig, src/gateway/) over one live   *)
+(* (src/libfx/model/configured_provider.zig, src/gateway/) over one live   *)
 (* session: which effort level and which request fields reach the wire,    *)
 (* the notice for a configured effort the model does not offer, and the    *)
 (* request after a reply that ran out of output tokens with nothing        *)

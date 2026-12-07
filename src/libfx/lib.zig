@@ -44,7 +44,7 @@ pub const Store = session_adapter.Store;
 pub const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 pub const provider_set = @import("../core/gateway/provider_set.zig");
 pub const stream_provider = @import("agent/agent.zig").stream_provider;
-pub const agent_steps = @import("../core/config/agent_steps.zig");
+pub const agent_steps = model.agent_steps;
 pub const host = @import("host/host.zig");
 /// The workspace socket's types: the folders a session may act in and the
 /// context contract.
@@ -52,6 +52,15 @@ pub const workspace = @import("workspace/workspace.zig");
 /// Agent profiles: a profile's type, its rules and its parse. The host reads
 /// the profile files and gives the engine a loaded profile.
 pub const profiles = @import("profiles/profiles.zig");
+/// The model tables: providers and models, their limits and capabilities,
+/// how images reach them, and custom model connections.
+pub const model = @import("model/model.zig");
+/// What a running turn shows while it works: activity, clocks and the
+/// compaction row.
+pub const activity = @import("activity/activity.zig");
+/// The engine's image data: limits, media types, dimensions and the images
+/// a tool result carries.
+pub const images = @import("images/images.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;
@@ -62,12 +71,11 @@ pub const io_mod = @import("shared").io;
 pub const http_config = @import("mcp/mcp.zig").http_config;
 pub const openai_codex = @import("../gateway/openai_codex.zig");
 pub const google_gemini = @import("../gateway/google_gemini.zig");
-pub const configured_provider = @import("../core/config/configured_provider.zig");
+pub const configured_provider = model.configured_provider;
 pub const provider_catalog = @import("../core/auth/provider_catalog.zig");
-pub const model_provider = @import("../core/config/model_provider.zig");
+pub const model_provider = model.model_provider;
 pub const oauth_transport = @import("../core/auth/oauth_transport.zig");
 pub const model_catalog = @import("../core/gateway/model_catalog.zig");
-pub const output_contracts = @import("../core/output/output_contracts.zig");
 pub const vercel_model_policy = @import("../gateway/vercel_model_policy.zig");
 // The engine files and build options src/protocol/libfx/ reaches; later slices replace them with API names.
 pub const build_options = @import("build_options");
@@ -94,18 +102,18 @@ pub const quiesce = @import("quiesce/quiesce.zig");
 pub const session = @import("session/session.zig");
 pub const session_codec = @import("session/session.zig").session_codec;
 pub const session_adapter = @import("session/session.zig").session_adapter;
-pub const context_limits = @import("../core/config/context_limits.zig");
+pub const context_limits = model.context_limits;
 pub const model_tool_schema = @import("tools/tools.zig").model_tool_schema;
 pub const agent_runtime = @import("agent/agent.zig").agent_runtime;
 pub const display_width = @import("shared").display_width;
-pub const compaction_activity = @import("../core/output/compaction_activity.zig");
+pub const compaction_activity = activity.compaction_activity;
 pub const command_output_content = @import("tools/tools.zig").command_output_content;
 pub const file_mutation_contract = @import("tools/tools.zig").file_mutation_contract;
-pub const activity_status = @import("../core/output/activity_status.zig");
+pub const activity_status = activity.activity_status;
 pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
 pub const agent_frame = @import("shared").agent_frame;
 pub const recovery_prompt = @import("shared").recovery_prompt;
-pub const model_capabilities = @import("../core/config/model_capabilities.zig");
+pub const model_capabilities = model.model_capabilities;
 pub const mode_registry = @import("modes/modes.zig").mode_registry;
 
 // The engine areas the host (src/main.zig, src/core/app/, src/core/cli/) reaches through
@@ -158,7 +166,6 @@ pub const direct_command = @import("permissions/permissions.zig").direct_command
 pub const permission_gate = @import("permissions/permissions.zig").permission_gate;
 pub const permission_request = @import("permissions/permissions.zig").permission_request;
 pub const permissions = @import("permissions/permissions.zig");
-pub const review_record = @import("permissions/permissions.zig").review_record;
 pub const session_permission_state = @import("permissions/permissions.zig").session_permission_state;
 pub const agent_execution_memory = @import("agent/agent.zig").runtime_execution_memory;
 pub const agent_lifecycle = @import("agent/agent.zig").runtime_lifecycle;

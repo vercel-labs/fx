@@ -3,7 +3,7 @@ const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const session_codec = @import("../../libfx/lib.zig").session_codec;
 const builtin = @import("builtin");
-const model_provider = @import("../config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const http_pool = @import("shared").http_pool;
 
 const Allocator = std.mem.Allocator;
@@ -14,7 +14,7 @@ pub const Runtime = struct {
     alloc: Allocator,
     active_provider: model_provider.ProviderId = .gateway,
     model: std.ArrayList(u8) = .empty,
-    definitions: @import("../config/configured_provider.zig").Registry = .{},
+    definitions: @import("../../libfx/model/model.zig").configured_provider.Registry = .{},
     model_requests_blocked: bool = false,
     /// Process-long pooled HTTP client for gateway chat traffic. Heap-allocated
     /// so the pointer stays stable when this Runtime is copied by value; null

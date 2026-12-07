@@ -1,4 +1,6 @@
 const std = @import("std");
+const review_record = @import("host/permissions/review_record.zig");
+const image_snapshots = @import("builtins/image_snapshots.zig");
 const agents = @import("core/agents/agents.zig");
 const agent_prompts = @import("core/app/agent_prompts.zig");
 const builtin = @import("builtin");
@@ -82,11 +84,11 @@ const trace_sink = @import("libfx/lib.zig").trace_sink;
 const diagnostics = @import("core/workspace/diagnostics.zig");
 const statusline_identity = @import("core/workspace/statusline_identity.zig");
 const collections = @import("shared").collections;
-const agent_steps = @import("core/config/agent_steps.zig");
+const agent_steps = @import("libfx/model/model.zig").agent_steps;
 const config_runtime = @import("core/config/config_runtime.zig");
-const model_provider = @import("core/config/model_provider.zig");
+const model_provider = @import("libfx/model/model.zig").model_provider;
 const js_host_prompt_history = @import("host/session/js_host_prompt_history.zig");
-const model_capabilities = @import("core/config/model_capabilities.zig");
+const model_capabilities = @import("libfx/model/model.zig").model_capabilities;
 const prompt_policy = @import("core/config/prompt_policy.zig");
 const builtin_commands = @import("builtins/commands.zig");
 const command_specs = @import("core/slash_commands/command_specs.zig");
@@ -823,6 +825,8 @@ const App = struct {
             usage_host.host(io_mod.homeDir() orelse ""),
         );
         app_session_runtime.Persistence.initInto(&app.main_agent.session_persistence);
+        app.main_agent.session_persistence.snapshots = image_snapshots.host;
+        app.main_agent.worker.snapshots = image_snapshots.host;
         InputRuntime.initInto(&app.input_runtime);
         SessionRuntime.initInto(&app.main_agent.session, max_history_turns);
         app.main_agent.worker.trace_agent = "main";
@@ -2174,7 +2178,7 @@ const App = struct {
         try InputSubmitRuntime.submitUserPrompt(self, text);
     }
 
-    pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
+    pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("libfx/activity/activity.zig").compaction_activity.OperationId) !bool {
         if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
         const model = try std.heap.c_allocator.dupe(u8, provider_runtime.modelOf(self, agent));
         errdefer std.heap.c_allocator.free(model);
@@ -2969,7 +2973,7 @@ const App = struct {
         }
     }
 
-    pub fn processQueuedWork(self: *App, agent: *agents.Agent, work: WorkItem, failure_provenance: *?@import("core/output/compaction_activity.zig").ErrorProvenance) !void {
+    pub fn processQueuedWork(self: *App, agent: *agents.Agent, work: WorkItem, failure_provenance: *?@import("libfx/activity/activity.zig").compaction_activity.ErrorProvenance) !void {
         const result = switch (work) {
             .prompt => |job| AgentAppRuntime.processQueuedPrompt(
                 self,
@@ -5109,7 +5113,7 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
     const ws = try std.testing.allocator.dupe(u8, home);
     defer std.testing.allocator.free(ws);
 
-    var store = try test_session_adapter.Store.open(std.testing.allocator, home);
+    var store = try test_session_adapter.Store.open(std.testing.allocator, home, image_snapshots.host);
     defer store.deinit(std.testing.allocator);
     var model = "test-model".*;
     const sess = try test_session_adapter.Session.create(std.testing.allocator, &store, ws, .app, .{
@@ -5127,6 +5131,7 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
     try app.main_agent.session_persistence.pending_input_restore.queue(
         sess.id(),
         sess.pendingInputsReader(),
+        image_snapshots.host,
     );
     try app.main_agent.session_persistence.pending_input_restore.startQueued();
     @import("core/app/restore_test_controls.zig").awaitRunning(&app.main_agent.session_persistence.pending_input_restore);
@@ -5322,7 +5327,10 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // stops fx acp with SIGTERM does not count a crash.
     hooks_host.installClosingExitSignals(&hooks_host.surface_exit_signals);
     defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
-    return acp_server.run(alloc, cfg);
+    // fx's own binary saves its auto reviews under FX_DEBUG_REVIEW_RECORD=1; the SDK builds never do.
+    var served = cfg;
+    served.review_recorder = review_record.recorder;
+    return acp_server.run(alloc, served);
 }
 
 fn handleSigWinchNative(_: std.posix.SIG) callconv(.c) void {
@@ -6093,7 +6101,6 @@ test {
     _ = @import("libfx/lib.zig").journal;
     _ = @import("protocol/libfx/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
-    _ = @import("hooks/hooks.zig");
     _ = @import("core/hooks_host/hooks_host.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/mcp_host/host.zig");
@@ -6115,8 +6122,8 @@ test {
     _ = @import("libfx/quiesce/quiesce.zig");
     _ = @import("libfx/continuation/continuation.zig");
     _ = @import("napi_fetch_state.zig");
-    _ = @import("core/config/model_provider.zig");
-    _ = @import("core/config/configured_provider.zig");
+    _ = @import("libfx/model/model.zig").model_provider;
+    _ = @import("libfx/model/model.zig").configured_provider;
     _ = @import("core/shortcuts/shortcuts.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
     _ = @import("gateway/function_tools.zig");
@@ -6133,7 +6140,7 @@ test {
     _ = @import("protocol/acp/types.zig");
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("core/mcp_host/model.zig");
-    _ = @import("core/output/activity_status.zig");
+    _ = @import("libfx/activity/activity.zig").activity_status;
     _ = @import("libfx/lib.zig").agent_runtime;
     _ = @import("libfx/lib.zig").execution_memory;
     _ = @import("libfx/lib.zig").assistant_stream;
@@ -6334,7 +6341,7 @@ test {
     _ = @import("core/execution/command_runner.zig");
     _ = @import("libfx/lib.zig").direct_command;
     _ = @import("host/permissions/auto_classifier.zig");
-    _ = @import("libfx/lib.zig").review_record;
+    _ = @import("host/permissions/review_record.zig");
     _ = @import("libfx/lib.zig").command_admission;
     _ = @import("libfx/lib.zig").mcp_tool_result;
     _ = @import("libfx/lib.zig").mcp_tool_search;
@@ -6342,7 +6349,7 @@ test {
     _ = @import("libfx/lib.zig").mcp_project_config;
     _ = @import("acp/mcp_servers.zig");
     _ = @import("libfx/lib.zig").mcp_elicitation_interaction;
-    _ = @import("core/config/model_capabilities.zig");
+    _ = @import("libfx/model/model.zig").model_capabilities;
     _ = @import("core/output/output_contracts.zig");
     _ = @import("core/output/session_list_text.zig");
     _ = @import("core/workspace/pathing.zig");
@@ -14167,7 +14174,7 @@ test "wait card: a subagent's pick that a ConfigChange hook allows reaches the s
     defer alloc.free(hooks_path);
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_text);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    const hook_engine = @import("hooks/hooks.zig");
+    const hook_engine = @import("hooks");
     {
         var parsed = try hook_engine.config.parse(alloc, hooks_text, .{ .layer = .profile, .workspace_root = home });
         defer parsed.deinit(alloc);

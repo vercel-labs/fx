@@ -15,7 +15,7 @@
 #   compaction-progress-mutation-clock-back  a clock set back takes the wait back            CountNeverFalls
 #   compaction-progress-mutation-jump-counts a clock set forward counts as waiting           JumpEarnsNothing
 #
-# Then run the driver, which walks src/core/output/compaction_progress.zig
+# Then run the driver, which walks src/libfx/activity/compaction_progress.zig
 # along the model's graph:
 #   bun tests/tla/drivers/compaction_progress/driver.ts --self-check
 #

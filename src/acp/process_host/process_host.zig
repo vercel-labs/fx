@@ -6,6 +6,7 @@
 //! host only through this file (R1.7); the session table beside it is internal.
 
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const builtin = @import("builtin");
 const io_mod = @import("shared").io;
 const acp_config = @import("../config.zig");
@@ -129,9 +130,9 @@ pub fn ProcessHost(comptime Session: type) type {
 fn openStore(alloc: Allocator, cfg: acp_config.Config) ?session_adapter.Store {
     if (comptime host_target.is_wasm) return null;
     const opened = if (cfg.home_override) |home|
-        session_adapter.Store.open(alloc, home)
+        session_adapter.Store.open(alloc, home, image_snapshots.host)
     else
-        session_adapter.Store.openFromEnv(alloc);
+        session_adapter.Store.openFromEnv(alloc, image_snapshots.host);
     return opened catch |err| {
         debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
         return null;

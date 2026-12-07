@@ -11,13 +11,16 @@ const provider_set = @import("../core/gateway/provider_set.zig");
 const host = @import("../libfx/lib.zig").host;
 const host_attachments = @import("../libfx/lib.zig").host_attachments;
 const credentials = @import("../core/auth/credentials.zig");
-const model_provider = @import("../core/config/model_provider.zig");
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const prompt_policy = @import("../core/config/prompt_policy.zig");
 const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const types = @import("shared").types;
 
 pub const Config = struct {
+    /// Saves each auto review send: `fx acp` fills it with fx's own
+    /// recorder, and the SDK builds leave it empty.
+    review_recorder: ?@import("../host/permissions/auto_classifier.zig").ReviewRecorder = null,
     auth_mode: credentials.AuthMode = .local,
     default_model: []const u8,
     default_agent_step_limit: usize,

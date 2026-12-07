@@ -1,4 +1,4 @@
-//! Saves each auto-mode safety review request and the reviewer's answer on this machine when FX_DEBUG_REVIEW_RECORD=1, so real reviews can be replayed. WebAssembly builds never record, so this code is compiled out there. fx never reads or uploads these files. They hold the exact request, which can include the action's full text and the tool results the reviewer saw.
+//! Saves each auto-mode safety review request and the reviewer's answer on this machine when FX_DEBUG_REVIEW_RECORD=1, so real reviews can be replayed. Only fx's own binary records: its hosts hand `recorder` to the auto reviewer, and the SDK builds leave the reviewer's recorder empty. WebAssembly builds never record, so this code is compiled out there. fx never reads or uploads these files. They hold the exact request, which can include the action's full text and the tool results the reviewer saw.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -7,28 +7,16 @@ const host_target = @import("shared").target;
 const io_mod = @import("shared").io;
 const local_time = @import("shared").local_time;
 const profile_paths = @import("shared").profile_paths;
+const auto_classifier = @import("auto_classifier.zig");
 
 const testing = std.testing;
 
 /// One review send and its outcome, as `append` saves it.
-pub const Send = struct {
-    /// The tool call whose action this review judged.
-    target_call_id: []const u8,
-    /// Which send this is for the review, starting at 1.
-    attempt: usize,
-    /// "first" for the review itself, "confirm" for the fresh second review that checks a caution.
-    review: []const u8,
-    /// The reviewer model the request was sent to.
-    model: []const u8,
-    /// The exact request body fx sent.
-    payload: []const u8,
-    /// The send's outcome name, such as `answered` or `timed_out`.
-    result: []const u8,
-    /// The reviewer's decision arguments when it answered, empty otherwise.
-    answer: []const u8,
-    /// Milliseconds from the send to its outcome.
-    elapsed_ms: u32,
-};
+pub const Send = auto_classifier.ReviewRecorder.Send;
+
+/// fx's own recorder, which its TUI, `fx ask` and `fx acp` hand the auto
+/// reviewer. The SDK builds never reach this file.
+pub const recorder: auto_classifier.ReviewRecorder = .{ .enabled = enabled, .append = append };
 
 /// The JSON object one saved line holds. Its fields are written in this order.
 const Line = struct {

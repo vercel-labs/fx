@@ -1,6 +1,6 @@
 //! A JSON-lines shell around the real image route core, for the Bun drivers.
 //!
-//! Built from `src/core/images/image_route.zig` (or a planted-bug copy of it)
+//! Built from `src/libfx/model/image_route.zig` (or a planted-bug copy of it)
 //! as the `image_route` module. On start it prints the core's zero state. Then
 //! it reads one event per line and prints one line per event:
 //!

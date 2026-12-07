@@ -9,8 +9,8 @@ const command_admission = @import("../../permissions/permissions.zig").command_a
 const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const profiles = @import("../../profiles/profiles.zig");
 const review_contract = @import("review_contract.zig");
-const model_capabilities = @import("../../../core/config/model_capabilities.zig");
-const model_provider = @import("../../../core/config/model_provider.zig");
+const model_capabilities = @import("../../model/model.zig").model_capabilities;
+const model_provider = @import("../../model/model.zig").model_provider;
 const model_catalog = @import("../../../core/gateway/model_catalog.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
@@ -21,7 +21,8 @@ const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_preparation = @import("../tool_preparation.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const context_contract = @import("../../workspace/workspace.zig").context_contract;
-const compaction_activity = @import("../../../core/output/compaction_activity.zig");
+const compaction_activity = @import("../../activity/activity.zig").compaction_activity;
+const SnapshotHost = @import("../../images/images.zig").SnapshotHost;
 const turn_event = @import("turn_event.zig");
 const debug_trace = @import("shared").debug_trace;
 const model_context_encoding = @import("shared").model_context_encoding;
@@ -278,6 +279,9 @@ pub const AgentRuntimeDeps = struct {
     /// workspace path leave it false. Other attached files reach the model the
     /// same way through the prompt's `attached_files`.
     image_folder_rules: bool = false,
+    /// Reads and measures the turn's image snapshots. The engine never opens
+    /// a snapshot itself (`tests/tla/libfx/Sockets.tla` `ImagesThroughSocket`).
+    snapshots: SnapshotHost = .{},
     live_tool_authority: ?LiveToolAuthorityProvider = null,
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,

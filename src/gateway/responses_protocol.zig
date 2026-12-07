@@ -1,7 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const stream_provider = @import("../libfx/agent/agent.zig").stream_provider;
-const model_provider = @import("../core/config/model_provider.zig");
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const types = @import("shared").types;
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -9,7 +9,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 const json_depth = @import("shared").json_depth;
 const json_comparison = @import("shared").json_comparison;
 const text_utils = @import("shared").text_utils;
-const served_model = @import("../core/config/served_model.zig");
+const served_model = @import("../libfx/model/model.zig").served_model;
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
     const source = replay orelse return null;

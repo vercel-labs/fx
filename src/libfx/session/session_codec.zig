@@ -1,14 +1,14 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
-const image_attachments = @import("../../core/images/image_attachments.zig");
-const image_data = @import("../../core/images/image_data.zig");
+const attachment_rules = @import("../images/images.zig").attachment_rules;
+const image_data = @import("../images/images.zig").image_data;
 const session = @import("session.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const mem_utils = @import("shared").mem_utils;
 const types = @import("shared").types;
 const captured_command = @import("../tools/tools.zig").captured_command;
-const model_provider = @import("../../core/config/model_provider.zig");
-const context_limits = @import("../../core/config/context_limits.zig");
+const model_provider = @import("../model/model.zig").model_provider;
+const context_limits = @import("../model/model.zig").context_limits;
 const credential_authority = @import("../../core/auth/credential_authority.zig");
 const text_utils = @import("shared").text_utils;
 const json_decode = @import("shared").json_decode;
@@ -2826,7 +2826,7 @@ fn parseInlineImageBytes(
         }
         const name = imageName(ref_value.string) orelse return error.InvalidSessionFormat;
         const size = try requireUsize(image, "inline_size");
-        if (size == 0 or size > image_attachments.max_image_bytes) return error.InvalidSessionFormat;
+        if (size == 0 or size > attachment_rules.max_image_bytes) return error.InvalidSessionFormat;
         const bytes = try resolver.resolve(alloc, name, size);
         if (bytes) |staged| if (staged.len != size) {
             alloc.free(staged);
@@ -2879,7 +2879,7 @@ fn imageAttachmentObject(value: std.json.Value) !std.json.ObjectMap {
 /// Content integrity beyond the payload envelope is verified at request time
 /// by `loadVerifiedSnapshot`.
 fn validateInlineImageBytes(bytes: []const u8, media_type: []const u8) !void {
-    if (bytes.len == 0 or bytes.len > image_attachments.max_image_bytes) {
+    if (bytes.len == 0 or bytes.len > attachment_rules.max_image_bytes) {
         return error.InvalidSessionFormat;
     }
     const detected = image_data.detectMediaTypeFromBytes(bytes) orelse

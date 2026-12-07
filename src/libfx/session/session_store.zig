@@ -1,7 +1,9 @@
 const std = @import("std");
 const config_runtime = @import("../../core/config/config_runtime.zig");
 const debug_trace = @import("shared").debug_trace;
-const image_attachments = @import("../../core/images/image_attachments.zig");
+const SnapshotHost = @import("../images/images.zig").SnapshotHost;
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (@import("builtin").is_test) @import("../../builtins/image_snapshots.zig").host else {};
 const io_mod = @import("shared").io;
 const profile_paths = @import("shared").profile_paths;
 const session = @import("session.zig");
@@ -45,8 +47,8 @@ pub const generateSessionId = paths.generateSessionId;
 /// use. The turn keeps the bytes (D44), and a saved session saves them as
 /// its blob (D89), which requests name instead of a copy here. The caller
 /// frees the result; `temp_dir` keeps the folder's path.
-pub fn imageSnapshotTempDir(alloc: Allocator, temp_dir: *?[]u8) ![]u8 {
-    if (temp_dir.* == null) temp_dir.* = try image_attachments.createTempSnapshotDir(alloc);
+pub fn imageSnapshotTempDir(alloc: Allocator, temp_dir: *?[]u8, snapshots: SnapshotHost) ![]u8 {
+    if (temp_dir.* == null) temp_dir.* = try snapshots.createTempDir(alloc);
     return alloc.dupe(u8, temp_dir.*.?);
 }
 pub const ReadOnlyDetail = store_types.ReadOnlyDetail;
@@ -131,6 +133,9 @@ pub const Store = struct {
     home_dir: []u8,
     workspace_root: []u8,
     canonical_root: session_log.Root,
+    /// Captures the images a v1 session kept only by their file's path, when
+    /// the session format converts it (`v1_conversion.readMember`).
+    snapshots: SnapshotHost = .{},
     // How many sessions one resume page yields before flagging `has_more`.
     // Carried on the value so it propagates through the by-value page chain;
     // the UI sets it from the visible screen height.
@@ -909,10 +914,10 @@ test "session snapshot locator resolver rejects symlink leaves and directories" 
         );
         try std.testing.expectError(
             error.ImageSnapshotPathUnsafe,
-            image_attachments.loadVerifiedSnapshot(
+            test_snapshots.loadVerified(
                 alloc,
                 history[0].assistant.user.images[0],
-                .{},
+                null,
             ),
         );
     }

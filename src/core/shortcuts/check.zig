@@ -1,6 +1,6 @@
 const std = @import("std");
 const types = @import("shared").types;
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 
 /// Why a personal shortcut preset cannot be applied to the agent on screen.
 /// Each refusal leaves the current model, effort, and speed untouched.

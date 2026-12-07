@@ -16,10 +16,10 @@ const language_script = @import("shared").language_script;
 const tool_result_errors = @import("../tools/tools.zig").tool_result_errors;
 const toolbox = @import("../tools/tools.zig").toolbox;
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
-const image_attachments = @import("../../core/images/image_attachments.zig");
+const attachment_rules = @import("../images/images.zig").attachment_rules;
 const compactor = @import("../compactor/compactor.zig");
-const model_provider = @import("../../core/config/model_provider.zig");
-const served_model = @import("../../core/config/served_model.zig");
+const model_provider = @import("../model/model.zig").model_provider;
+const served_model = @import("../model/model.zig").served_model;
 pub const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 pub const command_replay_store = @import("command_replay_store.zig");
 pub const session_child_store = @import("session_child_store.zig");
@@ -387,7 +387,7 @@ pub fn collect_image_catalog(
         if (previous_id == attachment.id) return error.DuplicateImageId;
         previous_id = attachment.id;
     }
-    std.debug.assert(image_attachments.imageAttachmentsSortedById(catalog));
+    std.debug.assert(attachment_rules.imageAttachmentsSortedById(catalog));
     return catalog;
 }
 
@@ -519,7 +519,7 @@ const LegacyImagePlaceholderIterator = struct {
         const relative_start = std.mem.find(u8, self.text[self.offset..], prefix) orelse
             return null;
         const start = self.offset + relative_start;
-        if (image_attachments.matchImagePlaceholder(self.text, start)) |match| {
+        if (attachment_rules.matchImagePlaceholder(self.text, start)) |match| {
             self.offset = start + match.length;
             return .{ .id = match.id, .start = start, .length = match.length };
         }
@@ -626,7 +626,7 @@ fn rebuilt_legacy_turn_text(
         std.debug.assert(placeholder.start >= cursor);
         std.debug.assert(placeholder.start + placeholder.length <= text.len);
         rebuilt.writer.writeAll(text[cursor..placeholder.start]) catch return error.OutOfMemory;
-        image_attachments.writeImagePlaceholder(&rebuilt.writer, repair.assigned_id) catch return error.OutOfMemory;
+        attachment_rules.writeImagePlaceholder(&rebuilt.writer, repair.assigned_id) catch return error.OutOfMemory;
         cursor = placeholder.start + placeholder.length;
     }
     rebuilt.writer.writeAll(text[cursor..]) catch return error.OutOfMemory;
@@ -771,7 +771,7 @@ test "legacy image repair rewrites repeated per-turn ordinals to stable session 
 
     var first_badge: std.Io.Writer.Allocating = .init(alloc);
     defer first_badge.deinit();
-    _ = try image_attachments.expandPlaceholdersWithBadges(
+    _ = try attachment_rules.expandPlaceholdersWithBadges(
         alloc,
         &first_badge.writer,
         history[0].assistant.user.text,
@@ -785,7 +785,7 @@ test "legacy image repair rewrites repeated per-turn ordinals to stable session 
 
     var second_badge: std.Io.Writer.Allocating = .init(alloc);
     defer second_badge.deinit();
-    _ = try image_attachments.expandPlaceholdersWithBadges(
+    _ = try attachment_rules.expandPlaceholdersWithBadges(
         alloc,
         &second_badge.writer,
         history[1].assistant.user.text,
@@ -799,12 +799,12 @@ test "legacy image repair rewrites repeated per-turn ordinals to stable session 
 
     const catalog = try collect_image_catalog(alloc, &history, &.{});
     defer freeImageAttachmentSlice(alloc, catalog);
-    const authorized = try image_attachments.resolve_authorized_images(alloc, catalog, &.{2});
+    const authorized = try attachment_rules.resolve_authorized_images(alloc, catalog, &.{2});
     defer alloc.free(authorized);
     try std.testing.expectEqual(@as(usize, 1), authorized.len);
     try std.testing.expectEqualStrings("/tmp/legacy-second.png", authorized[0].path);
 
-    const bounds = try image_attachments.calculate_next_image_id(catalog);
+    const bounds = try attachment_rules.calculate_next_image_id(catalog);
     try std.testing.expectEqual(@as(?usize, 2), bounds.maximum_id);
     try std.testing.expectEqual(@as(usize, 3), bounds.next_id);
 }
@@ -1276,7 +1276,7 @@ test "legacy image repair binds transcript and Vision authorization to reserved 
     _ = try repair_legacy_zero_image_ids(std.testing.allocator, &history);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const expanded = try image_attachments.expandPlaceholdersWithBadges(
+    const expanded = try attachment_rules.expandPlaceholdersWithBadges(
         alloc,
         &out.writer,
         history[1].assistant.user.text,
@@ -1285,7 +1285,7 @@ test "legacy image repair binds transcript and Vision authorization to reserved 
     );
     const catalog = try collect_image_catalog(alloc, &history, &.{});
     defer freeImageAttachmentSlice(alloc, catalog);
-    const authorized = try image_attachments.resolve_authorized_images(alloc, catalog, &.{ 1, 2 });
+    const authorized = try attachment_rules.resolve_authorized_images(alloc, catalog, &.{ 1, 2 });
     defer alloc.free(authorized);
 
     try std.testing.expect(expanded.expanded_any);

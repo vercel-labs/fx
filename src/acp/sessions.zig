@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../builtins/image_snapshots.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("shared").io;
@@ -58,13 +59,13 @@ const workspace_config = @import("../libfx/mcp/mcp.zig").workspace_config;
 const config_runtime = @import("../core/config/config_runtime.zig");
 const permissions = @import("../libfx/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
-const model_capabilities = @import("../core/config/model_capabilities.zig");
+const model_capabilities = @import("../libfx/model/model.zig").model_capabilities;
 const provider_set = @import("../core/gateway/provider_set.zig");
 const host = @import("../libfx/lib.zig").host;
 const host_target = @import("shared").target;
 const image_attachments = @import("../core/images/image_attachments.zig");
 const credentials = @import("../core/auth/credentials.zig");
-const model_provider = @import("../core/config/model_provider.zig");
+const model_provider = @import("../libfx/model/model.zig").model_provider;
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const types = @import("shared").types;
 const testing_allocator = @import("shared").testing_allocator;
@@ -2704,7 +2705,7 @@ test "ACP load of the active session keeps its subagent host and the session it 
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -3489,7 +3490,7 @@ test "ACP session tests refresh the model catalog without AI Gateway" {
     defer test_host.deinit();
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     var msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
         .method = "session/new",
@@ -3576,7 +3577,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             state.configured_ultrafast_mode = baseline;
             state.process_ultrafast_override = process;
             state.ultrafast_mode = process orelse baseline;
-            state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+            state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
             var msg = jsonrpc.Message{
                 .id = .{ .integer = 1 },
                 .method = "session/new",
@@ -3655,7 +3656,7 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     state.host.cfg.allow_acp_mcp = false;
 
     var new_msg = jsonrpc.Message{
@@ -3772,7 +3773,7 @@ test "ACP new and loaded sessions provide a writable subagent host" {
     {
         var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
         defer state.deinit();
-        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
         var new_msg = jsonrpc.Message{
             .id = .{ .integer = 1 },
@@ -3871,7 +3872,7 @@ test "two callers that stop one session's subagent host at once stop it only onc
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&state, arena, &new_msg);
     const session = server.firstSession(&state).?;
@@ -3933,7 +3934,7 @@ test "a session/close that stops the subagent host while another caller stops it
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&state, arena, &new_msg);
     const session = server.firstSession(&state).?;
@@ -3994,7 +3995,7 @@ test "fx acp's end stops a session's subagent host only after the session's clos
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     var state_open = true;
     defer if (state_open) state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&state, arena, &new_msg);
     try std.testing.expect(server.firstSession(&state).?.subagent_host != null);
@@ -4045,7 +4046,7 @@ test "a client that joins after the last holder decided to close never holds the
     var owner = try initAcpSessionTestState(&test_host, arena, workspace_path, owner_capture);
     owner.connection_id = 1;
     defer owner.deinit();
-    owner.host.store = try session_adapter.Store.open(owner.host.alloc, home_path);
+    owner.host.store = try session_adapter.Store.open(owner.host.alloc, home_path, image_snapshots.host);
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&owner, arena, &new_msg);
     const session = server.firstSession(&owner).?;
@@ -4125,7 +4126,7 @@ test "a switch away from a session drops the reports its host queued and closes 
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -4220,7 +4221,7 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     defer test_host.deinit();
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     // 101 v2 root sessions: one more than a page holds, so the listing takes two pages.
     const v2_session_count: u64 = 101;
@@ -4363,7 +4364,7 @@ test "a session list leaves updatedAt out for a time past 9999 and keeps a norma
     defer test_host.deinit();
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     const normal = try state.host.store.?.manager.openImport(.{ .id = "list-normal", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
     defer normal.release();
@@ -4427,7 +4428,7 @@ test "a reload under another cwd is refused and keeps the queue, and a libfx/new
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -5486,7 +5487,7 @@ test "the owner's load with a new system prompt during a turn is answered, and t
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     var frames = JoinFrames{ .alloc = alloc };
     defer frames.deinit();
     state.writer = frame_writer.Writer.initCallback(&frames, JoinFrames.write);
@@ -5544,7 +5545,7 @@ test "a joined client's load with a new system prompt during the owner's turn is
     // The owner's state grows the table with its arena, so the table frees with it.
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     var owner_frames = JoinFrames{ .alloc = alloc };
     defer owner_frames.deinit();
     state.writer = frame_writer.Writer.initCallback(&owner_frames, JoinFrames.write);
@@ -5600,7 +5601,7 @@ test "a changed client system prompt is saved with its session, and a restore re
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
     var frames = JoinFrames{ .alloc = alloc };
     defer frames.deinit();
     state.writer = frame_writer.Writer.initCallback(&frames, JoinFrames.write);
@@ -5711,7 +5712,7 @@ test "a session/load replays a failed shell call with its saved display output, 
     state.credential_source = .host_managed;
     state.host.cfg.allow_acp_mcp = false;
     state.host.cfg.home_override = home_path;
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&state, arena, &new_msg);
@@ -5791,7 +5792,7 @@ test "a session/load replays a saved subagent call with its report, as these byt
     state.credential_source = .host_managed;
     state.host.cfg.allow_acp_mcp = false;
     state.host.cfg.home_override = home_path;
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&state, arena, &new_msg);
@@ -5874,7 +5875,7 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
         state.credential_source = .host_managed;
         state.host.cfg.allow_acp_mcp = false;
         state.host.cfg.home_override = home_path;
-        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
         var new_msg = jsonrpc.Message{
             .id = .{ .integer = 1 },
@@ -6040,7 +6041,7 @@ test "a session/load replays every kind of saved item with the same bytes for ea
         state.credential_source = .host_managed;
         state.host.cfg.allow_acp_mcp = false;
         state.host.cfg.home_override = home_path;
-        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
         if (client.rich) {
             state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .prompt_delivery });
             state.client_compaction = true;
@@ -6204,7 +6205,7 @@ test "a session's info, usage and config options reach each kind of client with 
         state.credential_source = .host_managed;
         state.host.cfg.allow_acp_mcp = false;
         state.host.cfg.home_override = home_path;
-        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
         if (client.rich) state.extensions = sh_fx.Set.initMany(&.{.permission_mode});
         // A model with a context window, two effort levels and a fast lane, so the usage
         // update is sent and the effort and fast options are listed.
@@ -6273,7 +6274,7 @@ test "eb03: a failed ACP restore notice leaves the accepted input pending for th
     state.credential_source = .host_managed;
     state.host.cfg.allow_acp_mcp = false;
     state.host.cfg.home_override = home_path;
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -6379,7 +6380,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
     state.credential_source = .host_managed;
     state.host.cfg.allow_acp_mcp = false;
     state.host.cfg.home_override = home_path;
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -6490,7 +6491,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     state.credential_source = .host_managed;
     state.host.cfg.allow_acp_mcp = false;
     state.host.cfg.home_override = home_path;
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },

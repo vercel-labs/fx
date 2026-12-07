@@ -12,7 +12,7 @@ const terminal_ui_projection = @import("../terminal/ui_projection.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const env_settings = @import("../config/env_settings.zig");
 const picker_state = @import("../input/picker_state.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -30,7 +30,7 @@ const types = @import("shared").types;
 const file_index = @import("../workspace/file_index.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
-const activity_runtime = @import("../output/activity_runtime.zig");
+const activity_runtime = @import("../../libfx/activity/activity.zig").activity_runtime;
 const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
@@ -55,6 +55,7 @@ const resume_projection = @import("../../ui/transcript/resume_projection.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const theme_loading = @import("../../host/theme/theme_loading.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
@@ -526,9 +527,9 @@ pub fn Runtime(comptime App: type) type {
 
             // Resolve the target first so the retint rewrites the old theme's
             // escapes into the new theme's, custom pairs included.
-            const prior_theme = shared_theme.current();
+            const prior_theme = active_theme.current();
             var resolved_target: ?shared_theme.Theme = null;
-            if (shared_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
+            if (active_theme.sourceName() orelse ui_render.explicitThemeName()) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
                 // builtin fallback, same rule as startup, keeping the mod pin
                 // taken at startup so mid-session updates never mix versions.
@@ -4562,9 +4563,9 @@ const CoordinatorTestWorker = struct {
     cancel_requested: bool = false,
     cancel_continues_turn: bool = false,
     steering_messages: []const []const u8 = &.{},
-    compaction: @import("../output/compaction_activity.zig").State = .{},
+    compaction: @import("../../libfx/activity/activity.zig").compaction_activity.State = .{},
 
-    pub fn compactionActivitySnapshot(self: *const @This()) @import("../output/compaction_activity.zig").Snapshot {
+    pub fn compactionActivitySnapshot(self: *const @This()) @import("../../libfx/activity/activity.zig").compaction_activity.Snapshot {
         return self.compaction.snapshot;
     }
 
@@ -7127,8 +7128,8 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
 }
 
 test "core.app_render_runtime compaction row shows its count and its own clock in the VT, then the turn row goes on" {
-    const activity_status = @import("../output/activity_status.zig");
-    const turn_clock = @import("../output/turn_clock.zig");
+    const activity_status = @import("../../libfx/activity/activity.zig").activity_status;
+    const turn_clock = @import("../../libfx/activity/activity.zig").turn_clock;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("shared").io;
@@ -26,7 +27,7 @@ const command_specs = @import("../slash_commands/command_specs.zig");
 const collections = @import("shared").collections;
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
-const model_provider = @import("../config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const profiles = @import("../../host/profiles/profile_loader.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("shared").debug_trace;
@@ -41,7 +42,7 @@ const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
 const token_pass = @import("shared").token_pass;
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const provider_set = @import("../gateway/provider_set.zig");
 const execution_process_provider = @import("../execution/process_provider.zig");
 const github_publish = @import("../github/github_publish.zig");
@@ -4366,7 +4367,7 @@ fn writeSessionFork(
 
 /// `fx sessions` on v2: the page v1 shows, from the v2 catalog.
 fn runSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions) !RunResult {
-    var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
+    var store = session_adapter.Store.openFromEnv(alloc, image_snapshots.host) catch |err| {
         try writeLookupFailure(alloc, deps, "sessions", session_adapter.commandError(err), opts.format);
         return .handled_failure;
     };
@@ -4389,7 +4390,7 @@ fn runSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions) !Ru
 /// their subagents (`session_adapter.listLive`). Reads every session in the
 /// scope and writes none.
 fn runLiveSessionList(alloc: Allocator, deps: RunDeps, opts: SessionListOptions) !RunResult {
-    var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
+    var store = session_adapter.Store.openFromEnv(alloc, image_snapshots.host) catch |err| {
         try writeLookupFailure(alloc, deps, "sessions", session_adapter.commandError(err), opts.format);
         return .handled_failure;
     };
@@ -4461,7 +4462,7 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
-    var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
+    var store = session_adapter.Store.openFromEnv(alloc, image_snapshots.host) catch |err| {
         try writeLookupFailure(alloc, deps, "sessions", session_adapter.commandError(err), format);
         return .handled_failure;
     };
@@ -4514,7 +4515,7 @@ fn runSessionDetail(
     format: output_contracts.OutputFormat,
     tail: ?usize,
 ) !RunResult {
-    var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
+    var store = session_adapter.Store.openFromEnv(alloc, image_snapshots.host) catch |err| {
         try writeLookupFailure(alloc, deps, "session", session_adapter.commandError(err), format);
         return .handled_failure;
     };
@@ -4643,7 +4644,7 @@ fn writeAgentMissing(
 
 /// `fx session recover` on v2 (D15): a copy up to the last good turn.
 fn runSessionRecovery(alloc: Allocator, deps: RunDeps, recovery: SessionRecoveryOptions) !RunResult {
-    var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
+    var store = session_adapter.Store.openFromEnv(alloc, image_snapshots.host) catch |err| {
         try writeLookupFailure(alloc, deps, "session", session_adapter.commandError(err), recovery.format);
         return .handled_failure;
     };
@@ -4683,7 +4684,7 @@ fn runSessionRecovery(alloc: Allocator, deps: RunDeps, recovery: SessionRecovery
 /// to its last finished turn. The result borrows the source id and the fork,
 /// which this function frees.
 fn runSessionFork(alloc: Allocator, deps: RunDeps, fork: SessionForkOptions) !RunResult {
-    var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
+    var store = session_adapter.Store.openFromEnv(alloc, image_snapshots.host) catch |err| {
         try writeLookupFailure(alloc, deps, "session", session_adapter.commandError(err), fork.format);
         return .handled_failure;
     };

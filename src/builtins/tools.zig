@@ -1851,7 +1851,7 @@ test "production registry keeps vision route-filtered from ordinary projections"
 }
 
 test "every built-in tool but toolbox, the tools it replaces, and vision can move" {
-    const tool_placement = @import("../core/config/tool_placement.zig");
+    const tool_placement = @import("../libfx/model/model.zig").tool_placement;
     const toolbox_core = @import("../libfx/tools/tools.zig").toolbox;
     for (all) |tool| {
         const fixed = std.mem.eql(u8, tool.name, toolbox_core.tool_name) or

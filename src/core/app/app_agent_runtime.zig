@@ -1,13 +1,15 @@
 const std = @import("std");
+const review_record = @import("../../host/permissions/review_record.zig");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const profiles = @import("../../host/profiles/profile_loader.zig");
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const runtime_deps = @import("../../libfx/lib.zig").agent_deps;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
-const compaction_activity = @import("../output/compaction_activity.zig");
+const compaction_activity = @import("../../libfx/activity/activity.zig").compaction_activity;
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
-const shared_theme = @import("shared").theme;
+const active_theme = @import("../../host/theme/active_theme.zig");
 const code_highlight = @import("../../ui/agent/code_highlight.zig");
 const code_highlight_languages = @import("../../ui/agent/code_highlight_languages.zig");
 const app_callbacks = @import("app_callbacks.zig");
@@ -33,8 +35,8 @@ const mcp_elicitation_interaction = @import("../../libfx/lib.zig").mcp_elicitati
 const permissions = @import("../../libfx/lib.zig").permissions;
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
-const model_provider = @import("../config/model_provider.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const session_runtime = @import("../../libfx/lib.zig").session;
 const result_store = @import("../../libfx/lib.zig").result_store;
 const session_child_store = @import("../../libfx/lib.zig").session_child_store;
@@ -65,6 +67,7 @@ const test_builtin_tools = if (@import("builtin").is_test)
 else
     struct {};
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const toolbox = @import("../../libfx/lib.zig").toolbox;
 const skill_invocation = @import("../../libfx/lib.zig").skill_invocation;
@@ -476,6 +479,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 provider_set.Bundle.Capabilities{};
             var ctx: tool_runtime.Context = .{
+                .review_recorder = review_record.recorder,
                 .workspace_root = workspace.root,
                 .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
                 .access_scope = workspace.access_scope,
@@ -1382,7 +1386,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (failure_provenance) |out| out.* = null;
             var job = queued_job;
-            var snapshot_ownership = worker_runtime.ActivePromptSnapshotOwnership.init(job.images);
+            var snapshot_ownership = worker_runtime.ActivePromptSnapshotOwnership.init(job.images, agent.worker.snapshots);
             agent.worker.beginActivePromptSnapshots(&snapshot_ownership);
             defer agent.worker.endActivePromptSnapshots(&snapshot_ownership);
             agent.worker.active_context_snapshot = &job.context_snapshot;
@@ -2002,7 +2006,7 @@ fn formatToolAction(
     const spec = ctx.tool_registry.lookup(call.name) orelse {
         if (dynamicMcpActionLabel(state)) |label| {
             if (mcp_tool_available) {
-                return formatToolActionValue(arena, label, call.name);
+                return tool_row_style.formatToolActionValue(arena, label, call.name);
             }
         }
         return formatMissingSpecToolAction(arena, state, denied_label, call.name);
@@ -2031,7 +2035,7 @@ fn formatToolAction(
     if (std.mem.eql(u8, call.name, "write_file") or
         std.mem.eql(u8, call.name, "edit_file"))
     {
-        return formatToolActionValue(
+        return tool_row_style.formatToolActionValue(
             arena,
             specLabel(spec, state, denied_label),
             display_target orelse try mutationPathFromArgs(arena, ctx.workspace_root, call) orelse spec.label_arg_default,
@@ -2047,7 +2051,7 @@ fn formatToolAction(
         .denied => .{ .stopped = denied_label.? },
     })) |action| {
         defer action.deinit(arena);
-        return formatToolActionValue(arena, action.label, action.detail);
+        return tool_row_style.formatToolActionValue(arena, action.label, action.detail);
     }
     const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch {
         return formatInvalidArgsToolAction(arena, state, denied_label);
@@ -2058,7 +2062,7 @@ fn formatToolAction(
         call.resolved_display_target orelse
         tool_dispatch.presentationLabelValue(presentation, args) orelse
         presentation.label_arg_default;
-    return formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
+    return tool_row_style.formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
 }
 
 /// The path a write or edit call names, as its live row names it: relative
@@ -2082,35 +2086,31 @@ fn formatWebSearchAction(arena: Allocator, call: ToolCall, state: ToolActionStat
         .completed => "Searched",
         .denied => denied_label.?,
     };
-    return formatToolActionValue(arena, label, try tool_presentation.formatWebSearchActionDetail(arena, args));
+    return tool_row_style.formatToolActionValue(arena, label, try tool_presentation.formatWebSearchActionDetail(arena, args));
 }
 
 fn formatMissingSpecToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8, name: []const u8) ![]const u8 {
     return switch (state) {
-        .active => formatToolActionValue(arena, "Working", name),
-        .completed => formatToolActionValue(arena, "Completed", name),
-        .denied => formatToolActionValue(arena, denied_label.?, name),
+        .active => tool_row_style.formatToolActionValue(arena, "Working", name),
+        .completed => tool_row_style.formatToolActionValue(arena, "Completed", name),
+        .denied => tool_row_style.formatToolActionValue(arena, denied_label.?, name),
     };
 }
 
 fn formatInvalidArgsToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8) ![]const u8 {
     return switch (state) {
         .active => arena.print("● Working…\x1b[0m", .{}),
-        .completed => formatToolActionValue(arena, "Completed", "tool call"),
-        .denied => formatToolActionValue(arena, denied_label.?, "tool call"),
+        .completed => tool_row_style.formatToolActionValue(arena, "Completed", "tool call"),
+        .denied => tool_row_style.formatToolActionValue(arena, denied_label.?, "tool call"),
     };
-}
-
-fn formatToolActionValue(arena: Allocator, label: []const u8, value: []const u8) ![]const u8 {
-    return tool_presentation.formatToolActionValue(arena, label, value);
 }
 
 /// Command rows keep the muted tool-text base and add shell syntax colors for
 /// quoted strings, numbers, comments, and keywords.
 fn formatCommandActionValue(arena: Allocator, label: []const u8, command: []const u8) ![]const u8 {
-    const theme = shared_theme.current();
+    const theme = active_theme.current();
     const profile = code_highlight_languages.resolve("sh") orelse
-        return formatToolActionValue(arena, label, command);
+        return tool_row_style.formatToolActionValue(arena, label, command);
     const highlighted = try code_highlight.highlight(
         arena,
         command,
@@ -2402,8 +2402,8 @@ const FakeApp = struct {
         total_output_tokens: u64 = 0,
         total_web_search_requests: u64 = 0,
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 4 },
-        session_persistence: app_session_runtime.Persistence = .{},
-        worker: worker_runtime.WorkerRuntime = .{},
+        session_persistence: app_session_runtime.Persistence = .{ .snapshots = image_snapshots.host },
+        worker: worker_runtime.WorkerRuntime = .{ .snapshots = image_snapshots.host },
         child_run: ?agents.ChildRun = null,
     },
     skills_dir: []const u8 = "/tmp/skills",

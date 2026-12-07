@@ -165,6 +165,43 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertIn("src/acp/server.zig:1 imports src/core/app/app.zig", stderr.getvalue())
         self.assertIn("reached by src/wasm_core_main.zig -> src/acp/server.zig", stderr.getvalue())
 
+    def test_a_planted_reach_of_the_review_recorder_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    **ROOTS,
+                    "src/acp/server.zig": 'const reviewer = @import("../host/permissions/auto_classifier.zig");\n',
+                    "src/host/permissions/auto_classifier.zig": 'const record = @import("review_record.zig");\n',
+                    "src/host/permissions/review_record.zig": "",
+                },
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        self.assertIn("may not reach fx's host-only files", stderr.getvalue())
+        self.assertIn("src/host/permissions/auto_classifier.zig:1 imports src/host/permissions/review_record.zig", stderr.getvalue())
+        self.assertIn(
+            "reached by src/wasm_core_main.zig -> src/acp/server.zig -> src/host/permissions/auto_classifier.zig",
+            stderr.getvalue(),
+        )
+
+    def test_the_reviewer_without_the_recorder_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    **ROOTS,
+                    "src/acp/server.zig": 'const reviewer = @import("../host/permissions/auto_classifier.zig");\n',
+                    "src/host/permissions/auto_classifier.zig": 'const std = @import("std");\n',
+                    "src/host/permissions/review_record.zig": 'const reviewer = @import("auto_classifier.zig");\n',
+                },
+            )
+            self.assertEqual(0, check_libfx_boundary.main(["--repo", str(root)]))
+
     def test_a_root_that_imports_an_engine_file_directly_fails(self) -> None:
         found = self.direct(
             {

@@ -33,7 +33,7 @@ test {
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/slash_commands/cli_flags.zig");
-    _ = @import("core/config/configured_provider.zig");
+    _ = @import("libfx/model/configured_provider.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
@@ -45,15 +45,15 @@ test {
     _ = @import("core/app/trace_report.zig");
     _ = @import("libfx/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
-    _ = @import("core/config/tool_placement.zig");
+    _ = @import("libfx/model/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
-    _ = @import("core/images/image_data.zig");
-    _ = @import("core/images/image_route.zig");
+    _ = @import("libfx/images/image_data.zig");
+    _ = @import("libfx/model/image_route.zig");
     _ = @import("libfx/mcp/elicitation.zig");
     _ = @import("libfx/mcp/features/tools.zig");
     _ = @import("libfx/tools/toolbox.zig");
@@ -62,7 +62,7 @@ test {
     _ = @import("libfx/mcp/tool_search.zig");
     _ = @import("core/monitor/saved.zig");
     _ = @import("core/mcp_host/config_file.zig");
-    _ = @import("core/output/turn_clock.zig");
+    _ = @import("libfx/activity/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
     _ = @import("core/mcp_host/owner_wire.zig");

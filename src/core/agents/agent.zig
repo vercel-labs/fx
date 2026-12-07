@@ -2,6 +2,7 @@
 //! the terminal, and every shared service; an agent holds none of them.
 
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const types = @import("shared").types;
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
@@ -30,9 +31,9 @@ pub const Agent = struct {
     /// first instance, which the app finds as its `main_agent` field.
     app: ?*anyopaque = null,
     session: session_runtime.SessionRuntime = session_runtime.SessionRuntime.init(max_history_turns),
-    session_persistence: session_persistence.Persistence = .{},
+    session_persistence: session_persistence.Persistence = .{ .snapshots = image_snapshots.host },
     worker_thread: ?std.Thread = null,
-    worker: worker_runtime.WorkerRuntime = .{},
+    worker: worker_runtime.WorkerRuntime = .{ .snapshots = image_snapshots.host },
     stream: types.StreamState = .{},
     /// The work id the next prompt queued for this agent carries: main's
     /// message to a subagent, so its saved turn can be found. Set only
@@ -105,3 +106,9 @@ pub const Agent = struct {
     /// fx's tools narrowed to `profile`, in its arena, or null for all of them.
     profile_tools: ?tool_set.ToolSet = null,
 };
+
+test "a TUI agent's worker and session persistence hold fx's snapshot host" {
+    const agent: Agent = .{};
+    try std.testing.expect(agent.worker.snapshots.filled());
+    try std.testing.expect(agent.session_persistence.snapshots.filled());
+}

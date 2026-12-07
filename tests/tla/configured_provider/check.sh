@@ -1,5 +1,5 @@
 #!/bin/sh
-# Model-check custom model connections (src/core/config/configured_provider.zig
+# Model-check custom model connections (src/libfx/model/configured_provider.zig
 # and the adapters in src/gateway/) with TLC and require each config's expected
 # verdict.
 #

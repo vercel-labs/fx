@@ -1,7 +1,7 @@
 const std = @import("std");
 const observation = @import("observation.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
-const image_attachments = @import("../../../core/images/image_attachments.zig");
+const attachment_rules = @import("../../images/images.zig").attachment_rules;
 const types = @import("shared").types;
 const debug_trace = @import("shared").debug_trace;
 const runtime_gateway_step = @import("gateway_step.zig");
@@ -44,7 +44,7 @@ pub fn inspect(
     alloc: Allocator,
     system_prompt: []const u8,
     user_prompt: []const u8,
-    images: []const image_attachments.VerifiedSnapshot,
+    images: []const attachment_rules.VerifiedSnapshot,
     request: Request,
 ) !Result {
     const instructions = [_]ChatMessage{.{ .role = .system, .content = system_prompt }};

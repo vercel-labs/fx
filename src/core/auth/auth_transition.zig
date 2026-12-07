@@ -1,6 +1,6 @@
 const std = @import("std");
 const credentials = @import("credentials.zig");
-const model_provider = @import("../config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 
 pub const ProviderSwitchDecision = enum {
     no_change,

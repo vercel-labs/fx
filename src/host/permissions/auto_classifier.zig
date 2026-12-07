@@ -9,7 +9,6 @@ const model_tool_schema = @import("../../libfx/tools/tools.zig").model_tool_sche
 const io_mod = @import("shared").io;
 const json_decode = @import("shared").json_decode;
 const permissions = @import("../../libfx/permissions/permissions.zig");
-const review_record = @import("../../libfx/permissions/permissions.zig").review_record;
 const review_retry = @import("../../libfx/permissions/permissions.zig").review_retry;
 const review_verdict = @import("../../libfx/permissions/permissions.zig").review_verdict;
 const review_contract = @import("../../libfx/agent/agent.zig").runtime_review_contract;
@@ -285,6 +284,39 @@ pub const ReviewRequest = struct {
     /// Set by the review itself: what its reviewer read of the stored
     /// answers, for the caution check (`injectionProof`).
     stored_reads: ?*const StoredReads = null,
+    /// Set by `Classifier.review` from its own `recorder`.
+    recorder: ?ReviewRecorder = null,
+};
+
+/// Saves each review send for replay when its host turns that on, as fx's
+/// own binary does under `FX_DEBUG_REVIEW_RECORD=1`
+/// (`src/host/permissions/review_record.zig`). A host that fills no
+/// recorder saves nothing.
+pub const ReviewRecorder = struct {
+    /// Whether this process saves review sends now.
+    enabled: *const fn () bool,
+    /// Saves one send. Never fails.
+    append: *const fn (send: Send) void,
+
+    /// One review send and its outcome, as `append` saves it.
+    pub const Send = struct {
+        /// The tool call whose action this review judged.
+        target_call_id: []const u8,
+        /// Which send this is for the review, starting at 1.
+        attempt: usize,
+        /// "first" for the review itself, "confirm" for the fresh second review that checks a caution.
+        review: []const u8,
+        /// The reviewer model the request was sent to.
+        model: []const u8,
+        /// The exact request body fx sent.
+        payload: []const u8,
+        /// The send's outcome name, such as `answered` or `timed_out`.
+        result: []const u8,
+        /// The reviewer's decision arguments when it answered, empty otherwise.
+        answer: []const u8,
+        /// Milliseconds from the send to its outcome.
+        elapsed_ms: u32,
+    };
 };
 
 pub const WaitStatus = review_contract.WaitStatus;
@@ -349,6 +381,7 @@ fn elapsedSince(started_ms: i64) u32 {
 /// is on, the review record. `decide` builds one for each review.
 const SendReport = struct {
     log: ?*AttemptLog,
+    recorder: ?ReviewRecorder,
     review: []const u8,
     target_call_id: []const u8,
     model: []const u8,
@@ -359,7 +392,8 @@ const SendReport = struct {
     /// `failure` says what failed when it did not. With no attempt log and
     /// recording off, this returns before it reads the clock or allocates.
     fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure) void {
-        const recording = review_record.enabled();
+        // A wasm build records nothing, so its recording code is not compiled in.
+        const recording = if (comptime @import("shared").target.is_wasm) false else if (self.recorder) |recorder| recorder.enabled() else false;
         if (self.log == null and !recording) return;
         const elapsed_ms = elapsedSince(started_ms);
         if (self.log) |log| log.add(.{
@@ -369,7 +403,7 @@ const SendReport = struct {
             .http_status = if (failure) |value| value.http_status else 0,
         });
         if (!recording) return;
-        review_record.append(.{
+        self.recorder.?.append(.{
             .target_call_id = self.target_call_id,
             .attempt = attempt,
             .review = self.review,
@@ -824,6 +858,7 @@ pub const Reviewer = struct {
         // Each read round rebuilds the payload, so `report.payload` follows it.
         var report: SendReport = .{
             .log = prompt.request.attempt_log,
+            .recorder = prompt.request.recorder,
             .review = reviewLabel(quotes),
             .target_call_id = review_turn.target_call_id,
             .model = self.model,
@@ -1688,6 +1723,9 @@ pub const Classifier = struct {
     provider_input: ProviderInput = .{},
     override_ctx: ?*anyopaque = null,
     override_fn: ?OverrideFn = null,
+    /// Saves each review send when the host turns that on. fx's own binary
+    /// fills it; the SDK builds leave it empty and save nothing.
+    recorder: ?ReviewRecorder = null,
 
     pub fn disabled() Classifier {
         return .{};
@@ -1714,8 +1752,10 @@ pub const Classifier = struct {
     pub fn review(
         self: Classifier,
         alloc: std.mem.Allocator,
-        request: ReviewRequest,
+        review_request: ReviewRequest,
     ) error{ OutOfMemory, Cancelled }!ParseOutcome {
+        var request = review_request;
+        request.recorder = self.recorder;
         if (self.override_fn) |review_fn| {
             return Reviewer.withOverride(
                 self.override_ctx orelse return .{ .invalid = .override_context_missing },
@@ -4821,6 +4861,77 @@ test "a review logs each send so /trace can show a retried timeout" {
     try std.testing.expectEqual(@as(usize, 2), log.slice().len);
     try std.testing.expectEqual(AttemptLog.Result.timed_out, log.slice()[0].result);
     try std.testing.expectEqual(AttemptLog.Result.answered, log.slice()[1].result);
+}
+
+test "a review with no recorder saves nothing and decides as one that records (R-L18g-G1)" {
+    const Fixture = struct {
+        calls: [1]types.ToolCall = undefined,
+
+        fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
+            return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
+        }
+    };
+    const Recorded = struct {
+        var sends: usize = 0;
+
+        fn on() bool {
+            return true;
+        }
+
+        fn append(_: ReviewRecorder.Send) void {
+            sends += 1;
+        }
+    };
+    Recorded.sends = 0;
+    const recorders = [_]?ReviewRecorder{ .{ .enabled = Recorded.on, .append = Recorded.append }, null };
+    var decisions: [recorders.len]Decision = undefined;
+    for (recorders, &decisions) |recorder, *decision| {
+        var fixture = Fixture{};
+        const reviewer = Reviewer.withTransport(.{
+            .context = &fixture,
+            .send_fn = Fixture.send,
+            .build_fn = buildTestReviewPayload,
+        }, null, 1000);
+        var request = ProofFixture.request;
+        request.recorder = recorder;
+        var outcome = try reviewer.review(std.testing.allocator, request);
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expect(outcome == .valid);
+        decision.* = outcome.valid.decision;
+    }
+    // Only the review with a recorder saved its one send.
+    try std.testing.expectEqual(@as(usize, 1), Recorded.sends);
+    try std.testing.expectEqual(decisions[0], decisions[1]);
+}
+
+test "a classifier hands its reviewer its own recorder, and none when it has none" {
+    const Seen = struct {
+        var recorder: ?ReviewRecorder = null;
+
+        fn review(_: ?*anyopaque, _: std.mem.Allocator, _: ProviderInput, request: ReviewRequest) anyerror!ParseOutcome {
+            recorder = request.recorder;
+            return .{ .invalid = .provider_failed };
+        }
+
+        fn on() bool {
+            return true;
+        }
+
+        fn append(_: ReviewRecorder.Send) void {}
+    };
+    var classifier = Classifier.withProvider(.{ .review_fn = Seen.review }, .{});
+    classifier.recorder = .{ .enabled = Seen.on, .append = Seen.append };
+    var request = ProofFixture.request;
+    request.recorder = null;
+    var recorded = try classifier.review(std.testing.allocator, request);
+    recorded.deinit(std.testing.allocator);
+    try std.testing.expect(Seen.recorder.?.append == Seen.append);
+    classifier.recorder = null;
+    var plain = try classifier.review(std.testing.allocator, request);
+    plain.deinit(std.testing.allocator);
+    try std.testing.expect(Seen.recorder == null);
 }
 
 /// A transport that fails each send with the next of `failures`, then

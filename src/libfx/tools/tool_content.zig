@@ -1,6 +1,6 @@
 const std = @import("std");
 const debug_trace = @import("shared").debug_trace;
-const image_data = @import("../../core/images/image_data.zig");
+const image_data = @import("../images/images.zig").image_data;
 const types = @import("shared").types;
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_result_limits = @import("tool_result_limits.zig");

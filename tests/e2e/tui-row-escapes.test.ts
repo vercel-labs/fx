@@ -8,6 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { createStoryRoot, type StoryRoot } from "./fixtures/story-model";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
@@ -130,6 +131,104 @@ test.skipIf(!tmuxAvailable())(
     expect(drawnPaths(bytes, "FXRED")).toEqual([
       "c\\u001b[31mFXRED\\u001b[0md.txt",
       "c\\x1b[31mFXRED\\x1b[0md.txt",
+    ]);
+  },
+  TIMEOUT,
+);
+
+/** A streamed read of `path` whose arguments stream in, then wait for `gate`, before the whole
+ * call arrives, so the row stays the streaming row until the test lets it go. */
+function gatedRead(id: string, path: string, gate: Promise<void>): Response {
+  const encoder = new TextEncoder();
+  const line = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  return new Response(new ReadableStream({
+    async start(controller) {
+      controller.enqueue(line({ type: "tool-input-start", id, toolName: "read_file" }));
+      controller.enqueue(line({ type: "tool-input-delta", id, delta: JSON.stringify({ path }) }));
+      await gate;
+      controller.enqueue(line({ type: "tool-call", toolCallId: id, toolName: "read_file", input: { path } }));
+      controller.enqueue(line({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
+/** Each piece of `bytes` between two cursor moves that holds `needle`, once each, in order. */
+function drawnPieces(bytes: string, needle: string): string[] {
+  return [...new Set(bytes.split(/\u001b\[\d+;\d+H/).filter((piece) => piece.includes(needle)))];
+}
+
+/** The progress texts and end rows that FX_TEST_TUI_ROWS wrote for `call`, once each, in order. */
+function recordedRows(path: string, call: string): string[] {
+  const rows = readFileSync(path, "utf8").split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line));
+  const texts = rows
+    .filter((row) => row.call === call && row.source === undefined)
+    .map((row) => (row.end === undefined ? `progress ${row.progress}` : `end ${row.end} ${row.row}`));
+  return [...new Set(texts)];
+}
+
+// The streaming row of a call whose arguments still stream in, with its
+// styles: the text the TUI's drawing takes for it (FX_TEST_TUI_ROWS) and the
+// bytes fx writes to the terminal for it, as tmux's pipe-pane logs them,
+// while the call waits for the rest of its stream (plan row L18g-7).
+test.skipIf(!tmuxAvailable())(
+  "a streaming row keeps the bytes of its label and its target while its call's arguments stream in",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(join(root.workspace, "notes.md"), "one line\n");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const finished = "The notes are read.";
+    const replies: Array<() => Response> = [() => gatedRead("pin_read", "notes.md", gate), () => fakeGatewayFinalText(finished)];
+    const gateway = await startDynamicFakeGateway(async () => replies.shift()?.() ?? new Response("unexpected request", { status: 500 }), {
+      models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+    });
+    gateways.push(gateway);
+    const rows = join(root.root, "rows.jsonl");
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: {
+        HOME: root.home,
+        AI_GATEWAY_API_KEY: "fake-row-escapes-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "full-access",
+        FX_TEST_TUI_ROWS: rows,
+        NO_COLOR: undefined,
+      },
+      width: 110,
+      height: 40,
+    });
+    sessions.push(session);
+    const log = join(root.root, "pty.log");
+    execFileSync("tmux", (session as any).tmuxArgs(["pipe-pane", "-o", "-t", session.name, `cat >> '${log}'`]), { stdio: "pipe" });
+    await session.waitForComposer();
+    await session.sendText("Read the notes.");
+    await session.waitForText("Reading notes.md", TIMEOUT);
+    // The pipe copies the pane's output to the log on its own time.
+    expect(await waitForCondition(() => existsSync(log) && readFileSync(log, "utf8").includes("Reading notes.md"), TIMEOUT)).toBe(true);
+    const streaming = readFileSync(log, "utf8");
+    const rowsWhileStreaming = recordedRows(rows, "pin_read");
+    release();
+    await session.waitForReplyAndTurnEnd(finished, TIMEOUT);
+    await session.kill();
+
+    expect(rowsWhileStreaming).toEqual([
+      "progress ● Reading\u001b[0m",
+      "progress ● Reading\u001b[0m \u001b[38;5;245mnotes.md\u001b[0m",
+    ]);
+    expect(drawnPieces(streaming, "notes.md")).toEqual([
+      "\u001b[0m\u001b[38;5;255m●\u001b[0m \u001b[0m\u001b[38;5;245mReading notes.md",
+    ]);
+    expect(recordedRows(rows, "pin_read")).toEqual([
+      "progress ● Reading\u001b[0m",
+      "progress ● Reading\u001b[0m \u001b[38;5;245mnotes.md\u001b[0m",
+      "end completed ● Read\u001b[0m \u001b[38;5;245mnotes.md\u001b[0m",
     ]);
   },
   TIMEOUT,

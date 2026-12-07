@@ -1,4 +1,5 @@
 const std = @import("std");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const agents = @import("../agents/agents.zig");
 const agent_prompts = @import("agent_prompts.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -14,7 +15,7 @@ const permission_targets = @import("../../host/permissions/permission_targets.zi
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const model_catalog = @import("../gateway/model_catalog.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const composer_stash = @import("../input/composer_stash.zig");
@@ -46,9 +47,9 @@ const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
-const activity_runtime = @import("../output/activity_runtime.zig");
-const compaction_activity = @import("../output/compaction_activity.zig");
-const activity_status = @import("../output/activity_status.zig");
+const activity_runtime = @import("../../libfx/activity/activity.zig").activity_runtime;
+const compaction_activity = @import("../../libfx/activity/activity.zig").compaction_activity;
+const activity_status = @import("../../libfx/activity/activity.zig").activity_status;
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const ui_render = @import("../../ui/render.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -375,6 +376,7 @@ pub fn Bindings(comptime App: type) type {
                 .resolve_call_targets = permission_targets.resolveCallTargets,
                 .describe_target_failure = tool_admission.describeTargetFailure,
                 .load_profile = profile_loader.loadForSocket,
+                .snapshots = image_snapshots.host,
                 .prepare_file_mutation = tool_admission.prepareFileMutation,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
@@ -3972,14 +3974,14 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     const alloc = std.testing.allocator;
     const session_adapter = @import("../../libfx/lib.zig").session_adapter;
     const session_codec = @import("../../libfx/lib.zig").session_codec;
-    const model_provider = @import("../config/model_provider.zig");
+    const model_provider = @import("../../libfx/model/model.zig").model_provider;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const store_ptr = try alloc.create(session_adapter.Store);
-    store_ptr.* = try session_adapter.Store.open(alloc, root);
+    store_ptr.* = try session_adapter.Store.open(alloc, root, image_snapshots.host);
 
     var app = CallbackSessionApp{ .alloc = alloc };
     app.agent().session_persistence.v2_store = store_ptr;
@@ -4071,6 +4073,7 @@ fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindi
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
         .load_profile = profile_loader.loadForSocket,
+        .snapshots = image_snapshots.host,
         .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = B.agentExecuteToolCall,
         .publish_committed_file_handoff = B.agentPublishCommittedFileHandoff,
@@ -4200,6 +4203,8 @@ test "the TUI's socket is the shared builder's, field for field" {
     const B = Bindings(FakeApp);
 
     try libfx.socket.expectSameSocket(handBuiltTuiSocket(FakeApp, &app, agent, .{}), B.agentRuntimeDeps(&app, agent));
+    // fx's own binary hands the engine every snapshot function (R-L18g-6).
+    try std.testing.expect(B.agentRuntimeDeps(&app, agent).snapshots.filled());
     try libfx.socket.expectSameSocket(
         handBuiltTuiSocket(FakeApp, &app, agent, .{}),
         libfx.socket.build(B.socketCore(agent), B.socketConfig(&app, agent, .{}), B.socketOptions(agent, .{})),
@@ -4226,7 +4231,7 @@ test "the TUI's socket is the shared builder's, field for field" {
 test "the TUI's socket with and without a v2 session is the shared builder's" {
     const alloc = std.testing.allocator;
     const session_adapter = @import("../../libfx/lib.zig").session_adapter;
-    const model_provider = @import("../config/model_provider.zig");
+    const model_provider = @import("../../libfx/model/model.zig").model_provider;
     const B = Bindings(CallbackSessionApp);
 
     var tmp = std.testing.tmpDir(.{});
@@ -4234,7 +4239,7 @@ test "the TUI's socket with and without a v2 session is the shared builder's" {
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const store_ptr = try alloc.create(session_adapter.Store);
-    store_ptr.* = try session_adapter.Store.open(alloc, root);
+    store_ptr.* = try session_adapter.Store.open(alloc, root, image_snapshots.host);
 
     var app = CallbackSessionApp{ .alloc = alloc };
     app.agent().session_persistence.v2_store = store_ptr;
@@ -4289,7 +4294,7 @@ test "workerBridgeDrainAssistantText blocks while pacer has pending output" {
 const CommitSplitTestApp = struct {
     const session_adapter = @import("../../libfx/lib.zig").session_adapter;
     const session_codec = @import("../../libfx/lib.zig").session_codec;
-    const model_provider = @import("../config/model_provider.zig");
+    const model_provider = @import("../../libfx/model/model.zig").model_provider;
     const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
     const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
     const builtin_tools = @import("../../builtins/tools.zig");
@@ -4407,7 +4412,7 @@ const CommitSplitTestApp = struct {
     fn initWithV2Session(alloc: Allocator, root: []const u8) !CommitSplitTestApp {
         const store_ptr = try alloc.create(session_adapter.Store);
         errdefer alloc.destroy(store_ptr);
-        store_ptr.* = try session_adapter.Store.open(alloc, root);
+        store_ptr.* = try session_adapter.Store.open(alloc, root, image_snapshots.host);
 
         var app = CommitSplitTestApp{ .alloc = alloc, .workspace_root = root };
         app.agent().session_persistence.v2_store = store_ptr;

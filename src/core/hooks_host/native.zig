@@ -2,7 +2,7 @@
 //! clock, and debug trace lines.
 
 const std = @import("std");
-const hooks = @import("../../hooks/hooks.zig");
+const hooks = @import("hooks");
 const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
 const io_mod = @import("shared").io;

@@ -1,5 +1,5 @@
 const std = @import("std");
-const activity_runtime = @import("../../core/output/activity_runtime.zig");
+const activity_runtime = @import("../../libfx/activity/activity.zig").activity_runtime;
 const activity_overlay = @import("activity_overlay.zig");
 const frame_layout = @import("frame_layout.zig");
 

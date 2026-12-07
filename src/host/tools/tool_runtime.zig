@@ -17,6 +17,7 @@ const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("shared").debug_trace;
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
+const image_snapshots = @import("../../builtins/image_snapshots.zig");
 const io_mod = @import("shared").io;
 const tool_contracts = @import("../../libfx/agent/agent.zig").runtime_tool_contracts;
 const result_commit = @import("../../libfx/tools/tools.zig").result_commit;
@@ -49,7 +50,7 @@ const session_child_store = @import("../../libfx/session/session.zig").session_c
 const command_replay_store = @import("../../libfx/session/session.zig").command_replay_store;
 const session_store = @import("../../libfx/session/session.zig").session_store;
 const text_utils = @import("shared").text_utils;
-const model_capabilities = @import("../../core/config/model_capabilities.zig");
+const model_capabilities = @import("../../libfx/model/model.zig").model_capabilities;
 const mcp_access_policy = @import("../../libfx/mcp/mcp.zig").access_policy;
 const tool_admission = @import("tool_admission.zig");
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
@@ -70,13 +71,14 @@ const sort_utils = @import("shared").sort_utils;
 const lexical_relevance = @import("shared").lexical_relevance;
 const mcp_tool_lookup = @import("../../libfx/mcp/mcp.zig").tool_lookup;
 const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
+const tool_row_style = @import("tool_row_style.zig");
 const shell_impl = @import("../../tools/shell/shell.zig");
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const web_fetch_artifacts = @import("../../libfx/session/session.zig").web_fetch_artifacts;
 const types = @import("shared").types;
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_provider = @import("../../libfx/model/model.zig").model_provider;
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const credential_authority = @import("../../core/auth/credential_authority.zig");
 const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
@@ -112,7 +114,7 @@ const helpers = struct {
 };
 
 const parseToolArgsObject = helpers.parseToolArgsObject;
-const context_limits = @import("../../core/config/context_limits.zig");
+const context_limits = @import("../../libfx/model/model.zig").context_limits;
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const host_capabilities = @import("../../libfx/lib.zig").host;
 const terminal_client_runtime = @import("../../core/terminal/client.zig");
@@ -261,6 +263,9 @@ pub const Context = struct {
     /// The MCP servers the toolbox menu lists.
     toolbox_mcp_servers: []const []const u8 = &.{},
     permission_reviewer_provider: ?permission_auto_classifier.Provider = null,
+    /// Saves each auto review send when the host turns that on: fx's own
+    /// binary fills it, the SDK builds leave it empty.
+    review_recorder: ?permission_auto_classifier.ReviewRecorder = null,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     web_fetch_runtime: ?*web_fetch_runtime.Runtime = null,
@@ -375,7 +380,7 @@ pub const Context = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const provider = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(provider, .{
+        var classifier = permission_auto_classifier.Classifier.withProvider(provider, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -384,6 +389,8 @@ pub const Context = struct {
             .reviewer_model = self.reviewer_model,
             .cancel_flag = self.cancel_flag,
         });
+        classifier.recorder = self.review_recorder;
+        return classifier;
     }
 };
 
@@ -1411,13 +1418,13 @@ const BridgeCallRow = struct {
         } });
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_running_label, self.tool),
+            .text = try tool_row_style.formatToolActionValue(arena, tool_presentation.mcp_running_label, self.tool),
         } });
     }
 
     fn finish(self: BridgeCallRow, arena: Allocator, outcome: types.BridgeCallOutcome) void {
         const kind = outcome.toolOutcome();
-        const summary = tool_presentation.bridgeCallRowSummary(arena, self.tool, outcome) catch
+        const summary = tool_row_style.bridgeCallRowSummary(arena, self.tool, outcome) catch
             tool_presentation.bridgeCallRowLabel(outcome);
         self.publisher.push(.{ .terminal = .{ .id = self.id, .outcome = .{ .kind = kind, .summary = summary } } }) catch |err| {
             // The worker's turn end closes a row whose end was lost.
@@ -2277,6 +2284,7 @@ fn executeVisionRequest(
         .session_id = state.runtime.lifecycle_scope.session_id,
         .retry_count = state.runtime.gateway_retry_count,
         .cancel_flag = state.runtime.cancel_flag,
+        .snapshots = image_snapshots.host,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
         // A Token Pass session of a team with Token Pass reads images with a

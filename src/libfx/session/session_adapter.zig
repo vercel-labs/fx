@@ -53,8 +53,10 @@ const io_mod = @import("shared").io;
 const types = @import("shared").types;
 const route_recovery_status = @import("../agent/agent.zig").route_recovery_status;
 const agent_frame = @import("shared").agent_frame;
-const image_attachments = @import("../../core/images/image_attachments.zig");
-const image_data = @import("../../core/images/image_data.zig");
+const SnapshotHost = @import("../images/images.zig").SnapshotHost;
+/// fx's own snapshot host, for this file's tests.
+const test_snapshots = if (builtin.is_test) @import("../../builtins/image_snapshots.zig").host else {};
+const image_data = @import("../images/images.zig").image_data;
 const profile_paths = @import("shared").profile_paths;
 const session_event = @import("session_event.zig");
 const result_store = @import("result_store.zig");
@@ -71,7 +73,7 @@ const child_state = @import("../subagent/subagent.zig").child_state;
 const subagent_domain = @import("../subagent/subagent.zig").domain;
 const artifact_digest = @import("artifact_digest.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
-const model_provider = @import("../../core/config/model_provider.zig");
+const model_provider = @import("../model/model.zig").model_provider;
 const text_utils = @import("shared").text_utils;
 const history_range = @import("shared").history_range;
 const json_decode = @import("shared").json_decode;
@@ -186,6 +188,9 @@ pub const Store = struct {
     home: []u8,
     /// Read once, for the wiring trace: not a call per append.
     pid: i64,
+    /// Reads the prompt images a session saves, and captures the images a v1
+    /// session kept only by their file's path.
+    snapshots: SnapshotHost,
     /// Why the last v1 session this store refused to convert is unreadable
     /// (D61): the file and the reason.
     problem: v1_conversion.Problem = .{},
@@ -205,7 +210,7 @@ pub const Store = struct {
     }
 
     /// Touches no disk: a session's folder appears with its first turn.
-    pub fn open(alloc: Allocator, home: []const u8) !Store {
+    pub fn open(alloc: Allocator, home: []const u8, snapshots: SnapshotHost) !Store {
         // Resolved as v1 resolves its sessions root, so a home reached
         // through a symlink (macOS `/var`) passes the no-follow opens below.
         const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
@@ -222,7 +227,7 @@ pub const Store = struct {
         });
         const pid = processId();
         traceWiring("StoreOpen", "-", "", pid);
-        return .{ .manager = manager, .home = owned_home, .pid = pid };
+        return .{ .manager = manager, .home = owned_home, .pid = pid, .snapshots = snapshots };
     }
 
     /// Refuses, before any session is asked for, a `~/.fx`, `~/.fx/sessions`
@@ -247,8 +252,8 @@ pub const Store = struct {
     }
 
     /// `$HOME` from the environment.
-    pub fn openFromEnv(alloc: Allocator) !Store {
-        return open(alloc, io_mod.homeDir() orelse return error.HomeNotSet);
+    pub fn openFromEnv(alloc: Allocator, snapshots: SnapshotHost) !Store {
+        return open(alloc, io_mod.homeDir() orelse return error.HomeNotSet, snapshots);
     }
 
     /// Every Session must be closed first.
@@ -1594,6 +1599,7 @@ fn checkV1(store: *Store, alloc: Allocator, root_id: []const u8) !?Doctor.Stuck 
     store.problem = .{};
     var v1 = try session_store.Store.initReadOnlyFromHome(alloc, store.home, "/");
     defer v1.deinit(alloc);
+    v1.snapshots = store.snapshots;
     var locks = v1_conversion.lockFamily(alloc, &v1, root_id, 0, &store.problem) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.SessionBusy, error.SessionNotFound => return null,
@@ -2775,7 +2781,7 @@ pub const Session = struct {
             // Bytes this read from the file a handle names, which `alloc` owns.
             var loaded: ?[]u8 = null;
             if (image.inline_data == null) {
-                const verified = image_attachments.loadVerifiedSnapshot(alloc, image.*, .{}) catch |err| switch (err) {
+                const verified = self.store.snapshots.loadVerified(alloc, image.*, null) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => {
                         debug_trace.logf("session", "event=sessions_v2_prompt_image_unreadable session={s} image={d} reason={s}", .{ self.id(), image.id, @errorName(err) });
@@ -5469,6 +5475,7 @@ const Conversion = struct {
         store.problem = .{};
         var v1 = try session_store.Store.initReadOnlyFromHome(c.alloc, store.home, "/");
         defer v1.deinit(c.alloc);
+        v1.snapshots = store.snapshots;
         const kind = v1_conversion.kindOf(&v1, c.alloc, root_id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
@@ -5551,6 +5558,7 @@ const Conversion = struct {
         store.problem = .{};
         var v1 = try session_store.Store.initReadOnlyFromHome(c.alloc, store.home, "/");
         defer v1.deinit(c.alloc);
+        v1.snapshots = store.snapshots;
         if (try v1_conversion.kindOfRecorded(&v1, c.alloc, root_id, &store.problem) != .root) return error.SessionNotFound;
         var locks = try v1_conversion.lockFamily(c.alloc, &v1, root_id, 0, &store.problem);
         defer locks.release();
@@ -8734,7 +8742,7 @@ const TestHome = struct {
         errdefer t.tmp.cleanup();
         t.home = try io_mod.dirRealpathAlloc(testing.allocator, t.tmp.dir, ".");
         errdefer testing.allocator.free(t.home);
-        t.store = try Store.open(testing.allocator, t.home);
+        t.store = try Store.open(testing.allocator, t.home, test_snapshots);
     }
 
     fn deinit(t: *TestHome) void {
@@ -8751,17 +8759,17 @@ test "the store refuses a sessions folder that is a file or a symlink, and opens
     const home = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
     defer testing.allocator.free(home);
     // Missing: the first write makes it.
-    var missing = try Store.open(testing.allocator, home);
+    var missing = try Store.open(testing.allocator, home, test_snapshots);
     missing.deinit(testing.allocator);
 
     try tmp.dir.createDirPath(io, ".fx");
     try tmp.dir.writeFile(io, .{ .sub_path = ".fx/sessions", .data = "not a folder" });
-    try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, home));
+    try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, home, test_snapshots));
 
     try tmp.dir.deleteFile(io, ".fx/sessions");
     try tmp.dir.createDirPath(io, "elsewhere");
     try tmp.dir.symLink(io, "../elsewhere", ".fx/sessions", .{ .is_directory = true });
-    try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, home));
+    try testing.expectError(error.SessionPathUnsafe, Store.open(testing.allocator, home, test_snapshots));
 }
 
 fn testSeed(model: []u8) Seed {
@@ -8924,7 +8932,7 @@ test "a second writer of a saved session is refused by the store itself, and the
 
     // Another process: its own store over the same home. No host check is
     // needed: the store refuses it while the first writer holds the session.
-    var other = try Store.open(alloc, t.home);
+    var other = try Store.open(alloc, t.home, test_snapshots);
     defer other.deinit(alloc);
     try testing.expectError(error.SessionBusy, Session.resumeSessionWithoutWaiting(alloc, &other, .{ .id = id }, "/w", .acp));
     try testing.expectError(error.SessionBusy, Session.resumeSession(alloc, &other, .{ .id = id }, "/w", .acp));
@@ -15620,7 +15628,7 @@ test "an older session moves off its side folder on its first writable open, and
     const image = restored.history[0].assistant.user.images[0];
     try testing.expectEqual(@as(?[]u8, null), image.inline_data);
     {
-        var read = try image_attachments.loadVerifiedSnapshot(testing.allocator, image, .{});
+        var read = try test_snapshots.loadVerified(testing.allocator, image, null);
         defer read.deinit(testing.allocator);
         try testing.expectEqualSlices(u8, &OldSideFolder.png, read.bytes);
     }
@@ -16099,6 +16107,50 @@ fn firstUserItem(manager: *sm.Manager, id: []const u8, hash: []const u8) !UserIt
     return item;
 }
 
+test "a session saves the prompt image its host reads, and opens no snapshot itself (R-L18g-6)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const FakeHost = struct {
+        const bytes = OldSideFolder.png ++ [_]u8{ 0x00, 0xff };
+        fn load(alloc: Allocator, _: types.ImageAttachment, _: ?*std.atomic.Value(bool)) anyerror!@import("../images/images.zig").attachment_rules.VerifiedSnapshot {
+            return .{ .bytes = try alloc.dupe(u8, &bytes), .media_type = "image/png" };
+        }
+    };
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&FakeHost.bytes, &digest, .{});
+    var digest_hex = std.fmt.bytesToHex(digest, .lower);
+    // No file is at this path, so the engine's own read would refuse it.
+    const missing = "/tmp/fx-image-snapshots-0000000000000002/image-1.bin";
+    try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io_mod.getIo(), missing, .{}));
+    const image: types.ImageAttachment = .{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_path = @constCast(missing),
+        .snapshot_sha256 = &digest_hex,
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+
+    t.store.snapshots = .{ .load_verified = FakeHost.load };
+    var read = [_]types.ImageAttachment{image};
+    try s.savePromptImages(arena.allocator(), &read);
+    const blob_path = try t.store.manager.blobPath(testing.allocator, s.id(), &digest_hex);
+    defer testing.allocator.free(blob_path);
+    try testing.expectEqualStrings(blob_path, read[0].blob_path.?);
+
+    // An empty host answers as a snapshot that is not there: the image
+    // gets no blob, as when its file is gone.
+    t.store.snapshots = .{};
+    var unread = [_]types.ImageAttachment{image};
+    try s.savePromptImages(arena.allocator(), &unread);
+    try testing.expectEqual(@as(?[]u8, null), unread[0].blob_path);
+}
+
 test "a prompt image is saved as its own blob before the request, named in the user's item, and read back with its path (D89)" {
     var t: TestHome = undefined;
     try t.init();
@@ -16184,7 +16236,7 @@ test "a prompt image is saved as its own blob before the request, named in the u
         const path = try t.store.manager.blobPath(testing.allocator, which, &digest_hex);
         defer testing.allocator.free(path);
         try testing.expectEqualStrings(path, image.blob_path.?);
-        var read = try image_attachments.loadVerifiedSnapshot(testing.allocator, image, .{});
+        var read = try test_snapshots.loadVerified(testing.allocator, image, null);
         defer read.deinit(testing.allocator);
         try testing.expectEqualSlices(u8, &bytes, read.bytes);
     }
@@ -16651,7 +16703,7 @@ test "a converted v1 session's side files keep their old names, and its prompt i
     const image = restored.history[0].assistant.user.images[0];
     try testing.expectEqual(@as(?[]u8, null), image.inline_data);
     {
-        var read = try image_attachments.loadVerifiedSnapshot(alloc, image, .{});
+        var read = try test_snapshots.loadVerified(alloc, image, null);
         defer read.deinit(alloc);
         try testing.expectEqualSlices(u8, image_bytes, read.bytes);
     }
@@ -17661,7 +17713,7 @@ test "an image the oldest format saved as only its path is captured from its fil
     try testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), user.images[0].snapshot_sha256.?);
     // The captured image converts to the session's blob, as any does (D89).
     try testing.expect(user.images[0].blob_path != null);
-    var read = try image_attachments.loadVerifiedSnapshot(alloc, user.images[0], .{});
+    var read = try test_snapshots.loadVerified(alloc, user.images[0], null);
     defer read.deinit(alloc);
     try testing.expectEqualSlices(u8, bytes, read.bytes);
 }
