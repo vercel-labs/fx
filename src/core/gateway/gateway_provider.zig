@@ -1481,6 +1481,78 @@ test "a joiner of a load whose thread could not start waits for its starter's fe
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
 }
 
+test "a request for a key whose list the resolver does not hold joins that key's load in flight, not the list it holds" {
+    const alloc = std.testing.allocator;
+    var held = FakeCatalog{ .outcome = .ready };
+    const held_provider = otherInlineProvider(&held);
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    // The resolver holds another provider's list, as after a session switches to it.
+    try resolver.refreshWithinLocked(alloc, &mutex, held_provider, input, 60_000);
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, resolver.provider_id);
+
+    // A request for the Gateway's key starts that key's load, which waits on the gate.
+    const First = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), r: *CapabilityResolver, m: *std.Io.Mutex, g: *GatedCatalog) void {
+            defer self.done.store(true, .seq_cst);
+            r.refreshWithinLocked(std.testing.allocator, m, g.provider(), .{ .endpoint = "/v1/models" }, 60_000) catch self.failed.store(true, .seq_cst);
+        }
+    };
+    var first: First = .{};
+    const first_thread = try std.Thread.spawn(.{}, First.run, .{ &first, &resolver, &mutex, &gated });
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    while (gated.calls.load(.seq_cst) == 0 and started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() < 5_000) {
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    const first_fetching = gated.calls.load(.seq_cst) > 0;
+
+    // A second request for the Gateway's key, while that load runs, has no list
+    // of its key to answer from: it joins the load.
+    var ticket = if (first_fetching) try resolver.beginRefresh(alloc, &mutex, gated.provider(), input, 60_000, true) else null;
+    const joined = ticket != null and ticket.?.load == resolver.pending_load and ticket.?.load != null;
+    gated.released.store(true, .seq_cst);
+    if (ticket) |*joined_ticket| try resolver.completeRefresh(alloc, &mutex, joined_ticket);
+    first_thread.join();
+    if (!first_fetching) return error.FirstRequestNeverFetched;
+    if (!joined) return error.AnsweredFromAnotherKeysList;
+    try std.testing.expect(!first.failed.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, resolver.provider_id);
+}
+
+test "a request for another key during a load leaves that load and starts its own" {
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true };
+    var other = FakeCatalog{ .outcome = .ready };
+    const other_provider = otherInlineProvider(&other);
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    // A load for the Gateway's key is in flight, and nothing is loaded yet.
+    resolver.startLoad(alloc, gated.provider(), input);
+    try std.testing.expect(resolver.pending_load != null);
+    try std.testing.expectEqual(CapabilityResolverState.idle, resolver.state);
+
+    // A request for another provider's key does not take that load, or answer
+    // from a list: it starts and runs its own load.
+    var ticket = (try resolver.beginRefresh(alloc, &mutex, other_provider, input, 60_000, true)) orelse return error.AnsweredWithoutItsOwnLoad;
+    try std.testing.expect(ticket.load == null or ticket.load.?.serves(other_provider, input.access));
+    try resolver.completeRefresh(alloc, &mutex, &ticket);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, resolver.provider_id);
+    try std.testing.expectEqual(@as(usize, 1), other.calls);
+    gated.released.store(true, .seq_cst);
+}
+
 test "a first catalog load that never connects answers from the fallback after its wait and is never adopted" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
