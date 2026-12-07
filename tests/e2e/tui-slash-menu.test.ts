@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -7438,6 +7439,63 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
       await open.sendKeys("BSpace");
       await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a $ typed before text opens the skill list, Esc hides it until the next edit, and Enter replaces only its word",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText(" fix this");
+      await open.waitForPane((pane) => composerContains(pane, " fix this"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$z");
+      await open.waitForPane((pane) => composerContains(pane, "$z fix this") && listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Escape");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendLiteralText("i");
+      await open.waitForPane((pane) => composerContains(pane, "$zi fix this") && listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (pane) => composerContains(pane, "$zig-best-practices fix this") && !listRow(pane, "zig-best-practices"),
+        5_000,
+      );
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the $ skill list comes back when Down brings its draft back after Up",
+    async () => {
+      const fixture = createSkillRankingFixture();
+      // Prompt history reads only a private profile folder and file.
+      chmodSync(join(fixture.home, ".fx"), 0o700);
+      writeFileSync(
+        join(fixture.home, ".fx", "history.jsonl"),
+        `${JSON.stringify({ schema_version: 1, timestamp_ms: 1, workspace_root: fixture.workspace, text: "ESC_HISTORY_ENTRY" })}\n`,
+        { mode: 0o600 },
+      );
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: { HOME: fixture.home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0" },
+        width: 120,
+        height: 32,
+        stderrPath: fixture.stderrPath,
+      });
+      const open = session;
+      await open.waitForComposer(10_000);
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Escape");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendKeys("Up");
+      await open.waitForPane((pane) => composerContains(pane, "ESC_HISTORY_ENTRY"), 5_000);
+      await open.sendKeys("Down");
+      await open.waitForPane((pane) => composerContains(pane, "$zig") && listRow(pane, "zig-best-practices"), 5_000);
       await quit(open, fixture);
     },
     TEST_TIMEOUT,

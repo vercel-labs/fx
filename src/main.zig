@@ -8971,6 +8971,40 @@ test "a transcript's owed resumed rows stay with it through a visit and while an
     try std.testing.expect(app.shell.installed_flow_unwritten);
 }
 
+test "a picker list Esc hid stays with its own agent's draft, and another agent's list shows at the same count of edits" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    const input = &app.input_runtime;
+
+    // Esc hides main's slash list after one edit of main's text.
+    try input.edit_state.setText(alloc, "/mo");
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
+    try std.testing.expect(input.picker.isInlinePickerDismissed(&input.edit_state));
+
+    // The subagent's own draft reaches the same count of edits: its list
+    // shows, and Enter would not send its text as typed.
+    try App.AgentsAppRuntime.show(&app, child);
+    try input.edit_state.setText(alloc, "/help");
+    const child_hidden = input.picker.isInlinePickerHidden(&input.edit_state);
+    const child_dismissed = input.picker.isInlinePickerDismissed(&input.edit_state);
+
+    // Back on main, its own list is still hidden until main's next edit.
+    try App.AgentsAppRuntime.show(&app, null);
+    try std.testing.expect(!child_hidden);
+    try std.testing.expect(!child_dismissed);
+    try std.testing.expectEqualStrings("/mo", input.edit_state.input.items);
+    try std.testing.expect(input.picker.isInlinePickerDismissed(&input.edit_state));
+    try input.insertionState().insertSlice(alloc, "d");
+    try std.testing.expect(!input.picker.isInlinePickerHidden(&input.edit_state));
+}
+
 test "the tick visits only the child agents with work waiting" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };

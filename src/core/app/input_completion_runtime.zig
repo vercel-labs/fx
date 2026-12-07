@@ -851,8 +851,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn visibleInlineSkillCompletion(app: *App, agent: *AppAgent) ?InlineSkillCompletion {
             if (comptime !@hasField(App, "skills")) return null;
             if (!inlineCompletionSurfaceAvailable(app, agent)) return null;
-            if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .skill) return null;
-            const query = app.input_runtime.picker.activeInlineSkillQuery(&app.input_runtime.edit_state) orelse return null;
+            const editor = &app.input_runtime.edit_state;
+            // The suffix draws after the cursor, so as the slash one it shows
+            // only at the end of the text, never over the text after it.
+            if (editor.cursor != editor.input.items.len) return null;
+            if (app.input_runtime.picker.inlinePickerTriggerKind(editor) != .skill) return null;
+            const query = app.input_runtime.picker.activeInlineSkillQuery(editor) orelse return null;
             const match = skill_runtime.firstSkillNameCompletion(app.skills.items, query.query) orelse return null;
             if (!inlineSuffixCanRender(app, agent, match.suffix)) return null;
             return .{

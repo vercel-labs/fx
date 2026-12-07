@@ -12,6 +12,7 @@ import {
   startDynamicFakeGateway,
   fakeGatewayFinalText,
   composerContains,
+  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   TmuxSession,
@@ -7132,6 +7133,65 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S1b: a slash list Esc hid on main stays hidden only on main, and the subagent the card opens shows its own list at every edit",
+    async () => {
+      const childWaits = held();
+      // A list row is any line under the composer that names the command.
+      const listRow = (pane: string, command: string) =>
+        pane.split("\n").some((line) => !isComposerLine(line) && line.trimStart().startsWith(command));
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1b"')) {
+            return toolCall("main_s1b", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1B_CHILD" } });
+          }
+          return text("main_s1b_done", "WAIT_S1B_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1B_MAIN_DONE", 30_000);
+          for (const byte of "/mo") await session.sendLiteral(byte);
+          await session.waitForPane((pane) => composerContains(pane, "/mo") && listRow(pane, "/model"), 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => composerContains(pane, "/mo") && !listRow(pane, "/model"), 10_000);
+
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+          // The subagent's footer names it: "reviewer ↓", or with a state.
+          await session.waitForPane(
+            (pane) => (pane.includes("reviewer \u2193") || pane.includes("reviewer \u00b7 ")) && !composerContains(pane, "/mo"),
+            15_000,
+          );
+
+          // Each agent counts its own edits, so the subagent's text reaches
+          // the count main's Esc saw within these steps. Its list shows at
+          // every one of them.
+          for (const byte of "/h") await session.sendLiteral(byte);
+          await session.waitForPane((pane) => composerContains(pane, "/h") && listRow(pane, "/help"), 10_000);
+          for (let step = 0; step < 20; step += 1) {
+            await session.sendLiteral("e");
+            await session.waitForPane((pane) => composerContains(pane, "/he") && listRow(pane, "/help"), 10_000);
+            await session.sendKeys("BSpace");
+            await session.waitForPane((pane) => !composerContains(pane, "/he") && listRow(pane, "/help"), 10_000);
+          }
+          await session.sendKeys("C-u");
+
+          // Back on main, its own list is still hidden until main's next edit.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => composerContains(pane, "/mo") && !listRow(pane, "/model"), 10_000);
+          await session.sendLiteral("d");
+          await session.waitForPane((pane) => composerContains(pane, "/mod") && listRow(pane, "/model"), 10_000);
+        },
+      );
     },
     TIMEOUT,
   );
