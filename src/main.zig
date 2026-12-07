@@ -1624,8 +1624,10 @@ const App = struct {
 
     /// Ends fx as a closed window while any agent's turn runs: main's,
     /// another instance's, or a subagent's (`app_lifecycle.closeOnHangup`);
-    /// returns when no turn is running.
+    /// returns when no turn is running. A closed window writes no trace: the
+    /// `/trace` job stops before its write, and the shutdown awaits it.
     pub fn closeOnHangup(self: *App) void {
+        self.trace_job.cancel();
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
@@ -11048,7 +11050,35 @@ const HeldTraceSteps = struct {
     fn write(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
         return error.TestWritesNoTrace;
     }
+
+    fn letGo(self: *HeldTraceSteps) void {
+        self.release.store(1, .release);
+        io_mod.getIo().futexWake(u32, &self.release.raw, std.math.maxInt(u32));
+    }
 };
+
+test "a window that closes while a /trace runs stops the trace before it writes the file" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    var held: HeldTraceSteps = .{};
+    try app.trace_job.start(alloc, try trace_report.snapshot(alloc, app), held.steps());
+    defer app.trace_job.deinit();
+
+    // No turn runs, so the close stops fx's children and returns, and the
+    // shutdown that awaits the job comes later.
+    app.closeOnHangup();
+    defer @import("core/shared/process_group.zig").resetStopForTest();
+    // The report is done after the close, as when the close ended the git it
+    // waited on; the job must not write it.
+    held.letGo();
+    const job = app.trace_job.job.?;
+    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
+    try std.testing.expectEqual(app_trace_job_runtime.Outcome.cancelled, app.trace_job.finished().?.outcome);
+}
 
 test "a second /trace while one runs says it is still running, and starts nothing" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;

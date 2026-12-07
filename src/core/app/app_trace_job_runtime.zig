@@ -160,11 +160,18 @@ pub const State = struct {
         job.destroy();
     }
 
+    /// Asks a running job to stop, without waiting for it: it stops before its next step, writes no file from then
+    /// on, and ends the git command that runs. `deinit` awaits it.
+    pub fn cancel(self: *State) void {
+        const job = self.job orelse return;
+        job.cancel.store(true, .release);
+    }
+
     /// Shutdown: cancels a running job and awaits it. The flag stops the job before its next step and ends the git
     /// command that runs, and the task's cancel ends the wait for `ps`, so exit does not wait for either.
     pub fn deinit(self: *State) void {
         const job = self.job orelse return;
-        job.cancel.store(true, .release);
+        self.cancel();
         if (job.future) |*future| future.cancel(io_mod.getIo());
         job.future = null;
         self.finish();

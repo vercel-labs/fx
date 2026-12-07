@@ -6326,6 +6326,17 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     } catch {}
   }
 
+  // Whether `pid` still runs. A process that ended but that no parent reaped
+  // yet, a zombie, counts as ended.
+  function processRuns(pid: number): boolean {
+    try {
+      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim();
+      return stat.length > 0 && !stat.startsWith("Z");
+    } catch {
+      return false;
+    }
+  }
+
   // The safe git commands `parent` started that still run, by process ID.
   function safeGitChildren(parent: number, pattern = "no-optional-locks"): number[] {
     try {
@@ -6488,14 +6499,42 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         // trace writes no file.
         const quitAt = Date.now();
         await session.sendText("/quit");
-        expect(await waitForCondition(() => !processAlive(fx), TIMEOUT)).toBe(true);
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
         expect(Date.now() - quitAt).toBeLessThan(1_500);
-        expect(heldGit.filter((pid) => processAlive(pid))).toEqual([]);
+        expect(heldGit.filter((pid) => processRuns(pid))).toEqual([]);
         expect(await session.waitForSessionEnd()).toBe(true);
         await session.kill();
         activeSession = null;
         expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        releaseFifoReaders(index);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI window closed while a trace waits on git ends fx and writes no trace",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const index = makeFifoIndexRepo(root);
+      try {
+        const session = await startFifoTraceSession(root, stderrPath);
+        const fx = session.processPid();
+        const before = new Set(traceReportNames(root.root));
+        await session.sendText("/trace");
+        await waitForHeldGitStatus(session);
+        const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
+
+        // The close stops the git that waits, and a closed window writes no trace.
+        session.killPane();
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
+        expect(heldGit.filter((pid) => processRuns(pid))).toEqual([]);
+        expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
       } finally {
         releaseFifoReaders(index);
       }

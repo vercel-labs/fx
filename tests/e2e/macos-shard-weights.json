@@ -10,7 +10,7 @@
   { "file": "sandbox-provider.test.ts", "weight": 4 },
   { "file": "sessions.test.ts", "weight": 447 },
   { "file": "tui-auth-source-selection.test.ts", "weight": 712 },
-  { "file": "tui-command-permissions.test.ts", "weight": 140 },
+  { "file": "tui-command-permissions.test.ts", "weight": 142 },
   { "file": "tui-full-transcript-brutal.test.ts", "weight": 54 },
   { "file": "tui-interrupt-recovery.test.ts", "weight": 27 },
   { "file": "tui-performance.test.ts", "weight": 6 },
