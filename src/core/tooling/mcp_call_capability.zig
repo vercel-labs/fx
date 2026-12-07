@@ -133,6 +133,10 @@ pub const Opening = struct {
     /// The user's requests as the turn that started the command saw them,
     /// which automatic review trusts as a direct call in that turn would.
     root_user_intent_context: []const u8 = "",
+    /// Set when the agent ends (`mcp_call_bridge.agentEnded`): the check
+    /// stops its automatic review and its prompt, so the agent's end, which
+    /// waits for the request, does not wait for them.
+    cancel: ?*std.atomic.Value(bool) = null,
 };
 
 /// The permission check and call of one request, as `AgentCapability.open`
