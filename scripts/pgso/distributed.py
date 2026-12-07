@@ -52,7 +52,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, display_text, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 
@@ -1382,7 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     arguments.corpus,
                     arguments.maximum_shards,
                 )
-                show_result(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
+                show_result(json_result(payload, separators=(",", ":"), sort_keys=True))
                 return 0
             if arguments.command == "train-shard":
                 manifest = run_training_shard(arguments)
@@ -1413,7 +1413,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "error": str(error),
                 },
             )
-        show(sys.stderr, f"Distributed PGSO failed: {display_text(str(error))}\n")
+        show(sys.stderr, f"Distributed PGSO failed: {entry_text(str(error))}\n")
         return 1
 
 

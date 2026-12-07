@@ -380,6 +380,40 @@ describe("Google provider (Gemini API key)", () => {
     expect(req.body.generation_config?.max_output_tokens).toBeUndefined();
   }, TIMEOUT);
 
+  test("counts thought tokens in the output, so a cut reply whose tool call never arrived gets the tool-call note", async () => {
+    // Google sends a function call only once it is whole, so a reply cut while
+    // it wrote one shows only its preamble, and only the usage counts the call.
+    const cutReply = () => sseResponse([
+      ["interaction.created", {
+        event_type: "interaction.created",
+        interaction: { id: "int_cut_1", status: "in_progress", object: "interaction", model: MODEL },
+      }],
+      ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+      ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text: "I'll write numbers.txt in one call." } }],
+      ["step.stop", { event_type: "step.stop", index: 0 }],
+      ["interaction.completed", {
+        event_type: "interaction.completed",
+        interaction: { id: "int_cut_1", status: "incomplete", usage: { total_input_tokens: 100, total_output_tokens: 4000, total_thought_tokens: 6000 } },
+      }],
+      ["done", "[DONE]"],
+    ]);
+    const f = createGeminiFixture((_req, index) => (index === 0 ? cutReply() : textTurnResponse("Done in steps.")));
+
+    const result = await runFx(
+      ["ask", "--json", "--provider", "google", "--model", MODEL, "--no-save", "Write numbers.txt"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    const json = JSON.parse(result.stdout.trim());
+    expect(json.final_output).toBe("Done in steps.");
+    expect(json.usage.output_tokens).toBe(4000 + 6000 + 6);
+    expect(f.requests).toHaveLength(2);
+    expect(f.requests[1]!.rawBody).toContain("before its tool call was complete, so fx did not run it.");
+    expect(f.requests[1]!.rawBody).not.toContain("Continue exactly where it stopped");
+    expect(result.stderr).toContain("before its tool call was complete. Asking the model to do it in smaller steps");
+  }, TIMEOUT);
+
   test("replays signed thought step in order across a read_file tool call", async () => {
     const f = createGeminiFixture((_req, index) => {
       if (index === 0) {

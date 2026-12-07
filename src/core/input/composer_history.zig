@@ -400,17 +400,29 @@ pub const State = struct {
         }
     }
 
-    /// Transfers ownership of the latest entry's image snapshot files when it
-    /// describes the same accepted image set. Metadata remains independently
-    /// owned by the history entry.
-    pub fn claimLatestImageSnapshots(
+    /// Transfers ownership of the image snapshot files to the newest entry
+    /// that describes the same accepted image set. That entry need not be the
+    /// latest: prompts sent after it, such as ones held behind it, are newer.
+    /// Metadata remains independently owned by the history entry.
+    pub fn claimImageSnapshots(
         self: *State,
         expected: []const types.ImageAttachment,
     ) bool {
-        if (expected.len == 0 or self.entries.items.len == 0) return false;
-        const latest = &self.entries.items[self.entries.items.len - 1];
-        if (latest.images.items.len != expected.len) return false;
-        for (latest.images.items, expected) |recorded, pending| {
+        if (expected.len == 0) return false;
+        var index = self.entries.items.len;
+        while (index > 0) {
+            index -= 1;
+            const entry = &self.entries.items[index];
+            if (!sameImages(entry.images.items, expected)) continue;
+            entry.owns_image_snapshots = true;
+            return true;
+        }
+        return false;
+    }
+
+    fn sameImages(recorded_images: []const types.ImageAttachment, expected: []const types.ImageAttachment) bool {
+        if (recorded_images.len != expected.len) return false;
+        for (recorded_images, expected) |recorded, pending| {
             if (recorded.id != pending.id or
                 !std.mem.eql(u8, recorded.path, pending.path) or
                 !std.mem.eql(u8, recorded.media_type, pending.media_type) or
@@ -420,7 +432,6 @@ pub const State = struct {
                 return false;
             }
         }
-        latest.owns_image_snapshots = true;
         return true;
     }
 
@@ -681,6 +692,39 @@ test "record deduplicates adjacent entries and prunes the oldest" {
     try std.testing.expectEqual(@as(usize, 2), state.count());
     try std.testing.expectEqualStrings("two", state.entryText(0).?);
     try std.testing.expectEqualStrings("three", state.entryText(1).?);
+}
+
+test "an entry that is not the latest claims the image snapshots it names" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "first.snapshot", .{});
+    file.close(std.testing.io);
+    const snapshot_path = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "first.snapshot");
+    defer alloc.free(snapshot_path);
+    const image: types.ImageAttachment = .{
+        .id = 1,
+        .path = @constCast("/tmp/first.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_path = snapshot_path,
+    };
+    {
+        var state: State = .{};
+        defer state.deinit(alloc);
+        try state.record(alloc, 8, "[Image #1]", &.{}, &.{image}, &.{.{ .id = 1, .span = .{ .raw_start = 0, .raw_end = 10 } }}, &.{});
+        try state.record(alloc, 8, "a later prompt", &.{}, &.{}, &.{}, &.{});
+
+        var other = image;
+        other.snapshot_path = @constCast("/nonexistent/other.snapshot");
+        try std.testing.expect(!state.claimImageSnapshots(&.{other}));
+        try std.testing.expect(!state.claimImageSnapshots(&.{}));
+
+        try std.testing.expect(state.claimImageSnapshots(&.{image}));
+        try std.testing.expect(state.entries.items[0].owns_image_snapshots);
+        try std.testing.expect(!state.entries.items[1].owns_image_snapshots);
+    }
+    // The entry that claimed the file deletes it when it goes.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "first.snapshot", .{}));
 }
 
 test "navigation recalls entries and restores the unsent draft" {

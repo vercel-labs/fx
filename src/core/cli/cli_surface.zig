@@ -4311,7 +4311,11 @@ const CliMcpHosts = struct {
 /// sees it, or either stream that failed because its terminal hung up, such as
 /// a stderr on a terminal that closed while stdout goes to a file. Then the
 /// verb starts no sign-in or discovery after the retry
-/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). It sees every hang-up
+/// that makes `err` drop a line (`quiet_after`, `quiet_after_watch`): the
+/// retry counts its dropped-sign-outs line as told only when this sees none
+/// after the flush (`verbs.zig` "a dropped MCP sign-outs line that a hang-up
+/// drops at its flush is not told, so its count goes back").
 const McpKeptSignOutHangUp = struct {
     watch: *StdoutHangupWatch,
     out: *const DepsWriter,
@@ -4376,12 +4380,13 @@ const DepsWriter = struct {
     }
 
     /// Whether a write found this stream's terminal, or its partner's, hung up, as a `verbs.HangUpProbe` check.
-    /// A stream that went quiet because its partner hung up counts too. The verb then changes no mod
-    /// (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`; `tests/e2e/mods.test.ts` "fx mod on a
+    /// A stream that went quiet because its partner or its stdout watch saw a hang-up counts too. The verb then
+    /// changes no mod (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`; `tests/e2e/mods.test.ts` "fx mod on a
     /// terminal that hung up before the command"). The quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`.
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
         if (self.quiet_after) |other| if (other.hungUp()) return true;
+        if (self.quiet_after_watch) |watch| if (watch.hungUp()) return true;
         return self.hungUp();
     }
 
@@ -4589,6 +4594,21 @@ test "a stderr deps writer whose quiet_after partner hung up reports the hang-up
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
     try std.testing.expect(!err.hungUp());
     try std.testing.expect(DepsWriter.hungUpProbe(&err));
+    try err.emit("fx mod: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+}
+
+test "a stderr deps writer that went quiet because the stdout watch saw a hang-up reports the hang-up to its caller" {
+    var recorder: StderrRecorder = .{};
+    var err_buffer: [64]u8 = undefined;
+    var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+    // The test runner's stdout is a pipe, never a terminal that hung up.
+    var watch: StdoutHangupWatch = .{};
+    err.quiet_after_watch = &watch;
+    try std.testing.expect(!DepsWriter.hungUpProbe(&err));
+
+    watch.hung_up.store(true, .seq_cst);
     try err.emit("fx mod: something went wrong\n");
     try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
     try std.testing.expect(DepsWriter.hungUpProbe(&err));
@@ -5682,6 +5702,7 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
+        error.InvalidThemeArgs,
         error.InvalidSlackArguments,
         => "invalid arguments",
         error.UnknownConfigSetting => "unknown setting",
@@ -6060,9 +6081,28 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme);
+    const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme, themeSettingOrigin(alloc));
     try writeFormattedOutput(deps, output.text, opts.format);
     return if (output.failed) .handled_failure else .handled_success;
+}
+
+/// Where settings.json sets `theme`, as `fx config get theme` reads it: the
+/// workspace's override when it has one, or else the top level.
+fn themeSettingOrigin(alloc: Allocator) cli_theme.SettingOrigin {
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return .global;
+    defer alloc.free(workspace_root);
+    var paths = config_runtime.discoverPaths(alloc, workspace_root) catch return .global;
+    defer paths.deinit(alloc);
+    var failed_file: ?[]const u8 = null;
+    var loaded = cli_config.load(alloc, paths, workspace_root, .all, &failed_file) catch return .global;
+    defer loaded.deinit(alloc);
+    var origin: cli_theme.SettingOrigin = .global;
+    for (loaded.entries.items) |entry| {
+        if (!std.mem.eql(u8, entry.key, "theme")) continue;
+        if (entry.origin == .workspace) origin = .workspace;
+        if (entry.origin == .global) origin = .global;
+    }
+    return origin;
 }
 
 fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Options) !RunResult {

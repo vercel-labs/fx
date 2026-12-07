@@ -440,6 +440,9 @@ fn buildSteeringProjection(comptime App: type, app: *App) !SteeringProjection {
     if (comptime @hasDecl(@TypeOf(agents.screenAgentOf(app).worker), "snapshotSteeringPresentation")) {
         var snapshot = try agents.screenAgentOf(app).worker.snapshotSteeringPresentation(app.alloc);
         defer snapshot.deinit(app.alloc);
+        if (comptime agents.hasAgentField(App, "submission")) {
+            try agents.screenAgentOf(app).submission.addHeldToSteering(app.alloc, &snapshot);
+        }
         projection.waits_for_boundary = snapshot.waits_for_boundary;
         projection.messages = snapshot.messages;
         snapshot.messages = &.{};
@@ -3958,6 +3961,108 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
     }
 }
 
+test "prompts held behind a waiting prompt show as queued rows under its card, with their escapes made safe" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "held-prompts.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    const rows: u16 = 24;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    var physical = try vt_emulator.Grid.init(alloc, 80, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+    app.shell.render_requests.request(.first_frame);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(first);
+    try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
+    try app.agent().submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "the second prompt"), .images = &.{}, .skill_display_spans = &.{} });
+    try app.agent().submission.held.append(alloc, .{ .turn_id = 3, .prompt = try alloc.dupe(u8, "the third \x1b[31mprompt"), .images = &.{}, .skill_display_spans = &.{} });
+
+    // The card painted before adoption, then the card the transcript wrote.
+    for ([_]@import("input_submit_runtime.zig").PendingPhase{ .awaiting_frame, .adopted }) |phase| {
+        if (phase == .adopted) {
+            app.agent().submission.pending.?.phase = .adopted;
+            _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        }
+        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        const card = (try findGridRow(alloc, &physical, "┃ the waiting prompt")) orelse return error.PendingCardNotPainted;
+        const second = (try findGridRow(alloc, &physical, "┋ the second prompt")) orelse return error.HeldPromptNotPainted;
+        const third = (try findGridRow(alloc, &physical, "┋ the third")) orelse return error.HeldPromptNotPainted;
+        try std.testing.expect(card < second);
+        try std.testing.expectEqual(second + 1, third);
+        // The escape shows as text instead of reaching the terminal (R4.6).
+        try std.testing.expectEqual(@as(?u16, third), try findGridRow(alloc, &physical, "[31mprompt"));
+    }
+}
+
+test "a long list of held prompts shows its newest few and a count, so the card and the notices above it stay" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tall-held-prompts.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    const rows: u16 = 40;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    var physical = try vt_emulator.Grid.init(alloc, 80, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+    app.shell.render_requests.request(.first_frame);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(first);
+    try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+    const held_count = 45;
+    for (0..held_count) |index| {
+        const prompt = try alloc.print("held prompt {d:0>2}", .{index + 1});
+        try app.agent().submission.held.append(alloc, .{ .turn_id = index + 2, .prompt = prompt, .images = &.{}, .skill_display_spans = &.{} });
+    }
+    try app.shell.writeNotice(alloc, &app.metrics, .{ .topic = "prompt", .tone = .@"error", .body = "64 prompts already wait behind one that has not started, so this one stays in the composer." }, true);
+
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    const card = (try findGridRow(alloc, &physical, "┃ the waiting prompt")) orelse return error.PendingCardNotPainted;
+    const notice = (try findGridRow(alloc, &physical, "64 prompts already wait")) orelse return error.NoticeNotPainted;
+    const count_text = std.fmt.comptimePrint("┋ … {d} more queued", .{held_count - render_input.max_banner_messages});
+    const count = (try findGridRow(alloc, &physical, count_text)) orelse return error.HeldCountNotPainted;
+    const newest = (try findGridRow(alloc, &physical, "┋ held prompt 45")) orelse return error.HeldPromptNotPainted;
+    try std.testing.expect(card < notice);
+    try std.testing.expect(notice < count);
+    try std.testing.expect(count < newest);
+    // Only the newest few show: the oldest of them is right under the count.
+    const oldest_shown = std.fmt.comptimePrint("┋ held prompt {d:0>2}", .{held_count - render_input.max_banner_messages + 1});
+    try std.testing.expectEqual(@as(?u16, count + 1), try findGridRow(alloc, &physical, oldest_shown));
+    try std.testing.expectEqual(@as(?u16, null), try findGridRow(alloc, &physical, "┋ held prompt 01"));
+}
+
 /// Shows `messages` as pending steering above the thinking row in the frame
 /// that resets the terminal. The reset puts the shell's cursor back at 1,1,
 /// as a resize or Ctrl+L does, while the transcript it reprints ends mid-row.
@@ -5327,6 +5432,7 @@ const CoordinatorTestApp = struct {
 
     fn deinit(self: *CoordinatorTestApp) void {
         if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
+        self.agent().submission.freeHeld(self.alloc);
         self.shell.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
@@ -6627,7 +6733,7 @@ test "core.app_render_runtime consolidation rebases before publishing followup r
     try std.testing.expectEqualStrings(text, quiet);
 }
 
-test "core.app_render_runtime paints a rebased terminal status after cancellation pin cleanup" {
+test "core.app_render_runtime keeps a cancelled row painted through its late end and pin cleanup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6653,14 +6759,14 @@ test "core.app_render_runtime paints a rebased terminal status after cancellatio
         .reconciles_provisional_call_id = null,
         .tool_name = "mcp_fixture_echo",
         .activity_kind = .command,
+        .cancelled_summary = "Cancelled mcp_fixture_echo",
     } });
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     try std.testing.expect(try app.shell.presentActiveToolCancellation(alloc));
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     const cancelled = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(cancelled);
-    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled") != null);
-    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled mcp_fixture_echo") == null);
+    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled mcp_fixture_echo") != null);
 
     _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
         .id = id,
@@ -6671,12 +6777,11 @@ test "core.app_render_runtime paints a rebased terminal status after cancellatio
         .outcome = .interrupted,
     } });
     try app.shell.finishLifecycleBatch(alloc);
-    try std.testing.expect(!app.shell.transcript_commit_state.stable.flow_materialized);
-    try std.testing.expectEqual(offset, try file.length(std.testing.io));
-    try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
+    // The late end and the pin cleanup leave the row the cancel showed.
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     const finished = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(finished);
-    try std.testing.expect(std.mem.find(u8, finished, "Cancelled mcp_fixture_echo") != null);
+    try std.testing.expectEqualStrings(cancelled, finished);
     try std.testing.expect(app.shell.transcript_commit_state.stable.flow_materialized);
     try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
     const quiet = try rewritePublicationText(alloc, &physical, history.items);
@@ -9228,6 +9333,147 @@ test "an approval screen larger than any one write a busy terminal takes still r
         try std.testing.expectEqualStrings(want_row.items, got_row.items);
     }
     try std.testing.expectEqual(want_grid.cursor_visible, got_grid.cursor_visible);
+}
+
+/// What each row of a busy terminal's reply shows (FXC-3248): East Asian
+/// Wide characters, or emoji joined by ZWJ, whose width terminals disagree
+/// on, so every such row is written whole.
+const BusyRowKind = enum { cjk, emoji_zwj };
+
+/// Every row a person can scroll through after `bytes`: each row a line
+/// feed moved off the top of a `cols`x`rows` screen, then the screen. The
+/// caller owns the rows.
+fn busyTerminalScrollRows(alloc: std.mem.Allocator, cols: u16, rows: u16, bytes: []const u8) !std.ArrayList([]u8) {
+    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer grid.deinit();
+    grid.defer_sync_updates = false;
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |row| alloc.free(row);
+        out.deinit(alloc);
+    }
+    var top: std.ArrayList(u8) = .empty;
+    defer top.deinit(alloc);
+    for (bytes) |byte| {
+        // Only a line feed, the last byte of IND, NEL or SU, or a character
+        // printed past a full last column scrolls, one row at a time.
+        const may_scroll = grid.pending_wrap or switch (byte) {
+            '\n', 0x0b, 0x0c, 'D', 'E', 'S' => true,
+            else => false,
+        };
+        if (may_scroll) {
+            top.clearRetainingCapacity();
+            try grid.rowTextTrimmed(1, &top);
+        }
+        var stats: vt_emulator.FeedStats = .{};
+        try grid.feedWithStats(&.{byte}, &stats);
+        if (stats.scroll_rows != 0 and grid.scroll_top == 1) {
+            try std.testing.expect(may_scroll and stats.scroll_rows == 1);
+            try out.append(alloc, try alloc.dupe(u8, top.items));
+        }
+    }
+    var row: u16 = 1;
+    while (row <= rows) : (row += 1) {
+        top.clearRetainingCapacity();
+        try grid.rowTextTrimmed(row, &top);
+        try out.append(alloc, try alloc.dupe(u8, top.items));
+    }
+    return out;
+}
+
+/// Draws `lead` rows on a 240x72 terminal that takes them all, so a stable
+/// commit holds content, then `rows` numbered rows of `kind` while the
+/// terminal takes `budget` bytes a frame, as a busy one does. Returns the
+/// frames and bytes until nothing more was due, after it checks that each
+/// numbered row reached scrollback or the screen once, whole, and in order.
+fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: BusyRowKind, budget: usize) !struct { frames: usize, bytes: u64 } {
+    const max_frames = 400;
+    const content = switch (kind) {
+        .cjk => text_utils.repeat("日本語テスト", 15),
+        .emoji_zwj => text_utils.repeat("\u{1F469}\u{200D}\u{1F4BB}", 50),
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "busy-rows.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 72, .cols = 240, .content_bottom = 68, .divider_top_row = 69, .input_row = 70, .divider_bottom_row = 71, .hint_row = 72 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    for (0..lead) |i| {
+        var buf: [64]u8 = undefined;
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "lead row {d}\n", .{i + 1}), .unknown_raw);
+    }
+    app.shell.render_requests.request(.transcript);
+    while (app.shell.render_requests.hasPending()) try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const before = try file.length(std.testing.io);
+
+    var tty = transcript_io.TestTty{ .file = file };
+    app.shell.test_tty = &tty;
+    for (1..rows + 1) |i| {
+        var buf: [1024]u8 = undefined;
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "row {d:0>5} {s}\n", .{ i, content }), .unknown_raw);
+    }
+    app.shell.render_requests.request(.transcript);
+    var frames: usize = 0;
+    while (app.shell.render_requests.hasPending() or app.shell.terminal_owed.len > 0) : (frames += 1) {
+        // The frames never finish when each one sends the whole band again.
+        if (frames >= max_frames) return error.TestBusyRowsNeverFinished;
+        tty.budget = budget;
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    }
+
+    const wire = try readApprovalTestWire(alloc, file);
+    defer alloc.free(wire);
+    var seen = try busyTerminalScrollRows(alloc, 240, 72, wire);
+    defer {
+        for (seen.items) |row| alloc.free(row);
+        seen.deinit(alloc);
+    }
+    var next: usize = 1;
+    for (seen.items) |row| {
+        // The lead rows read "lead row N"; the numbered rows "row 0000N".
+        const at = std.mem.find(u8, row, "row 0") orelse continue;
+        var want_buf: [1024]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "row {d:0>5} {s}", .{ next, content });
+        try std.testing.expectEqualStrings(want, row[at..]);
+        next += 1;
+    }
+    try std.testing.expectEqual(rows + 1, next);
+    return .{ .frames = frames, .bytes = try file.length(std.testing.io) - before };
+}
+
+test "a live frame larger than one write of a busy terminal still reaches it, a part each time it reads" {
+    // 30 rows fill most of the view without leaving it: no history append,
+    // about 12 KiB of painted rows for a terminal that takes 3000 bytes a
+    // frame.
+    const done = try busyTerminalRows(std.testing.allocator, 3, 30, .cjk, 3000);
+    try std.testing.expect(done.bytes < 2 * 30 * 300);
+}
+
+test "a live reply larger than the view on a busy terminal goes to scrollback, a part each time the terminal reads" {
+    // 200 rows: the frames append most of them to scrollback.
+    const done = try busyTerminalRows(std.testing.allocator, 3, 200, .cjk, 3000);
+    try std.testing.expect(done.bytes < 2 * 200 * 300);
+}
+
+test "a busy terminal gets a reply whose every row has emoji joined by ZWJ, a part each time it reads" {
+    // Terminals disagree on how wide such emoji are, so every row is
+    // written whole; a cut still never sends fx back to the first row.
+    const done = try busyTerminalRows(std.testing.allocator, 3, 200, .emoji_zwj, 3000);
+    try std.testing.expect(done.bytes < 2 * 200 * 600);
 }
 
 fn readApprovalTestWire(alloc: std.mem.Allocator, file: std.Io.File) ![]u8 {

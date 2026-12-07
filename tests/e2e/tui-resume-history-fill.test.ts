@@ -104,6 +104,72 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.key_shown).toBe(true);
   }, TIMEOUT * 8);
 
+  for (const replyRows of [1500, 4000]) {
+    test(`a busy terminal stopped while a reply of ${replyRows} rows streams: the cut inside its live append is recovered, and every reply row lands once, in order`, async () => {
+      // FXC-3246: the frame after the cut started its append where the cut
+      // frame's append had started, so it wrote the rows the cut had
+      // scrolled into scrollback a second time, and fx ended with "invalid
+      // frame scroll plan". The reply is several times the terminal's
+      // buffer, so the cut falls inside its append.
+      const result = await resumeWithLiveTurn({
+        lines: 20,
+        send: "launch",
+        busyTerminal: true,
+        stopReader: "after_turn_starts",
+        replyWhileStopped: replyRows,
+      });
+      // A cut always comes; whether one falls inside the 1500 rows' append
+      // depends on how much tmux buffers, so only the 4000 rows must have one.
+      expect(result.partial_frames.cut).toBeGreaterThan(0);
+      if (replyRows >= 4000) expect(result.partial_frames.inside_append).toBeGreaterThan(0);
+      expect(result.stop!.frames_taking_nothing).toBe(0);
+      expect(result.stop!.cpu_seconds).toBeLessThan(1);
+      expect(result.reply).toEqual({ history_rows: replyRows, repeats: 0, out_of_order: 0, first_missing: [] });
+      expect(result.reply_damaged).toEqual({ damaged: 0, first_damaged: [] });
+      expect(result.language_retries).toBe(0);
+      expect(result.scrollback).toEqual({ history_rows: 20, repeats: 0, out_of_order: 0, first_missing: [] });
+      expect(result.prompt_rows).toBe(1);
+      expect(result.key_shown).toBe(true);
+    }, TIMEOUT * 6);
+  }
+
+  // Characters a terminal draws other than one cell each: East Asian Wide,
+  // 41 of them after the row's number and its indent, so the last one ends
+  // exactly at the last of the 100 columns; emoji joined by ZWJ, with a
+  // variation selector, and flags; combining marks; and East Asian
+  // Ambiguous characters, which a terminal draws one cell or two by its own
+  // setting. Rows of one paragraph can rewrap while the reply grows, so the
+  // reply ends before the run waits for them. Each row must reach tmux's
+  // grid whole wherever the cut falls in it (FXC-3248, FXC-3228). A reply in
+  // Japanese needs a prompt in Japanese, or fx's response-language check
+  // drops it and asks again.
+  const wideRows: { what: string; text: string; prompt?: string }[] = [
+    { what: "wide CJK that ends at the last column", text: "日本語テスト".repeat(6) + "日本語テス", prompt: "3つのファイルを読んでください。" },
+    { what: "emoji joined by ZWJ, with a variation selector, and flags", text: "👩‍💻 ❤️ 🇯🇵 ".repeat(8) },
+    { what: "combining marks", text: "e\u0301a\u0308o\u0302 ".repeat(10) },
+    { what: "East Asian Ambiguous characters", text: "“quoted” — ±×÷ ─│ … ".repeat(3) },
+  ];
+  for (const { what, text, prompt } of wideRows) {
+    test(`a busy terminal stopped while a reply of ${what} streams: every row reaches the terminal whole`, async () => {
+      const result = await resumeWithLiveTurn({
+        lines: 20,
+        send: "launch",
+        prompt,
+        busyTerminal: true,
+        stopReader: "after_turn_starts",
+        replyWhileStopped: 600,
+        replyRowText: text,
+        replyEndsBeforeFill: true,
+      });
+      expect(result.partial_frames.cut).toBeGreaterThan(0);
+      expect(result.stop!.frames_taking_nothing).toBe(0);
+      expect(result.language_retries).toBe(0);
+      expect(result.reply).toEqual({ history_rows: 600, repeats: 0, out_of_order: 0, first_missing: [] });
+      expect(result.reply_damaged).toEqual({ damaged: 0, first_damaged: [] });
+      expect(result.prompt_rows).toBe(1);
+    }, TIMEOUT * 6);
+  }
+
   test("a screen cleared outside fx after it recovered from a cut: the next key's cursor check sees the clear", async () => {
     // While its terminal holds a cut frame, fx starts no cursor check and
     // ignores the answer to one it started before, since the cursor is not
