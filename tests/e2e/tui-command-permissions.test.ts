@@ -3,7 +3,6 @@ import { EventEmitter } from "node:events";
 import { processAlive } from "./process-alive";
 import {
   execFileSync,
-  spawn as nodeSpawn,
   type ChildProcess,
 } from "node:child_process";
 import {
@@ -22,6 +21,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -5712,8 +5712,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         { classifierResponses: [() => heldClassifier] },
       );
       const tracePath = join(root.root, "trace.log");
-      const child = nodeSpawn(
-        FX_BIN,
+      const child = spawnFx(
         ["ask", "--quiet", "--json", "--no-save", "Run the classifier cancellation fixture."],
         {
           cwd: root.workspace,
@@ -6492,7 +6491,7 @@ class AcpClient {
   }
 
   static create(cwd: string, env: Record<string, string | undefined>) {
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv(fxChildEnv({ ...env, NO_COLOR: "1" })),
       stdio: ["pipe", "pipe", "pipe"],

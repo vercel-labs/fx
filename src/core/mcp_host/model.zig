@@ -1646,7 +1646,7 @@ test "what the model got before stays the same: an error without data, a -32042,
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
 }
 
-/// The bridge's limit on one result (`src/core/tooling/mcp_call_capability.zig` `max_result_bytes`).
+/// The bridge's limit on one result (`src/core/tool_bridge/capability.zig` `max_result_bytes`).
 const command_result_bytes: usize = 16 * 1024 * 1024;
 
 const CommandCase = struct {
