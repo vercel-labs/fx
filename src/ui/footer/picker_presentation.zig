@@ -2854,8 +2854,96 @@ test "a sign-in address too long for a terminal grid's link draws the action unl
     var grid = try vt_emulator.Grid.init(alloc, 40, 1);
     defer grid.deinit();
     try grid.feed(row.items);
-    var buf: [256]u8 = undefined;
-    try std.testing.expect(vercelOpenLabel(&buf, url, 200) == null);
+}
+
+/// The test address `head` followed by `x` up to `len` bytes. The caller owns it.
+fn testLinkAddress(alloc: Allocator, head: []const u8, len: usize) ![]u8 {
+    const url = try alloc.alloc(u8, len);
+    @memcpy(url[0..head.len], head);
+    @memset(url[head.len..], 'x');
+    return url;
+}
+
+/// Checks a subscription's sign-in action row at 40 columns: its label shows,
+/// and its action links `want_link`, or nothing when it is null. The row
+/// goes through a grid that fails on a link it cannot read.
+fn expectSignInAction(alloc: Allocator, source: credentials.Source, url: []const u8, label: []const u8, want_link: ?[]const u8) !void {
+    var row = try composeSignInPickerRow(alloc, .{ .state = .polling, .verification_uri = url }, source, false, 0, 2, 40);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, label) != null);
+    try std.testing.expectEqual(want_link != null, std.mem.find(u8, row.items, "\x1b]8;") != null);
+    var grid = try vt_emulator.Grid.init(alloc, 40, 1);
+    defer grid.deinit();
+    try grid.feed(row.items);
+    // "  Open   " takes 9 cells, so the action starts at column 10.
+    const link_id = grid.cellAt(1, 10).?.style.hyperlink_id;
+    if (want_link) |link| {
+        try std.testing.expect(link_id != 0);
+        try std.testing.expectEqualStrings(link, grid.hyperlinkUrl(link_id).?);
+    } else {
+        try std.testing.expectEqual(@as(u32, 0), link_id);
+    }
+}
+
+test "each subscription's sign-in action links its address only while a terminal grid reads the link" {
+    const alloc = std.testing.allocator;
+    const head = "https://auth.example/oauth/authorize?state=";
+    const Provider = struct { source: credentials.Source, payload_head: []const u8, label: []const u8 };
+    for ([_]Provider{
+        // The engine reads `8;`, the parameters, `;`, and the address as one
+        // payload.
+        .{ .source = .chatgpt_subscription, .payload_head = "8;id=fx-codex-auth;", .label = "Authorize with Codex" },
+        .{ .source = .grok_subscription, .payload_head = "8;id=fx-grok-auth;", .label = "Authorize with Grok" },
+        .{ .source = .google_subscription, .payload_head = "8;id=fx-google-auth;", .label = "Continue with Google" },
+    }) |provider| {
+        const longest = vt_emulator.max_string_bytes - provider.payload_head.len;
+        const Case = struct { len: usize, linked: bool };
+        for ([_]Case{ .{ .len = longest, .linked = true }, .{ .len = longest + 1, .linked = false } }) |case| {
+            const url = try testLinkAddress(alloc, head, case.len);
+            defer alloc.free(url);
+            try expectSignInAction(alloc, provider.source, url, provider.label, if (case.linked) url else null);
+        }
+        // An address that can't be a link target draws the action unlinked,
+        // however short it is.
+        for ([_][]const u8{ head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+            try expectSignInAction(alloc, provider.source, odd, provider.label, null);
+        }
+    }
+}
+
+test "the Vercel open label links an address only while a terminal grid reads the link" {
+    const alloc = std.testing.allocator;
+    // The buffer holds every label, so only the link's own rule decides.
+    var buf: [vt_emulator.max_string_bytes + 256]u8 = undefined;
+    const head = "https://vercel.com/oauth/device?user_code=";
+    // The engine reads `8;`, the parameters, `;`, and the address as one
+    // payload.
+    const longest = vt_emulator.max_string_bytes - "8;id=fx-vercel-auth;".len;
+    const Case = struct { len: usize, linked: bool };
+    for ([_]Case{ .{ .len = longest, .linked = true }, .{ .len = longest + 1, .linked = false } }) |case| {
+        const url = try testLinkAddress(alloc, head, case.len);
+        defer alloc.free(url);
+        const label = vercelOpenLabel(&buf, url, 200);
+        try std.testing.expectEqual(case.linked, label != null);
+        if (label) |linked| {
+            var grid = try vt_emulator.Grid.init(alloc, 200, 1);
+            defer grid.deinit();
+            try grid.feed(linked);
+            // "   Open   " takes 10 cells, so the link starts at column 11.
+            const link_id = grid.cellAt(1, 11).?.style.hyperlink_id;
+            try std.testing.expect(link_id != 0);
+            try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(link_id).?);
+        }
+    }
+    // An address that can't be a link target gets no label, however short.
+    for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        try std.testing.expect(vercelOpenLabel(&buf, odd, 200) == null);
+    }
+    // The row must hold the whole label.
+    const short = head ++ "ABCD";
+    const label_width = "   Open   Authorize with Vercel".len;
+    try std.testing.expect(vercelOpenLabel(&buf, short, label_width) != null);
+    try std.testing.expect(vercelOpenLabel(&buf, short, label_width - 1) == null);
 }
 
 fn composeAuthPickerTestGrid(

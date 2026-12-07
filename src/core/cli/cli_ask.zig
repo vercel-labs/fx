@@ -880,6 +880,10 @@ const AskContext = struct {
     response_restart_pending: bool = false,
     raw_trailing_newlines: u8 = 0,
     raw_has_output: bool = false,
+    /// The answer on stdout was written last and did not end its line. A
+    /// pipe can merge stdout and stderr, so runtime text on stderr starts a
+    /// line of its own then.
+    answer_line_open: bool = false,
     has_model_output: bool = false,
     command_output_line_open: bool = false,
     assistant_output: std.ArrayList(u8) = .empty,
@@ -1439,6 +1443,7 @@ const AskContext = struct {
 
     fn writeStderr(self: *AskContext, text: []const u8) !void {
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
+        if (text.len > 0) self.answer_line_open = false;
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -2156,14 +2161,18 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.initialize_session_stores(&ctx);
         try ctx.checkCancellation();
         // A --provider flag or FX_PROVIDER pins the provider over a resumed
-        // session's, with the model startup resolved for that provider.
-        if (options.provider_override != null or config_runtime.providerEnvOverride() != null) {
-            ctx.provider = startup.provider;
-            ctx.model = startup.selected_model;
-        }
-        if (startup.model_source == .process_override) {
-            ctx.model = startup.selected_model;
-        } else if (ctx.requested_resume != null) {
+        // session's, with the model startup resolved for that provider, and
+        // --model or FX_MODEL the model (`session_codec.resumedRunPair`).
+        const pair = session_codec.resumedRunPair(.{ .provider = ctx.provider, .model = ctx.model }, .{
+            .provider = if (options.provider_override != null or config_runtime.providerEnvOverride() != null)
+                .{ .provider = startup.provider, .model = startup.selected_model }
+            else
+                null,
+            .model = if (startup.model_source == .process_override) startup.selected_model else null,
+        });
+        ctx.provider = pair.provider;
+        ctx.model = pair.model;
+        if (startup.model_source != .process_override and ctx.requested_resume != null) {
             scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
             ctx.model = scope.owned_resumed_model.?;
         }
@@ -4084,7 +4093,12 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
+            .quiet, .json, .stream_events, .raw => {
+                // No tool row ends the answer's line here, as it does in
+                // the terminal, so a cut tool start leaves it open.
+                if (ctx.answer_line_open and text.len > 0 and text[0] != '\n') try ctx.writeStderr("\n");
+                try ctx.writeStderr(text);
+            },
         },
     }
 }
@@ -4134,6 +4148,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
     }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
     if (text.len == 0) return;
+    if (ctx.output_mode == .raw) ctx.answer_line_open = text[text.len - 1] != '\n';
     ctx.raw_has_output = true;
     var trailing: usize = 0;
     while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
@@ -5589,9 +5604,7 @@ fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !
 /// named theme records its source so the presentation layer can resolve it
 /// once terminal detection picks the variant.
 fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
-    const configured: ?[]const u8 = themes.envOverride() orelse settings_theme;
-    const value = if (configured) |text| themes.parseValue(text) orelse return else return;
-    switch (value) {
+    switch (themes.configured(settings_theme).value) {
         inline .light, .dark => |_, tag| {
             shared_theme.setSource(null, if (tag == .light) .light else .dark);
             ui_render.initTheme(tag == .light, null);
@@ -11035,6 +11048,61 @@ test "fx ask raw output still propagates prompt failure" {
     );
     try std.testing.expectEqualStrings("partial résumé", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+}
+
+test "piped fx ask starts a notice on its own line after an unended answer line" {
+    const alloc = std.testing.allocator;
+    const Case = struct { answer: []const u8, notices: []const []const u8, stderr: []const u8 };
+    const cases = [_]Case{
+        // Text, then a cut tool start: no tool row ends the line in piped output.
+        .{ .answer = "Writing numbers.txt now.", .notices = &.{ "The reply reached the limit.", "\n" }, .stderr = "\nThe reply reached the limit.\n" },
+        // The runtime already ended the line, so no blank line follows.
+        .{ .answer = "I'll write it in one call.", .notices = &.{ "\n", "The reply reached the limit.", "\n" }, .stderr = "\nThe reply reached the limit.\n" },
+        .{ .answer = "Plan:\n", .notices = &.{ "The reply reached the limit.", "\n" }, .stderr = "The reply reached the limit.\n" },
+    };
+    for (cases) |case| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = case.answer });
+        for (case.notices) |notice| try deps.push_text(deps.ctx, .{ .operational = notice });
+
+        try std.testing.expectEqualStrings(case.answer, stdout_capture.bytes.items);
+        try std.testing.expectEqualStrings(case.stderr, stderr_capture.bytes.items);
+    }
+}
+
+test "fx ask --json keeps a notice as it is after unended answer text" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+    try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+
+    try std.testing.expectEqualStrings("The reply reached the limit.", stderr_capture.bytes.items);
 }
 
 test "CLI tagged stream routes source output rendering and diagnostics by mode" {
