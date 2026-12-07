@@ -5,7 +5,7 @@
 // MCQueue.cfg or MCDrained.cfg): TLC on the mutated model with only the named
 // property, which must report exactly that property violated, and with the
 // whole config, which must fail. A code bug is planted in a copy of
-// src/core/mcp_host/mcp_call.zig, the harness is rebuilt from the copy, and
+// src/core/tool_bridge/core.zig, the harness is rebuilt from the copy, and
 // both directions run: a spec-to-code sweep of the model graphs must find the
 // core leaving the model, and the code-to-spec traces must violate the named
 // property alone and fail the full trace check.
@@ -62,7 +62,7 @@ export async function codeMutations(dir: string, graphs: Graph[], seed: number, 
   for (const mutation of mutations.code) {
     const work = join(dir, mutation.id);
     mkdirSync(work, { recursive: true });
-    const source = join(work, "mcp_call.zig");
+    const source = join(work, "core.zig");
     writeFileSync(source, plant(core, mutation.find, mutation.replace, mutation.id));
     const bin = buildHarness(work, source);
     // The graphs in order; the first that finds the core leaving the model ends the sweep.

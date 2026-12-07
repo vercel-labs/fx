@@ -73,6 +73,7 @@ import {
   startLegacyHttpSseFixture,
   startLegacyStreamableHttpFixture,
 } from "./fixtures/mcp-legacy-remote";
+import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const LIVE_TIMEOUT = 120_000;
@@ -813,7 +814,7 @@ class AcpClient {
         inheritedEnv[key] = value;
       }
     }
-    const proc = nodeSpawn(FX_BIN, args, {
+    const proc = spawnFx(args, {
       env: localCreditsEnv({
         ...inheritedEnv,
         NO_COLOR: "1",
@@ -1769,6 +1770,58 @@ test("ACP session/load sends the toolbox menu the session sent first and notes a
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90000);
+
+test("ACP rebound folder: the first prompt sees its skills, and the launch folder's finished scan is never adopted", async () => {
+  const root = createIsolatedRoot("fx-acp-skill-rebind-");
+  const projectB = join(root.root, "projectB");
+  const tracePath = join(root.root, "skills-trace.log");
+  // A skill with no name is reported by discovery, and the report names its
+  // path in the trace only when its folder's catalog is adopted.
+  const writeSkill = (folder: string, name: string, valid: boolean) => {
+    const dir = join(folder, ".fx", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "SKILL.md"),
+      valid ? `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n` : "---\ndescription: No name.\n---\n",
+    );
+  };
+  writeSkill(root.workspace, "launch-marker-skill", true);
+  writeSkill(root.workspace, "bad-launch-skill", false);
+  writeSkill(projectB, "project-b-marker-skill", true);
+  writeSkill(projectB, "bad-project-b-skill", false);
+  const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+  const gateway = startDynamicFakeGateway(() => finalText("ACP_REBIND_OK"));
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" },
+    });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    // The launch folder's scan ends, and no request takes its result.
+    await waitForCondition("the launch folder's scan ended", () => readTrace().includes("refresh scan ended"), 10_000);
+    const created = await client.request("session/new", { cwd: projectB, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const answered = await runPrompt(client, "Which skills do you have?", TIMEOUT);
+    expect(answered.promptResult.result.stopReason).toBe("end_turn");
+
+    // The turn's model request, not a side request such as the title's.
+    const body = gateway.requests
+      .map((request) => request.body)
+      .find((candidate) => candidate.includes("Which skills do you have?") && candidate.includes("\"tools\""));
+    if (!body) throw new Error("no model request carried the prompt");
+    expect(body).toContain("project-b-marker-skill");
+    expect(body).not.toContain("launch-marker-skill");
+    const trace = readTrace();
+    expect(trace).toContain("bad-project-b-skill");
+    expect(trace).not.toContain("bad-launch-skill");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
 
 test("ACP shell output after a yielded call keeps the run card completed", async () => {
   // The command blocks on this FIFO until the test writes to it, so its output
@@ -5954,7 +6007,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6014,7 +6067,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6120,7 +6173,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6202,7 +6255,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // `fx ask` saves the request's record, then dies, so the continuation resumes that request.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -6972,7 +7025,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // The first death: `fx ask` saves the request's record, then dies.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -7055,15 +7108,15 @@ describe("acp: model-independent", () => {
         if (body.includes(prompt) || body.includes(notice)) return new Promise<Response>(() => {});
         return finalText("UNRELATED");
       });
-      const spawnFx = () => {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const launchAcp = () => {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
       };
-      type Launch = ReturnType<typeof spawnFx>;
+      type Launch = ReturnType<typeof launchAcp>;
       const killFx = async (launch: Launch) => {
         const exited = launch.client.waitForExit();
         launch.proc.kill("SIGKILL");
@@ -7071,7 +7124,7 @@ describe("acp: model-independent", () => {
         expect(launch.proc.signalCode).toBe("SIGKILL");
       };
       const restartFx = async (sessionId: string, id: number) => {
-        const launch = spawnFx();
+        const launch = launchAcp();
         await launch.client.request("initialize", { protocolVersion: 1 }, id);
         const loaded = await launch.client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, id + 1) as any;
         expect(loaded.error).toBeUndefined();
@@ -7085,7 +7138,7 @@ describe("acp: model-independent", () => {
           params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
         });
       };
-      let launch = spawnFx();
+      let launch = launchAcp();
       try {
         const sessionId = await startAutoSession(launch.client);
         sendPrompt(launch.client, 40, prompt);
@@ -7142,7 +7195,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -7312,7 +7365,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -7437,7 +7490,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -15156,7 +15209,7 @@ describe("acp: model-independent", () => {
         { id: "google/gemini-2.5-flash", type: "language", tags: ["vision", "file-input", "tool-use"] },
       ],
     });
-    const proc = nodeSpawn(FX_BIN, ["acp"], {
+    const proc = spawnFx(["acp"], {
       cwd: root.workspace,
       env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
       stdio: ["pipe", "pipe", "pipe"],
@@ -18675,7 +18728,7 @@ describe("acp: model-independent", () => {
         finalText("ACP_KILL_THREE"),
         finalText("ACP_KILL_FOUR"),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -25479,6 +25532,17 @@ test(
       { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
       { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
       { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
+      // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
+      // a `&` never show their secret (FXC-3429).
+      { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
+      { id: "call_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
+      { id: "call_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { id: "call_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
+      { id: "call_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
+      { id: "call_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+      { id: "call_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
+      { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+      { id: "call_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: unreadable },
       // Normal URLs show as written.
       { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
       { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },

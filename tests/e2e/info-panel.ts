@@ -8,10 +8,10 @@
 // before the command was typed and after the panel closed, so a test can
 // prove the panel left the transcript as it was. The tmux helpers at the end
 // read the same panels from a live pane.
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fxChildEnv } from "../evals/eval-helpers";
+import { execFxSync } from "./fx-spawn";
 import { readTapeFrames } from "./render-lab/tape";
 
 const STDOUT = 1;
@@ -121,7 +121,8 @@ export function holdsKeystroke(input: string): boolean {
 
 /// Every grid `fx replay --frames-dir` wrote for `tapePath`, by tape frame.
 export function replayGrids(fxBin: string, tapePath: string, framesRoot: string): Map<number, string[]> {
-  execFileSync(fxBin, ["replay", tapePath, "--frames-dir", framesRoot], {
+  execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
+    bin: fxBin,
     stdio: "pipe",
     env: fxChildEnv({ FX_SOUND: "0" }),
   });

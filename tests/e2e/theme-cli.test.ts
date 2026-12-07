@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { spawnFxSync } from "./fx-spawn";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -27,7 +28,7 @@ function makeRoot(settings: Record<string, unknown> = {}): Root {
 /** Runs fx with only the theme variables the test names. */
 function fx(r: Root, args: string[], theme_env: { COLORFGBG?: string; FX_THEME?: string } = {}) {
   const env = fxChildEnv({ HOME: r.home, FX_DISABLE_KEYCHAIN: "1", COLORFGBG: theme_env.COLORFGBG, FX_THEME: theme_env.FX_THEME });
-  const result = spawnSync(FX_BIN, args, { env, cwd: r.workspace, encoding: "utf8", timeout: 20_000 });
+  const result = spawnFxSync(args, { env, cwd: r.workspace, encoding: "utf8", timeout: 20_000 });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 

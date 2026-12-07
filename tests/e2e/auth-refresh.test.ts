@@ -12,7 +12,7 @@ import {
 import { generateKeyPairSync } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -46,6 +46,7 @@ import {
   type SharedLoginWorld,
   type SharedProvider,
 } from "./shared-login-fakes";
+import { bunSpawnFx } from "./fx-spawn";
 
 // What a test here starts or makes is stopped or removed after the test, also
 // when the test throws before its own try reaches its finally or times out,
@@ -1760,7 +1761,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
       writeFxLogin(home, issuer.url);
       const authFile = join(home, ".fx", "auth.json");
       const before = readFileSync(authFile);
-      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], {
+      const proc = bunSpawnFx(["ask", "--json", "--no-save", "hello"], {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -1901,7 +1902,7 @@ for (const { provider, env } of PRE_SEND_INTERRUPT_CASES) {
 
 /** `fx ask` with no terminal, ready for a Ctrl-C (SIGINT). */
 function spawnInterruptibleAsk(home: string, env: Record<string, string>) {
-  return Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], {
+  return bunSpawnFx(["ask", "--json", "--no-save", "hello"], {
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -2002,7 +2003,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
       writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "fresh"), String(Date.now() + 3_600_000));
       // The session keeps the flags; the fake's FX_PROVIDER and FX_MODEL
       // apply to this run alone.
-      const first = Bun.spawn([FX_BIN, "ask", "--json", "--provider", "codex", "--model", "gpt-5.4-mini", "hello"], {
+      const first = bunSpawnFx(["ask", "--json", "--provider", "codex", "--model", "gpt-5.4-mini", "hello"], {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
@@ -2025,7 +2026,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
       writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "expired"));
       const authFile = subscriptionAuthPath(home, "codex");
       const before = readFileSync(authFile);
-      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--resume", sessionId!, "hello"], {
+      const proc = bunSpawnFx(["ask", "--json", "--resume", sessionId!, "hello"], {
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",

@@ -11,10 +11,16 @@
 # bounce it misses. design-b drops it when a resize signal arrives and must
 # pass. design-b-burst checks, under fairness, that once a burst of signals
 # stops the lifecycle settles and the approval paint is whole; current-burst
-# shows today's code can stay unsettled. Each mutant-*.cfg plants one bug in design-b: the stale copy of the
-# queued-reset fact (#4694), the paint kept across a size change (#4694),
-# the owed flag read as the queued fact (#4665), and a second reset for a
-# queued one (before #4694). SIM_RUNS sets the random runs (default 20000).
+# shows today's code can stay unsettled. current-drift lets the terminal
+# change size with no signal while a read of the size is due, and shows that
+# design-b then resumes past bytes of the old size; design-c, which also drops
+# the kept paint at every read that finds a new or unreadable size
+# (readTerminalLayout), must pass, and design-c-burst checks it settles after
+# a burst. Each mutant-*.cfg plants one bug: the stale copy of the queued-reset
+# fact (#4694), the paint kept across a size change (#4694), the owed flag
+# read as the queued fact (#4665), a second reset for a queued one (before
+# #4694), and the settle's read keeping the paint (mutant-settle-keeps-cut,
+# in design-c). SIM_RUNS sets the random runs (default 20000).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -33,10 +39,14 @@ ResizeLifecycle design-a-coalesced CutValid
 ResizeLifecycle design-b -
 ResizeLifecycle design-b-burst -
 ResizeLifecycle current-burst temporal
+ResizeLifecycle current-drift CutValid
+ResizeLifecycle design-c -
+ResizeLifecycle design-c-burst -
 ResizeLifecycle mutant-stale-copy NoStuck
 ResizeLifecycle mutant-keep-cut CutValid
 ResizeLifecycle mutant-two-flags NoLightOverReset
 ResizeLifecycle mutant-double-reset OneReset
+ResizeLifecycle mutant-settle-keeps-cut CutValid
 ResizeLifecycle simulate-ideal simulate $sim
 ResizeLifecycle simulate-nonideal simulate $sim
 END

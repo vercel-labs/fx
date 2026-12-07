@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from "bun:test";
-import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -40,6 +39,7 @@ import {
   tokenPassCatalog,
   turnSettled,
 } from "./tmux-helpers";
+import { spawnFx } from "./fx-spawn";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -1040,7 +1040,7 @@ async function runGrokLoginWithBrowser(
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, args, {
+  const proc = spawnFx(args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: [authorizationCode ? "pipe" : "ignore", "pipe", "pipe"],
@@ -1172,7 +1172,7 @@ async function runCodexLoginWithBrowser(
     if (value === undefined) delete childEnv[key];
     else childEnv[key] = value;
   }
-  const proc = nodeSpawn(FX_BIN, args, {
+  const proc = spawnFx(args, {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
@@ -8276,7 +8276,7 @@ test("a Codex sign-out stays kept when fx is killed while OpenAI has not answere
       if (value === undefined) delete childEnv[key];
       else childEnv[key] = value;
     }
-    const proc = nodeSpawn(FX_BIN, ["logout", "codex"], { cwd: REPO_ROOT, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawnFx(["logout", "codex"], { cwd: REPO_ROOT, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
     const exited = new Promise<void>((resolve) => proc.once("close", () => resolve()));
     const deadline = Date.now() + TIMEOUT;
     while (silent.revocations().length < 1) {
