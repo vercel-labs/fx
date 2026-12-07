@@ -102,10 +102,30 @@ fn appendSgrs(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u
     }
 }
 
+/// The length of the escape sequences at the start of `text`.
+fn leadingSequencesLen(text: []const u8) usize {
+    var index: usize = 0;
+    while (index < text.len and text[index] == 0x1b) index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
+    return index;
+}
+
+/// Appends `text`, which starts at `row[start..]`, with the styles and the
+/// link that `row` has at its first character. The sequences at its start
+/// count toward that state and are not written again, so a link that they
+/// close never opens with no text.
+fn appendTakingBackState(alloc: std.mem.Allocator, out: *std.ArrayList(u8), row: []const u8, start: usize, text: []const u8) !void {
+    const lead = leadingSequencesLen(text);
+    const before_text = row[0 .. start + lead];
+    try appendSgrs(alloc, out, before_text);
+    if (transcript_blocks.openLinkAfter(before_text)) |open| try out.appendSlice(alloc, open);
+    try out.appendSlice(alloc, text[lead..]);
+}
+
 /// Appends a row of the label: the first after its prefix, the others after
-/// the continuation indent. `drawn` is the label before this row. The indent
-/// draws outside the link and the blank-cell styles that the text above
-/// leaves on, which a row with text of its own takes back after the indent.
+/// the continuation indent. `chunk` starts at `row[drawn_len..]`, after the
+/// label the rows above drew. The indent draws outside the link and the
+/// blank-cell styles that the text above leaves on, which a row with text of
+/// its own takes back after the indent.
 fn appendStaticActivityLine(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -113,7 +133,8 @@ fn appendStaticActivityLine(
     continuation_indent_width: usize,
     chunk: []const u8,
     first: bool,
-    drawn: []const u8,
+    row: []const u8,
+    drawn_len: usize,
 ) !void {
     if (first) {
         try out.appendSlice(alloc, prefix);
@@ -121,17 +142,17 @@ fn appendStaticActivityLine(
         return;
     }
     // What the rows above wrote, which can leave out the sequences at their
-    // end, decides what to close; the label before this row decides what
-    // this row takes back.
+    // end, decides what to close; the label before this row's first
+    // character decides what this row takes back.
     if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
     if (hasSgr(out.items)) try out.appendSlice(alloc, blank_cell_styles_off);
     try out.append(alloc, '\n');
     try out.appendNTimes(alloc, ' ', continuation_indent_width);
     if (display_width.visibleWidthIgnoringAnsi(chunk) > 0) {
-        try appendSgrs(alloc, out, drawn);
-        if (transcript_blocks.openLinkAfter(drawn)) |open| try out.appendSlice(alloc, open);
+        try appendTakingBackState(alloc, out, row, drawn_len, chunk);
+    } else {
+        try out.appendSlice(alloc, chunk);
     }
-    try out.appendSlice(alloc, chunk);
 }
 
 /// Ends the rows above a last row that draws no text of the label before
@@ -182,7 +203,7 @@ fn wrappedStaticActivityLabel(
                 const suffix = display_width.suffixByWidthIgnoringAnsi(remaining, content_width);
                 // This row draws only the marker and the kept end.
                 try endRowsAboveMarker(alloc, &out);
-                try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first, drawn);
+                try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first, row, drawn.len);
                 try out.appendSlice(alloc, marker);
                 // The kept end starts where `row` still has a link open, which
                 // the cut left out, so it opens again after the marker, and
@@ -191,10 +212,7 @@ fn wrappedStaticActivityLabel(
                 // and zero-width marks, which would open a link with no text,
                 // close one again, or join the marker.
                 if (display_width.visibleWidthIgnoringAnsi(suffix) > 0) {
-                    const before_suffix = row[0 .. row.len - suffix.len];
-                    try appendSgrs(alloc, &out, before_suffix);
-                    if (transcript_blocks.openLinkAfter(before_suffix)) |open| try out.appendSlice(alloc, open);
-                    try out.appendSlice(alloc, suffix);
+                    try appendTakingBackState(alloc, &out, row, row.len - suffix.len, suffix);
                 }
             } else {
                 // A character wider than the room before the marker stays
@@ -207,9 +225,9 @@ fn wrappedStaticActivityLabel(
                     // No character fits before the marker, so this row
                     // draws only the marker, as on the other branch.
                     try endRowsAboveMarker(alloc, &out);
-                    try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first, drawn);
+                    try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first, row, drawn.len);
                 } else {
-                    try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, drawn);
+                    try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, drawn.len);
                     const through_chunk = row[0 .. drawn.len + chunk.len];
                     if (transcript_blocks.linkOpenAfter(through_chunk)) {
                         try out.appendSlice(alloc, transcript_blocks.link_close);
@@ -227,7 +245,7 @@ fn wrappedStaticActivityLabel(
                 const unit = display_width.displayUnitAt(remaining, 0);
                 chunk = remaining[0..unit.byte_len];
             }
-            try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row[0 .. row.len - remaining.len]);
+            try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, row.len - remaining.len);
             remaining = display_width.trimBreakWhitespace(remaining[chunk.len..]);
         }
         row_count += 1;
@@ -861,6 +879,46 @@ test "a wrapped activity label draws its indent and marker outside the text's re
             }
         }
         try std.testing.expectEqual(case.cols != 5, text_cells > 0);
+    }
+}
+
+test "a wrapped activity row opens no link that closes before its text" {
+    // From #4752's ship gate: a link that closes right after the space where
+    // the row breaks opened again after the next row's indent, and closed at
+    // once, with no text.
+    const alloc = std.testing.allocator;
+    const open = "\x1b]8;;https://fx.sh/billing\x1b\\";
+    const label = "\u{26a0} Add credits at " ++ open ++ "fx.sh/billing \x1b]8;;\x1b\\or switch the model now";
+    var cols: u16 = 10;
+    while (cols <= 40) : (cols += 1) {
+        for ([_]u16{ 2, 3 }) |max_rows| for ([_]bool{ false, true }) |keeps_end| {
+            const preview = try wrappedStaticActivityLabel(alloc, label, cols, max_rows, keeps_end);
+            defer preview.deinit(alloc);
+            const fed = try std.mem.replaceOwned(u8, alloc, preview.bytes, "\n", "\r\n");
+            defer alloc.free(fed);
+            var grid = try vt_emulator.Grid.init(alloc, cols, max_rows);
+            defer grid.deinit();
+            try grid.feed(fed);
+            var rows = std.mem.splitScalar(u8, preview.bytes, '\n');
+            var row_number: u16 = 1;
+            while (rows.next()) |row| : (row_number += 1) {
+                errdefer std.debug.print("cols {d} rows {d} keeps_end {}: row {d} {s}\n", .{ cols, max_rows, keeps_end, row_number, row });
+                var linked: [64]u8 = undefined;
+                var linked_cells: usize = 0;
+                var col: u16 = 1;
+                while (col <= cols) : (col += 1) {
+                    const cell = grid.cellAt(row_number, col).?;
+                    if (cell.style.hyperlink_id == 0) continue;
+                    try std.testing.expect(cell.codepoint < 0x80);
+                    linked[linked_cells] = @intCast(cell.codepoint);
+                    linked_cells += 1;
+                }
+                // Only the label's linked text, the address and the space
+                // after it, takes the link, in one run.
+                try std.testing.expect(std.mem.find(u8, "fx.sh/billing ", linked[0..linked_cells]) != null);
+                if (std.mem.find(u8, row, open) != null) try std.testing.expect(linked_cells > 0);
+            }
+        };
     }
 }
 
