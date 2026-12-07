@@ -1,6 +1,6 @@
 //! `fx mcp call TOOL [JSON | -]`: runs one of the session's MCP tools from
 //! a command that fx's shell tool runs, through the session's bridge
-//! (`mcp_call_bridge.zig`). It prints just the tool's data on stdout, so
+//! (`src/core/tool_bridge/bridge.zig`). It prints just the tool's data on stdout, so
 //! the command can write it to a file or pipe it into `jq`, and only what
 //! the command prints reaches the model. When stdout is not a terminal, one
 //! stderr line describes the data (`shapeSummary`), so the agent can filter
@@ -24,9 +24,9 @@ const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const capability_mod = @import("../tooling/mcp_call_capability.zig");
-const mcp_call = @import("mcp_call.zig");
-const wire = @import("mcp_call_wire.zig");
+const capability_mod = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
+const wire = @import("../tool_bridge/tool_bridge.zig").wire;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;

@@ -49,6 +49,8 @@ if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const profileStoredKeyTmuxTest = test.skipIf(!HAS_TMUX || process.platform === "darwin");
 const TIMEOUT = 30_000;
+// How long a wait lasts before the activity row names it (`wait_grace_ms` in src/core/wait/wait.zig).
+const WAIT_GRACE_MS = 300;
 const ENV_TOKEN = "env-api-key-token";
 const LOGIN_TOKEN = "fx-login-token";
 const STORED_TOKEN = "stored-api-key-token";
@@ -2558,7 +2560,7 @@ tmuxTest(
         const status = await runFx(["status", "--json"], { env });
         expect(status.code).toBe(0);
         expect(JSON.parse(status.stdout).auth_help).toContain("Saved credential storage is unavailable");
-        const doctor = await runFx(["doctor", "--json"], { env });
+        const doctor = await runFx(["doctor", "auth", "--json"], { env });
         expect(doctor.timedOut).toBe(false);
         expect(doctor.stdout).toContain("Saved credential storage is unavailable");
         const ask = await runFx(["ask", "--json", "--no-save", "do not use another account"], { env });
@@ -10879,9 +10881,11 @@ tmuxTest(
     const prompt = "PRESERVE_DURING_LOGIN_REPAIR";
     await session.sendText(prompt);
     await waitForTrace(tracePath, "event=pending_prompt_frame_committed", 1_000);
+    // No model runs while the prompt waits for its sign-in refresh, so the row
+    // names that wait once it lasts the grace (`src/core/wait/wait.zig`).
     await session.waitForPane(
-      (pane) => pane.includes(prompt) && pane.includes("Thinking"),
-      1_000,
+      (pane) => pane.includes(prompt) && /Refreshing sign-in \(\d+s\)/.test(pane) && !pane.includes("Thinking"),
+      1_000 + WAIT_GRACE_MS,
     );
     const responsiveDraft = "TERMINAL_RESPONSIVE_DURING_CREDENTIAL_REFRESH";
     await session.sendLiteral(responsiveDraft);
@@ -10907,7 +10911,7 @@ tmuxTest(
     const firstOutput = frames.slice(enter + 1).find((frame) => frame.kind === 1);
     expect(firstOutput).toBeDefined();
     expect(firstOutput!.payload.includes(prompt)).toBe(true);
-    expect(firstOutput!.payload.includes("Thinking")).toBe(true);
+    expect(firstOutput!.payload.includes("Thinking")).toBe(false);
 
     const replay = await runFx(["replay", tapePath, "--frames-dir", replayPath]);
     expect(replay.code).toBe(0);
@@ -10915,13 +10919,14 @@ tmuxTest(
       .filter((name) => name.endsWith(".grid.txt"))
       .sort()
       .map((name) => readFileSync(join(replayPath, "frames", name), "utf8"));
-    const thinkingGrids = grids.filter((grid) => grid.includes("Thinking"));
-    expect(thinkingGrids.length).toBeGreaterThan(0);
-    for (const grid of thinkingGrids) {
+    expect(grids.some((grid) => grid.includes("Thinking"))).toBe(false);
+    const waitGrids = grids.filter((grid) => grid.includes("Refreshing sign-in ("));
+    expect(waitGrids.length).toBeGreaterThan(0);
+    for (const grid of waitGrids) {
       const rows = grid.split("\n");
       const promptRow = rows.findIndex((row) => row.includes(prompt));
       expect(promptRow).toBeGreaterThanOrEqual(0);
-      expect(rows.findIndex((row) => row.includes("Thinking"))).toBe(promptRow + 2);
+      expect(rows.findIndex((row) => row.includes("Refreshing sign-in ("))).toBe(promptRow + 2);
     }
 
     await session.sendKeys("Enter");

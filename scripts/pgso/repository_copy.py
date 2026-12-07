@@ -30,7 +30,7 @@ import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error
 from scripts.pgso.runner import display_text, emit_progress
 from scripts.zig_imports import display
 
@@ -169,8 +169,21 @@ def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, plac
     a tracked file is kept too. A tracked file stays the tracked one, and a
     placed path is left for its own file. Each folder walked into is a real
     folder of the snapshot (`_snapshot_folder`), so nothing is made outside it
-    or through a tracked link."""
-    for here, folders, files in os.walk(repo_root / name):
+    or through a tracked link. A repository with no folder `name` has nothing
+    to link. A folder it cannot list is an error that names it: os.walk
+    would skip it, and its outputs would be missing from the snapshot without
+    a word."""
+    outputs = repo_root / name
+
+    def unlisted(error: OSError) -> None:
+        raise PgsoError(f"could not read build outputs under {path_error(outputs, error)}") from error
+
+    try:
+        if not checked_is_dir(outputs):
+            return
+    except OSError as error:
+        unlisted(error)
+    for here, folders, files in os.walk(outputs, onerror=unlisted):
         source = pathlib.Path(here)
         relative = source.relative_to(repo_root)
         destination = _snapshot_folder(folder, relative.parts, relative.as_posix())
@@ -215,10 +228,10 @@ def repository_copy(
     for relative, source in placed.items():
         wanted[placed_parts(relative)] = source
         try:
-            missing = not source.is_file() or source.stat().st_size == 0
+            missing = not checked_is_file(source) or source.stat().st_size == 0
         except OSError as error:
-            # A file in a folder without search permission, which is_file()
-            # raises for before Python 3.14, is an error that names it.
+            # A file in a folder without search permission is an error that
+            # names it, not a missing one (`checked_is_file`).
             raise PgsoError(f"could not read the file to place at {relative}: {display(str(source))}: {error.strerror or error}") from error
         if missing:
             raise PgsoError(f"the file to place at {relative} is missing or empty: {source}")
@@ -231,7 +244,7 @@ def repository_copy(
         for parts in _outermost(linked):
             name = "/".join(parts)
             # A placed file at the folder's own path takes its place whole.
-            if (repo_root / name).is_dir() and parts not in wanted:
+            if parts not in wanted:
                 _link_outputs(repo_root, folder, name, set(wanted))
         for parts, source in wanted.items():
             _place(folder, parts, source)

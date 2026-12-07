@@ -11,7 +11,7 @@
 const std = @import("std");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -221,6 +221,21 @@ pub fn mcpToolAlias(arena: Allocator, name: []const u8, arguments_json: ?[]const
     return if (core_types.isMcpToolName(run.name)) run.name else null;
 }
 
+/// `mcpToolAlias`, or the MCP tool a `toolbox {open}` opens. Null for any
+/// other call. Borrows `name` or `arena`.
+pub fn mcpToolTarget(arena: Allocator, name: []const u8, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
+    if (try mcpToolAlias(arena, name, arguments_json)) |alias| return alias;
+    if (!isCall(name)) return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json orelse return null, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (parsed != .object) return null;
+    const target = parsed.object.get("open") orelse return null;
+    if (target != .string or !core_types.isMcpToolName(target.string)) return null;
+    return target.string;
+}
+
 test "the MCP tool a call runs is its own name or the one its toolbox run carries" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -239,6 +254,10 @@ test "the MCP tool a call runs is its own name or the one its toolbox run carrie
             try std.testing.expectEqualStrings(expected, alias orelse return error.TestExpectedAlias);
         } else try std.testing.expect(alias == null);
     }
+    // An open of an MCP tool names it as a target, not as a run.
+    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, tool_name, "{\"open\":\"mcp_slack_read_thread\"}")).?);
+    try std.testing.expectEqualStrings("mcp_slack_read_thread", (try mcpToolTarget(a, "mcp_slack_read_thread", null)).?);
+    try std.testing.expect(try mcpToolTarget(a, tool_name, "{\"open\":\"demo-review\"}") == null);
 }
 
 /// The call a `toolbox {run}` of a built-in tool shows as on its rows: the
