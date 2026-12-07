@@ -235,14 +235,14 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | identity (`id`, `role`, `host`, `parent`, `forked_from`, initial `workspace`) | line 1 |
 | `open_turn` | a `turn_started` with no end line yet |
 | `open_turn_cancelling` | a `turn_cancelling` in the open turn (D108) |
-| turn counts | end lines, split by committed or interrupted |
+| turn counts | end lines, split by committed or interrupted, and the ended turns that continue an earlier one (D111) |
 | `last_interrupted` | newest `turn_interrupted`, with `reason` |
 | `prefs`, `title`, `permissions`, `usage`, current `workspace`, `language` | newest `set` per key |
 | `children` | one record per child, in first-spawn order, counting only lines after `forked_from.seq`: the newest `work_id`, whether that work is unfinished, the newest finished work's `outcome`, the newest `child_spawned` and `child_finished` `data`, and the seq of the child's newest line, which fx uses as a generation (D22) |
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
-| `created_ms`, `updated_ms` | `ts` of line 1 and of the newest activity line, a turn's start or end or an item; 0 before the first turn (D20, D104) |
+| `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one, else `created_ms`; 0 before the publish (D20, D110) |
 
 A snapshot carries this state without the identity fields and the two
 times: the session reads both from the log it opens and updates them on
@@ -804,7 +804,8 @@ Settled in the 2026-09-27 pre-wiring API check:
   removed), and a converted
   session keeps its original times in the list rather than the conversion
   time. **Alternative:** the adapter looks the session up in `list`.
-  `updated_ms` now counts only activity lines (D104).
+  `updated_ms` now counts only activity lines (D104), and since D110 only
+  messages.
 - **D21 Decision:** a host may end a turn with `reason: failed` as well as
   `cancel`. **Why:** fx ends turns both ways
   (`src/core/shared/types.zig` lines 2243 to 2246), and recording a failure
@@ -2319,8 +2320,8 @@ cached prompt prefix):
   --resume` and ACP `session/load` rebuild; or derive what a change note told
   from its text, which the note does not hold in full.
 
-- **D104 Decision:** a session's `updated_ms` is the `ts` of its newest
-  activity line: `turn_started`, an `item`, `turn_committed`, or a
+- **D104 Decision** (its key replaced by D110; its `-c` credit stands): a
+  session's `updated_ms` is the `ts` of its newest activity line: `turn_started`, an `item`, `turn_committed`, or a
   `turn_interrupted` whose reason is not `crash`. `closed`, snapshots,
   settings, child repairs, and the crash repair and `set workspace` a
   resume writes are not activity, so opening a session and leaving it
@@ -2505,8 +2506,9 @@ not drop the cached prompt):
     wrote it.
   - **Write:** a turn's start still writes the entry at once, which is what
     credits the host for `-c` (D104); a turn's end now writes it too, so
-    the common case costs no re-read. Nothing else writes between them, so
-    a long turn still writes two entries, not one per line.
+    the common case costs no re-read. Nothing else writes between them but
+    a turn's first message when it comes after the start (D110), so a long
+    turn still writes two or three entries, not one per line.
   - **Read:** `list` and `resolve` stat each live root's log, one stat per
     entry, and re-read the log of the entries whose stamp differs. The
     re-read is the same backward scan a resume does, and the entry is
@@ -2539,11 +2541,16 @@ not drop the cached prompt):
   turn is cancelled only once that line is synced. No later start continues
   a marked turn, whatever ended fx: a close, a signal, the end of input, a
   crash, `kill -9`, or a power loss after the sync.
-  - **Hosts:** `fx acp`, `fx ask`, and libfx's in-process core write the
-    mark. The terminal app, subagent turns, and the libfx journal do not
-    write it yet.
+  - **Hosts:** `fx acp`, `fx ask`, libfx's in-process core, and the
+    terminal app write the mark, and every subagent's turn writes it in the
+    child's own log. The terminal app says "Cancelling…" until the mark is
+    synced, then "Cancelled". The libfx journal does not write it yet.
+  - **Not a cancel:** the terminal app's `/quit` writes no mark. Only the
+    person's cancel (Esc, a cancelled question or approval, a subagent
+    card's cancel) or a parent's cancel of a child's work marks a turn.
   - **Write:** the host's thread that takes the cancel (the ACP reader,
-    `fx ask`'s signal handler) only sets the turn's cancel
+    the terminal's input, `fx ask`'s signal handler, a parent's stop of a
+    child's work) only sets the turn's cancel
     flag and wakes one thread of the session adapter's own, the cancel
     marker, which appends the line and syncs it. No input or render path
     waits on the disk (`RULES.md` R2.1). A close (a signal, the end of
@@ -2571,6 +2578,18 @@ not drop the cached prompt):
     that ends it as closed; the hosts' side is
     `tests/tla/recovery/HeadlessClose.tla` `CancelKept`, `CloseKeepsCancel`,
     `NoCleanAfterCancel` and `LateCancelLoses`.
+  - **libfx journal:** a libfx session with a host journal records the same
+    fact in the journal, as the event `turn_cancelling` (journal version 6,
+    which an older libfx refuses as newer), sent from the ACP reader before
+    the turn's cancel flag is set, and only while a progress is on record.
+    fx does not wait for it, since after a cancel it refuses every request
+    to the host: the host stores events in order, and the turn's `result`
+    waits for every event the turn sent, so it says "cancelled" only once
+    the mark is stored. A resume of a marked turn, or one whose host holds
+    the cancel (`_meta.fx.cancelled`, a durable session's log), ends it as
+    cancelled with no model request. No snapshot is taken while the mark
+    stands. Model: `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`
+    and `SaidAfterMark`.
 
   **Why:** the turn's own end comes only when its thread reaches it, after
   the stream stops and the tools end, so a kill or a close before then left
@@ -2597,6 +2616,118 @@ not drop the cached prompt):
   `LiveSessions.tla` already checks an open with no wait
   (`live-witness-open-fails-on-scan.cfg`, `Wait = 0`) and the lock try
   that `lockStatus` makes (`ScanHoldsOneTry`).
+- **D110 Decision:** a session's `updated_ms` is the `ts` of its newest
+  message: an `item` whose `type` the host names as a message. fx names
+  `user`, `assistant` and `steering`
+  (`session_adapter.message_item_types`); a subagent's report reaches its
+  parent as one of those. Turn lines, tool calls and results, recovery
+  notes, `closed`, settings, the crash repair, and the `turn_started` a
+  resume writes to send a cut-off turn again are not messages, so none of
+  them moves a session's age or its place in `fx -r`, `/resume`,
+  `fx sessions` and ACP `session/list`. A session with no message uses its
+  `created_ms`. This replaces D104's key; D104's credit for `-c` is
+  unchanged, so a host still gets its `opened` entry for any activity line
+  it writes, and that entry holds the session's message time.
+  - **Names:** the host passes the names in `InitOptions.message_types`.
+    The manager compares an item's `type` with them and keeps no list of
+    its own (D17); with none named, every session lists at its created
+    time.
+  - **Write:** a batch moves `updated_ms` only when it holds a message. A
+    first turn with no message lists at its created time, in the open
+    session as on a read. A turn's start writes the index (D104); when the
+    turn's first message comes in a later batch, as a prompt too large to
+    inline is written, that batch writes it once more, so the `opened`
+    entry holds the message's time even if fx dies before the turn ends.
+  - **Read:** a resume, `peek`, and a rebuild find the newest message in
+    the backward scan that finds the newest snapshot, parsing only `item`
+    lines; when no message follows the snapshot, the scan goes on past it.
+    A damaged item behind the snapshot, which open never reads, is not a
+    message and the scan goes on; a damaged frame there ends the search,
+    and the session lists at the newest turn line the scan saw. Damage
+    after the snapshot is damage, as before.
+  - **Formats:** the log and the snapshot keep their fields. A `put` gains
+    `updated_key: "message"`. An entry without it, as an older fx wrote,
+    holds the time of its newest activity line, so its stamp proves nothing
+    about its time: the next list re-reads its log once, as D107 does for
+    an entry with no stamp. An older fx ignores the field.
+  - **Model:** no model holds the key. `Catalog.tla` folds the entries a
+    session writes and is indifferent to which time they carry.
+
+  **Why:** the newest activity line counted bookkeeping as work. A session
+  that retried a model call moved itself up with every recovery note, 61 of
+  1,461 roots in one real index listed at a tool or recovery line, and a
+  resume that sent a cut-off turn again moved the session to the top with
+  no new word from anyone. The list is where a person finds the
+  conversation they want, and a conversation's time is when it last said
+  something. **Alternative:** the manager keeps fx's names, which ties it
+  to fx's message model (D17); a field on each line that says whether it is
+  a message, which changes the log format for a fact the type already
+  holds; or a time written by fx outside the manager, which a crash or an
+  older fx leaves wrong.
+
+- **D111 Decision:** the list counts a turn that a later turn continues
+  once. fx sends a turn a crash cut off again, and continues a turn it
+  yielded for an upgrade, as a new turn whose start holds an item the host
+  names as a continuation (fx's `turn_continued`, D23). A session's listed
+  `turns` is `committed + interrupted - continued`, where `continued`
+  counts the ended turns that hold such an item. So a cut-off turn that fx
+  sends again counts once, a cut-off turn followed by a new message counts
+  as the two turns the person had, and a session reopened many times after
+  crashes no longer gains a turn per reopen. `committed` and `interrupted`
+  keep their meaning, so a fork still sees a cut-off turn as ended.
+  - **Names:** the host passes them in `InitOptions.continuation_types`; the
+    manager tags each folded line that holds one and keeps no list of its
+    own (D17).
+  - **Snapshot:** the state gains `continued`, written in every snapshot,
+    and `open_turn_continues`, written only when true. A snapshot an older
+    fx wrote has no `continued`; open then counts the continued turns in
+    the lines before that snapshot once, with one forward read, so its
+    count matches a full replay. Damage among those lines, which open never
+    reads otherwise, gives none, the older count, and does not fail the
+    open (D37). The next snapshot carries the count.
+  - **Index:** a `put` gains `turns_key: "ended"`. An entry without it may
+    count a continued turn twice, so the next list re-reads its log once,
+    as for `updated_key` (D110).
+  - **Model:** `ResumeSnapshot.tla` holds that a resume from the newest
+    snapshot gives the state of a full replay. `continued` is folded and
+    snapshotted like the other counts, and the older-snapshot count
+    restores that equality, so the model's property is unchanged.
+    `Catalog.tla` counts turns in the abstract and is unchanged.
+
+  **Why:** a session cut off by crashes showed turns that never happened,
+  one per reopen: "1 turn, but the session has 52 turns". **Alternative:**
+  not count a turn a crash cut off, which undercounts when the person moves
+  on with a new message instead; fold `interrupted` without them, which
+  changes what a fork reads and what older snapshots mean; or leave older
+  sessions wrong until their next snapshot, which keeps the wrong counts
+  people already see.
+- **D112 Decision:** a resume by id works in the folder the session last
+  worked in, the newest `set workspace` or else line 1's, while that folder
+  exists. The host reads it without the lock before it opens the session
+  (`session_adapter.sessionFolderInProfile`, D37), and passes that folder to
+  `open(.resume)`, so the session's `set workspace` changes only when the
+  folder is gone or the person chooses another. Each such change shows a
+  line that names both folders, and a gone folder never stops the open
+  (`src/core/session/resume_folder.zig`). `fx ask --resume <id>` goes back
+  to the folder before it reads its settings, since no terminal can answer
+  a question there. `--resume last` and `-c` already choose only among the
+  sessions of the current folder. Both folders compare as real paths, so a
+  saved folder that is now a link to the current one is here. A run from a
+  folder that is gone goes back to the session's folder while that exists,
+  and else reports the missing folder as before. Paths the person typed,
+  such as a relative `--add-dir`, keep naming what they named in the folder
+  the run started in. A session only the older v1 format holds has no
+  folder fx can read before its conversion, so it still opens here; its
+  conversion is the exception to the rule. This narrows the Portability
+  contract: sessions stay global, and a resume no longer moves one
+  silently.
+
+  **Why:** a resume from another folder ran the conversation against the
+  wrong tree, with that folder's instructions, skills, permission
+  overrides, and project MCP servers, and moved the session there with no
+  word. **Alternative:** keep moving the session to the current folder,
+  which is how it worked, or ask on every resume, which a run without a
+  terminal cannot do.
 
 ## Design Risks And Failure Behavior
 

@@ -2,6 +2,9 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
+const provider_order = @import("provider_order.zig");
+const agent_steps = @import("../config/agent_steps.zig");
+const auto_compact_percent = @import("../config/auto_compact_percent.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -328,6 +331,9 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// As `authoritative_started.cancelled_summary`, for a call that a
+        /// cancel stops before it starts (`finishTrackedCancelled`).
+        cancelled_summary: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,
@@ -355,6 +361,12 @@ pub const ToolLifecycleEvent = union(enum) {
         /// Where an admitted shell command runs, when admission placed it.
         /// Live memory only; saved sessions never write it (R3.5).
         command_placement: ?CommandPlacement = null,
+        /// The words the call's row reads if a cancel stops it, such as
+        /// `Cancelled ./hold.sh`: the summary its cancelled end carries
+        /// (`finishCancelledToolStatus`). The cancel key shows them at
+        /// once, and nothing writes the row again. Borrowed for this push
+        /// only.
+        cancelled_summary: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,
@@ -521,6 +533,132 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
+/// The words `parseEnvBool` reads, as fx lists them.
+pub const env_bool_words = "1, true, on, yes, 0, false, off, or no";
+
+/// The env-var booleans: `1`, `true`, `on`, or `yes`, and `0`, `false`, `off`,
+/// or `no`, in any case. The caller trims the text.
+pub fn parseEnvBool(raw: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return null;
+}
+
+test "parseEnvBool reads every word env_bool_words lists, in any case, and nothing else" {
+    var words = std.mem.splitSequence(u8, env_bool_words, ", ");
+    var count: usize = 0;
+    while (words.next()) |listed| : (count += 1) {
+        const word = if (std.mem.startsWith(u8, listed, "or ")) listed["or ".len..] else listed;
+        // The list names the four true words first, then the four false ones.
+        try std.testing.expectEqual(@as(?bool, count < 4), parseEnvBool(word));
+    }
+    try std.testing.expectEqual(@as(usize, 8), count);
+    try std.testing.expectEqual(true, parseEnvBool("TRUE"));
+    try std.testing.expectEqual(false, parseEnvBool("Off"));
+    for ([_][]const u8{ "", "maybe", " 1", "2" }) |raw| try std.testing.expect(parseEnvBool(raw) == null);
+}
+
+/// The `FX_*` variables whose value startup refuses when fx cannot use it, so
+/// that such a value never falls back to a saved setting or a default without
+/// the person knowing: a routing list must not turn into no restriction, and
+/// a mistyped permission mode must not turn into a saved full access, and a
+/// step limit or compaction percent fx cannot read must not turn into the
+/// saved one. The settings loader records each refusal as a configuration diagnostic
+/// (`config_runtime.ConfigDiagnostic.refusedEnvOverride`), and fx shows its
+/// rule for the startup error, in `fx doctor`, and in `fx status`.
+pub const RefusedEnvOverride = enum {
+    provider_order,
+    provider_strict,
+    review_model,
+    ultrafast_mode,
+    permission_mode,
+    max_agent_steps,
+    auto_compact_percent,
+
+    pub const Error = error{
+        InvalidProviderOrderOverride,
+        InvalidProviderStrictOverride,
+        InvalidReviewModelOverride,
+        InvalidUltrafastOverride,
+        InvalidPermissionModeOverride,
+        InvalidMaxAgentStepsOverride,
+        InvalidAutoCompactPercentOverride,
+    };
+
+    pub fn variable(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => "FX_PROVIDER_ORDER",
+            .provider_strict => "FX_PROVIDER_STRICT",
+            .review_model => "FX_REVIEW_MODEL",
+            .ultrafast_mode => "FX_ULTRAFAST",
+            .permission_mode => "FX_PERMISSION_MODE",
+            .max_agent_steps => "FX_MAX_AGENT_STEPS",
+            .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
+        };
+    }
+
+    /// What the variable accepts, such as "FX_PERMISSION_MODE accepts ask,
+    /// auto, or full-access".
+    pub fn rule(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            inline else => |override| comptime override.variable() ++ " accepts " ++ override.accepts(),
+        };
+    }
+
+    fn accepts(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => provider_order.text_rule,
+            .provider_strict, .ultrafast_mode => env_bool_words,
+            .review_model => std.fmt.comptimePrint("a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes}),
+            .permission_mode => PermissionMode.names,
+            .max_agent_steps => agent_steps.rule,
+            .auto_compact_percent => auto_compact_percent.rule,
+        };
+    }
+
+    /// The error startup refuses the value with.
+    pub fn startupError(self: RefusedEnvOverride) Error {
+        return switch (self) {
+            .provider_order => error.InvalidProviderOrderOverride,
+            .provider_strict => error.InvalidProviderStrictOverride,
+            .review_model => error.InvalidReviewModelOverride,
+            .ultrafast_mode => error.InvalidUltrafastOverride,
+            .permission_mode => error.InvalidPermissionModeOverride,
+            .max_agent_steps => error.InvalidMaxAgentStepsOverride,
+            .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
+        };
+    }
+
+    /// The override a startup error name refuses, or null for another name.
+    pub fn fromErrorName(name: []const u8) ?RefusedEnvOverride {
+        inline for (comptime std.enums.values(RefusedEnvOverride)) |override| {
+            if (std.mem.eql(u8, name, @errorName(override.startupError()))) return override;
+        }
+        return null;
+    }
+};
+
+test "each refused FX_ override's startup error reads as its rule, which names its variable" {
+    var buf: [64]u8 = undefined;
+    for (std.enums.values(RefusedEnvOverride)) |override| {
+        const name = @errorName(override.startupError());
+        try std.testing.expectEqualStrings(override.rule(), plainErrorText(name, &buf));
+        try std.testing.expectEqual(override, RefusedEnvOverride.fromErrorName(name).?);
+        try std.testing.expect(std.mem.startsWith(u8, override.rule(), override.variable()));
+    }
+    try std.testing.expectEqualStrings(
+        "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats",
+        RefusedEnvOverride.provider_order.rule(),
+    );
+    try std.testing.expectEqualStrings("FX_PERMISSION_MODE accepts ask, auto, or full-access", RefusedEnvOverride.permission_mode.rule());
+    try std.testing.expectEqualStrings("FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no", RefusedEnvOverride.ultrafast_mode.rule());
+    try std.testing.expectEqualStrings("FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit", RefusedEnvOverride.max_agent_steps.rule());
+    try std.testing.expectEqualStrings("FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80", RefusedEnvOverride.auto_compact_percent.rule());
+    try std.testing.expect(RefusedEnvOverride.fromErrorName("InvalidProfileConfiguration") == null);
+}
+
 /// Plain words for an error name fx shows people: the phrase for a name it
 /// knows, else the name split into lowercase words, so `InvalidModelReply`
 /// reads "invalid model reply". Text that is not an error name, such as a
@@ -583,6 +721,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
     }
+    // Startup refuses an `FX_*` value fx cannot use.
+    if (RefusedEnvOverride.fromErrorName(raw)) |override| return override.rule();
     if (!isErrorName(raw)) return raw;
     var len: usize = 0;
     for (raw, 0..) |c, i| {
@@ -2479,8 +2619,12 @@ test "only a question's listed answers are the user's answer" {
     }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
 }
 
+/// The most bytes of an input that `fuzzAnsweredQuestions` reads. A saved input past it
+/// reads as empty.
+const question_answers_saved_buffer_bytes = 2048;
+
 fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [question_answers_saved_buffer_bytes]u8 = undefined;
     const output = buffer[0..@intCast(smith.slice(&buffer))];
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2510,8 +2654,8 @@ test "a question's saved result lists answers that are text, or none, on fuzzed 
     });
 }
 
-test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").question_answers_saved);
+test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").question_answers_saved, question_answers_saved_buffer_bytes);
 }
 
 test "a question's result gives each question with its answer, in order" {
@@ -2617,6 +2761,8 @@ test "provider replay projection preserves matching origin and excludes other ro
 
 pub const Usage = struct {
     input_tokens: ?u64 = null,
+    /// Every token the reply produced, reasoning included, so
+    /// `reasoning_tokens` is a part of it.
     output_tokens: ?u64 = null,
     cache_read_tokens: ?u64 = null,
     cache_write_tokens: ?u64 = null,
@@ -2753,8 +2899,12 @@ test "provider finish raw keeps a bounded printable copy" {
     try std.testing.expectEqualStrings(text_utils.repeat("X", ProviderFinishRaw.capacity), long.slice());
 }
 
+/// The most bytes of an input that `fuzzProviderFinishRaw` reads. A saved input past it
+/// reads as empty.
+const provider_finish_raw_buffer_bytes = 256;
+
 fn fuzzProviderFinishRaw(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [256]u8 = undefined;
+    var input_buffer: [provider_finish_raw_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     const raw = ProviderFinishRaw.init(input);
@@ -2785,8 +2935,8 @@ test "fuzz provider finish raw" {
     });
 }
 
-test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_finish_raw);
+test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").provider_finish_raw, provider_finish_raw_buffer_bytes);
 }
 
 pub const ProviderFailureCause = enum {
@@ -2907,8 +3057,12 @@ test "displayGatewayTeam shows only a valid team name" {
     try std.testing.expectEqualStrings("team_123", displayGatewayTeam(text_utils.repeat("a", 129), "team_123").?);
 }
 
+/// The most bytes of an input that `fuzzDisplayGatewayTeam` reads. A saved input past it
+/// reads as empty.
+const gateway_team_display_buffer_bytes = 192;
+
 fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
-    var slug_buffer: [192]u8 = undefined;
+    var slug_buffer: [gateway_team_display_buffer_bytes]u8 = undefined;
     const slug_len: usize = @intCast(smith.slice(&slug_buffer));
     var id_buffer: [192]u8 = undefined;
     const id_len: usize = @intCast(smith.slice(&id_buffer));
@@ -2924,18 +3078,21 @@ fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "fuzzed team slugs and ids show only a valid team name" {
-    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "vercel-labs",
-            "",
-            "\x1b]2;title\x07\x1b[2J",
-            "\xe2\x80\xaeslug",
-        }) ++ @import("fuzz_corpus").gateway_team_display.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each slug with no id, a valid id, and an id with escape bytes.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "team_123" }}, &.{.{ .bytes = "\x1b[2Jteam" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "vercel-labs",
+        "",
+        "\x1b]2;title\x07\x1b[2J",
+        "\xe2\x80\xaeslug",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzDisplayGatewayTeam, &seeds);
+    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_team_display.*) });
 }
 
-test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_team_display);
+test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_team_display, gateway_team_display_buffer_bytes);
 }
 
 pub fn validCredentialAccountId(account_id: []const u8) bool {
@@ -3560,6 +3717,10 @@ pub const PermissionMode = enum {
     ask,
     auto,
     yolo,
+
+    /// The modes `parse` reads, as fx lists them. It also reads "full access"
+    /// and the older "yolo".
+    pub const names = "ask, auto, or full-access";
 
     pub fn parse(raw: []const u8) ?PermissionMode {
         if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
@@ -4781,8 +4942,12 @@ test "savedArguments keeps depth 256 and stores depth 257 as malformed JSON" {
     try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, already_malformed.argument_integrity);
 }
 
+/// The most bytes of an input that `fuzzToolArgumentDiagnostic` reads. A saved input past it
+/// reads as empty.
+const tool_argument_diagnostic_buffer_bytes = 1024;
+
 fn fuzzToolArgumentDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [1024]u8 = undefined;
+    var input_buffer: [tool_argument_diagnostic_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     if (try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, input) != .malformed_json) return;
@@ -4804,8 +4969,8 @@ test "fuzz tool argument diagnostic" {
     });
 }
 
-test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_argument_diagnostic);
+test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_argument_diagnostic, tool_argument_diagnostic_buffer_bytes);
 }
 
 pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {

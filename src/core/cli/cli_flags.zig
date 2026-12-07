@@ -7,6 +7,7 @@
 //! another, the last one wins, and each command validates its own values.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -88,11 +89,11 @@ pub const Failure = union(enum) {
         switch (self) {
             .unknown => |unknown| {
                 try writer.print("unknown flag {f}", .{text_utils.terminalSafe(unknown.flag)});
-                if (unknown.suggestion) |suggestion| try writer.print(" (did you mean {s}?)", .{suggestion});
+                if (unknown.suggestion) |suggestion| try fmt_rt.print(writer, " (did you mean {s}?)", .{suggestion});
             },
-            .missing_value => |flag| try writer.print("{s} needs a value", .{flag}),
-            .unexpected_value => |flag| try writer.print("{s} doesn't take a value", .{flag}),
-            .removed => |removed| try writer.print("{s} was removed; {s}", .{ removed.flag, removed.replacement }),
+            .missing_value => |flag| try fmt_rt.print(writer, "{s} needs a value", .{flag}),
+            .unexpected_value => |flag| try fmt_rt.print(writer, "{s} doesn't take a value", .{flag}),
+            .removed => |removed| try fmt_rt.print(writer, "{s} was removed; {s}", .{ removed.flag, removed.replacement }),
         }
     }
 };
@@ -328,9 +329,13 @@ test "the flag parser keeps its laws on fuzzed command lines" {
     });
 }
 
-test "every saved input of the cli_flags fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").cli_flags);
+test "every saved input of the cli_flags fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_flags, cli_flags_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzParserLaws` reads. A saved input past it
+/// reads as empty.
+const cli_flags_buffer_bytes = 512;
 
 /// The input splits at zero bytes into up to 16 arguments, which parse
 /// against `fx ask`'s options. The parser must stop on its own, return only
@@ -338,7 +343,7 @@ test "every saved input of the cli_flags fuzz target starts with the length of t
 /// `firstFailure`, give the same answer twice, and describe every failure,
 /// and every value outside a flag's range, in terminal-safe text.
 fn fuzzParserLaws(_: void, smith: *std.testing.Smith) !void {
-    var input: [512]u8 = undefined;
+    var input: [cli_flags_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&input));
 
     var storage: [input.len + 16]u8 = undefined;

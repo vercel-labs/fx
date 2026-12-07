@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked
+from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -218,12 +218,11 @@ def _parse_scenario(
         )
 
     timeout_seconds = values.get("timeout_seconds")
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
-        or timeout_seconds <= 0
-    ):
-        raise PgsoError(f"scenario {name} timeout must be positive")
+    try:
+        # JSON can give NaN and Infinity too.
+        child_process.check_time_limit(timeout_seconds)
+    except ValueError as error:
+        raise PgsoError(f"scenario {name} timeout_seconds: {error}") from None
     requires_tmux = values.get("requires_tmux")
     if not isinstance(requires_tmux, bool):
         raise PgsoError(f"scenario {name} requires_tmux must be a boolean")
@@ -310,11 +309,13 @@ def load_corpus(
     repo_root: pathlib.Path | None = None,
 ) -> Corpus:
     path = path.resolve()
-    if not path.is_file():
-        raise PgsoError(f"corpus manifest does not exist: {path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not path.is_file():
+            raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error
     root = path.parents[2] if repo_root is None else repo_root.resolve()
     document = _mapping(payload, "corpus manifest")
@@ -455,6 +456,20 @@ def _installed_training_binary(
                 raise PgsoError("canonical training binary hash mismatch after restoration")
 
 
+def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
+    """The tmux sockets under `tmux_dir`, one for each server started there. A
+    link, to a folder or to a socket, could lead to a server outside it, so
+    only a real socket in a real folder counts, as in
+    tests/e2e/ci-run-files.sh reset_tmux."""
+    return sorted(
+        path
+        for folder in tmux_dir.glob("tmux-*")
+        if folder.is_dir() and not folder.is_symlink()
+        for path in folder.iterdir()
+        if path.is_socket() and not path.is_symlink()
+    )
+
+
 def _cleanup_tmux(
     environment: Mapping[str, str],
     tmux_dir: pathlib.Path,
@@ -466,18 +481,30 @@ def _cleanup_tmux(
     ):
         raise PgsoError(f"refusing to remove unowned tmux directory: {tmux_dir}")
 
+    # Each test process runs its own server (tests/e2e/tmux-helpers.ts
+    # TEST_TMUX_SERVER), with its socket under tmux_dir, so each socket there
+    # is stopped by its path, as tests/e2e/ci-run-files.sh reset_tmux does;
+    # then the default server of tmux_dir.
+    commands = [("tmux", "-S", str(socket), "kill-server") for socket in _tmux_sockets(tmux_dir)]
+    commands.append(("tmux", "kill-server"))
     cleanup_failure: tuple[str, BaseException] | None = None
-    try:
-        child_process.run(
-            ("tmux", "kill-server"),
-            timeout_s=15,
-            env=dict(environment),
-            text=True,
-        )
-    except FileNotFoundError as error:
-        cleanup_failure = ("tmux is required by the corpus scenario", error)
-    except subprocess.TimeoutExpired as error:
-        cleanup_failure = ("tmux cleanup timed out", error)
+    for command in commands:
+        try:
+            child_process.run(
+                command,
+                timeout_s=15,
+                env=dict(environment),
+                text=True,
+            )
+        except FileNotFoundError as error:
+            cleanup_failure = ("tmux is required by the corpus scenario", error)
+            break
+        except OSError as error:
+            # Any other tmux that cannot start: the folder is still removed below.
+            cleanup_failure = (f"cannot run tmux: {error.strerror or error}", error)
+            break
+        except subprocess.TimeoutExpired as error:
+            cleanup_failure = cleanup_failure or ("tmux cleanup timed out", error)
 
     removal_failure: OSError | None = None
     try:
@@ -697,10 +724,9 @@ def _run_scenarios(
                                 environment,
                                 state,
                             )
-                            print(
-                                f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {scenario.name}",
-                                file=sys.stderr,
+                            emit_progress(
+                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}",
+                                sink=sys.stderr,
                             )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
@@ -858,6 +884,23 @@ def run_behavior_corpus(
     )
 
 
+def _list_line(*fields: str) -> str:
+    """One line of `--list`: the fields joined by tabs, each made safe with
+    `display_line`. CI prints this list in its log, and a manifest field,
+    such as an exclusion's reason, is text that any change can set: a line
+    break or a "##[" in it must not start a workflow command, and a tab in it
+    must not start a column of its own. GitHub Actions also reads a line that
+    starts with "::", after leading white space, as a command, and a field
+    such as an E2E file name can start the line with it: its first ":" is
+    written as \\x3a, as display() writes a byte it escapes."""
+    line = "\t".join(display_line(field) for field in fields)
+    command = line.lstrip()
+    if command.startswith("::"):
+        start = len(line) - len(command)
+        line = f"{line[:start]}\\x3a{line[start + 1:]}"
+    return line
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect the fx PGSO corpus")
     parser.add_argument(
@@ -867,18 +910,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--list", action="store_true")
     arguments = parser.parse_args(argv)
-    corpus = load_corpus(arguments.manifest)
     if not arguments.list:
         parser.error("only --list is supported by this module")
-    for scenario in corpus.scenarios:
-        source = scenario.test_file or "direct"
-        print(f"training\t{scenario.name}\t{source}")
-    for scenario in corpus.verification_scenarios:
-        source = scenario.test_file or "direct"
-        print(f"verification\t{scenario.name}\t{source}")
-    print("intentional exclusions:")
-    for test_file, reason in corpus.intentional_exclusions:
-        print(f"{test_file}\t{reason}")
+    try:
+        # A manifest that is missing or wrong is an error that names
+        # outside text, such as its path, not a traceback (the gate of #4639).
+        corpus = load_corpus(arguments.manifest)
+        lines = [_list_line("training", scenario.name, scenario.test_file or "direct") for scenario in corpus.scenarios]
+        lines += [_list_line("verification", scenario.name, scenario.test_file or "direct") for scenario in corpus.verification_scenarios]
+        lines.append("intentional exclusions:")
+        lines += [_list_line(test_file, reason) for test_file, reason in corpus.intentional_exclusions]
+        show_result("".join(f"{line}\n" for line in lines))
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
+        show(sys.stderr, f"PGSO corpus failed: {entry_text(str(error))}\n")
+        return 1
     return 0
 
 

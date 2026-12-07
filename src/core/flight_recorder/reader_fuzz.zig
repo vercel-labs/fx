@@ -117,14 +117,17 @@ fn expectReadBack(segment: []const u8, plans: []const FramePlan, payloads: []con
 }
 
 test "a flight recorder segment reads or is refused on fuzzed bytes, and a written segment reads back the same" {
-    try testing.fuzz({}, fuzzSegment, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "FXFR",
-        }) ++ @import("fuzz_corpus").flight_recorder_segment.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each segment read, then no frames written, one frame, and two, the second with no payload.
+    const tails: []const []const fuzz_seed.Read = comptime &.{ &.{}, &.{ .{ .int = 1 }, fuzz_seed.value(u16, 7), fuzz_seed.value(u32, 2), fuzz_seed.value(u64, 9), fuzz_seed.value(u64, 1000), fuzz_seed.value(u64, 1_700_000_000_000), .{ .bytes = "hello" }, fuzz_seed.value(u64, 3) }, &.{ .{ .int = 2 }, fuzz_seed.value(u16, 1), fuzz_seed.value(u32, 1), fuzz_seed.value(u64, 1), fuzz_seed.value(u64, 1), fuzz_seed.value(u64, 1), .{ .bytes = "\x00\xff" }, fuzz_seed.value(u16, 65535), fuzz_seed.value(u32, 4_000_000_000), fuzz_seed.value(u64, std.math.maxInt(u64)), fuzz_seed.value(u64, 2), fuzz_seed.value(u64, 2), .{ .bytes = "" }, fuzz_seed.value(u64, 0) } };
+    const seeds = fuzz_seed.slicesThen(.{
+        "",
+        "FXFR",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzSegment, &seeds);
+    try testing.fuzz({}, fuzzSegment, .{ .corpus = &(seeds ++ @import("fuzz_corpus").flight_recorder_segment.*) });
 }
 
-test "every saved input of the flight_recorder_segment fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").flight_recorder_segment);
+test "every saved input of the flight_recorder_segment fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").flight_recorder_segment, max_segment_bytes);
 }

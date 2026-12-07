@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { FX_BIN, REPO_ROOT, fxPaneEnvArgs } from "../../evals/eval-helpers";
+import { execFxSync } from "../fx-spawn";
 import { endPending, untilStopped } from "../fixtures/held-replies";
 import {
   fakeGatewayTitleDefault,
@@ -22,6 +23,7 @@ import {
   shellQuote,
   TITLE_GENERATION_MARKER,
   TMUX_NO_CONFIG,
+  tmux as testTmux,
 } from "../tmux-helpers";
 import {
   ACTIVE_TOOL_MARKER,
@@ -2069,8 +2071,7 @@ function writeFrame(manifest: RenderLabManifest, frame: RenderLabFrame): void {
 
 async function writeReplaySummary(manifest: RenderLabManifest): Promise<void> {
   try {
-    const output = execFileSync(
-      FX_BIN,
+    const output = execFxSync(
       ["replay", manifest.tapePath, "--json", "--golden", manifest.finalGridPath],
       { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
@@ -2617,8 +2618,9 @@ function pad(value: number): string {
   return String(value).padStart(4, "0");
 }
 
+/// Runs tmux on this process's own test server (tmux-helpers.ts TEST_TMUX_SERVER).
 function tmux(args: string[], env?: NodeJS.ProcessEnv): string {
-  return execFileSync("tmux", args, {
+  return testTmux(args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     env: env ?? process.env,

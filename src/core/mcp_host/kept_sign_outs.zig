@@ -134,11 +134,14 @@ pub fn retry(alloc: Allocator, home: []const u8, transport: oauth_transport.Prov
     return pending_revocation.retryIn(alloc, placeOf(store), .{ .context = &transport, .run = revokeKept }, before);
 }
 
-/// Puts back dropped MCP sign-outs that a retry took but nobody told the
-/// person about (`pending_revocation.restoreDroppedIn`).
-pub fn restoreDropped(alloc: Allocator, home: []const u8, count: u32) void {
+/// Ends `outcome`'s hold on the dropped MCP sign-outs it reported, told or
+/// not (`pending_revocation.endDroppedIn`). With none held, it reads
+/// nothing, not even which store is in use: on macOS that look starts
+/// `/usr/bin/security`, which would delay a hang-up's exit (R2.5).
+pub fn endDropped(alloc: Allocator, home: []const u8, outcome: RetryOutcome, end: pending_revocation.DroppedEnd) void {
+    if (outcome.dropped_lease == null) return;
     const store = credentials.Store.detect(alloc, home);
-    pending_revocation.restoreDroppedIn(alloc, placeOf(store), count);
+    pending_revocation.endDroppedIn(alloc, placeOf(store), outcome, end);
 }
 
 fn revokeKept(context: *const anyopaque, alloc: Allocator, tokens: Tokens) anyerror!void {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -48,6 +49,9 @@ pub const ProviderRequest = struct {
     max_output_chars: usize = 100_000,
     timeout_ms: u32 = 30_000,
     cancel_flag: *const std.atomic.Value(bool),
+    /// The session's AI Gateway routing for the search's own model request,
+    /// which goes as a side request (`GatewayRouting.apply`).
+    gateway_routing: model_capabilities.GatewayRouting = .{},
 };
 
 pub const Progress = union(enum) {

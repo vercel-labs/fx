@@ -35,6 +35,7 @@ const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const mcp_call_capability = @import("mcp_call_capability.zig");
 const web_search_contract = @import("web_search_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_contracts = @import("../terminal/contracts.zig");
@@ -338,6 +339,9 @@ pub const DispatchContext = struct {
     web_fetch_artifact_store: ?*web_fetch_artifacts.Store = null,
     web_fetch_artifact_error: ?anyerror = null,
     web_search_backend: ?WebSearchBackend = null,
+    /// The AI Gateway routing for this call's own model requests, such as
+    /// fx's web search worker (`tool_runtime.Context.gatewayRouting`).
+    gateway_routing: model_capabilities.GatewayRouting = .{},
     tool_call_id: []const u8 = "",
     tool_call_name: []const u8 = "",
     /// `ToolCall.carried_by`: the tool the model called when this is the call
@@ -834,7 +838,7 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
         .session_id => tool_args.optionalStringArg(args, "session_id"),
-        .open => if (tool_args.optionalStringArg(args, "open")) |value| openLabel(value) else null,
+        .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),
     };
@@ -842,8 +846,10 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
 
 /// What a `toolbox {open}` row names: the skill's name when the model opened
 /// a skill by its folder, its SKILL.md, or a `skill:` location, as the skill
-/// tool's rows did, and the value itself otherwise.
-fn openLabel(value: []const u8) []const u8 {
+/// tool's rows did, and the value itself otherwise. Null for a value of only
+/// spaces, which names nothing.
+fn openLabel(value: []const u8) ?[]const u8 {
+    if (std.mem.trim(u8, value, " \t\r\n").len == 0) return null;
     const is_location = std.mem.startsWith(u8, value, "skill:");
     if (!is_location and !std.Io.Dir.path.isAbsolute(value)) return value;
     var trimmed = std.mem.trimEnd(u8, value, "/");
@@ -863,7 +869,9 @@ test "an open row names the skill, not the path it was opened by" {
         .{ .value = "skill:0000000000000013:1/review", .label = "review" },
         .{ .value = "/", .label = "/" },
     };
-    for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value));
+    for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value).?);
+    try std.testing.expect(openLabel("") == null);
+    try std.testing.expect(openLabel(" \t") == null);
 }
 
 /// Side-effect-free admission result for a registered tool call.

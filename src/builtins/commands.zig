@@ -67,10 +67,15 @@ const logout_providers = inCatalogOrder(&.{
     .{ .usage = "grok", .description = "Grok subscription" },
 });
 
+/// The most sessions one page of `fx sessions` returns. Its help, its parser,
+/// and the session store's page check read it from here.
+pub const sessions_limit_max = 100;
+const sessions_limit_flag = std.fmt.comptimePrint("--limit <1-{d}>", .{sessions_limit_max});
+
 const sessions_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--live", .description = "List only the sessions an fx process has open now, with their subagents" },
     .{ .flag = "--all", .description = "List saved sessions across every workspace in this profile" },
-    .{ .flag = "--limit <1-100>", .description = "Set the maximum sessions returned per page" },
+    .{ .flag = sessions_limit_flag, .description = "Set the maximum sessions returned per page" },
     .{ .flag = "--cursor <cursor>", .description = "Continue from a prior sessions result" },
     json_option,
 };
@@ -113,6 +118,12 @@ const workspace_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "clear", .description = "Remove all additional directories" },
 };
 
+pub const theme_subcommands = [_]command_specs.SubcommandDoc{
+    .{ .usage = "list", .description = "List the themes /theme offers, with why one does not load (default)", .options = &.{json_option}, .aliases = &.{"ls"} },
+    .{ .usage = "show", .description = "Show the theme in use, where it comes from, and its light or dark mode", .options = &.{json_option} },
+    .{ .usage = "check <name|path>", .description = "Check a theme's files: every value fx can't use, and every key it ignores", .options = &.{json_option} },
+};
+
 const config_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the values set in each settings file (default)", .options = &config_options },
     .{ .usage = "get <key>", .description = "Print the value fx uses for a setting", .options = &config_options },
@@ -143,9 +154,14 @@ const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
 };
 
+/// The most turns `fx session --tail` shows. Its help, its parser, and the
+/// auto-mode check of `fx session current` read it from here.
+pub const session_tail_max_turns = 1_000;
+const session_tail_flag = std.fmt.comptimePrint("--tail <1-{d}>", .{session_tail_max_turns});
+
 const session_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--id <id>", .description = "Inspect a saved session by exact id" },
-    .{ .flag = "--tail <1-1000>", .description = "Show only the last turns, each under its own number" },
+    .{ .flag = session_tail_flag, .description = "Show only the last turns, each under its own number" },
     json_option,
 };
 
@@ -154,17 +170,17 @@ const session_fork_option_docs = [_]command_specs.OptionDoc{
     json_option,
 };
 
-const acp_option_docs = agentRunOptions("sessions this server starts", .without_provider_order) ++ [_]command_specs.OptionDoc{
+const acp_option_docs = agentRunOptions("sessions this server starts", "", .without_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--log-file <path>", .description = "Write ACP logs to a file" },
 };
 
 pub const acp_usage = "acp " ++ agent_run_usage_base ++ " [--log-file <path>]";
 
-const pr_option_docs = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const pr_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted pull request via the GitHub CLI" },
 };
 
-const issue_options = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const issue_options = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--create", .description = "Publish the drafted issue via the GitHub CLI" },
 };
 
@@ -188,7 +204,10 @@ const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .de
 const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
 
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
-const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = "Most recent runs to show, at least 1 (default 20)" };
+/// How many recent runs `fx hook log` shows when `--limit` is not given. Its
+/// help and its parser read it from here.
+pub const hook_log_default_limit = 20;
+const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = std.fmt.comptimePrint("Most recent runs to show, at least 1 (default {d})", .{hook_log_default_limit}) };
 
 /// `fx hook log` options.
 const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
@@ -288,25 +307,29 @@ const builtin_providers = provider_catalog.provider_names;
 /// Whether a command takes the gateway provider-order flags.
 const ProviderOrder = enum { with_provider_order, without_provider_order };
 
+/// What a run's choice flags add for a command that saves them as its
+/// session's choices (`session_codec.RunChoices`); routing flags stay per run.
+const saved_choice = ", and keep it for the session's later runs";
+
 /// The flags that shape an agent run, the same on every command that runs the
 /// agent: `fx ask`, `fx pr`, `fx issue`, and `fx acp`. `scope` names what they
 /// shape, such as "this request". `src/core/cli/agent_run_flags.zig` parses
 /// them. `fx acp` leaves out the provider-order flags, because ACP sessions
 /// don't apply gateway provider routing.
-fn agentRunOptions(comptime scope: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
+fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, comptime provider_order: ProviderOrder) [if (provider_order == .with_provider_order) 15 else 12]command_specs.OptionDoc {
     const all = [_]command_specs.OptionDoc{
         .{ .flag = "--permission-mode <mode>", .description = "Set the permission mode for " ++ scope ++ ": ask, auto, or full-access", .values = &permission_modes },
         .{ .flag = "--ask", .description = "Ask before each action that needs permission" },
         .{ .flag = "--auto", .description = "Automatically review unresolved permission requests" },
         .{ .flag = "--full-access", .description = "Disable fx permission checks" },
         .{ .flag = "--yolo", .description = "Alias for --full-access" },
-        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)", .values = &builtin_providers },
-        .{ .flag = "--model <id>", .description = "Override the model for " ++ scope },
-        .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope },
-        .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" },
-        .{ .flag = "--no-fast", .description = "Disable Fast mode for " ++ scope },
-        .{ .flag = "--ultrafast", .description = "Request Ultrafast mode for " ++ scope ++ " when the model supports it" },
-        .{ .flag = "--no-ultrafast", .description = "Disable Ultrafast mode for " ++ scope },
+        .{ .flag = "--provider <name>", .description = "Override the model provider for " ++ scope ++ " (" ++ provider_catalog.provider_name_list ++ ", or a configured name)" ++ kept, .values = &builtin_providers },
+        .{ .flag = "--model <id>", .description = "Override the model for " ++ scope ++ kept },
+        .{ .flag = "--effort <level>", .description = "Override the reasoning effort for " ++ scope ++ kept },
+        .{ .flag = "--fast", .description = "Enable Fast mode for " ++ scope ++ " when the model supports it" ++ kept },
+        .{ .flag = "--no-fast", .description = "Disable Fast mode for " ++ scope ++ kept },
+        .{ .flag = "--ultrafast", .description = "Request Ultrafast mode for " ++ scope ++ " when the model supports it" ++ kept },
+        .{ .flag = "--no-ultrafast", .description = "Disable Ultrafast mode for " ++ scope ++ kept },
         .{ .flag = "--provider-order <a,b,...>", .description = "Prefer these gateway providers in order for " ++ scope },
         .{ .flag = "--provider-strict", .description = "Restrict " ++ scope ++ " to only the providers in --provider-order" },
         .{ .flag = "--no-provider-strict", .description = "Clear the provider restriction for " ++ scope },
@@ -318,7 +341,7 @@ fn agentRunOptions(comptime scope: []const u8, comptime provider_order: Provider
 const agent_run_usage_base = "[--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
 const agent_run_usage = agent_run_usage_base ++ " [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict]";
 
-const ask_option_docs = agentRunOptions("this request", .with_provider_order) ++ [_]command_specs.OptionDoc{
+const ask_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--image PATH", .description = "Attach an image file; repeat for multiple images" },
     .{ .flag = "--system TEXT", .description = "Replace the built-in system prompt for this request" },
     json_option,
@@ -329,7 +352,7 @@ const ask_option_docs = agentRunOptions("this request", .with_provider_order) ++
     .{ .flag = "--config <key=value>", .description = "Override a setting for this request, with the keys fx config set takes; repeatable" },
     .{ .flag = "--no-save", .description = "Do not save the session; incompatible with --resume" },
     .{ .flag = "--no-color", .description = "Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off" },
-    .{ .flag = "--resume <last|<id>|<folder>>", .description = "Continue the last session, a session by id, or a session's folder" },
+    .{ .flag = "--resume <last|<id>|<folder>>", .description = "Continue the last session, a session by id, or a session's folder, in the folder that session last worked in" },
     .{ .flag = "--resume-id <id>", .description = "Continue a session by exact id", .replacement = "use --resume <id>" },
     .{ .flag = "--", .description = "Treat every following argument as prompt text" },
 };
@@ -485,7 +508,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .session,
         .token = "session",
-        .usage = "session <last|current|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
+        .usage = "session <last|current|id|id/agent>|--id <id> [" ++ session_tail_flag ++ "] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
         .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
         .options = &session_option_docs,
@@ -498,7 +521,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .sessions,
         .token = "sessions",
-        .usage = "sessions [ls] [--all] [--limit <1-100>] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]",
+        .usage = "sessions [ls] [--all] [" ++ sessions_limit_flag ++ "] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]",
         .summary = "List saved sessions for the current workspace",
         .subcommands = &sessions_subcommands,
         .options = &sessions_option_docs,
@@ -600,6 +623,19 @@ const top_level_specs_src = [_]TopLevelSpec{
             "schema prints a JSON Schema that editors use to complete and check ~/.fx/settings.json, and --project prints the one for .fx.json. A file whose \"$schema\" names https://fx.sh/schemas/settings.json or https://fx.sh/schemas/fx.json gets the same check.",
         },
     },
+    .{
+        .kind = .theme,
+        .token = "theme",
+        .usage = "theme [list|show|check <name|path>] [--json]",
+        .summary = "List fx's color themes and show the one in use",
+        .subcommands = &theme_subcommands,
+        .options = &json_only_option_docs,
+        .details = &.{
+            "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx config set theme <name>.",
+            "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
+            "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
+        },
+    },
     command_specs.slack_install_spec,
 };
 
@@ -644,6 +680,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .permissions, .usage = "permissions" },
         .{ .kind = .workspace, .usage = "workspace" },
         .{ .kind = .config, .usage = "config" },
+        .{ .kind = .theme, .usage = "theme" },
         .{ .kind = .upgrade, .usage = "upgrade|update", .summary = "Upgrade fx on the selected release channel" },
         .{ .kind = .acp, .usage = "acp" },
         .{ .kind = .completion, .usage = "completion <shell>" },
@@ -723,7 +760,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--provider <name>",
-        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)",
+        .description = "Override the model provider for an interactive session (" ++ provider_catalog.provider_name_list ++ ", or a configured name)" ++ saved_choice,
     },
     .{
         .usage = "--provider-order <a,b,...>",
@@ -735,11 +772,11 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--model <id>",
-        .description = "Override the model for an interactive session",
+        .description = "Override the model for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--effort <level>",
-        .description = "Override the reasoning effort for an interactive session",
+        .description = "Override the reasoning effort for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--profile <name>",
@@ -751,11 +788,11 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--fast, --no-fast",
-        .description = "Turn Fast mode on or off for an interactive session",
+        .description = "Turn Fast mode on or off for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--ultrafast, --no-ultrafast",
-        .description = "Request Ultrafast mode on or off for an interactive session",
+        .description = "Request Ultrafast mode on or off for an interactive session" ++ saved_choice,
     },
     .{
         .usage = "--permission-mode <mode>",

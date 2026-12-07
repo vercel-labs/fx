@@ -117,7 +117,7 @@ pub const VisionAgentToolRuntime = struct {
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = 64 * 1024,
-            .max_tool_result_bytes = 64 * 1024,
+            .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
             .api_key = "key",
             .agent_stream_provider = self.agent_stream_provider,
             .model = "anthropic/claude-opus-4.6",
@@ -779,6 +779,12 @@ pub const FakeAgentRuntimeDeps = struct {
     credential_refresh_force_count: usize = 0,
     last_credential_refresh_expected_account: ?[]u8 = null,
     enable_interactive_notices: bool = false,
+    /// Wires `read_capabilities_for_launch_effort`, which answers with the
+    /// capabilities `resolve_model_capabilities` gives and this as whether
+    /// the catalog was read.
+    launch_effort_catalog_read: ?bool = null,
+    /// What each `settle_launch_effort` call settled, in order.
+    settled_launch_efforts: std.ArrayList(model_capabilities.SettledLaunchEffort) = .empty,
     enable_recovery_checkpoint: bool = false,
     /// Wire `start_workspace_capture` and log each of its steps, and each
     /// tool the turn executes, in order in `capture_log`.
@@ -905,6 +911,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.restored_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
+        self.settled_launch_efforts.deinit(self.alloc);
         for (self.model_calls.items) |call| types.freeModelCallRecordStrings(self.alloc, call);
         self.model_calls.deinit(self.alloc);
         freeStringList(self.alloc, &self.context_notices);
@@ -1035,6 +1042,8 @@ pub const FakeAgentRuntimeDeps = struct {
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
             .available_model_capabilities = availableModelCapabilities,
             .resolve_model_capabilities = resolveModelCapabilities,
+            .read_capabilities_for_launch_effort = if (self.launch_effort_catalog_read != null) readCapabilitiesForLaunchEffort else null,
+            .settle_launch_effort = settleLaunchEffort,
             .model_catalog_failure = catalogFailure,
             .take_steering_boundary = if (self.steering_worker != null)
                 takeWorkerSteeringBoundary
@@ -1148,6 +1157,19 @@ pub const FakeAgentRuntimeDeps = struct {
             cancel_flag.store(true, .seq_cst);
         }
         return capabilities;
+    }
+
+    fn readCapabilitiesForLaunchEffort(raw: *anyopaque, model: []const u8) !model_capabilities.CatalogRead {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return .{
+            .capabilities = try resolveModelCapabilities(raw, self.alloc, model),
+            .catalog_read = self.launch_effort_catalog_read.?,
+        };
+    }
+
+    fn settleLaunchEffort(raw: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.settled_launch_efforts.append(self.alloc, settled) catch @panic("out of memory in a test");
     }
 
     fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -2294,6 +2316,8 @@ pub const PromptFixture = struct {
     grants: [0]PermissionGrant = .{},
     cancel_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []const u8 = "/tmp/workspace",
+    /// The turn settings each `job` carries.
+    settings: worker_runtime.AgentTurnSettings = .{},
 
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
@@ -2306,6 +2330,7 @@ pub const PromptFixture = struct {
             .permission_mode = .ask,
             .history = self.history[0..],
             .grants = self.grants[0..],
+            .agent_settings = self.settings,
         };
     }
 

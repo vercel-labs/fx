@@ -25,7 +25,9 @@ pub const supported = switch (builtin.target.os.tag) {
 };
 
 /// The largest MCP result a bridge call returns: the MCP client's own limit
-/// on one HTTP message (`src/mcp/io/http.zig` `max_message`).
+/// on one message (`src/mcp/io/limits.zig` `max_message_bytes`). One limit
+/// for an item and for the call: a result within it comes whole, and one
+/// over it comes as `too_large`, never cut.
 pub const max_result_bytes: usize = 16 * 1024 * 1024;
 
 pub const Authorization = union(enum) {
@@ -41,7 +43,9 @@ pub const Authorization = union(enum) {
 
 /// How a call ended. `busy`: its MCP server already ran as many calls as it
 /// takes at once for all of `roomWaitMs`, so the call was never sent.
-pub const CallStatus = enum { ok, tool_error, failed, busy };
+/// `too_large`: the tool ran, and its answer was larger than fx takes from
+/// one call (`max_result_bytes`); fx kept none of it.
+pub const CallStatus = enum { ok, tool_error, failed, busy, too_large };
 
 /// How long a request may wait for room: in the bridge's queue for a call in
 /// flight, and then on its MCP server.
@@ -129,6 +133,10 @@ pub const Opening = struct {
     /// The user's requests as the turn that started the command saw them,
     /// which automatic review trusts as a direct call in that turn would.
     root_user_intent_context: []const u8 = "",
+    /// Set when the agent ends (`mcp_call_bridge.agentEnded`): the check
+    /// stops its automatic review and its prompt, so the agent's end, which
+    /// waits for the request, does not wait for them.
+    cancel: ?*std.atomic.Value(bool) = null,
 };
 
 /// The permission check and call of one request, as `AgentCapability.open`

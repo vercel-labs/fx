@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
 import { waitForRootTurnCommitted } from "./saved-sessions";
@@ -15,6 +15,7 @@ import {
   startFakeGateway,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
+import { spawnFx } from "./fx-spawn";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -963,6 +964,33 @@ describe("fx ask with hooks", () => {
     }
   });
 
+  test("a hook gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const report = join(root.workspace, "hook-fx-bin");
+    writeProjectHooks(root, {
+      hooks: {
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", command: `printf '%s' "\${FX_BIN-unset}" > '${report}'` }] },
+        ],
+      },
+    });
+
+    const { result } = await runAsk(
+      root,
+      "Say hello.",
+      startFakeGateway([fakeGatewayFinalText("hello")]),
+      ["--yolo", "--no-save"],
+      true,
+      true,
+      { FX_BIN: "/outer/fx" },
+    );
+
+    expect(result.code).toBe(0);
+    const bin = readFileSync(report, "utf8");
+    expect(bin.startsWith("/")).toBe(true);
+    expect(existsSync(bin) && realpathSync(bin) === realpathSync(FX_BIN)).toBe(true);
+  });
+
   test("a failing hook does not stop the call", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, failOpenHooks());
@@ -1035,11 +1063,8 @@ function spawnAsk(root: Root, prompt: string, gateway: ReturnType<typeof startFa
     FX_AUTO_UPGRADE: "0",
     FX_SOUND: "0",
   };
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries({ ...process.env, ...overrides })) {
-    if (value !== undefined) env[key] = value;
-  }
-  return nodeSpawn(FX_BIN, ["ask", "--json", "--yolo", "--no-save", prompt], {
+  const env = fxChildEnv(overrides);
+  return spawnFx(["ask", "--json", "--yolo", "--no-save", prompt], {
     cwd: root.workspace,
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -1226,6 +1251,60 @@ describe("fx ask with hooks in a subagent", () => {
       for (const body of bodies.filter((body) => !isChildRequest(body))) {
         expect(body).not.toContain(CHILD_DENY_REASON);
       }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a subagent's hook names the chat in FX_SESSION_ID and the subagent in FX_AGENT, and main's names only the chat",
+    async () => {
+      const root = createRoot({ experimental: { hooks: true } });
+      const report = join(root.workspace, "hook-ids");
+      // Each shell call's hook adds `S=<FX_SESSION_ID> A=<FX_AGENT> P=<FX_PARENT_SESSION_ID>`.
+      writeProjectHooks(root, {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "shell",
+              hooks: [
+                {
+                  type: "command",
+                  command: `printf 'S=%s A=%s P=%s\\n' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" >> '${report}'`,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+      const { result } = await runAsk(
+        root,
+        "Run a command, then delegate the marker report.",
+        startDynamicFakeGateway(async (body) => {
+          if (isChildRequest(body)) {
+            if (body.includes("child-ids-shell")) {
+              await waitForRootTurnCommitted(root.home);
+              return fakeGatewayFinalText("CHILD_IDS_DONE");
+            }
+            return fakeShellRun("child-ids-shell", "true");
+          }
+          if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_IDS_DONE");
+          if (body.includes("delegate-ids")) return fakeGatewayFinalText("PARENT_IDS_SENT");
+          if (body.includes("main-ids-shell")) return delegateTo("delegate-ids");
+          return fakeShellRun("main-ids-shell", "true");
+        }),
+        ["--yolo"],
+        true,
+        true,
+        // The outer fx's values: its chat stays as FX_PARENT_SESSION_ID, and its names reach no hook.
+        { FX_SESSION_ID: "outer-chat-02", FX_AGENT: "outer-agent" },
+      );
+
+      expect(result.code).toBe(0);
+      const chat = askJson(result.stdout).session_id;
+      expect(chat.length).toBeGreaterThan(0);
+      const lines = readFileSync(report, "utf8").trim().split("\n").sort();
+      expect(lines).toEqual([`S=${chat} A=marker P=outer-chat-02`, `S=${chat} A=unset P=outer-chat-02`].sort());
     },
     TIMEOUT * 2,
   );

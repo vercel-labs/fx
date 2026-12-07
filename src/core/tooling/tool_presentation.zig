@@ -9,6 +9,7 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const shared_theme = @import("../shared/theme.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -257,17 +258,20 @@ fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
 /// What a `toolbox` call does, read from its arguments while they still
 /// stream in: the first of its own `run`, `search`, and `open` keys whose
 /// value is a whole string, with no escape in it, as a JSON object with that
-/// one key, so its row can read as the finished call's will. A search with
-/// no words yet may list one server's tools, so it waits. Null until then.
-/// The caller owns the result.
+/// one key, so its row can read as the finished call's will. A search is
+/// never read here: its `server` may stream in after its words and make it
+/// a search of that server's tools, so its row waits for the whole call.
+/// Null until then. The caller owns the result.
 pub fn toolboxStreamedAction(alloc: std.mem.Allocator, json: []const u8) !?[]const u8 {
-    for ([_][]const u8{ "run", "search", "open" }) |key| {
+    for (toolbox_streamed_keys) |key| {
         const value = streamedStringField(json, key, 1, 1) orelse continue;
-        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
         return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
     }
     return null;
 }
+
+/// The toolbox keys whose value alone says what the call does.
+const toolbox_streamed_keys = [_][]const u8{ "run", "open" };
 
 /// The value of `key` in `json` at a depth from `min_depth` to `max_depth`,
 /// read while the JSON still streams in and may stop anywhere. Null until
@@ -499,10 +503,12 @@ test "a streaming toolbox call names its action once its whole value arrives" {
         .{ .json = "{\"run\":\"glob", .action = null },
         .{ .json = "{\"run\":\"glob_files\"", .action = "{\"run\":\"glob_files\"}" },
         .{ .json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .action = "{\"run\":\"mcp_fixture_echo\"}" },
+        // A server may follow a search's words and narrow it, so a search
+        // waits for the whole call.
         .{ .json = "{\"search\":\"list fi", .action = null },
-        .{ .json = "{\"search\":\"list files\"", .action = "{\"search\":\"list files\"}" },
-        // An empty search may list one server's tools, so it waits.
+        .{ .json = "{\"search\":\"list files\"", .action = null },
         .{ .json = "{\"search\":\"\",\"ser", .action = null },
+        .{ .json = "{\"server\":\"fixture\",\"search\":\"echo\"", .action = null },
         .{ .json = "{\"open\":\"fixture\",\"res", .action = "{\"open\":\"fixture\"}" },
         // Only the call's own keys count, not ones inside its arguments.
         .{ .json = "{\"arguments\":{\"run\":\"x\"},\"run\":\"gl", .action = null },
@@ -900,9 +906,8 @@ fn expectedStreamedReadings(alloc: Allocator, root: std.json.ObjectMap) !Streame
 }
 
 fn expectedToolboxAction(alloc: Allocator, root: std.json.ObjectMap) !?[]const u8 {
-    for ([_][]const u8{ "run", "search", "open" }) |key| {
+    for (toolbox_streamed_keys) |key| {
         const value = tool_args.optionalStringArg(root, key) orelse continue;
-        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
         return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
     }
     return null;
@@ -1061,8 +1066,12 @@ fn checkRawStreamedArguments(alloc: Allocator, bytes: []const u8) !void {
     try expectSafeToolboxValue(bytes, got.toolbox);
 }
 
+/// The most bytes of an input that `fuzzStreamedArguments` reads. A saved input past it
+/// reads as empty.
+const tool_streamed_arguments_buffer_bytes = 1024;
+
 fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [tool_streamed_arguments_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var tape: StreamedTape = .{ .bytes = buffer[0..len] };
     const alloc = std.testing.allocator;
@@ -1088,8 +1097,8 @@ test "a streaming call's row shows only a value the whole call will have, for fu
     });
 }
 
-test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_streamed_arguments);
+test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_streamed_arguments, tool_streamed_arguments_buffer_bytes);
 }
 
 test "subagent rows name the subagents a call concerns when their host listed them" {
@@ -1953,6 +1962,27 @@ pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.B
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
+/// A call's label value as its rows and status lines show it: a URL as
+/// `url_reader.writeDisplay` shows it, since saved sessions, Ctrl+O, ACP and
+/// `fx ask` show these lines (RULES.md R4.8), and any other value as the call
+/// names it. A URL lives in `alloc`; any other value is `value` itself.
+pub fn shownLabelValue(alloc: Allocator, kind: tool_dispatch.LabelArgKind, value: []const u8) Allocator.Error![]const u8 {
+    if (kind != .url) return value;
+    return url_reader.displayAlloc(alloc, value);
+}
+
+/// `shownLabelValue` of the value a call's arguments name. Null when they
+/// name none. A toolbox search or list names what it looks through
+/// (`toolbox.searchTarget`), which lives in `alloc`.
+pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    switch (presentation.label_arg_kind) {
+        .search, .server => return try toolbox.searchTarget(alloc, args),
+        else => {},
+    }
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    return try shownLabelValue(alloc, presentation.label_arg_kind, value);
+}
+
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
@@ -2007,7 +2037,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args) orelse
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
@@ -2058,7 +2088,7 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args) orelse
         "";
     const abbreviated = if (presentation.label_arg_kind == .path)
         abbreviateWorkspacePath(input.workspace_root, value)
@@ -2117,7 +2147,7 @@ pub fn savedOutputSourceLabel(
         .path, .url => {},
         else => return null,
     }
-    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    const value = try statusLabelValue(scratch_state.allocator(), presentation, args) orelse return null;
     return try encodeSourceLabel(alloc, value);
 }
 
@@ -2128,6 +2158,9 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+    // A toolbox open or search asks in its row's words, since its own name
+    // says nothing a person knows.
+    if (toolbox.isCall(call.name)) return formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
@@ -2738,6 +2771,32 @@ test "a plain action of a toolbox run of a built-in tool reads as a direct call 
     }
 }
 
+test "a toolbox open or search reads as what it does, and its approval asks in the same words" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.registry;
+    const cases = [_]struct { arguments_json: []const u8, expected: []const u8 }{
+        .{ .arguments_json = "{\"search\":\"review\"}", .expected = "Searching skills and tools for review" },
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .expected = "Searching fixture's tools for echo" },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .expected = "Listing fixture's tools" },
+        .{ .arguments_json = "{\"search\":\"  \"}", .expected = "Searching skills and tools" },
+        .{ .arguments_json = "{\"open\":\"demo-review\"}", .expected = "Opening demo-review" },
+        // An open that names nothing never ends in a bare verb.
+        .{ .arguments_json = "{\"open\":\"\"}", .expected = "Opening a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"   \"}", .expected = "Opening a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .expected = "Opening demo-review" },
+        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .expected = "Reading skill resource notes.md" },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "t", .name = "toolbox", .arguments_json = case.arguments_json };
+        const label = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+        defer alloc.free(label);
+        try std.testing.expectEqualStrings(case.expected, label);
+        const permission = try formatPermissionLabel(alloc, registry, call);
+        defer alloc.free(permission);
+        try std.testing.expectEqualStrings(case.expected, permission);
+    }
+}
+
 test "captured display target uses retained command without consuming output" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
@@ -3148,6 +3207,9 @@ test "saved output sources name commands, paths, URLs, and MCP tools" {
         .{ .call = .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}" }, .expected = "zig build test" },
         .{ .call = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"src/\\u001b[2Jmain.zig\"}" }, .expected = "src/\\x1b[2Jmain.zig" },
         .{ .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://fx.sh/docs\"}" }, .expected = "https://fx.sh/docs" },
+        // A saved fetch names its URL as url_reader.writeDisplay shows it.
+        .{ .call = .{ .id = "fetch_secret", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:tok_test_1@fx.sh/docs?token=tok_test_2&q=zig\"}" }, .expected = "https://[redacted]@fx.sh/docs?token=[redacted]&q=zig" },
+        .{ .call = .{ .id = "fetch_port", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_3/x\"}" }, .expected = "[redacted URL]" },
         .{ .call = .{ .id = "mcp", .name = "mcp_linear_list_issues", .arguments_json = "{}" }, .expected = "mcp_linear_list_issues" },
         .{ .call = .{ .id = "grep", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" }, .expected = null },
         .{ .call = .{ .id = "bad", .name = "read_file", .arguments_json = "not json" }, .expected = null },
@@ -3282,4 +3344,52 @@ test "formatShortSafeTarget keeps non-path labels unchanged when equal to worksp
     });
     defer alloc.free(grep_pattern_root);
     try std.testing.expectEqualStrings("/tmp/ws", grep_pattern_root);
+}
+
+test "a fetch's plain action names its URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, label: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .label = "Fetching https://[redacted]@example.com/p" },
+        // The '/' ends the authority before the '@', so "tok" reads as a
+        // port that is not a number, and none of the URL shows.
+        .{ .url = "https://user:tok/test_123@example.com/p", .label = "Fetching [redacted URL]" },
+        // An '@' after the host is the path's, and the host still shows.
+        .{ .url = "https://medium.com/@writer/post", .label = "Fetching https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        const run = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{s}}}", .{arguments});
+        defer alloc.free(run);
+        const calls = [_]ToolCall{
+            .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+            .{ .id = "run", .name = "toolbox", .arguments_json = run },
+        };
+        for (calls) |call| {
+            const label = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call });
+            defer alloc.free(label);
+            try std.testing.expectEqualStrings(case.label, label);
+        }
+    }
+}
+
+test "formatShortSafeTarget names a fetch's URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        // `fx ask --stream-events` names a call's target in its tool start event with this.
+        const target = try formatShortSafeTarget(alloc, .{
+            .tool_registry = test_builtin_tools.registry,
+            .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+        });
+        defer alloc.free(target);
+        try std.testing.expectEqualStrings(case.shown, target);
+    }
 }

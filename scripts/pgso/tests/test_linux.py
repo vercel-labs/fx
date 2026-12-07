@@ -77,6 +77,17 @@ class LinuxPlatformTests(unittest.TestCase):
             linux.record_control_build(self.toolchain(), result, self.paths)
         return argv
 
+    def test_an_os_release_that_is_not_utf_8_is_a_pgso_error(self) -> None:
+        # The deep review of #4661: UnicodeDecodeError was not caught, so a
+        # bad /etc/os-release ended the run in a traceback.
+        def undecodable(*_args: object, **_kwargs: object) -> str:
+            return b"PRETTY_NAME=\xff".decode("utf-8")
+
+        with mock.patch.object(linux.pathlib.Path, "read_text", undecodable):
+            with self.assertRaises(PgsoError) as raised:
+                linux.os_versions(None)
+        self.assertEqual("could not read /etc/os-release", str(raised.exception))
+
     def test_the_registry_selects_each_linux_architecture(self) -> None:
         self.assertIs(linux.ARM64, platforms.for_target("aarch64-linux"))
         self.assertIs(linux.X86_64, platforms.for_target("x86_64-linux"))
@@ -335,6 +346,32 @@ class LinuxPlatformTests(unittest.TestCase):
 
         self.assertEqual(["main", "late", "outlined_ir_func_2", "outlined_ir_func_1", "outlined_ir_func_9"], ordered)
         self.assertEqual({"outlined_helpers": 3, "ranked_helpers": 2}, counts)
+
+    def test_outlined_helpers_decodes_escaped_names_and_rejects_invalid_definitions(self) -> None:
+        escaped_name = r'core.shared.cold_blob.LazyBlob("x","\x8d\8d' + "\u0347" + '")'
+        ir = self.root / "escaped-profile-use.ll"
+        ir.write_text(
+            'define internal void @"core.shared.cold_blob.LazyBlob(\\22x\\22,\\22\\\\x8d\\\\8d\\CD\\87\\22)"() {\n'
+            "  call void @outlined_ir_func_0()\n"
+            "  ret void\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        functions = {
+            escaped_name: ("4", 0, 8),
+            "outlined_ir_func_0": ("5", 0, 4),
+        }
+        seen = {("4", 0)}
+
+        ordered, counts = linux.append_outlined_helpers([escaped_name], functions, ir, seen)
+
+        self.assertEqual([escaped_name, "outlined_ir_func_0"], ordered)
+        self.assertEqual({"outlined_helpers": 1, "ranked_helpers": 1}, counts)
+
+        bad_ir = self.root / "malformed-profile-use.ll"
+        bad_ir.write_text('define internal void @"broken\\ZZ"() {\n  ret void\n}\n', encoding="utf-8")
+        with self.assertRaisesRegex(PgsoError, "invalid LLVM function definition"):
+            linux.append_outlined_helpers([escaped_name], functions, bad_ir, {("4", 0)})
 
     def test_the_link_must_apply_the_order_or_explain_each_missing_symbol(self) -> None:
         obj = self.root / "fx.o"

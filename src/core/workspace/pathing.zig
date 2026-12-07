@@ -973,7 +973,10 @@ pub fn resolveCreateTargetFromNearestExisting(
     }
 }
 
-fn resolveAbsoluteCreateTargetPath(
+/// Resolves `absolute`, which may not exist yet, through its nearest existing
+/// parent and every symlink on the way, with no workspace check. `depth` is 0
+/// for a caller outside this file. The result lives in `arena`.
+pub fn resolveAbsoluteCreateTargetPath(
     arena: std.mem.Allocator,
     absolute: []const u8,
     depth: usize,
@@ -1087,13 +1090,15 @@ pub fn ensurePathInsideWorkspace(workspace_root: []const u8, absolute: []const u
     if (!pathInside(workspace_root, absolute)) return error.PathOutsideWorkspace;
 }
 
+/// Search filters match this text, so out of memory is returned: the absolute
+/// path in its place would match other files.
 pub fn workspaceRelativePath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     absolute: []const u8,
 ) ![]const u8 {
     if (!pathInside(workspace_root, absolute)) return arena.dupe(u8, absolute);
-    return std.Io.Dir.path.relativeAlloc(arena, "/", null, workspace_root, absolute) catch try arena.dupe(u8, absolute);
+    return std.Io.Dir.path.relativeAlloc(arena, "/", null, workspace_root, absolute);
 }
 
 pub fn ensureParentDirectories(path_abs: []const u8) !void {
@@ -1647,6 +1652,16 @@ test "workspaceRelativePath returns relative paths inside workspace and absolute
     const outside = try workspaceRelativePath(alloc, "/home/user/project", "/etc/passwd");
     defer alloc.free(outside);
     try std.testing.expectEqualStrings("/etc/passwd", outside);
+}
+
+fn checkWorkspaceRelativePathAllocationFailures(alloc: std.mem.Allocator) !void {
+    const relative = try workspaceRelativePath(alloc, "/home/user/project", "/home/user/project/src/main.zig");
+    defer alloc.free(relative);
+    try std.testing.expectEqualStrings("src/main.zig", relative);
+}
+
+test "out of memory while making a workspace path relative is returned, never the absolute path" {
+    try testing_allocator.expectEachAllocationFailureReturned(checkWorkspaceRelativePathAllocationFailures, .{});
 }
 
 test "resolveWorkspacePath rejects empty and whitespace-only inputs" {

@@ -355,18 +355,93 @@ describe("fx ask presentation", () => {
     expect(result.code).toBe(0);
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("[redacted]@");
     const shown = warnings[0]!.slice(
       warnings[0]!.indexOf("FX_GATEWAY_BASE_URL=") + "FX_GATEWAY_BASE_URL=".length,
       warnings[0]!.indexOf(" is ignored:"),
     );
-    expect(shown).toBe("http://[redacted]@127.0.0.1:8080");
+    // The '/' ends the authority, so "pa" reads as a port that is not a number, and no part of the value shows.
+    expect(shown).toBe("[redacted URL]");
     expect(result.stderr).not.toContain("user:pa");
     expect(result.stderr).not.toContain("pa/ss");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
-  // A `://` later in a password or a query is no scheme: the warning still hides everything up to the last `@`.
+  // The warning follows the one URL rule: user info and credential values are hidden, and the rest shows.
+  test("a FX_GATEWAY_BASE_URL warning shows its host, path, and plain query, and hides credential values", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "https://user:tok_test_W0@example.com/v1?q=zig&token=tok_test_W1#sig=tok_test_W2"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toEqual([
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted]#sig=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+    ]);
+    expect(result.stderr).not.toContain("tok_test_");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  // A URL inside the query or fragment shows by the same rule, so its user info stays hidden (FXC-3349).
+  test("a FX_GATEWAY_BASE_URL warning hides the user info of a URL inside its query or fragment", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "https://example.com/v1?next=https://user:tok_test_WN1@other.com/x#HTTP://u:tok_test_WN2@o.com/"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith(
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1?next=https://[redacted]@other.com/x#HTTP://[redacted]@o.com/ is ignored:",
+    );
+    expect(result.stderr).not.toContain("tok_test_");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  // A host that holds a `;`, a credential `;` parameter in a nested path, and nested user info that holds a `&`
+  // never show their secret (FXC-3429).
+  test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
+    const cases = [
+      { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/x;token=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
+      { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
+    ];
+    for (const { value, shown } of cases) {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+        { cwd: root.workspace, env: envWithBaseUrl(root.home, gateway, value), timeoutMs: TIMEOUT },
+      );
+      expect(result.code, value).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings, value).toHaveLength(1);
+      expect(warnings[0], value).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
+      expect(result.stderr, value).not.toContain("tok_test_");
+    }
+  }, TIMEOUT * 2);
+
+  // A `://` later in a password or a query is no scheme, so no URL reader finds one host and none of the value shows.
   test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -384,7 +459,7 @@ describe("fx ask presentation", () => {
     expect(result.code).toBe(0);
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted]@example.com/v1?[redacted] is ignored:");
+    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:");
     expect(result.stderr).not.toContain("SECRET_ALPHA");
     expect(result.stderr).not.toContain("other.com");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
@@ -392,9 +467,10 @@ describe("fx ask presentation", () => {
 
   // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
   // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
-  for (const [name, path] of [
-    ["a CR LF", "/v1\r\nX-Injected: 1"],
-    ["a space", "/v1 x"],
+  // A control byte makes the value unreadable, so the warning shows none of it; a space in a path still reads.
+  for (const [name, path, shownPath] of [
+    ["a CR LF", "/v1\r\nX-Injected: 1", null],
+    ["a space", "/v1 x", "/v1 x"],
   ] as const) {
     test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
       const root = createRoot();
@@ -413,7 +489,8 @@ describe("fx ask presentation", () => {
       expect(result.code).toBe(0);
       const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
       expect(warnings).toHaveLength(1);
-      expect(warnings[0]).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${gateway.baseUrl}/v1`);
+      const shown = shownPath === null ? "[redacted URL]" : `${gateway.baseUrl}${shownPath}`;
+      expect(warnings[0]).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
       expect(warnings[0]).toContain(" is ignored: it is not a valid URL. fx uses the default gateway;");
       expect(result.stderr).not.toContain("\r");
       expect(result.stderr.split("\n").some((line) => line.startsWith("X-Injected"))).toBe(false);
@@ -2134,6 +2211,83 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  // From #4644's deep review: a reply with a letter that carries more marks
+  // than the terminal engine keeps for one cell ended a TTY `fx ask` with
+  // "combining pool capacity exceeded", and the TUI after it on a resize. The
+  // grids that read the transcript's own bytes drop such marks now, as a
+  // terminal does.
+  test.skipIf(!tmuxAvailable())(
+    "a TTY reply with more marks on a letter than the engine keeps answers",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood scroll it off the 14-row screen, which reads it
+      // again (the failure needed that scroll).
+      const tail = Array.from({ length: 30 }, (_, i) => `ask line ${i + 1}`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n${tail}\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Answer with the mark flood."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 14,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("MARKS_START");
+      expect(scrollback).toContain("MARKS_END");
+      expect(scrollback).toContain("ask line 30");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "the TUI keeps a reply with more marks on a letter than the engine keeps through resizes",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood push it into the terminal's scrollback.
+      const tail = Array.from({ length: 40 }, (_, i) => `line ${i + 1} after the flood`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n\n${tail}\nFLOOD_REPLY_DONE\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 24,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Answer with the mark flood.");
+      await session.waitForText("FLOOD_REPLY_DONE", TIMEOUT);
+      await session.resizeWindow(60, 20);
+      await session.resizeWindow(100, 24);
+      await session.waitForComposer(TIMEOUT);
+      // The pane stays after fx exits (remainOnExit), so its state says whether fx runs.
+      expect(session.paneStatus().dead).toBe(false);
+      expect(await session.captureFullScrollback()).toContain("MARKS_END");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      await session.waitForPane(() => session.paneStatus().dead, 15_000);
+      expect(session.paneStatus().status).toBe(0);
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "a gateway error in terminal mode prints on its own row",
     async () => {
@@ -2953,4 +3107,76 @@ describe("fx ask shell startup files", () => {
     },
     TIMEOUT,
   );
+});
+
+describe("fx ask web_fetch URLs", () => {
+  // Each URL shows as the one URL reader shows it in every line fx ask writes: no user info, no credential value,
+  // and none of a URL no reader reads the same way.
+  const calls = [
+    { id: "fetch_tail", url: "https://example.com/p?a&token=tok_test_A1&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+    { id: "fetch_fragment", url: "https://example.com/cb#access_token=tok_test_A2&state=x", shown: "https://example.com/cb#access_token=[redacted]&state=x" },
+    { id: "fetch_user", url: "https://user:tok_test_A3@docs.example.org/p", shown: "https://[redacted]@docs.example.org/p" },
+    { id: "fetch_port", url: "https://user:pw@host:tok_test_A4/x", shown: "[redacted URL]" },
+    { id: "fetch_bracket", url: "https://[user:tok_test_A5]foo?x=@host/", shown: "[redacted URL]" },
+    { id: "fetch_plain", url: "https://example.com/docs?q=zig", shown: "https://example.com/docs?q=zig" },
+    { id: "fetch_user_query", url: "https://user:tok_test_123@example.com/p?q=zig", shown: "https://[redacted]@example.com/p?q=zig" },
+    // A URL inside a query or fragment value shows by the same rule (FXC-3349).
+    { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+    { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/p#http://[redacted]@other.com/x" },
+    { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
+    // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
+    // `&` never show their secret (FXC-3429).
+    { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
+    { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
+    { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+    { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
+    { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+    { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
+  ];
+
+  function fetchGateway() {
+    return startFakeGateway([
+      fakeGatewaySse([
+        ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "web_fetch", input: { url: call.url } })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("FXC3024_ASK_DONE\n"),
+    ]);
+  }
+
+  function fetchRoot() {
+    const root = createRoot();
+    // A denied domain never reaches the network; web_fetch refuses the others before it sends anything.
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:example.com": "deny" } } }));
+    return root;
+  }
+
+  test("fx ask --json and --stream-events name no secret of a fetch's URL in stdout or stderr", async () => {
+    for (const mode of ["--json", "--stream-events"]) {
+      const root = fetchRoot();
+      const gateway = fetchGateway();
+      gateways.push(gateway);
+      const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the pages."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
+      expect(result.stdout, mode).not.toContain("tok_test_");
+      expect(result.stderr, mode).not.toContain("tok_test_");
+      if (mode !== "--stream-events") continue;
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      for (const call of calls) {
+        const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
+        expect(start?.target, call.id).toBe(call.shown);
+        const end = events.find((event) => event.type === "tool_end" && event.call_id === call.id);
+        expect(end, call.id).toBeDefined();
+        if (end.error !== undefined) expect(end.error, call.id).toContain(call.shown);
+      }
+    }
+  }, TIMEOUT * 2);
 });

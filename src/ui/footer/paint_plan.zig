@@ -34,6 +34,7 @@ const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const activity_overlay = render_engine.activity_overlay;
@@ -585,28 +586,33 @@ fn pushSteeringRows(
 
     const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
     const steering_row_budget = plan.footer.banner_rows -| gap_rows;
-    var visible_start = ctx.steering_messages.len;
-    var remaining_rows = steering_row_budget;
-    var oldest_row_limit: u16 = 0;
-    while (visible_start > 0 and remaining_rows > 0) {
-        const candidate = visible_start - 1;
-        const candidate_rows = render_input.steering_message_layout(
-            ctx.steering_messages[candidate],
+    const layout = render_input.bannerLayout(
+        ctx.steering_messages,
+        width,
+        ctx.steering_waits_for_boundary,
+        steering_row_budget,
+    );
+    var painted: u16 = 0;
+    if (layout.hidden_count) |hidden_count| {
+        var count_buf: [render_input.hidden_count_buf_len]u8 = undefined;
+        var count_rows = try input_presentation.composeSteeringMessageRows(
+            alloc,
+            render_input.hiddenCountText(&count_buf, hidden_count),
             width,
+            1,
             ctx.steering_waits_for_boundary,
-            render_input.max_steering_message_rows,
-        ).row_count;
-        visible_start = candidate;
-        oldest_row_limit = @min(candidate_rows, remaining_rows);
-        if (candidate_rows >= remaining_rows) break;
-        remaining_rows -= candidate_rows;
+        );
+        defer count_rows.deinit(alloc);
+        for (count_rows.rows.items) |*row| {
+            try pushFooterBandRow(alloc, frame, plan, plan.footer.banner +| painted, row);
+            painted +|= 1;
+        }
     }
 
-    var painted: u16 = 0;
-    for (ctx.steering_messages[visible_start..], visible_start..) |message, index| {
+    for (layout.shown, 0..) |message, index| {
         if (painted >= steering_row_budget) break;
-        const row_limit = if (index == visible_start)
-            oldest_row_limit
+        const row_limit = if (index == 0)
+            layout.oldest_row_limit
         else
             render_input.max_steering_message_rows;
         var rows = try input_presentation.composeSteeringMessageRows(
@@ -757,16 +763,19 @@ pub fn composeFooterFrame(
             }
         } else if (input.picker_kind == .mcp and ctx.mcp_host_menu.active()) {
             frame.loading_marker_visible = input.picker_rows > 0 and ctx.mcp_host_menu.showsLoading();
-            var menu_row_index: u16 = 0;
-            while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try mcp_host_menu_presentation.composeRow(
-                    alloc,
-                    ctx.mcp_host_menu,
-                    menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
-                );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+            // All at once, so a confirmation prepares its lines once a frame.
+            const menu_rows = try mcp_host_menu_presentation.composeRows(
+                alloc,
+                ctx.mcp_host_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            defer {
+                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
+                alloc.free(menu_rows);
+            }
+            for (menu_rows, 0..) |*menu_row, menu_row_index| {
+                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
             }
         } else if (input.picker_kind == .help and ctx.help_menu.active) {
             var menu_row_index: u16 = 0;
@@ -1082,6 +1091,8 @@ fn composeTranscriptViewerFooterFrame(
     // composer and to prompts. An armed Ctrl+C says so in their place.
     const keys = if (input.ctx.ctrl_c_pending) "press ctrl+c again to exit" else navigation;
     var keys_row: std.ArrayList(u8) = .empty;
+    // The push takes the row or frees it, and leaves it empty either way.
+    defer keys_row.deinit(alloc);
     if (width > 2) {
         try keys_row.appendSlice(alloc, "  ");
         try keys_row.appendSlice(alloc, ui_render.statusline_style);
@@ -1230,6 +1241,8 @@ fn pushQuestionPanelRows(
     while (row_index < row_count) : (row_index += 1) {
         const line = question_ui.nextPanelLine(text, &line_start);
         var row: std.ArrayList(u8) = .empty;
+        // The push takes the row or frees it, and leaves it empty either way.
+        defer row.deinit(alloc);
         try row_text.appendClipped(alloc, &row, line, width);
         try row.appendSlice(alloc, ui_render.reset_style);
         try pushFooterBandRow(alloc, frame, plan, start_row + row_index, &row);
@@ -1431,6 +1444,80 @@ test "transcript viewer footer says when older history could not load or is dama
     }
 }
 
+fn composeFooterFrameAndFree(alloc: Allocator, shell: *TranscriptRuntime, planner_input: FooterPlannerInput) !void {
+    const frame_plan = planFooterPaint(shell, planner_input);
+    var frame = try composeFooterFrame(alloc, shell, planner_input, frame_plan.paint);
+    frame.deinit(alloc);
+}
+
+fn pushQuestionPanelRowsAndFree(alloc: Allocator, plan: PaintPlan, projection: question_state.Projection) !void {
+    var frame = footer_viewport.ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    try pushQuestionPanelRows(alloc, &frame, plan, plan.footer.hint, 3, projection, 200);
+}
+
+test "a footer row that runs out of memory before its push is freed" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 12,
+            .cols = 80,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 8,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(std.testing.allocator);
+    var ctx = testContext(&input);
+    ctx.transcript_depth = .full;
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = false,
+        .composer_top_chrome_rows = 0,
+        .picker_rows = 0,
+        .banner_active = false,
+        .allocated_rows = footer_layout.transcript_viewer_rows,
+    };
+    // The transcript viewer's keys row.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, planner_input });
+
+    // A question panel's rows. The writer of the panel's text reports a failed
+    // allocation as WriteFailed, which `checkAllAllocationFailures` does not
+    // take, so each allocation fails in turn here, and the leak check after
+    // the test finds a row that is not freed.
+    var prompt = question_state.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    // Rows long enough to grow their list after the first append.
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes, ship the release now", .description = "the gate passed on every check that the release needs" },
+        .{ .label = "No, wait for the next build", .description = "the macOS check still runs on the release branch" },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Should we ship the release that the team prepared for this week, now that the gate passed on every check and the notes for the changes that people will see are written and read?", .options = &options }};
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    const plan = planFooterPaint(&shell, planner_input).paint;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        pushQuestionPanelRowsAndFree(failing.allocator(), plan, prompt.projection().?) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => {},
+            else => return err,
+        };
+        if (!failing.has_induced_failure) break;
+    }
+    // The rows' own appends come after the panel's text.
+    try std.testing.expect(fail_index > 2);
+}
+
 test "footer paints an inline completion suffix without moving the composer cursor" {
     const alloc = std.testing.allocator;
     ui_render.initTheme(false, null);
@@ -1557,6 +1644,58 @@ test "steering banner keeps two clean lines and a composer gap in both delivery 
         try expectFrameRowTextTrimmed(&frame, banner + 2, shell.layout.cols, "");
         try expectFrameCellForeground(&frame, banner, shell.layout.cols, 1, .{ .indexed = if (waiting) 245 else 255 });
     }
+}
+
+test "a steering banner too short for its newest messages counts every one it hides" {
+    const alloc = std.testing.allocator;
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 16,
+            .cols = 60,
+            .content_bottom = 10,
+            .divider_top_row = 11,
+            .input_row = 12,
+            .divider_bottom_row = 13,
+            .hint_row = 14,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 4,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+
+    const messages = [_][]const u8{ "long-1\nmore", "long-2\nmore", "long-3\nmore", "long-4\nmore", "long-5\nmore" };
+    var ctx = testContext(&input);
+    ctx.steering_messages = &messages;
+    ctx.steering_waits_for_boundary = true;
+    // Five rows for the banner, after its composer gap: the count row and two messages of two rows each.
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .composer_top_chrome_rows = composerTopChromeRows(),
+        .picker_rows = 0,
+        .footer_extra_rows = 6,
+        .banner_active = true,
+        .banner_rows = 6,
+    };
+
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+
+    const banner = frame_plan.paint.footer.banner;
+    try expectFrameRowContains(&frame, banner, shell.layout.cols, "┋ … 3 more queued");
+    try expectFrameRowContains(&frame, banner + 1, shell.layout.cols, "┋ long-4");
+    try expectFrameRowContains(&frame, banner + 3, shell.layout.cols, "┋ long-5");
+    try expectFrameRowTextTrimmed(&frame, banner + 5, shell.layout.cols, "");
 }
 
 test "current composer renders a white connected rail across its rows" {

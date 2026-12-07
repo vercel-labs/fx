@@ -126,6 +126,10 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) Stor
 
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
+    // A test's fake Keychain stands in for the login item alone. The other
+    // fx login items, such as the kept sign-outs, stay in the profile file,
+    // so no test reaches the host account's Keychain through them.
+    if (comptime builtin.is_test) return false;
     return storageBackend() == .macos_keychain;
 }
 
@@ -1187,8 +1191,8 @@ test "a kept team file reads as valid team names or is refused on fuzzed bytes" 
     });
 }
 
-test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_team_file);
+test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").kept_team_file, max_kept_team_file_bytes);
 }
 
 pub fn stringify(alloc: Allocator, session: Session) ![]u8 {

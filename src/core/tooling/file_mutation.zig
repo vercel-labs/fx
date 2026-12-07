@@ -2656,19 +2656,35 @@ test "hints for a CRLF file keep its line endings except after the last quoted l
 }
 
 test "edit failure hints stay within their bounds for any file and old_string" {
-    try std.testing.fuzz({}, fuzzEditFailureHints, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "a = 1\nb = 2\na = 1\n",
-            "port = 8080\r\nhost = 1\r\nport = 8080\r\n",
-            "\n\n\n\n",
-            "\xff\x00\xe2\x82\n\xe2\x82\n",
-        }) ++ @import("fuzz_corpus").edit_failure_hints.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each file, then a part of it copied: where it starts, its length less one, which byte in it
+    // changes, and to what. A byte changed to itself copies a line the file holds twice, and one
+    // changed to another byte copies a line the file doesn't hold.
+    const seeds = fuzz_seed.slices(.{
+        "a = 1\nb = 2\na = 1\n",
+        "port = 8080\r\nhost = 1\r\nport = 8080\r\n",
+        "\n\n\n\n",
+        "\xff\x00\xe2\x82\n\xe2\x82\n",
+    }) ++ [_][]const u8{
+        fuzz_seed.encode(&.{ .{ .bytes = "a = 1\nb = 2\na = 1\n" }, .{ .int = 0 }, .{ .int = 4 }, .{ .int = 0 }, fuzz_seed.value(u8, 'a') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "a = 1\nb = 2\na = 1\n" }, .{ .int = 0 }, .{ .int = 4 }, .{ .int = 4 }, fuzz_seed.value(u8, '2') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "port = 8080\r\nhost = 1\r\nport = 8080\r\n" }, .{ .int = 0 }, .{ .int = 10 }, .{ .int = 0 }, fuzz_seed.value(u8, 'p') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "port = 8080\r\nhost = 1\r\nport = 8080\r\n" }, .{ .int = 0 }, .{ .int = 10 }, .{ .int = 10 }, fuzz_seed.value(u8, '1') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "\n\n\n\n" }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, fuzz_seed.value(u8, '\n') }),
+        fuzz_seed.encode(&.{ .{ .bytes = "\xff\x00\xe2\x82\n\xe2\x82\n" }, .{ .int = 2 }, .{ .int = 1 }, .{ .int = 1 }, fuzz_seed.value(u8, 0x82) }),
+        fuzz_seed.encode(&.{ .{ .bytes = "\xff\x00\xe2\x82\n\xe2\x82\n" }, .{ .int = 5 }, .{ .int = 2 }, .{ .int = 2 }, fuzz_seed.value(u8, '\r') }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzEditFailureHints, &seeds);
+    try std.testing.fuzz({}, fuzzEditFailureHints, .{ .corpus = &(seeds ++ @import("fuzz_corpus").edit_failure_hints.*) });
 }
 
-test "every saved input of the edit_failure_hints fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").edit_failure_hints);
+test "every saved input of the edit_failure_hints fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").edit_failure_hints, edit_failure_hints_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzEditFailureHints` reads. A saved input past it
+/// reads as empty.
+const edit_failure_hints_buffer_bytes = 8192;
 
 /// Edits a copy of a random part of the file, as a model's remembered
 /// old_string does, and checks the failure text stays bounded and quotes
@@ -2677,7 +2693,7 @@ fn fuzzEditFailureHints(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var content_buffer: [8192]u8 = undefined;
+    var content_buffer: [edit_failure_hints_buffer_bytes]u8 = undefined;
     const content = content_buffer[0..smith.slice(&content_buffer)];
     if (content.len == 0) return;
     const start = smith.index(content.len);

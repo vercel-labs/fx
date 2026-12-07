@@ -12,6 +12,7 @@ pub const cache = @import("cache.zig");
 pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
+const secret = @import("../core/auth/secret.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
@@ -459,8 +460,9 @@ pub const Dashboard = struct {
         };
     }
 
-    /// Waits for the fetch in flight, if any. For `fx usage` and tests.
-    pub fn waitForFetch(self: *Dashboard) void {
+    /// Waits for the fetch in flight, if any. Only this file's tests call it:
+    /// `fx usage` waits with `waitForFetchUnless`, which stops at a hang-up.
+    fn waitForFetch(self: *Dashboard) void {
         self.runQueuedFetch();
         self.joinWorker();
     }
@@ -477,9 +479,12 @@ pub const Dashboard = struct {
                 break;
             }
             // The worker and the caller's watch only set flags, so the wait
-            // polls them. A cancelled sleep ends the polling; the join below
-            // still waits.
-            self.io().sleep(.fromMilliseconds(stop_poll_ms), .awake) catch break;
+            // polls them. A cancelled sleep ends the polling and cancels the
+            // fetch, so the join below does not wait on a fetch nobody stops.
+            self.io().sleep(.fromMilliseconds(stop_poll_ms), .awake) catch {
+                self.cancel.store(true, .release);
+                break;
+            };
         }
         self.joinWorker();
     }
@@ -886,12 +891,22 @@ const Run = struct {
         self.stop = outcome;
         return error.Stop;
     }
+
+    /// For an extra part, such as the budget line, that stopped: a failure
+    /// keeps the rest of the fetch, but a cancel stops the whole fetch, which
+    /// then stores nothing.
+    fn keepGoingUnlessCancelled(self: *Run) error{Stop}!void {
+        if (self.stop == .cancelled) return error.Stop;
+    }
 };
 
 fn fetchAll(dashboard: *Dashboard, job: *const Job) Outcome {
     var run: Run = .{ .dashboard = dashboard, .job = job };
     defer run.deinit();
     const fetched = collect(&run) catch return run.stop;
+    // A cancel that came after the last request still stores nothing, as
+    // `deinit` and `waitForFetchUnless` expect.
+    if (dashboard.cancel.load(.acquire)) return .cancelled;
 
     const now = dashboard.host.now_fn(dashboard.host.ctx);
     // What the dashboard holds now counts too: the plan may have skipped
@@ -957,7 +972,7 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
         // The budget line is extra: a failure here keeps the usage numbers.
         if (fetchBudget(run)) |budget| {
             if (budget) |value| fetched.budget = .{ .at_ms = job.started_ms, .value = value };
-        } else |_| {}
+        } else |_| try run.keepGoingUnlessCancelled();
     }
     return fetched;
 }
@@ -973,7 +988,7 @@ fn fetchRows(run: *Run, range: [2]i64) error{Stop}![]const report.ModelRow {
         .bearer = job.bearer,
         .team = if (job.scope == .member) job.team else null,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     var rows = report.parseModelRows(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.parts.append(gpa, rows) catch {
         rows.deinit();
@@ -994,7 +1009,7 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
         .team = null,
         .account_id = job.account_id,
     });
-    defer dashboard.gpa.free(body);
+    defer secret.zeroAndFree(dashboard.gpa, body);
     const owned = codex.parse(dashboard.gpa, body, dashboard.host.now_fn(dashboard.host.ctx)) catch return run.fail(.{ .failed = .bad_response });
     run.codex_part = owned;
     var value = owned.usage;
@@ -1004,8 +1019,8 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
     if (fetchProfile(run)) |profile| {
         value.profile = profile;
         publishProgress(run, .{ .codex = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
-    } else |_| {}
-    if (fetchBreakdown(run)) |breakdown| value.breakdown = breakdown else |_| {}
+    } else |_| try run.keepGoingUnlessCancelled();
+    if (fetchBreakdown(run)) |breakdown| value.breakdown = breakdown else |_| try run.keepGoingUnlessCancelled();
     return value;
 }
 
@@ -1024,7 +1039,7 @@ fn fetchBreakdown(run: *Run) error{Stop}!codex.Breakdown {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = codex.parseBreakdown(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.breakdown_part = owned;
     return owned.breakdown;
@@ -1040,7 +1055,7 @@ fn fetchProfile(run: *Run) error{Stop}!codex.Profile {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = codex.parseProfile(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.profile_part = owned;
     return owned.profile;
@@ -1058,14 +1073,14 @@ fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = grok.parseBilling(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.grok_part = owned;
     var value = owned.usage;
     publishProgress(run, .{ .grok = .{ .at_ms = job.started_ms, .value = value } }, .{ .days_7 = false, .month = false });
     // The plan's name is extra: a failure keeps the billing, and the cache
     // keeps the name it already has.
-    if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| {}
+    if (fetchGrokSettings(run)) |settings| value.settings = settings else |_| try run.keepGoingUnlessCancelled();
     return value;
 }
 
@@ -1079,7 +1094,7 @@ fn fetchGrokSettings(run: *Run) error{Stop}!grok.Settings {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = grok.parseSettings(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.settings_part = owned;
     return owned.settings;
@@ -1091,11 +1106,13 @@ fn fetchBudget(run: *Run) error{Stop}!?report.Budget {
     var path_buf: [256]u8 = undefined;
     const path = report.budgetPath(&path_buf, team, job.plan.day) catch return null;
     const body = try get(run, .{ .service = .vercel_api, .path = path, .bearer = job.bearer, .team = null });
-    defer run.dashboard.gpa.free(body);
+    defer secret.zeroAndFree(run.dashboard.gpa, body);
     return report.parseBudget(run.dashboard.gpa, body) catch run.fail(.{ .failed = .bad_response });
 }
 
 /// One GET; returns the body of a 200, or stops with the failure it maps to.
+/// The caller frees the body with `secret.zeroAndFree`: a 200 can be a
+/// proxy's error page that quotes the bearer.
 fn get(run: *Run, request: Request) error{Stop}![]u8 {
     const dashboard = run.dashboard;
     const response = dashboard.host.fetch_fn(dashboard.host.ctx, dashboard.gpa, request, &dashboard.cancel) catch |err| return run.fail(switch (err) {
@@ -1104,8 +1121,81 @@ fn get(run: *Run, request: Request) error{Stop}![]u8 {
         error.Unavailable, error.OutOfMemory => .{ .failed = .network },
     });
     if (response.status == 200) return response.body;
-    dashboard.gpa.free(response.body);
+    // A refusal can quote the bearer it refused.
+    secret.zeroAndFree(dashboard.gpa, response.body);
     return run.fail(.{ .failed = statusFailure(response.status) });
+}
+
+test "a refused usage answer that quotes the key is wiped before it is freed" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-3276";
+    const Refusing = struct {
+        // `dupe`, not `print`, so the fake itself gives back no block that holds the canary.
+        fn fetch(_: ?*anyopaque, alloc: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return .{ .status = 401, .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"invalid token " ++ canary ++ "\"}}") };
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+    var dashboard = Dashboard.init(scan.allocator(), .{ .fetch_fn = Refusing.fetch, .now_fn = Refusing.now, .io_fn = Refusing.io, .home = "" });
+    // `get` reads only the dashboard's host, allocator and cancel flag.
+    const job: Job = undefined;
+    var run: Run = .{ .dashboard = &dashboard, .job = &job };
+    try testing.expectError(error.Stop, get(&run, .{ .service = .gateway, .path = "/v1/report", .bearer = canary, .team = null }));
+    try testing.expect(run.stop == .failed and run.stop.failed == .refused);
+    try scan.expectWiped();
+}
+
+test "a 200 usage answer that quotes the key is wiped before it is freed, by every part's fetch" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-3406";
+    const Quoting = struct {
+        // A proxy's page, not JSON, so the parse stops before it copies the canary.
+        fn fetch(_: ?*anyopaque, alloc: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return .{ .status = 200, .body = try alloc.dupe(u8, "upstream refused token " ++ canary) };
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    var bearer = canary.*;
+    var team = "team_1".*;
+    var job: Job = undefined;
+    job.scope = .member;
+    job.bearer = &bearer;
+    job.team = &team;
+    job.account_id = null;
+    job.rejected = null;
+    job.plan = .{ .day = 20737, .finished = false, .budget = true };
+    job.started_ms = 20737 * std.time.ms_per_day;
+    const Fetch = enum { rows, codex, breakdown, profile, grok, grok_settings, budget };
+    for (std.enums.values(Fetch)) |part| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+        var dashboard = Dashboard.init(scan.allocator(), .{ .fetch_fn = Quoting.fetch, .now_fn = Quoting.now, .io_fn = Quoting.io, .home = "" });
+        var run: Run = .{ .dashboard = &dashboard, .job = &job };
+        defer run.deinit();
+        const stopped = switch (part) {
+            .rows => if (fetchRows(&run, .{ 20737, 20737 })) |_| false else |_| true,
+            .codex => if (fetchCodex(&run)) |_| false else |_| true,
+            .breakdown => if (fetchBreakdown(&run)) |_| false else |_| true,
+            .profile => if (fetchProfile(&run)) |_| false else |_| true,
+            .grok => if (fetchGrok(&run)) |_| false else |_| true,
+            .grok_settings => if (fetchGrokSettings(&run)) |_| false else |_| true,
+            .budget => if (fetchBudget(&run)) |_| false else |_| true,
+        };
+        try testing.expect(stopped and run.stop == .failed and run.stop.failed == .bad_response);
+        try scan.expectWiped();
+    }
 }
 
 fn statusFailure(status: u16) Failure {
@@ -1149,6 +1239,12 @@ const FakeGateway = struct {
     /// When set, every request waits until the dashboard cancels it, as a
     /// provider that never answers does.
     held_until_cancel: bool = false,
+    /// Ends a `held_until_cancel` wait with no cancel, so a test that finds
+    /// none can still join the fetch.
+    escape: std.atomic.Value(bool) = .init(false),
+    /// Requests whose path contains `cancel_match` signal `slow_entered` and
+    /// wait until the dashboard cancels them.
+    cancel_match: ?[]const u8 = null,
     /// While set, requests whose path contains `slow_match` signal `slow_entered`
     /// and wait until `slow_release` is set.
     slow_match: ?[]const u8 = null,
@@ -1216,9 +1312,14 @@ const FakeGateway = struct {
     fn fetch(ctx: ?*anyopaque, alloc: Allocator, request: Request, cancel: *std.atomic.Value(bool)) FetchError!Response {
         const self: *FakeGateway = @ptrCast(@alignCast(ctx.?));
         if (self.held_until_cancel) {
-            while (!cancel.load(.acquire)) std.atomic.spinLoopHint();
+            while (!cancel.load(.acquire) and !self.escape.load(.acquire)) std.atomic.spinLoopHint();
             return error.Cancelled;
         }
+        if (self.cancel_match) |needle| if (std.mem.find(u8, request.path, needle) != null) {
+            self.slow_entered.store(true, .release);
+            while (!cancel.load(.acquire)) std.atomic.spinLoopHint();
+            return error.Cancelled;
+        };
         if (self.reenter) |dashboard| {
             var redraw = try dashboard.snapshot(alloc);
             redraw.deinit();
@@ -1369,6 +1470,152 @@ test "a wait for the fetch whose stop stays unset waits for the whole fetch" {
     var snap = try dashboard.snapshot(testing.allocator);
     defer snap.deinit();
     try testing.expect(snap.status == .ready);
+}
+
+/// What a cancelled fetch leaves: no `~/.fx/usage-cache` and no entry.
+fn expectNothingStored(tmp: *std.testing.TmpDir, dashboard: *const Dashboard) !void {
+    try testing.expect(dashboard.entry == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, ".fx/" ++ cache.dir_name, .{}));
+}
+
+/// Opens `credential`, waits until the request that `gateway.cancel_match`
+/// holds has started, then stops the wait as a hang-up does.
+fn stopDuringHeldRequest(gateway: *FakeGateway, dashboard: *Dashboard, credential: Credential) void {
+    dashboard.open(credential);
+    while (!gateway.slow_entered.load(.acquire)) std.atomic.spinLoopHint();
+    var stop = std.atomic.Value(bool).init(true);
+    dashboard.waitForFetchUnless(&stop);
+}
+
+test "a stop during the budget request cancels the fetch, which stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .cancel_match = "/ai-gateway/usage-report" };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    stopDuringHeldRequest(&gateway, &dashboard, member);
+    // Today, the finished week and month answered; the budget was cancelled.
+    try testing.expectEqual(@as(usize, 3), gateway.count);
+    try expectNothingStored(&tmp, &dashboard);
+    try testing.expect(dashboard.failure == null);
+}
+
+test "a stop during a Codex activity or breakdown request cancels the fetch, which stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    // The limits answered before each; the activity answered before the breakdown.
+    const cases = [_]struct { held: []const u8, answered: usize }{
+        .{ .held = codex.profile_path, .answered = 1 },
+        .{ .held = codex.breakdown_path, .answered = 2 },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .cancel_match = case.held };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+
+        stopDuringHeldRequest(&gateway, &dashboard, chatgpt);
+        // No request after the cancelled one.
+        try testing.expectEqual(case.answered, gateway.count);
+        try expectNothingStored(&tmp, &dashboard);
+    }
+}
+
+test "a stop during the Grok settings request cancels the fetch, which stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .cancel_match = grok.settings_path };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+
+    stopDuringHeldRequest(&gateway, &dashboard, xai);
+    // The billing answered; the settings were cancelled.
+    try testing.expectEqual(@as(usize, 1), gateway.count);
+    try expectNothingStored(&tmp, &dashboard);
+}
+
+test "an extra request that fails with no cancel keeps the rest of the fetch and stores it" {
+    const chatgpt: Credential = .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" };
+    const xai: Credential = .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" };
+    const cases = [_]struct { credential: Credential, failing: []const u8, requests: usize }{
+        .{ .credential = member, .failing = "/ai-gateway/usage-report", .requests = 4 },
+        .{ .credential = chatgpt, .failing = codex.profile_path, .requests = 3 },
+        .{ .credential = chatgpt, .failing = codex.breakdown_path, .requests = 3 },
+        .{ .credential = xai, .failing = grok.settings_path, .requests = 2 },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try testHome(&tmp);
+        defer testing.allocator.free(home);
+        var gateway: FakeGateway = .{ .fail_match = case.failing };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+
+        dashboard.open(case.credential);
+        var stop = std.atomic.Value(bool).init(false);
+        dashboard.waitForFetchUnless(&stop);
+        try testing.expectEqual(case.requests, gateway.count);
+        try testing.expect(dashboard.entry != null);
+        try testing.expect(dashboard.failure == null);
+        try tmp.dir.access(testing.io, ".fx/" ++ cache.dir_name, .{});
+    }
+}
+
+test "a wait for the fetch whose own task is cancelled cancels the fetch before it joins" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    // A provider that never answers: only the cancel, or the escape below,
+    // ends the request.
+    var gateway: FakeGateway = .{ .held_until_cancel = true };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+    dashboard.open(member);
+
+    const Joining = struct {
+        /// Waits until the wait has left its polling for the join, which
+        /// takes the worker, then records whether it cancelled the fetch
+        /// and lets the request end either way.
+        fn watch(d: *Dashboard, g: *FakeGateway, cancelled: *bool) void {
+            while (true) {
+                d.mutex.lockUncancelable(testing.io);
+                const joining = d.worker == null;
+                d.mutex.unlock(testing.io);
+                if (joining) break;
+                std.atomic.spinLoopHint();
+            }
+            cancelled.* = d.cancel.load(.acquire);
+            g.escape.store(true, .release);
+        }
+    };
+    // The stop never comes: the wait's sleep fails when its task is cancelled.
+    var stop = std.atomic.Value(bool).init(false);
+    // Without a spare thread, `deinit` cancels the held request and joins it.
+    var waiting = testing.io.concurrent(Dashboard.waitForFetchUnless, .{ &dashboard, &stop }) catch return error.SkipZigTest;
+    var cancelled = false;
+    const watcher = std.Thread.spawn(.{}, Joining.watch, .{ &dashboard, &gateway, &cancelled }) catch |err| {
+        gateway.escape.store(true, .release);
+        waiting.cancel(testing.io);
+        return err;
+    };
+    waiting.cancel(testing.io);
+    watcher.join();
+    try testing.expect(cancelled);
+    try expectNothingStored(&tmp, &dashboard);
 }
 
 test "without a worker thread, tick runs the fetch open started, outside the lock" {

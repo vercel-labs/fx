@@ -42,9 +42,27 @@ FlowLedger mutant-prepare-all FramePrepareBound
 FlowLedger design-keys -
 FlowLedger main-keys KeyWaitsForOneSlice
 FlowLedger mutant-slice-ignores-keys KeyWaitsForOneSlice
+FlowLedger mutant-rewrite-drops-owed temporal
+FlowLedger mutant-rebase-drops-passed temporal
+FlowLedger design-busy -
+FlowLedger design-busy-slow -
+FlowLedger design-busy-scroll -
+FlowLedger design-busy-tall -
+FlowLedger current-busy-retry NoBusyFrames
+FlowLedger current-busy-append ScrollbackOrdered
+FlowLedger mutant-band-whole NoBusyFrames
+FlowLedger mutant-band-whole-stuck temporal
+FlowLedger mutant-resume-at-base ScrollbackOrdered
+FlowLedger mutant-append-past-cut ScrollbackOrdered
+FlowLedger mutant-distrust-written NoBusyFrames
+FlowLedger mutant-defer-forever NoBusyFrames
+FlowLedger mutant-defer-forever-cut temporal
+FlowLedger mutant-scroll-after-deferral ScrollbackOrdered
 OwedQueue owed-design -
 OwedQueue owed-mutant-replace OwedInOrder
 OwedQueue owed-mutant-progress-appends ProgressBounded
+OwedQueue owed-mutant-title-appends TitleBounded
+OwedQueue owed-mutant-drain-needs-frame temporal
 FlowLedger simulate-ideal simulate $sim
 FlowLedger simulate-nonideal simulate $sim
 CHECKS

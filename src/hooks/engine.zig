@@ -123,6 +123,8 @@ pub const Engine = struct {
                 .argv = argv,
                 .stdin = stdin.?,
                 .cwd = ev.scope.cwd,
+                .session_id = ev.scope.chat_session_id orelse ev.scope.session_id,
+                .agent = ev.scope.agent,
                 .env = env.?,
                 .timeout_ms = hook.timeout_ms,
                 .stdout_limit = limits.stdout_bytes,
@@ -196,13 +198,11 @@ fn failure(kind: answer.FailureKind, exit_code: ?u8, detail: []const u8) answer.
     return .{ .failure = .{ .kind = kind, .exit_code = exit_code, .detail = detail } };
 }
 
-/// The environment fx adds for every hook process of this event.
+/// The environment fx adds for every hook process of this event. The chat
+/// and the subagent's names go in the request, and the host sets them.
 fn buildEnv(arena: std.mem.Allocator, ev: event.Event) std.mem.Allocator.Error![]const host.EnvVar {
     var list: std.ArrayList(host.EnvVar) = .empty;
     try list.append(arena, .{ .name = "FX_PROJECT_DIR", .value = ev.scope.project_dir });
-    if (ev.scope.session_id) |id| {
-        try list.append(arena, .{ .name = "FX_SESSION_ID", .value = id });
-    }
     try list.append(arena, .{ .name = "FX_HOOK_EVENT", .value = ev.name.fileName() });
     try list.append(arena, .{ .name = "CLAUDE_PROJECT_DIR", .value = ev.scope.project_dir });
     return try list.toOwnedSlice(arena);
@@ -325,22 +325,53 @@ test "every hook gets the same input and environment" {
     try std.testing.expectEqualStrings(expected, fake.calls.items[1].stdin);
 
     const env = fake.calls.items[0].env;
-    try std.testing.expectEqual(@as(usize, 4), env.len);
+    try std.testing.expectEqual(@as(usize, 3), env.len);
     try std.testing.expectEqualStrings("FX_PROJECT_DIR", env[0].name);
     try std.testing.expectEqualStrings("/Users/example/p", env[0].value);
-    try std.testing.expectEqualStrings("FX_SESSION_ID", env[1].name);
-    try std.testing.expectEqualStrings("s1", env[1].value);
-    try std.testing.expectEqualStrings("FX_HOOK_EVENT", env[2].name);
-    try std.testing.expectEqualStrings("PreToolUse", env[2].value);
-    try std.testing.expectEqualStrings("CLAUDE_PROJECT_DIR", env[3].name);
-    try std.testing.expectEqualStrings("/Users/example/p", env[3].value);
+    try std.testing.expectEqualStrings("FX_HOOK_EVENT", env[1].name);
+    try std.testing.expectEqualStrings("PreToolUse", env[1].value);
+    try std.testing.expectEqualStrings("CLAUDE_PROJECT_DIR", env[2].name);
+    try std.testing.expectEqualStrings("/Users/example/p", env[2].value);
+    // The host sets the session from the request, as for every program fx starts.
+    try std.testing.expectEqualStrings("s1", fake.calls.items[0].session_id.?);
+    try std.testing.expect(fake.calls.items[0].agent == null);
 
     var no_session = testScope();
     no_session.session_id = null;
     var next = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = no_session, .match_value = "shell" }, null);
     defer next.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 3), fake.calls.items[2].env.len);
-    try std.testing.expectEqualStrings("FX_HOOK_EVENT", fake.calls.items[2].env[1].name);
+    try std.testing.expect(fake.calls.items[2].session_id == null);
+}
+
+test "a subagent's hook gets the chat and the subagent's names, and its input keeps the subagent's own session" {
+    const alloc = std.testing.allocator;
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"one\"]}]}]}}";
+    const scripts = [_]Script{.{ .last_arg = "one", .result = .{ .exit = .{ .code = 0 } } }};
+
+    var file = try config.parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    const hooks = try loadHooks(alloc, &file);
+    defer alloc.free(hooks);
+
+    var fake = Fake{ .scripts = &scripts };
+    defer fake.deinit();
+    const runner = Engine{ .host = fake.asHost() };
+
+    var scope = testScope();
+    scope.session_id = "child-1";
+    scope.chat_session_id = "chat-1";
+    scope.agent = "reviewer/helper";
+    const ev = event.Event{ .name = .pre_tool_use, .scope = scope, .match_value = "shell" };
+    var outcome = try runner.run(alloc, hooks, ev, null);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqualStrings("chat-1", fake.calls.items[0].session_id.?);
+    try std.testing.expectEqualStrings("reviewer/helper", fake.calls.items[0].agent.?);
+    const expected = try protocol.buildInput(alloc, ev);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, fake.calls.items[0].stdin);
+    try std.testing.expect(std.mem.find(u8, expected, "\"child-1\"") != null);
 }
 
 test "a hook request carries the command, cwd, timeout, and limits" {
@@ -656,6 +687,8 @@ const Call = struct {
     argv: [][]u8,
     stdin: []u8,
     cwd: []u8,
+    session_id: ?[]u8,
+    agent: ?[]u8,
     env: []host.EnvVar,
     timeout_ms: u32,
     stdout_limit: usize,
@@ -678,6 +711,8 @@ const Fake = struct {
             freeStrings(alloc, call.argv);
             alloc.free(call.stdin);
             alloc.free(call.cwd);
+            if (call.session_id) |id| alloc.free(id);
+            if (call.agent) |names| alloc.free(names);
             for (call.env) |entry| {
                 alloc.free(entry.name);
                 alloc.free(entry.value);
@@ -761,6 +796,10 @@ const Fake = struct {
         errdefer alloc.free(stdin);
         const cwd = try alloc.dupe(u8, request.cwd);
         errdefer alloc.free(cwd);
+        const session_id = if (request.session_id) |id| try alloc.dupe(u8, id) else null;
+        errdefer if (session_id) |id| alloc.free(id);
+        const agent = if (request.agent) |names| try alloc.dupe(u8, names) else null;
+        errdefer if (agent) |names| alloc.free(names);
 
         const env = try alloc.alloc(host.EnvVar, request.env.len);
         var env_filled: usize = 0;
@@ -783,6 +822,8 @@ const Fake = struct {
             .argv = argv,
             .stdin = stdin,
             .cwd = cwd,
+            .session_id = session_id,
+            .agent = agent,
             .env = env,
             .timeout_ms = request.timeout_ms,
             .stdout_limit = request.stdout_limit,

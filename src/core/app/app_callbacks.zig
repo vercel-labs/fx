@@ -1,7 +1,12 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const session_sink = @import("../session/session_sink.zig");
+const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const config_runtime = @import("../config/config_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
@@ -314,6 +319,20 @@ test "full diff formatter renders unchanged review elisions" {
 pub fn Bindings(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        /// The callbacks that save the turn's facts to the agent's session
+        /// log as the runtime reaches them, as on every host.
+        pub const SessionCallbacks = session_callbacks.SessionCallbacks(AppAgent, struct {
+            pub fn writeMutex(agent: *AppAgent) ?*std.Io.Mutex {
+                return if (comptime agents.hasAgentField(App, "session_persistence")) &agent.session_persistence.write_mutex else null;
+            }
+
+            pub fn sink(agent: *AppAgent) session_sink.SessionSink {
+                if (comptime !agents.hasAgentField(App, "session_persistence")) return .none;
+                return .ofLog(agent.session_persistence.v2);
+            }
+        });
+
         fn appOf(agent: *AppAgent) *App {
             return app_agents_runtime.appOf(App, agent);
         }
@@ -388,7 +407,7 @@ pub fn Bindings(comptime App: type) type {
                 } else null,
                 .append_turn_piece = if (comptime agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null)
-                        agentAppendTurnPiece
+                        SessionCallbacks.turnProgress
                     else if (comptime runtime_profile.allows(App, .js_host_sessions))
                         agentSaveJsHostTurnPiece
                     else
@@ -396,11 +415,11 @@ pub fn Bindings(comptime App: type) type {
                 else
                     null,
                 .record_usage = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentRecordUsage else null
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.replyUsage else null
                 else
                     null,
                 .save_prompt_images = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentSavePromptImages else null
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.promptImages else null
                 else
                     null,
                 .start_workspace_capture = if (comptime agents.hasAgentField(App, "session_persistence") and turn_capture.supported)
@@ -412,7 +431,7 @@ pub fn Bindings(comptime App: type) type {
                 else
                     null,
                 .save_recovery_record = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentSaveRecoveryRecord else null
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.requestRecord else null
                 else
                     null,
                 .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -439,7 +458,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
                 .push_route_recovery_status = agentPushRouteRecoveryStatus,
-                .save_route_recovery_status = agentSaveRouteRecoveryStatus,
+                .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
                 .restore_failed_prompt = agentRestoreFailedPrompt,
                 .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) agentWithdrawAcceptedInput else null
@@ -466,6 +485,14 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .available_model_capabilities = agentAvailableModelCapabilities,
                 .resolve_model_capabilities = agentResolveModelCapabilities,
+                .read_capabilities_for_launch_effort = if (comptime @hasDecl(App, "resolveModelCapabilitiesForLaunchEffort"))
+                    agentReadCapabilitiesForLaunchEffort
+                else
+                    null,
+                .settle_launch_effort = if (comptime @hasDecl(@TypeOf(agent.worker), "settleLaunchEffort"))
+                    agentSettleLaunchEffort
+                else
+                    null,
                 .model_catalog_failure = agentModelCatalogFailure,
                 .format_tool_execution_error = agentFormatToolExecutionError,
                 .record_tool_call_rejected = agentRecordToolCallRejected,
@@ -942,21 +969,49 @@ pub fn Bindings(comptime App: type) type {
             return .no_catalog;
         }
 
+        fn agentReadCapabilitiesForLaunchEffort(ctx: *anyopaque, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            // A launch `--effort` check always needs the catalog.
+            try beginCapabilityRead(app, agent, true);
+            return app.resolveModelCapabilitiesForLaunchEffort(agent, model);
+        }
+
+        /// The step every capability read of a turn takes first, the turn's
+        /// own (`agentResolveModelCapabilities`) and a launch `--effort`
+        /// check's (`agentReadCapabilitiesForLaunchEffort`). On cooperative
+        /// WebAssembly the transport moves only when the loop pulses it, so a
+        /// read that needs the catalog warms the cache and pulses once first;
+        /// elsewhere it does nothing.
+        fn beginCapabilityRead(app: *App, agent: *AppAgent, needs_catalog: bool) model_capabilities.ResolveError!void {
+            if (comptime !runtime_profile.allows(App, .cooperative_agent)) return;
+            if (!needs_catalog) return;
+            if (agent.worker.isCancelRequested()) return error.Cancelled;
+            app.ensureModelCache();
+            // A host abort can settle the fetch before queued input reaches the worker.
+            app.cooperativeTransportPulse(agent) catch |err| {
+                debug_trace.logf("gateway", "model catalog transport pulse failed err={s}", .{@errorName(err)});
+                return error.Cancelled;
+            };
+            if (agent.worker.isCancelRequested()) return error.Cancelled;
+        }
+
+        /// The worker's next turns run at the settled effort at once; the
+        /// screen learns it from the event, on its own thread.
+        fn agentSettleLaunchEffort(ctx: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.settleLaunchEffort(settled.effort);
+            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = settled }) catch |err|
+                debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={s}", .{ settled.effort.label(), settled.refused, @errorName(err) });
+        }
+
         fn agentResolveModelCapabilities(ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime runtime_profile.allows(App, .cooperative_agent)) {
+                // Only Fast and Ultrafast need the catalog for a turn's read.
                 const settings = agent.worker.effectiveAgentTurnSettings();
-                if (settings.fast_mode or settings.ultrafast_mode) {
-                    if (agent.worker.isCancelRequested()) return error.Cancelled;
-                    app.ensureModelCache();
-                    // A host abort can settle the fetch before queued input reaches the worker.
-                    app.cooperativeTransportPulse(agent) catch |err| {
-                        debug_trace.logf("gateway", "model catalog transport pulse failed err={s}", .{@errorName(err)});
-                        return error.Cancelled;
-                    };
-                    if (agent.worker.isCancelRequested()) return error.Cancelled;
-                }
+                try beginCapabilityRead(app, agent, settings.fast_mode or settings.ultrafast_mode);
             }
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
                 return app.resolveModelCapabilitiesForRequest(agent, model);
@@ -1298,19 +1353,9 @@ pub fn Bindings(comptime App: type) type {
             );
         }
 
-        fn agentAppendTurnPiece(ctx: *anyopaque, progress: agent_runtime.TurnProgress) anyerror!void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).appendTurnPiece(agent, progress);
-        }
-
         fn agentSaveJsHostTurnPiece(ctx: *anyopaque, progress: agent_runtime.TurnProgress) anyerror!void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             app_session_runtime.Runtime(App).saveJsHostTurnPiece(appOf(agent), agent, progress);
-        }
-
-        fn agentSaveRecoveryRecord(ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            return app_session_runtime.Runtime(App).saveRecoveryRecord(agent, record);
         }
 
         fn agentMarkTurnYielded(ctx: *anyopaque) anyerror!void {
@@ -1321,16 +1366,6 @@ pub fn Bindings(comptime App: type) type {
         fn agentHoldForRestart(ctx: *anyopaque) agent_runtime.AgentRuntimeDeps.RestartHoldEnd {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.holdForRestart();
-        }
-
-        fn agentRecordUsage(ctx: *anyopaque, usage: types.Usage) anyerror!void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).recordUsage(agent, usage);
-        }
-
-        fn agentSavePromptImages(ctx: *anyopaque, alloc: std.mem.Allocator, images: []types.ImageAttachment) anyerror!void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).savePromptImages(agent, alloc, images);
         }
 
         fn agentStartWorkspaceCapture(ctx: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -1506,12 +1541,6 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .route_recovery_status = status });
         }
 
-        fn agentSaveRouteRecoveryStatus(ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).saveModelRecovery(agent, status);
-        }
-
         fn agentRestoreFailedPrompt(ctx: *anyopaque, prompt: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1549,6 +1578,13 @@ pub fn Bindings(comptime App: type) type {
                     turn.setFailureDiagnostic("provider_http_error", masked);
                 };
             }
+            var configured_repair: ?[]u8 = null;
+            defer if (configured_repair) |note| std.heap.c_allocator.free(note);
+            if (auth_failure) |failure| {
+                if (failure.source == .configured) {
+                    configured_repair = try configuredRepairNote(std.heap.c_allocator, provider_runtime.configuredDefinition(app, provider_runtime.providerOf(app, agent)));
+                }
+            }
             const label = if (auth_failure) |failure|
                 try std.heap.c_allocator.print(
                     "⚠ {s} · {s}",
@@ -1561,7 +1597,7 @@ pub fn Bindings(comptime App: type) type {
                             .google_subscription => "Reconnect Google through /login to repair this source.",
                             .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key => "Run /provider to repair this source.",
                             .host_managed => credentials.host_managed_auth_message,
-                            .configured => "Check the connection's auth in ~/.fx/settings.json.",
+                            .configured => configured_repair.?,
                         },
                     },
                 )
@@ -2220,6 +2256,42 @@ const FakeAgent = struct {
     worker: FakeWorker = .{},
 };
 
+/// The end of a custom connection's auth-failure label: where its auth is set.
+/// Caller owns the text.
+fn configuredRepairNote(alloc: std.mem.Allocator, definition: ?*const configured_provider.Definition) ![]u8 {
+    const where = try config_runtime.connectionAuthHome(alloc, definition);
+    defer alloc.free(where);
+    return alloc.print("Check the connection's auth in {s}.", .{where});
+}
+
+test "a custom connection's auth-failure label names its mod, or settings.json, by where the connection came from" {
+    const alloc = std.testing.allocator;
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+
+    const from_mod = try configuredRepairNote(alloc, mod_registry.get("vault"));
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("Check the connection's auth in mod demo-kit.", from_mod);
+    const from_settings = try configuredRepairNote(alloc, settings_registry.get("vault"));
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("Check the connection's auth in ~/.fx/settings.json.", from_settings);
+    const unknown = try configuredRepairNote(alloc, null);
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("Check the connection's auth in ~/.fx/settings.json or its mod.", unknown);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try configuredRepairNote(alloc, null);
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("Check the connection's auth in $FX_HOME/settings.json or its mod.", moved);
+}
+
 const FakeApp = struct {
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
@@ -2799,6 +2871,52 @@ test "cooperative speed capability resolution uses active request settings and h
     }
 }
 
+test "a launch --effort check on cooperative WebAssembly pulses the transport before it reads the catalog" {
+    const App = struct {
+        pub const host_profile = runtime_profile.wasm;
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+        } = .{},
+        warmups: usize = 0,
+        pulses: usize = 0,
+        /// How many pulses ran when the check read the catalog.
+        pulses_at_read: ?usize = null,
+        cancel_on_pulse: bool = false,
+
+        pub fn ensureModelCache(self: *@This()) void {
+            self.warmups += 1;
+        }
+
+        pub fn cooperativeTransportPulse(self: *@This(), _: anytype) error{PulseFailed}!void {
+            self.pulses += 1;
+            if (self.cancel_on_pulse) self.agent().worker.requestCancel();
+        }
+
+        pub fn resolveModelCapabilitiesForLaunchEffort(self: *@This(), _: anytype, _: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
+            self.pulses_at_read = self.pulses;
+            return .{ .capabilities = .{}, .catalog_read = self.pulses > 0 };
+        }
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    // The check needs the catalog with Fast and Ultrafast off too, so it
+    // pulses once before it reads.
+    var app: App = .{};
+    defer app.agent().worker.deinit(std.testing.allocator);
+    const read = try Bindings(App).agentReadCapabilitiesForLaunchEffort(@ptrCast((&app).agent()), "openai/test");
+    try std.testing.expect(read.catalog_read);
+    try std.testing.expectEqual(@as(?usize, 1), app.pulses_at_read);
+    try std.testing.expectEqual(@as(usize, 1), app.warmups);
+
+    // A cancel during the pulse ends the check before it reads.
+    var cancelled: App = .{ .cancel_on_pulse = true };
+    defer cancelled.agent().worker.deinit(std.testing.allocator);
+    try std.testing.expectError(error.Cancelled, Bindings(App).agentReadCapabilitiesForLaunchEffort(@ptrCast((&cancelled).agent()), "openai/test"));
+    try std.testing.expectEqual(@as(?usize, null), cancelled.pulses_at_read);
+}
+
 test "agent deps record rejected tool calls in feedback diagnostics" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3312,10 +3430,9 @@ test "worker bridge binds model picker callback to current completion selection"
 
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     var projected: [32][]const u8 = undefined;
-    const projected_count = input_completion_runtime.CompletionRuntime(FakeApp).modelPickerCompletions(&app, "", &projected);
     try std.testing.expectEqual(
         @as(usize, 1),
-        input_completion_runtime.CompletionRuntime(FakeApp).modelPickerIndex(&app, projected[0..projected_count]),
+        input_completion_runtime.CompletionRuntime(FakeApp).modelColumn(&app, "", &projected).index,
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }

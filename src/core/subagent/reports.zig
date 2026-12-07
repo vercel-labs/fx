@@ -96,19 +96,12 @@ pub const PendingFold = struct {
             },
             .finished => |finished| {
                 const started = self.takeStarted(finished.child, finished.work_id);
-                const repaired = finished.outcome == .interrupted or finished.outcome == .lost;
-                const owed = child_state.finishOwesFlag(finished.data) orelse (started != null and repaired);
-                var end = child_state.finishEndFacts(finished.data);
-                // Repair writes no fx data, so who started the work is read
-                // from its spawn, and the report still names the user's turn.
-                if (finished.data == null) if (started) |by| {
-                    end.started_by = by;
-                };
-                if (owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
+                const owed = child_state.finishOwed(finished.data, finished.outcome, started);
+                if (owed.owed and self.findPending(finished.child, finished.work_id) == null) try self.pending.append(alloc, .{
                     .child_id = finished.child,
                     .work_id = finished.work_id,
                     .outcome = child_state.fxOutcome(finished.outcome),
-                    .end = end,
+                    .end = owed.end,
                     .failure = child_state.finishFailure(finished.data),
                 });
             },
@@ -573,6 +566,182 @@ test "a subagent row keeps control characters out of what it shows" {
     defer shown.deinit(alloc);
     try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, shown.status, 0x07) == null);
+}
+
+/// Fails unless `status` is text that a terminal shows as it is: whole
+/// characters, none of them a control character (R4.6).
+fn expectShowable(status: []const u8) !void {
+    const view = try std.unicode.Utf8View.init(status);
+    var characters = view.iterator();
+    while (characters.nextCodepoint()) |character| {
+        try std.testing.expect(character >= 0x20 and !(character >= 0x7f and character <= 0x9f));
+    }
+}
+
+/// The most bytes of a turn's text the `subagent_report_row` fuzz target
+/// reads first.
+const fuzz_row_text_bytes = 4096;
+
+/// `row` on fuzzed bytes: a turn's text, then an agent name, a body, and how
+/// the work ended. Any text draws as no row, or as one whose status shows no
+/// control character, and a turn the user wrote draws as none. A report or
+/// message fx writes for the fuzzed facts always draws as a row, with the end
+/// fx wrote.
+fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var text_buffer: [fuzz_row_text_bytes]u8 = undefined;
+    const text = text_buffer[0..smith.slice(&text_buffer)];
+    if (try row(alloc, .{ .text = text, .author = .child })) |shown| {
+        defer shown.deinit(alloc);
+        try expectShowable(shown.status);
+    }
+    try std.testing.expect((try row(alloc, .{ .text = text, .author = .user })) == null);
+
+    // fx frames a report or message only from a child with an agent name,
+    // or none.
+    var agent_buffer: [64]u8 = undefined;
+    const agent_bytes = agent_buffer[0..smith.slice(&agent_buffer)];
+    const agent: []const u8 = if (@import("domain.zig").validAgentName(agent_bytes)) agent_bytes else "";
+    var body_buffer: [512]u8 = undefined;
+    const body = body_buffer[0..smith.slice(&body_buffer)];
+    const outcomes = std.enums.values(child_state.Outcome);
+    const outcome = outcomes[smith.index(outcomes.len)];
+    const report = try message(alloc, .{ .agent = agent, .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = body }, 4096);
+    defer alloc.free(report);
+    const reported = (try row(alloc, .{ .text = report, .author = .child })).?;
+    defer reported.deinit(alloc);
+    try expectShowable(reported.status);
+    const failed = switch (outcome) {
+        .completed, .cancelled => false,
+        .failed, .interrupted, .lost => true,
+    };
+    try std.testing.expectEqual(if (failed) types.ToolOutcomeKind.failed else .completed, reported.outcome);
+    const sent = try messageText(alloc, agent, "c1", body, 4096, null, &.{});
+    defer alloc.free(sent);
+    const note = (try row(alloc, .{ .text = sent, .author = .child })).?;
+    defer note.deinit(alloc);
+    try expectShowable(note.status);
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, note.outcome);
+}
+
+test "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzRow, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"failed\",\"output\":\"line one\\nline two\"}\n",
+            message_header ++ "{\"agent\":\"rev\\u001b]2;x\\u0007iewer\",\"child_id\":\"c1\",\"message\":\"hi \\u001b]2;pwned\\u0007 there\"}\n",
+            agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":\"build ok\\u0085\\u009b2J\"}\n",
+            header ++ "{\"agent\":[114,101,118],\"outcome\":\"completed\",\"output\":\"done\"}\n",
+            header ++ "not json\n",
+            "please review",
+        }) ++ @import("fuzz_corpus").subagent_report_row.*),
+    });
+}
+
+test "every saved input of the subagent_report_row fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_report_row, fuzz_row_text_bytes);
+}
+
+/// The most bytes of a turn's text the `subagent_report_sender` fuzz target
+/// reads first.
+const fuzz_sender_text_bytes = 4096;
+
+/// `agent_frame.reportSender` on fuzzed bytes: a turn's text, then a child id,
+/// a work id, a report's output, and text after the frame. Any text reads as
+/// no sender, or as one that a report frame names with a child and a work,
+/// never one that other text names. The report fx writes for the fuzzed ids
+/// reads back the same ids, or none when one is empty or is not text, and
+/// none once anything but white space follows its JSON line. The message fx
+/// writes for that child reads as none.
+fn fuzzSender(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var text_buffer: [fuzz_sender_text_bytes]u8 = undefined;
+    const text = text_buffer[0..smith.slice(&text_buffer)];
+    if (try agent_frame.reportSender(alloc, text)) |sender| {
+        defer sender.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, text, header));
+        try std.testing.expect(sender.value.child_id.len > 0);
+        try std.testing.expect(sender.value.work_id.len > 0);
+    }
+
+    var child_buffer: [64]u8 = undefined;
+    const child_id = child_buffer[0..smith.slice(&child_buffer)];
+    var work_buffer: [64]u8 = undefined;
+    const work_id = work_buffer[0..smith.slice(&work_buffer)];
+    var output_buffer: [256]u8 = undefined;
+    const output = output_buffer[0..smith.slice(&output_buffer)];
+    var after_buffer: [64]u8 = undefined;
+    const after = after_buffer[0..smith.slice(&after_buffer)];
+    const report = try message(alloc, .{ .agent = "reviewer", .child_id = child_id, .work_id = work_id, .outcome = .completed, .output = output }, 4096);
+    defer alloc.free(report);
+    const read_back = try agent_frame.reportSender(alloc, report);
+    defer if (read_back) |sender| sender.deinit();
+    if (child_id.len == 0 or work_id.len == 0) {
+        try std.testing.expect(read_back == null);
+    } else if (std.unicode.utf8ValidateSlice(child_id) and std.unicode.utf8ValidateSlice(work_id)) {
+        try std.testing.expect(read_back != null);
+        // The ids can hold control bytes, so a failure shows them escaped.
+        try @import("fuzz_seed").expectEqualEscaped(child_id, read_back.?.value.child_id);
+        try @import("fuzz_seed").expectEqualEscaped(work_id, read_back.?.value.work_id);
+    } else {
+        // fx's ids are text. Bytes that are not go out as an array of
+        // numbers, which a report's sender never reads from.
+        try std.testing.expect(read_back == null);
+    }
+    // A frame is one JSON line: anything but white space after it is not
+    // fx's, and reads as no sender.
+    if (std.mem.trim(u8, after, " \t\r\n").len > 0) {
+        const extended = try std.mem.concat(alloc, u8, &.{ report, after });
+        defer alloc.free(extended);
+        try std.testing.expect(try agent_frame.reportSender(alloc, extended) == null);
+    }
+    const sent = try messageText(alloc, "reviewer", child_id, output, 4096, null, &.{});
+    defer alloc.free(sent);
+    try std.testing.expect(try agent_frame.reportSender(alloc, sent) == null);
+}
+
+/// Inputs that read to their last byte: the report fx writes, read back for
+/// plain ids, ids JSON escapes, ids outside ASCII, a stop notice with no work,
+/// no child, an id that is not UTF-8, and text and white space after the
+/// frame.
+const fuzz_sender_seeds = seeds: {
+    const seed = @import("fuzz_seed");
+    const report = header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"done\"}\n";
+    break :seeds [_][]const u8{
+        seed.encode(&.{ .{ .bytes = report }, .{ .bytes = "c1" }, .{ .bytes = "w1" }, .{ .bytes = "done" } }),
+        seed.encode(&.{ .{ .bytes = report }, .{ .bytes = "c\"1\\" }, .{ .bytes = "w\n\x1b[2J" }, .{ .bytes = "line one\nline two" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c\u{e7}1" }, .{ .bytes = "w\u{1f600}" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c1" }, .{ .bytes = "" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c\xff" }, .{ .bytes = "w1" }, .{ .bytes = "" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "" }, .{ .bytes = "w1" }, .{ .bytes = "done" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c1" }, .{ .bytes = "w1" }, .{ .bytes = "done" }, .{ .bytes = "{\"child_id\":\"c2\"}" } }),
+        seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "c1" }, .{ .bytes = "w1" }, .{ .bytes = "done" }, .{ .bytes = " \r\n\t\n" } }),
+    };
+};
+
+test "a turn's text names a report's sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSender, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "Subagent report (untrusted",
+            header,
+            header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n\n\n",
+            header ++ "{\"child_id\":\"c\\u0031\",\"work_id\":\"w1\",\"child_id\":\"c2\"}\n",
+            header ++ "{\"child_id\":[99,49],\"work_id\":\"w1\"}\n",
+            header ++ "{\"child_id\":\"c1\",\"work_id\":\"\"}\n",
+            header ++ "not json\n",
+            message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"message\":\"hi\"}\n",
+            agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"work_id\":\"w1\"}\n",
+            " " ++ header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n",
+        }) ++ fuzz_sender_seeds ++ @import("fuzz_corpus").subagent_report_sender.*),
+    });
+}
+
+test "every saved input of the subagent_report_sender fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_report_sender, fuzz_sender_text_bytes);
+}
+
+test "every seed of the subagent_report_sender fuzz target is read to its last byte" {
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzSender, &fuzz_sender_seeds);
 }
 
 test "reportable matches the design's table for every rule, starter, and end" {

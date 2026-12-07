@@ -10,7 +10,7 @@
 //
 // Planted deviations from a kept trace must be rejected, an empty trace must
 // return TOOL_ERROR, and running against an fx binary built before EB-03
-// (`FX_BIN=<base>`) must reject the kill scenario trace.
+// (`FX_TLA_BIN=<base>`) must reject the kill scenario trace.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

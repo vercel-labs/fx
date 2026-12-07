@@ -4,10 +4,12 @@
 //! imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const chat_completions_protocol = @import("../../../gateway/chat_completions_protocol.zig");
 const testing = std.testing;
 const credentials = @import("credentials.zig");
 const transport = @import("transport.zig");
@@ -320,7 +322,7 @@ fn startGeneration(ctx: *Context, session: *Session) Error![]const u8 {
 /// Reads the marker with `cat` (V4). A missing marker is a nonzero exit. A marker that
 /// does not match the manifest clears it, and a new generation is written.
 fn checkGeneration(ctx: *Context, session: *Session) Error!Generation {
-    const marker = try ctx.alloc.print("{s}{s}", .{ ctx.repo_root, marker_suffix });
+    const marker = try fmt_rt.allocPrint(ctx.alloc, "{s}{s}", .{ ctx.repo_root, marker_suffix });
     const read = try runCommandInner(ctx, session, .{ .step = "generation", .command = "cat", .args = &.{marker} }, .marker);
     const seen: ?[]const u8 = if (read.exit_code == 0) validGeneration(std.mem.trim(u8, read.stdout, " \r\n\t")) else null;
     const expected = (try readManifest(ctx)).generation;
@@ -481,7 +483,7 @@ pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8
     defer alloc.free(session);
     const team = try api.escapeComponent(alloc, team_id);
     defer alloc.free(team);
-    return alloc.print("/v2/sandboxes/sessions/{s}/{s}?{s}teamId={s}", .{ session, rest, query, team });
+    return fmt_rt.allocPrint(alloc, "/v2/sandboxes/sessions/{s}/{s}?{s}teamId={s}", .{ session, rest, query, team });
 }
 
 /// The `cmd` path of one session, shared by every command request (V4, V6, V9).
@@ -495,7 +497,7 @@ pub fn commandIdPath(alloc: Allocator, team_id: []const u8, session_id: []const 
     const command = try api.pathSegment(alloc, command_id);
     defer alloc.free(command);
     const separator: []const u8 = if (tail.len == 0) "" else "/";
-    const rest = try alloc.print("cmd/{s}{s}{s}", .{ command, separator, tail });
+    const rest = try fmt_rt.allocPrint(alloc, "cmd/{s}{s}{s}", .{ command, separator, tail });
     defer alloc.free(rest);
     return sessionPath(alloc, team_id, session_id, rest, query);
 }
@@ -635,7 +637,7 @@ fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
 }
 
 fn createSandbox(ctx: *Context) Error!State {
-    const path = try ctx.alloc.print("/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
     const body = try encodeJsonOmitNulls(ctx.alloc, CreateBody{
         .name = ctx.name,
         .projectId = ctx.project_id,
@@ -647,7 +649,7 @@ fn createSandbox(ctx: *Context) Error!State {
 }
 
 fn resumeSandbox(ctx: *Context) Error!State {
-    const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&resume=true&teamId={s}", .{
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes/{s}?projectId={s}&resume=true&teamId={s}", .{
         try segment(ctx, "resume", ctx.name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
@@ -658,7 +660,7 @@ fn resumeSandbox(ctx: *Context) Error!State {
 
 fn patchSize(ctx: *Context, wanted: u32) Error!Answer {
     if (wanted < 1 or wanted > max_vcpus) return refuse(ctx, "size", 0, "the size is out of range");
-    const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
         try segment(ctx, "size", ctx.name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
@@ -702,7 +704,7 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
         error.OutOfMemory => return error.OutOfMemory,
         error.BadReply => {
             const reason = try problem.describe(ctx.alloc);
-            return refuse(ctx, step, response.status, try ctx.alloc.print("{s}: the answer is malformed: {s}", .{ step, reason }));
+            return refuse(ctx, step, response.status, try fmt_rt.allocPrint(ctx.alloc, "{s}: the answer is malformed: {s}", .{ step, reason }));
         },
     };
     answer.status = response.status;
@@ -710,10 +712,12 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
 }
 
 pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Response) Error {
-    const message = try errorMessage(ctx.alloc, response.body);
+    // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (R4.8).
+    const masked = try chat_completions_protocol.redact_error_detail(ctx.alloc, response.body, transport.bearerToken(ctx.base, ctx.token));
+    const message = try errorMessage(ctx.alloc, masked);
     const names_vcpus = response.status == 400 and
         (std.mem.find(u8, response.body, "vcpus") != null or std.mem.find(u8, response.body, "resources") != null);
-    const detail = if (names_vcpus) try ctx.alloc.print("vcpus: {s}", .{message}) else message;
+    const detail = if (names_vcpus) try fmt_rt.allocPrint(ctx.alloc, "vcpus: {s}", .{message}) else message;
     return refuse(ctx, step, response.status, detail);
 }
 
@@ -861,7 +865,7 @@ pub const NetworkBody = struct {
 
 /// I2: the create call of an isolated run, a sandbox that is not persistent and has its network policy.
 pub fn createIsolated(ctx: *Context, network: NetworkBody) Error!State {
-    const path = try ctx.alloc.print("/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v3/sandboxes?teamId={s}", .{try escaped(ctx, ctx.team_id)});
     const body = try encodeJsonOmitNulls(ctx.alloc, CreateBody{
         .name = ctx.name,
         .projectId = ctx.project_id,
@@ -876,7 +880,7 @@ pub fn createIsolated(ctx: *Context, network: NetworkBody) Error!State {
 
 /// I4 and I1: deletes one sandbox of this project by name. A refused delete is an error.
 pub fn deleteSandboxNamed(ctx: *Context, name: []const u8) Error!void {
-    const path = try ctx.alloc.print("/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
+    const path = try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes/{s}?projectId={s}&teamId={s}", .{
         try segment(ctx, "delete", name),
         try escaped(ctx, ctx.project_id),
         try escaped(ctx, ctx.team_id),
@@ -893,9 +897,9 @@ pub fn listIsolatedPage(ctx: *Context, prefix: []const u8, cursor: ?[]const u8) 
     const project = try escaped(ctx, ctx.project_id);
     const name_prefix = try escaped(ctx, prefix);
     const path = if (cursor) |next|
-        try ctx.alloc.print("/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&cursor={s}&teamId={s}", .{ project, name_prefix, try escaped(ctx, next), team })
+        try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&cursor={s}&teamId={s}", .{ project, name_prefix, try escaped(ctx, next), team })
     else
-        try ctx.alloc.print("/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&teamId={s}", .{ project, name_prefix, team });
+        try fmt_rt.allocPrint(ctx.alloc, "/v2/sandboxes?project={s}&sortBy=name&namePrefix={s}&teamId={s}", .{ project, name_prefix, team });
     return callJson(ctx, "list", .GET, path, null);
 }
 
@@ -1030,11 +1034,11 @@ pub fn sizeRefusal(alloc: Allocator, manifest: *const Manifest) Allocator.Error!
 fn refusalWithin(alloc: Allocator, manifest: *const Manifest, max_files: usize, max_bytes: usize) Allocator.Error!?[]const u8 {
     const files = manifest.files.count();
     if (files > max_files) {
-        return try alloc.print("{d} files, more than the {d} a sync record can hold", .{ files, max_files });
+        return try fmt_rt.allocPrint(alloc, "{d} files, more than the {d} a sync record can hold", .{ files, max_files });
     }
     const bytes = try encodeManifest(alloc, manifest);
     if (bytes.len > max_bytes) {
-        return try alloc.print("{d} files make a sync record of {d} bytes, more than the {d} it can hold", .{ files, bytes.len, max_bytes });
+        return try fmt_rt.allocPrint(alloc, "{d} files make a sync record of {d} bytes, more than the {d} it can hold", .{ files, bytes.len, max_bytes });
     }
     return null;
 }
@@ -1319,7 +1323,7 @@ pub fn validRunIdHex(run_id: []const u8) bool {
 
 /// The stamp name for a run id: `fx-stamp-` and the id.
 pub fn stampName(alloc: Allocator, run_id: []const u8) Allocator.Error![]const u8 {
-    return alloc.print("{s}{s}", .{ stamp_prefix, run_id });
+    return fmt_rt.allocPrint(alloc, "{s}{s}", .{ stamp_prefix, run_id });
 }
 
 /// True when `name` is a stamp name this module makes.
@@ -1538,7 +1542,7 @@ const ok_out = "{\"stream\":\"stdout\",\"data\":\"ok\\n\"}\n{\"command\":{\"id\"
 const size_answer = "{\"sandbox\":{\"name\":\"fx-test\",\"vcpus\":4,\"expiresAt\":7000}}";
 
 fn baseFor(buffer: []u8, port: u16) !transport.BaseUrl {
-    return transport.resolveBaseUrl(try std.mem.print(buffer, "http://127.0.0.1:{d}", .{port}));
+    return transport.resolveBaseUrl(try fmt_rt.bufPrint(buffer, "http://127.0.0.1:{d}", .{port}));
 }
 
 test "a damaged manifest is read as empty, and the trace says so (V5)" {
@@ -2147,6 +2151,34 @@ test "a create that names vcpus in a 400 is refused with that detail, and nothin
     try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
 }
 
+test "a refusal that quotes the sent token keeps it out of the failure detail (R4.8)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    // While the override is honored, a request sends the test token, not the login's.
+    var ctx = contextFor(arena, &cancel, transport.resolveBaseUrl("http://127.0.0.1:9"), &capture, &state_dir);
+    ctx.token = .{ .value = "vca_real_fake" };
+
+    const cases = [_]struct { status: u16, body: []const u8, prefix: []const u8 }{
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token " ++ transport.test_token ++ "\"}}", .prefix = "invalid token " },
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token \\u0066x-test\\u002dtoken\"}}", .prefix = "invalid token " },
+        .{ .status = 400, .body = "{\"error\":{\"code\":\"bad_request\",\"message\":\"resources.vcpus is odd for " ++ transport.test_token ++ "\"}}", .prefix = "vcpus: resources.vcpus is odd for " },
+    };
+    for (cases) |case| {
+        const body = try arena.dupe(u8, case.body);
+        try std.testing.expectEqual(error.Refused, refuseStatus(&ctx, "create", .{ .status = case.status, .body = body }));
+        try std.testing.expectEqual(case.status, ctx.failure.status);
+        try std.testing.expect(std.mem.startsWith(u8, ctx.failure.detail, case.prefix));
+        try std.testing.expect(std.mem.find(u8, ctx.failure.detail, transport.test_token) == null);
+    }
+}
+
 test "a create answer without a session is refused, and nothing is written (V3)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2564,12 +2596,16 @@ test "a manifest of 2,000 brought records reads back, past the reply size limit 
     try std.testing.expectEqualStrings("generation-1", back.generation.?);
 }
 
+/// The most bytes of an input that `fuzzStateFiles` reads. A saved input past it
+/// reads as empty.
+const vercel_state_files_buffer_bytes = max_state_bytes + 1;
+
 /// The first byte picks the reader (0 sandbox.json, 1 manifest.json, 2 a pending record).
 fn fuzzStateFiles(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, max_state_bytes + 1);
+    const raw = try arena.alloc(u8, vercel_state_files_buffer_bytes);
     const len = smith.slice(raw);
     if (len == 0) return;
     const body = raw[1..len];
@@ -2634,7 +2670,7 @@ test "the real create, resume and size answers arrive whole through the buffered
             .path = "/v2/sandboxes/fx-0123456789abcdef?projectId=prj_1&teamId=team_1",
             .body = .none,
         });
-        defer alloc.free(response.body);
+        defer response.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), response.status);
         try std.testing.expectEqualSlices(u8, case.bytes, response.body);
         var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -2695,8 +2731,8 @@ test "a sandbox answer parses or is refused, and a parsed size and session id ar
     });
 }
 
-test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_sandbox_answer);
+test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_sandbox_answer, transport.max_response_bytes);
 }
 
 test "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes" {
@@ -2705,8 +2741,8 @@ test "sandbox.json, manifest.json, the journal and a pending record parse or are
     });
 }
 
-test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_state_files);
+test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_state_files, vercel_state_files_buffer_bytes);
 }
 
 test "a journal of three records and a torn fourth folds into the manifest at the next start, then is removed (V9)" {

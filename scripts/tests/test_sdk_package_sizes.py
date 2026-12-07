@@ -22,6 +22,7 @@ import tempfile
 import unittest
 import zipfile
 
+from scripts.tests.git_env import PlainGitModule
 from scripts.tests.workflow_text import comment_out, has_line, workflow_job, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -169,6 +170,20 @@ jq = args[args.index("--jq") + 1]
 result = subprocess.run(["jq", "-r", jq], input=body, capture_output=True, text=True, check=True)
 sys.stdout.write(result.stdout)
 '''
+
+
+# The tests run git in repositories of their own; a GIT_DIR, GIT_INDEX_FILE or
+# other repository variable from the developer's shell or a git hook would
+# point git elsewhere (the gate of #4576).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
 
 
 def git(cwd: pathlib.Path, *args: str) -> str:

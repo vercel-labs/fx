@@ -53,6 +53,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
+import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
 /** The frame every subagent report arrives in (`src/core/subagent/reports.zig`). */
@@ -255,7 +256,7 @@ test("a compaction commit while a subagent finishes lists each record once", asy
 test("fx killed while a compaction's write holds its records resumes the session", async () => {
   const f = compactionRaceFixture("compaction-commit-kill");
   try {
-    const proc = Bun.spawn([FX_BIN, "ask", "--full-access", "--json", RACE_PROMPT], {
+    const proc = bunSpawnFx(["ask", "--full-access", "--json", RACE_PROMPT], {
       cwd: f.root.workspace, env: fxChildEnv(f.env), stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     expect(await f.waitFor(() => existsSync(`${f.heldMarker}.1`), 40_000)).toBe(true);
@@ -280,7 +281,7 @@ test("fx killed while a compaction's write holds its records resumes the session
 
 test("fx told to quit while a compaction's write is held and a subagent's waits behind it exits without a panic", async () => {
   const f = compactionRaceFixture("compaction-commit-term");
-  const proc = Bun.spawn([FX_BIN, "ask", "--full-access", "--json", RACE_PROMPT], {
+  const proc = bunSpawnFx(["ask", "--full-access", "--json", RACE_PROMPT], {
     cwd: f.root.workspace, env: fxChildEnv(f.env), stdin: "ignore", stdout: "pipe", stderr: "pipe",
   });
   const stderr = new Response(proc.stderr).text();
@@ -1961,6 +1962,45 @@ describe("gateway stream lifecycle", () => {
     }
   }, 60_000);
 
+  test("ask --config values shape one run, and a new session started under them saves the settings' effort and Fast", async () => {
+    const root = createFixtureRoot("ask-config-seed");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ model: MODEL, effort: "low", fast_mode: false }) + "\n");
+    const gateway = startDynamicFakeGateway(
+      () => fakeGatewayFinalText("CONFIG_SEED_COMPLETE"),
+      {
+        models: [{
+          id: MODEL,
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          fast_options: [{ type: "toggle" }],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        }],
+      },
+    );
+    const env = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_MODEL: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const ask = (flags: string[]) =>
+      runFx(["ask", "--json", "--auto", ...flags], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    try {
+      const configured = await ask(["--config", "effort=high", "--config", "fast_mode=on", "first"]);
+      expect(configured.code).toBe(0);
+      expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({ reasoning: "high", providerOptions: { gateway: { speed: "fast" } } });
+      // The resume runs with what the session saved: the settings' values.
+      const resumed = await ask(["--resume", "last", "second"]);
+      expect(resumed.code).toBe(0);
+      const second = JSON.parse(gateway.requests[1]!.body);
+      expect(second).toMatchObject({ reasoning: "low" });
+      expect(second).not.toHaveProperty("providerOptions.gateway.speed");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   test("issue applies the agent-run flags to the gateway request", async () => {
     const root = createFixtureRoot("issue-agent-run-flags");
     const tracePath = join(root.root, "trace.log");
@@ -2888,8 +2928,7 @@ describe("gateway stream lifecycle", () => {
         }
         expect(paneExitMatches(tui.paneStatus(), 0)).toBe(true);
         expect(existsSync(tapePath)).toBe(true);
-        const replayFrames = Bun.spawnSync({
-          cmd: [FX_BIN, "replay", tapePath, "--frames"],
+        const replayFrames = bunSpawnFxSync(["replay", tapePath, "--frames"], {
           stdout: "pipe",
           stderr: "pipe",
         });
@@ -5112,7 +5151,7 @@ describe("gateway stream lifecycle", () => {
     });
     try {
       const env = { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_MODEL: provider.model, FX_SOUND: "0" };
-      const proc = Bun.spawn([FX_BIN, "ask", "--full-access", "--json", "Read notes.txt and say what it holds."], {
+      const proc = bunSpawnFx(["ask", "--full-access", "--json", "Read notes.txt and say what it holds."], {
         cwd: root.workspace,
         env: fxChildEnv(env),
         stdin: "ignore",
@@ -5309,7 +5348,7 @@ describe("gateway stream lifecycle", () => {
     });
     try {
       const env = { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_MODEL: provider.model, FX_SOUND: "0" };
-      const proc = Bun.spawn([FX_BIN, "ask", "--full-access", "--json", "$notes-workflow check the notes."], {
+      const proc = bunSpawnFx(["ask", "--full-access", "--json", "$notes-workflow check the notes."], {
         cwd: root.workspace,
         env: fxChildEnv(env),
         stdin: "ignore",
@@ -8115,8 +8154,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
       )
     );
-    const proc = Bun.spawn(
-      [FX_BIN, "ask", "--yolo", "--no-save", "Run the crash cleanup fixture."],
+    const proc = bunSpawnFx(
+      ["ask", "--yolo", "--no-save", "Run the crash cleanup fixture."],
       {
         cwd: root.workspace,
         env: {
@@ -8186,7 +8225,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const usageValues = (id: string) =>
       (logLines(root.home, id) as Array<{ kind: string; key?: string; value?: unknown }>).filter((line) => line.kind === "set" && line.key === "usage").map((line) => line.value);
     // As Harbor runs fx: the agent phase ends with a kill, not a turn end.
-    const proc = Bun.spawn([FX_BIN, "ask", "--yolo", "--json", "--", "Run the usage fixture."], {
+    const proc = bunSpawnFx(["ask", "--yolo", "--json", "--", "Run the usage fixture."], {
       cwd: root.workspace,
       env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
       stdin: "ignore",
@@ -8869,14 +8908,14 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             return new Response("unexpected request", { status: 500 });
         }
       });
-      const proc = Bun.spawn([
-        liveBin,
+      const proc = bunSpawnFx([
         "ask",
         "--json",
         "--yolo",
         "--no-save",
         "Run both terminal commands.",
       ], {
+        bin: liveBin,
         cwd: root.workspace,
         env: fxChildEnv({
           ...fixtureEnv(root, gateway, tracePath),
@@ -8961,9 +9000,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         timeout_ms: 600_000,
       })
     );
-    const proc = Bun.spawn([
-      FX_BIN,
-      "ask",
+    const proc = bunSpawnFx(["ask",
       "--json",
       "--yolo",
       "--no-save",
@@ -9069,8 +9106,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       );
       return fakeGatewayFinalText("Cancelled replay inspected after resume.");
     });
-    const proc = Bun.spawn(
-      [FX_BIN, "ask", "--json", "--yolo", "Run the cancellable command fixture."],
+    const proc = bunSpawnFx(
+      ["ask", "--json", "--yolo", "Run the cancellable command fixture."],
       {
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, firstTracePath),
@@ -11531,7 +11568,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       classifierDecision: "clear",
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
-    const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", "Delegate the MCP call."], {
+    const proc = bunSpawnFx(["ask", "--json", "--auto", "Delegate the MCP call."], {
       cwd: root.workspace,
       env: fixtureEnv(root, gateway, tracePath),
       stdin: "ignore",
@@ -12910,7 +12947,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       return fakeGatewayToolCall("idle_keeper", "subagent", { request: { action: "message", agent: "keeper", message: task } });
     }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const first = Bun.spawn([FX_BIN, "ask", "--json", "--auto", "Start the keeper."], {
+    const first = bunSpawnFx(["ask", "--json", "--auto", "Start the keeper."], {
       cwd: root.workspace,
       env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "mailbox,subagent", FX_SOUND: "0" },
       stdin: "ignore",
@@ -13170,6 +13207,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       // The resumed run's child waits for a turn past the ones the first run
       // committed.
       hold.mark();
+      // A resume goes back to the session's own workspace while it exists
+      // (D112), so it moves to the other one only once the first is gone.
+      rmSync(root.workspace, { recursive: true, force: true });
 
       const second = await runFx(
         [
@@ -13188,6 +13228,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
       hold.check();
       if (second.code !== 0) throw new Error(`Resumed child failed: ${second.stderr}\n${second.stdout}`);
+      expect(second.stderr).toContain(`${root.workspace} no longer exists · this session now works in ${resumedWorkspace}`);
       const secondOutput = parseAskJson(second.stdout).output;
       if (!secondOutput.includes("PARENT_SECOND_COMPLETE")) {
         throw new Error(`persistent resume output=${secondOutput} requests=${gateway.requestCount()} bodies=${gateway.requests.map((request) => promptText(request.body)).join("\n---\n")}`);
@@ -13212,11 +13253,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         !promptText(request.body).includes(secondMessage))!;
       expect(resumedParent.headers.get("ai-language-model-id")).toBe(smallModel);
       expect(resumedChild.headers.get("ai-language-model-id")).toBe(MODEL);
-      // A resume, here in another workspace with a smaller model, sends the
-      // menu each conversation sent first, byte for byte, and the toolbox it
-      // holds now arrives as a change note at the end of the new turn
-      // (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed, D103). The
-      // persistent child resumes its own saved conversation the same way.
+      // A resume, here in another workspace once the first is gone and with
+      // a smaller model, sends the menu each conversation sent first, byte
+      // for byte, and the toolbox it holds now arrives as a change note at
+      // the end of the new turn (tests/tla/toolbox/Toolbox.tla MenuFixed and
+      // Informed, D103). The persistent child resumes its own saved
+      // conversation the same way.
       for (const [first, resumed] of [[firstParent, resumedParent], [firstChild, resumedChild]] as const) {
         const firstMenu = taggedBlock(first.body, "toolbox");
         expect(firstMenu).toContain("- original-workspace-only:");
@@ -13237,7 +13279,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           "DIRECT_CHILD_RESUME_MUST_FAIL",
         ],
         {
-          cwd: root.workspace,
+          cwd: resumedWorkspace,
           env: fixtureEnv(root, gateway, tracePath),
           timeoutMs: 10_000,
         },
@@ -13304,8 +13346,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       classifierDecision: "clear",
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
-    const first = Bun.spawn(
-      [FX_BIN, "ask", "--json", "--auto", "Start the persistent child."],
+    const first = bunSpawnFx(
+      ["ask", "--json", "--auto", "Start the persistent child."],
       {
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, tracePath),
@@ -13778,6 +13820,37 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(trace).toContain("action=continue_text");
   }, 40_000);
 
+  // Gemini through AI Gateway sends a tool call only once it is whole, so a
+  // reply cut while it wrote one shows only its short preamble; the usage
+  // counts the call's tokens as text.
+  const droppedCallReply = () => fakeGatewaySse([
+    { type: "reasoning-start", id: "r" },
+    { type: "reasoning-delta", id: "r", delta: "planning the file" },
+    { type: "reasoning-end", id: "r" },
+    { type: "text-delta", id: "preamble", delta: "I'll write numbers.txt in a single write_file call." },
+    {
+      type: "finish",
+      finishReason: { unified: "length", raw: "MAX_TOKENS" },
+      usage: { inputTokens: { total: 8_163 }, outputTokens: { total: 32_768, text: 24_132, reasoning: 8_636 } },
+    },
+  ]);
+
+  test("a reply cut while it wrote a tool call the provider dropped is asked for smaller steps, not to continue its text", async () => {
+    const { result, json, bodies, trace } = await askWithReplies("cut-dropped-call", [
+      droppedCallReply,
+      () => fakeGatewayFinalText("wrote it in parts"),
+    ], { context_window: 1_000_000, max_tokens: 1_000_000 });
+
+    expect(result.code).toBe(0);
+    expect(json.final_output).toBe("wrote it in parts");
+    expect(bodies).toHaveLength(2);
+    expect(lastPromptOf(bodies[1]!)).toContain("Your last reply reached the output limit of 32768 tokens before its tool call was complete, so fx did not run it.");
+    expect(lastPromptOf(bodies[1]!)).not.toContain("Continue exactly where it stopped");
+    expect(result.stderr).toContain("The reply reached the output limit of 32768 tokens before its tool call was complete. Asking the model to do it in smaller steps.");
+    expect(trace).toContain("action=ask_smaller_steps");
+    expect(trace).toContain("cut reply dropped a tool call");
+  }, 40_000);
+
   test("a reply that spent its limit before a cut-off tool call is asked for again in smaller steps at low effort without running the call", async () => {
     const { result, json, bodies, trace, cutCallRan } = await askWithReplies("cut-tool-call-resend", [
       cutToolCallReply,
@@ -14033,7 +14106,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     ]);
     try {
       const env = { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_SOUND: "0" };
-      const proc = Bun.spawn([FX_BIN, "ask", "--auto", "--json", "Answer briefly."], {
+      const proc = bunSpawnFx(["ask", "--auto", "--json", "Answer briefly."], {
         cwd: root.workspace,
         env: fxChildEnv(env),
         stdin: "ignore",
@@ -14241,7 +14314,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       return fakeGatewayFinalText("RESUMED_AFTER_KILL");
     }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const proc = Bun.spawn([FX_BIN, "ask", "--yolo", "--json", "--", "Move the project and rename it."], {
+    const proc = bunSpawnFx(["ask", "--yolo", "--json", "--", "Move the project and rename it."], {
       cwd: root.workspace,
       env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
       stdin: "ignore",
@@ -17002,7 +17075,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     try {
       const env = { ...fixtureEnv(root, gateway, tracePath), FX_SOUND: "0" };
-      const proc = Bun.spawn([FX_BIN, "ask", "--auto", "--json", "Read notes.txt."], {
+      const proc = bunSpawnFx(["ask", "--auto", "--json", "Read notes.txt."], {
         cwd: root.workspace,
         env: fxChildEnv(env),
         stdin: "ignore",
@@ -17833,7 +17906,7 @@ async function runStartGap(label: string, options: { releaseWhenWaiting: boolean
     if (options.quitWhenWaiting) {
       // fx is told to quit while main's message waits for the start, which
       // nothing lets go.
-      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--full-access", "Start the worker and tell it one more thing."], {
+      const proc = bunSpawnFx(["ask", "--json", "--full-access", "Start the worker and tell it one more thing."], {
         cwd: root.workspace, env: fxChildEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe",
       });
       const stderr = new Response(proc.stderr).text();

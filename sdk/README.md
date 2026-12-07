@@ -313,6 +313,8 @@ Every MCP tool comes with `idempotent: false`, since a server's hints can't be t
 createFxAgent({ model: { id: "anthropic/claude-opus-5.5", effort: "high", fast: true } });
 ```
 
+libfx reads a model id the way the fx CLI reads `FX_MODEL`: it trims the spaces around it, so `" anthropic/claude-opus-5.5 "` is that model, and an id of only spaces, such as `" "`, names no model, so AI Gateway uses fx's built-in one and a provider that needs a model refuses it. An empty string is refused. Earlier versions of libfx sent such an id as written.
+
 `effort` and `fast` mean the same as the fx CLI's `--effort` and `--fast` flags. `ultrafast: true` asks for the faster, more expensive service tier on models that offer it. A setting the model doesn't support fails with an error whose `code` names it, such as `LIBFX_MODEL_UNSUPPORTED_EFFORT`.
 
 `listModels({ apiKey })` returns the ids of AI Gateway's language models. Behind a proxy that forwards only chat requests, pass the catalog yourself as `modelCatalog`, and the agent won't fetch it.
@@ -424,7 +426,7 @@ Saved sessions follow the agent's provider: point an agent at another base URL a
 
 ### Where credentials go
 
-libfx adds Google, ChatGPT, Grok and custom-provider credentials to each request in JavaScript, just before it's sent, and sends them only to that provider. They never reach the engine. No credential is written to a saved session or passed to `onEvent`, and if a server quotes a key or token back in an error, libfx masks it before the error reaches the turn.
+libfx adds Google, ChatGPT, Grok and custom-provider credentials to each request in JavaScript, just before it's sent, and sends them only to that provider. They never reach the engine. A request with credentials, AI Gateway's key or token included, doesn't follow a redirect, so the turn ends on it as an error; a `fetch` you pass must keep the request's `redirect: "manual"`. No credential is written to a saved session or passed to `onEvent`, and if a server quotes a key or token back in an error, libfx masks it before the error reaches the turn.
 
 ## Images
 
@@ -534,7 +536,9 @@ The engine sends one `append()` at a time, and everything that happens while one
 
 When a turn has crashed the engine three times, `resume()` does not continue it: fx sends no model request and runs no tool again, the stream sends fx's notice as text, the stream and `result` reject with an error whose `code` is `"crash_loop"`, and a later `resume()` returns `null`. In a durable session, the turn ends with a `turn_end` whose `stopReason` is `"error"` and whose `error.code` is `"crash_loop"`. Each resume counts the crash it resumes from. A yield, a durable hand-off, and a deadline cut-off are not crashes, but a process that dies during the turn, such as on an unhandled SIGTERM, is.
 
-A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. `createMemoryPersistence()` is a reference store for tests.
+A turn's `cancel()` goes into the journal ahead of the turn's end: on the native backend as soon as it is called, and on WebAssembly when the turn next sees it, such as when the tool call it waits for comes back. The turn's `result` says `cancelled` only once the turn's records are stored. A cancel that comes after the turn yielded ends the turn first; when fx cannot end it then, as when the core stops, the result says `yielded`, and the turn stays open as any yielded turn does. If the process stops after the cancel is stored and before the turn's end is, `resume()`, or `prompt()` with that turn's `turnId`, ends the turn as `cancelled`: it sends no model request, runs no tool call again, and asks `onAmbiguous` about none. A new `prompt()` ends that turn as cancelled too. In a durable session, a worker that finds a cancel of the open turn in the session's log ends the turn the same way.
+
+A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. So does a journal that holds a cancel, when an older libfx loads it. `createMemoryPersistence()` is a reference store for tests.
 
 ## Runtimes
 
@@ -569,6 +573,8 @@ await terminal.interactive;
 ```
 
 This is the fx CLI's interface compiled to WebAssembly. Your page supplies storage for its sessions, settings and sign-in, and can give it a workspace that runs commands. See [Terminal](https://fx.sh/docs/lib/terminal).
+
+The terminal's sign-in, model and usage requests carry a credential or a sign-in code, so none follows a redirect: fx takes a redirect as a refused or failed request. A `fetch` you pass must keep each request's `redirect: "manual"`.
 
 ## Entry points
 

@@ -149,7 +149,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         return readFileFailure(ctx.allocator, err, target);
     };
     const text = content[0..actual_len];
-    const rel = pathing.workspaceRelativePath(arena, ctx.workspace_root, target) catch target;
+    const rel = try pathing.workspaceRelativePath(arena, ctx.workspace_root, target);
 
     if (!text_utils.isModelSafeText(text)) {
         if (try imageToolResult(ctx, rel, text, stat.size, truncated_by_size or actual_len != stat.size)) |result| return result;
@@ -604,6 +604,29 @@ test "read_file keeps its per-call read on the scratch allocator" {
     try std.testing.expectEqual(.success, result.status);
     // The 128 KiB file is read in the call's scratch; the turn keeps only the result text.
     try std.testing.expect(turn_state.queryCapacity() - before < 64 * 1024);
+}
+
+fn checkReadFileAllocationFailures(gpa: Allocator, workspace: []const u8) !void {
+    var input: Input = .{ .path = @constCast("notes.txt") };
+    const result = try call(
+        .{ .allocator = gpa, .scratch_allocator = gpa, .workspace_root = workspace },
+        .{ .ptr = &input, .deinit_fn = noopInputDeinit },
+    );
+    defer result.deinit(gpa);
+    try std.testing.expect(result == .success);
+}
+
+test "out of memory while showing the read path relative to the workspace is returned, never the absolute path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    // The file is empty so the call's arena holds no spare room when the path
+    // is made relative: with content, the arena serves that allocation from
+    // the block it took for the content, and no failure reaches it.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "" });
+    try testing_allocator.expectEachAllocationFailureReturned(checkReadFileAllocationFailures, .{workspace});
 }
 
 test "read_file external absolute path preserves absolute display" {

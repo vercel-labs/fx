@@ -26,12 +26,11 @@ from typing import ClassVar
 
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import (
-    _LLVM_FUNCTION_NAME,
     _OUTLINED_IR_CALL,
     PipelinePaths,
-    _decode_llvm_identifier,
     _defined_external_symbols,
     _require_nonempty_file,
+    parse_llvm_function_name,
     ir_size_argv,
 )
 from scripts.pgso.runner import CommandResult, run_checked
@@ -132,7 +131,7 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
         for line in pathlib.Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
             if line.startswith("PRETTY_NAME="):
                 release = line.split("=", 1)[1].strip().strip('"')
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         raise PgsoError("could not read /etc/os-release") from error
     if not release:
         raise PgsoError("/etc/os-release has no PRETTY_NAME")
@@ -452,8 +451,7 @@ def append_outlined_helpers(
     with profile_use_ir.open("r", encoding="utf-8") as stream:
         for line in stream:
             if line.startswith("define "):
-                match = _LLVM_FUNCTION_NAME.search(line)
-                name = _decode_llvm_identifier(match.group(1)) if match else None
+                name = parse_llvm_function_name(line)
                 current = name if name in functions else None
                 continue
             if line.rstrip("\n") == "}":

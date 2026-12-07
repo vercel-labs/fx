@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { spawnFx } from "./fx-spawn";
 
 // `fx hook`, run against the built binary. Each test has its own HOME, with a profile folder and a
 // workspace inside it. The person runs the commands unless a test sets AI_AGENT=fx, so AI_AGENT is
@@ -72,10 +73,7 @@ function testArgs(...extra: string[]): string[] {
 // Starts fx with the test's profile and workspace, without waiting for it, so a test can signal fx while it runs.
 // `ignoreInt` starts fx through `sh`, which ignores SIGINT before it runs fx, as a shell does for a background job.
 function startFx(root: Root, args: string[], options: { ignoreInt?: boolean } = {}): ChildProcess {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries({ ...process.env, ...root.env, NO_COLOR: "1", FX_SOUND: "0" })) {
-    if (value !== undefined) env[key] = value;
-  }
+  const env = fxChildEnv({ ...root.env, NO_COLOR: "1" });
   if (options.ignoreInt) {
     return nodeSpawn("/bin/sh", ["-c", 'trap "" INT; exec "$0" "$@"', FX_BIN, ...args], {
       cwd: root.workspace,
@@ -83,7 +81,7 @@ function startFx(root: Root, args: string[], options: { ignoreInt?: boolean } = 
       stdio: ["ignore", "pipe", "pipe"],
     });
   }
-  return nodeSpawn(FX_BIN, args, { cwd: root.workspace, env, stdio: ["ignore", "pipe", "pipe"] });
+  return spawnFx(args, { cwd: root.workspace, env, stdio: ["ignore", "pipe", "pipe"] });
 }
 
 // The number of lines in a file, or 0 while the file does not exist.

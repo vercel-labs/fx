@@ -57,6 +57,7 @@ import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const UPGRADE_TIMEOUT = TIMEOUT * 2;
@@ -7314,7 +7315,8 @@ test("manual upgrade keeps the running build and names it when the stable releas
 
   try {
     const version = (await runFx(["--version"])).stdout.trim().split(/[\s-]/)[0];
-    const upgrade = Bun.spawn([installedFx, "upgrade"], {
+    const upgrade = bunSpawnFx(["upgrade"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: `http://127.0.0.1:${release.port}` }),
       stdout: "pipe",
       stderr: "pipe",
@@ -7344,7 +7346,8 @@ test("manual upgrade output links stable notes and dev changes", async () => {
   chmodSync(installedFx, 0o755);
 
   try {
-    const stable = Bun.spawn([installedFx, "upgrade", "--channel", "stable"], {
+    const stable = bunSpawnFx(["upgrade", "--channel", "stable"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: release.baseUrl }),
       stdout: "pipe",
       stderr: "pipe",
@@ -7357,7 +7360,8 @@ test("manual upgrade output links stable notes and dev changes", async () => {
 
     copyFileSync(FX_BIN, installedFx);
     chmodSync(installedFx, 0o755);
-    const dev = Bun.spawn([installedFx, "upgrade", "--channel", "dev"], {
+    const dev = bunSpawnFx(["upgrade", "--channel", "dev"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: release.baseUrl }),
       stdout: "pipe",
       stderr: "pipe",
@@ -7388,7 +7392,8 @@ test("update runs the manual upgrade", async () => {
   chmodSync(installedFx, 0o755);
 
   try {
-    const update = Bun.spawn([installedFx, "update", "--channel", "stable"], {
+    const update = bunSpawnFx(["update", "--channel", "stable"], {
+      bin: installedFx,
       env: fxChildEnv({ HOME: home, FX_TEST_UPGRADE_BASE_URL: release.baseUrl }),
       stdout: "pipe",
       stderr: "pipe",
@@ -8699,7 +8704,7 @@ function replayPaneBytes(
   const tapePath = join(root, `${name}.fxtape`);
   const gridPath = join(root, `${name}.grid.txt`);
   writeFileSync(tapePath, Buffer.concat([header, frame, bytes]));
-  const replay = Bun.spawnSync([FX_BIN, "replay", tapePath, "--golden", gridPath], {
+  const replay = bunSpawnFxSync(["replay", tapePath, "--golden", gridPath], {
     env: fxChildEnv({ HOME: home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }),
     stdout: "pipe",
     stderr: "pipe",
@@ -9011,6 +9016,126 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 2,
+);
+
+// A session that saved no model resumes on its own provider with the model a
+// new run takes for it. When there is none, the picker refuses it before the
+// open session closes (`tests/tla/session_picker/SessionOpen.tla`
+// OldKeptUntilInstall), and sends nothing.
+test.skipIf(!tmuxAvailable())(
+  "/resume of a session that saved no model keeps the open session while its provider has no model, opens it on that provider's settings model, and refuses its fork once the settings name none",
+  async () => {
+    const f = createConfiguredProviderFixture();
+    const stderrPath = join(f.home, "stderr.log");
+    let active: TmuxSession | null = null;
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const made = await runFx(["ask", "--auto", "NOMODEL_TARGET_SESSION"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+      expect(made.code).toBe(0);
+      const [target] = rootSessionIds(f.home);
+      const remoteRequests = () => f.requests.filter((request) => request.authorization === "Bearer own-provider-token").length;
+      const sentRemote = remoteRequests();
+      expect(sentRemote).toBe(1);
+      // The person's default moves to local, which names a model.
+      f.settings.provider = "local";
+      f.save();
+
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: f.env, stderrPath, width: 120, height: 32 });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("ACTIVE_SESSION_MARKER");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const openId = rootSessionIds(f.home).find((id) => id !== target)!;
+      expect(openId).toBeDefined();
+
+      const pickTarget = async () => {
+        await active!.sendText("/resume");
+        await waitForSessionPicker(active!);
+        await active!.sendLiteralText("NOMODEL_TARGET");
+        await active!.waitForPane((pane) => {
+          const plain = stripAnsi(pane);
+          return /Sessions 1\b/.test(plain) && plain.includes("NOMODEL_TARGET_SESSION");
+        }, TIMEOUT);
+        await active!.sendKeys("Enter");
+      };
+
+      // Nothing names a model for remote: the row says so, and the picker stays.
+      await pickTarget();
+      const refused = await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection"), TIMEOUT);
+      expect(stripAnsi(refused)).toContain("[Current workspace]");
+      expect(remoteRequests()).toBe(sentRemote);
+      await active.sendKeys("Escape");
+      await waitForSessionPickerClosed(active);
+      // The open session is as it was: its next turn sends its history and
+      // saves into its own log.
+      await active.sendText("SECOND_PROMPT");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const second = f.requests.at(-1)!;
+      expect(second.authorization).toBeNull();
+      expect(JSON.stringify(second.body.messages)).toContain("ACTIVE_SESSION_MARKER");
+      expect(JSON.stringify(second.body.messages)).toContain("SECOND_PROMPT");
+      expect(savedText(f.home, openId)).toContain("SECOND_PROMPT");
+      expect(remoteRequests()).toBe(sentRemote);
+
+      // As the refusal said: save a model for remote. The picker opens the
+      // session on remote with it, though the default is still local.
+      (f.settings.models as Record<string, string>).remote = "remote-model";
+      f.save();
+      await pickTarget();
+      await waitForSessionPickerClosed(active);
+      await active.sendText("THIRD_PROMPT");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const third = f.requests.at(-1)!;
+      expect({ model: third.body.model, authorization: third.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(JSON.stringify(third.body.messages)).toContain("NOMODEL_TARGET_SESSION");
+      expect(JSON.stringify(third.body.messages)).not.toContain("ACTIVE_SESSION_MARKER");
+      expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
+      expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+
+      // The person picks the model by hand, which the session saves from now
+      // on; the prompt before it saved no model. Once the settings name none
+      // for remote again, a fork before that prompt, which takes what the
+      // session saved then, is refused before the fork exists, and the open
+      // session goes on.
+      // The open session's log can end in a line fx is still writing.
+      const savedModels = () => {
+        try {
+          return endedLogLines(f.home, target!).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value.model);
+        } catch {
+          return [];
+        }
+      };
+      await active.sendText("/model remote-model");
+      await active.waitForPane(() => savedModels().at(-1) === "remote-model", TIMEOUT);
+      expect(savedModels()).toEqual(["(no model selected)", "remote-model"]);
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const sessionsBeforeFork = rootSessionIds(f.home).length;
+      await active.sendText("/fork");
+      await active.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection") && !pane.includes("enter fork"), TIMEOUT);
+      expect(rootSessionIds(f.home)).toHaveLength(sessionsBeforeFork);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("FOURTH_PROMPT");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const fourth = f.requests.at(-1)!;
+      expect({ model: fourth.body.model, authorization: fourth.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(JSON.stringify(fourth.body.messages)).toContain("THIRD_PROMPT");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      if (active) await active.kill();
+      f.close();
+    }
+  },
+  TIMEOUT * 3,
 );
 
 test.skipIf(!tmuxAvailable())(
@@ -15246,6 +15371,151 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "the interrupted-turn hint goes to the first instance when /launch hides it before the first frame",
+  async () => {
+    const fixture = resumeFixture("fx-auto-resume-hint-hidden-");
+    const { gateway, heldAtLeast } = holdingGateway("Survey the coast.");
+    const hint = "Interrupted turn · /resume to continue";
+    const countOf = (text: string) => text.split(hint).length - 1;
+    const sessions: TmuxSession[] = [];
+    try {
+      const first = (await launchFx(fixture, gateway, "", "first")).session;
+      sessions.push(first);
+      await first.sendText("Survey the coast.");
+      await heldAtLeast(1);
+      await endFx(first, "SIGKILL");
+
+      // fx runs the hint's check once its first frame is on screen
+      // (`collectInterruptedTurnHint`). The pane is raw and fx waits at the
+      // gate, so the cursor reply fx asks for at startup and `/launch` wait
+      // for its first tick: fx 2/2 is on screen before the check. A pinned
+      // theme skips the startup color probe, which would read `/launch`.
+      const ready = join(fixture.root, "hidden-ready");
+      const gate = join(fixture.root, "hidden-gate");
+      execFileSync("mkfifo", [gate]);
+      const tracePath = join(fixture.root, "hidden-trace.log");
+      const stderrPath = join(fixture.root, "hidden-stderr.log");
+      writeFileSync(stderrPath, "");
+      const launch = `stty raw -echo; : > ${shellQuote(ready)}; read go < ${shellQuote(gate)}; exec ${shellQuote(FX_BIN)}`;
+      const hidden = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: fixture.workspace,
+        env: { ...gatewayEnv(fixture.home, gateway), FX_THEME: "dark", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+        stderrPath,
+        width: 100,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      sessions.push(hidden);
+      await waitForCondition(() => existsSync(ready), "the raw pane ahead of fx");
+      hidden.sendKeysImmediate(["-H", "1b", "5b", "31", "3b", "31", "52"]);
+      hidden.sendLiteralImmediate("/launch");
+      hidden.sendKeysImmediate(["Enter"]);
+      writeFileSync(gate, "go\n");
+
+      await hidden.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await waitForCondition(
+        () => existsSync(tracePath) && /event=interrupted_turn_hint(\s|$)/m.test(readFileSync(tracePath, "utf8")),
+        "the interrupted-turn hint's check",
+      );
+      await hidden.waitForComposer(TIMEOUT);
+      expect(countOf(await hidden.captureFullScrollback())).toBe(0);
+
+      // The hint waits on fx 1/2, once.
+      await hidden.sendKeys("C-x");
+      await hidden.waitForText(LIST_HINT, TIMEOUT);
+      await hidden.sendKeys("Up");
+      await hidden.sendKeys("Enter");
+      await hidden.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes(LIST_HINT), TIMEOUT);
+      await hidden.waitForText(hint, TIMEOUT);
+      expect(countOf(await hidden.captureFullScrollback())).toBe(1);
+
+      // fx 2/2 never shows it.
+      await hidden.sendKeys("C-x");
+      await hidden.waitForText(LIST_HINT, TIMEOUT);
+      await hidden.sendKeys("Down");
+      await hidden.sendKeys("Enter");
+      await hidden.waitForPane((pane) => pane.includes("fx 2/2") && !pane.includes(LIST_HINT), TIMEOUT);
+      await hidden.waitForComposer(TIMEOUT);
+      expect(countOf(await hidden.captureFullScrollback())).toBe(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      for (const session of sessions) await session.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/close on the first instance before the first frame drops its interrupted-turn hint and says so once",
+  async () => {
+    const fixture = resumeFixture("fx-auto-resume-hint-closed-");
+    const { gateway, heldAtLeast } = holdingGateway("Sound the harbor.");
+    const hint = "Interrupted turn · /resume to continue";
+    const dropped = "event=interrupted_turn_hint_dropped reason=first_instance_closed";
+    const countOf = (text: string, needle: string) => text.split(needle).length - 1;
+    const sessions: TmuxSession[] = [];
+    try {
+      const first = (await launchFx(fixture, gateway, "", "first")).session;
+      sessions.push(first);
+      await first.sendText("Sound the harbor.");
+      await heldAtLeast(1);
+      await endFx(first, "SIGKILL");
+
+      // The same gate as the `/launch` test above: fx reads `/close` on its
+      // first tick, before the first frame, so the first instance closes
+      // while its hint still waits for that frame (`closeFirstInstance`).
+      const ready = join(fixture.root, "closed-ready");
+      const gate = join(fixture.root, "closed-gate");
+      execFileSync("mkfifo", [gate]);
+      const tracePath = join(fixture.root, "closed-trace.log");
+      const stderrPath = join(fixture.root, "closed-stderr.log");
+      writeFileSync(stderrPath, "");
+      const launch = `stty raw -echo; : > ${shellQuote(ready)}; read go < ${shellQuote(gate)}; exec ${shellQuote(FX_BIN)} --instances 2`;
+      const closed = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(launch)}`,
+        cwd: fixture.workspace,
+        env: { ...gatewayEnv(fixture.home, gateway), FX_THEME: "dark", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+        stderrPath,
+        width: 100,
+        height: 32,
+        startupWaitMs: 0,
+        remainOnExit: true,
+      });
+      sessions.push(closed);
+      await waitForCondition(() => existsSync(ready), "the raw pane ahead of fx");
+      closed.sendKeysImmediate(["-H", "1b", "5b", "31", "3b", "31", "52"]);
+      closed.sendLiteralImmediate("/close");
+      closed.sendKeysImmediate(["Enter"]);
+      writeFileSync(gate, "go\n");
+
+      // The other instance stays on screen and keeps running.
+      await closed.waitForComposer(TIMEOUT);
+      expect(closed.isPaneAlive()).toBe(true);
+      expect(countOf(await closed.captureFullScrollback(), hint)).toBe(0);
+
+      // `/exit` comes after `/close` and after the first frame, so once fx
+      // ends, every tick that could show the hint or trace its drop has run.
+      await closed.sendText("/exit");
+      await waitForCondition(() => closed.paneStatus().dead, "fx to exit");
+      expect(closed.paneStatus()).toEqual({ dead: true, status: 0 });
+      expect(countOf(await closed.captureFullScrollback(), hint)).toBe(0);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(countOf(trace, dropped)).toBe(1);
+      expect(trace).not.toMatch(/event=interrupted_turn_hint(\s|$)/m);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      for (const session of sessions) await session.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
 /// The notice fx shows when a turn has crashed fx three times
 /// (`src/core/recovery/recovery.zig` crash_loop_notice).
 const LOOP_NOTICE = "This turn crashed fx three times, so fx stopped it. Send a message to go on.";
@@ -15461,8 +15731,7 @@ function enabledTtyFlags(sttyOutput: string): string[] {
 }
 
 function alternateScreenOn(session: TmuxSession): boolean {
-  const state = execFileSync(
-    "tmux",
+  const state = session.run(
     ["display-message", "-p", "-t", `${session.name}:0.0`, "#{alternate_on}"],
     { encoding: "utf8" },
   ).trim();
@@ -17121,7 +17390,7 @@ async function resumeLongHistory(options: DrainCase) {
   let terminal: TmuxSession | undefined;
   let passed = false;
   try {
-    const seed = Bun.spawn([FX_BIN, "ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
     expect(code).toBe(0);
     seeding = false;
@@ -17327,7 +17596,7 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
       });
     };
     try {
-      const seed = Bun.spawn([FX_BIN, "ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
       expect(code).toBe(0);
       const sessionId = JSON.parse(out).session_id;
@@ -17833,6 +18102,339 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       expect(payments).toBe(1);
       expect(steeredBodies).toHaveLength(1);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "steering typed into a resumed turn after the catalog loads goes out at once, past a launch --effort the model does not list",
+  async () => {
+    const fixture = resumeFixture("fx-resume-steer-after-catalog-");
+    const model = "test/cap-model";
+    const steering = "STEER_AFTER_CATALOG_4448";
+    const next = "NEXT_PROMPT_4448";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let resumedRequests = 0;
+    const steeredBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      // The next prompt's request holds the steering in its history.
+      if (body.includes(next)) return fakeGatewayFinalText("NEXT_REPLY_4448");
+      if (body.includes(steering)) {
+        steeredBodies.push(body);
+        return fakeGatewayFinalText("STEERED_REPLY_4448");
+      }
+      if (body.includes(RESUME_NOTE)) {
+        resumedRequests += 1;
+        return new Promise<Response>(() => {});
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => [{
+        id: model,
+        type: "language",
+        tags: ["tool-use", "reasoning"],
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      }],
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: model })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The resumed request is in flight, and the catalog that does not list
+      // xhigh has loaded: the turn read the model's levels from it first,
+      // and refused the launch effort by them.
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,worker,gateway,effort",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(
+        () => resumedRequests > 0 && trace().includes("launch effort checked effort=xhigh verdict=unlisted"),
+        "the resumed request in flight after the catalog loaded",
+      );
+
+      // Text typed into the running turn is steering: it joins the turn at
+      // once. The resumed turn checked the launch effort when it started, and
+      // runs at the session's effort, as its notice says.
+      await active.sendText(steering);
+      await waitForCondition(() => trace().includes("event=prompt_steering_consumed"), "the steering joining the resumed turn");
+      await active.waitForReplyAndTurnEnd("STEERED_REPLY_4448", TIMEOUT);
+      expect(steeredBodies).toHaveLength(1);
+      expect(JSON.parse(steeredBodies[0]!).reasoning).toBeUndefined();
+      const notices = async () => (await active!.captureFullScrollback()).split("is not available for model").length - 1;
+      expect(await notices()).toBe(1);
+
+      // The check is done, so the next prompt goes out at once.
+      await active.sendText(next);
+      await active.waitForReplyAndTurnEnd("NEXT_REPLY_4448", TIMEOUT);
+      expect(await notices()).toBe(1);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a resumed turn under fx -c with a launch --effort waits for the model's levels, then runs at the session's effort when the model does not list it",
+  async () => {
+    const fixture = resumeFixture("fx-resume-waits-for-levels-");
+    const model = "test/cap-model";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let holdModels = false;
+    let modelsAsked = false;
+    let releaseModels: () => void = () => {};
+    const resumedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) {
+        resumedBodies.push(body);
+        return fakeGatewayFinalText("RESUMED_AFTER_LEVELS_4448");
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) {
+          modelsAsked = true;
+          await new Promise<void>((resolve) => (releaseModels = resolve));
+        }
+        return [{
+          id: model,
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        }];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: model })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await waitForCondition(() => modelsAsked && trace().includes("launch effort catalog wait begin"), "the resumed turn waiting for the catalog");
+      // The turn waits for the levels, so its request has not gone out.
+      expect(resumedBodies).toHaveLength(0);
+      releaseModels();
+
+      await active.waitForReplyAndTurnEnd("RESUMED_AFTER_LEVELS_4448", TIMEOUT);
+      expect(resumedBodies).toHaveLength(1);
+      expect(JSON.parse(resumedBodies[0]!).reasoning).toBeUndefined();
+      await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}"`, TIMEOUT);
+      expect(trace()).toMatch(/launch effort catalog wait outcome=ready waited_ms=\d+/);
+      expect(trace()).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A prompt typed during a manual /compact waits for it, then starts its own
+// turn, which is where a launch --effort meets the model's levels.
+test.skipIf(!tmuxAvailable())(
+  "a prompt typed during /compact under fx -c with a launch --effort meets the check when its turn starts",
+  async () => {
+    const fixture = resumeFixture("fx-compact-launch-effort-");
+    writeFileSync(join(fixture.workspace, "seed-notes.txt"), "seed notes\n");
+    const model = "test/cap-model";
+    const queued = "AFTER_COMPACT_4479";
+    const seedAnswer = (n: number) =>
+      `COMPACT_SEED_HEAD_${n}\n` +
+      "compaction history alpha beta gamma delta sample line\n".repeat(200) +
+      `COMPACT_SEED_TAIL_${n}`;
+    let seedTurn = 0;
+    let summaryHeld = false;
+    let releaseSummary: (() => void) | null = null;
+    const queuedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body) => {
+      const parsed = JSON.parse(body) as { toolChoice?: { type?: string }; tools?: unknown[] };
+      if (parsed.toolChoice?.type === "none" && Array.isArray(parsed.tools) && parsed.tools.length === 0) {
+        summaryHeld = true;
+        return new Promise<Response>((resolve) => {
+          releaseSummary = () => resolve(fakeGatewayFinalText("COMPACT_SUMMARY_4479"));
+        });
+      }
+      if (body.includes(queued)) {
+        queuedBodies.push(body);
+        return fakeGatewayFinalText("AFTER_COMPACT_REPLY_4479");
+      }
+      const nextSeed = seedTurn + 1;
+      if (body.includes(`seed-read-${nextSeed}`)) {
+        seedTurn = nextSeed;
+        return fakeGatewayFinalText(seedAnswer(nextSeed));
+      }
+      if (body.includes(`Seed turn ${nextSeed}`)) {
+        return fakeGatewayToolCall(`seed-read-${nextSeed}`, "read_file", { path: "seed-notes.txt" });
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => [{
+        id: model,
+        type: "language",
+        tags: ["tool-use", "reasoning"],
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      }],
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchQueuingFx(fixture, gateway, "", "first", { FX_MODEL: model })).session;
+      for (const n of [1, 2, 3]) {
+        await active.sendText(`Seed turn ${n}`);
+        await active.waitForPane(
+          (pane) => pane.includes(`COMPACT_SEED_TAIL_${n}`) && hasEmptyComposer(pane) && turnSettled(pane),
+          TIMEOUT,
+        );
+      }
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchQueuingFx(fixture, gateway, "-c --effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      await active.sendText("/compact");
+      await waitForCondition(() => summaryHeld, "compaction summary held at gateway");
+      await active.waitForPane((pane) => /Compacting/.test(pane), TIMEOUT);
+      active.sendLiteralImmediate(queued);
+      active.sendKeysImmediate(["Enter"]);
+      await waitForQueuedRow(active, queued);
+      // The prompt waits behind the compaction, so its turn has not started.
+      expect(queuedBodies).toHaveLength(0);
+      releaseSummary!();
+
+      await active.waitForReplyAndTurnEnd("AFTER_COMPACT_REPLY_4479", TIMEOUT);
+      expect(queuedBodies).toHaveLength(1);
+      expect(JSON.parse(queuedBodies[0]!).reasoning).toBeUndefined();
+      await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}"`, TIMEOUT);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace.split("launch effort checked").length - 1).toBe(1);
+      expect(trace).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseSummary?.();
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// A launch --effort that the model refused is not tried again in the
+// sessions the launch opens later, also when it equals the effort the turn
+// ran at, as a saved effort equal to the flag is.
+test.skipIf(!tmuxAvailable())(
+  "a launch --effort the model refused, equal to the saved effort, is not checked again in a session /resume opens",
+  async () => {
+    const fixture = resumeFixture("fx-refused-launch-effort-resume-");
+    const model = "test/cap-model";
+    // Newest first: a resumed turn's request holds the seed prompt too.
+    const markers = ["AFTER_RESUME_4479", "FIRST_UNDER_FLAG_4479", "SEED_LOW_4479"];
+    // Each agent turn's request for a marker; a title request offers no tools.
+    const turns = new Map<string, string>();
+    const gateway = startDynamicFakeGateway((body) => {
+      const marker = markers.find((value) => body.includes(value));
+      if (!marker) return fakeGatewayFinalText("Local title");
+      const parsed = JSON.parse(body) as { tools?: unknown[] };
+      if (Array.isArray(parsed.tools) && parsed.tools.length > 0) turns.set(marker, body);
+      return fakeGatewayFinalText(`${marker}_REPLY`);
+    }, {
+      models: async () => [{
+        id: model,
+        type: "language",
+        tags: ["tool-use", "reasoning"],
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      }],
+    });
+    const settingsPath = join(fixture.home, ".fx", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    const effortOf = (marker: string) => (JSON.parse(turns.get(marker) ?? "{}") as { reasoning?: string }).reasoning ?? "default";
+    let active: TmuxSession | null = null;
+    try {
+      // A session saved at low.
+      writeFileSync(settingsPath, JSON.stringify({ ...settings, effort: "low" }));
+      active = (await launchFx(fixture, gateway, "", "seed", { FX_MODEL: model })).session;
+      await active.sendText("SEED_LOW_4479");
+      await active.waitForReplyAndTurnEnd("SEED_LOW_4479_REPLY", TIMEOUT);
+      await active.sendText("/exit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active.kill();
+      active = null;
+      expect(effortOf("SEED_LOW_4479")).toBe("low");
+
+      // The saved effort is now xhigh, and the launch names it too; the
+      // model lists low, medium, and high, so the first turn refuses it.
+      writeFileSync(settingsPath, JSON.stringify({ ...settings, effort: "xhigh" }));
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "--effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "effort",
+      }, { width: 220 });
+      active = second.session;
+      await active.sendText("FIRST_UNDER_FLAG_4479");
+      await active.waitForReplyAndTurnEnd("FIRST_UNDER_FLAG_4479_REPLY", TIMEOUT);
+      await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}" (available: low, medium, high). fx uses high instead.`, TIMEOUT);
+      expect(effortOf("FIRST_UNDER_FLAG_4479")).toBe("high");
+
+      // The session saved at low resumes at low, with no second check.
+      await active.sendKeys("C-u");
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes("Sessions") && /\[(Current|All) workspaces?\]/.test(pane), TIMEOUT);
+      await active.sendLiteralText("SEED_LOW");
+      await active.waitForPane((pane) => pane.includes("Sessions 1"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("session resumed", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("AFTER_RESUME_4479");
+      await active.waitForReplyAndTurnEnd("AFTER_RESUME_4479_REPLY", TIMEOUT);
+      expect(effortOf("AFTER_RESUME_4479")).toBe("low");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace.split("launch effort checked").length - 1).toBe(1);
+      expect(await active.capturePane()).not.toContain("is not available for model");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();

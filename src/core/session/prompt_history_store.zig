@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -591,7 +592,7 @@ fn serializeRecord(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"schema_version\":1,\"timestamp_ms\":");
-    try out.writer.print("{d}", .{timestamp_ms});
+    try fmt_rt.print(&out.writer, "{d}", .{timestamp_ms});
     try out.writer.writeAll(",\"workspace_root\":");
     try text_utils.writeJsonCompact(workspace_root, &out.writer);
     try out.writer.writeAll(",\"text\":");
@@ -932,7 +933,8 @@ fn fixtureLine(
     workspace_root: []const u8,
     text: []const u8,
 ) ![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{{\"schema_version\":1,\"timestamp_ms\":{d},\"workspace_root\":\"{s}\",\"text\":\"{s}\"}}\n",
         .{ timestamp_ms, workspace_root, text },
     );

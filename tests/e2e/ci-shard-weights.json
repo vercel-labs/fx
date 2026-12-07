@@ -11,9 +11,10 @@
   { "file": "provider-compaction.test.ts", "weight": 17 },
   { "file": "config-persistence.test.ts", "weight": 74 },
   { "file": "configured-providers.test.ts", "weight": 15 },
-  { "file": "mods.test.ts", "weight": 59 },
+  { "file": "mods.test.ts", "weight": 133 },
   { "file": "context-limits-live.test.ts", "weight": 1 },
   { "file": "doctor.test.ts", "weight": 34 },
+  { "file": "theme-cli.test.ts", "weight": 1 },
   { "file": "file-tool-paths.test.ts", "weight": 1 },
   { "file": "poisoned-repository.test.ts", "weight": 2 },
   { "file": "file-tool-permissions.test.ts", "weight": 1 },
@@ -31,7 +32,7 @@
   { "file": "mcp-shared.test.ts", "weight": 13 },
   { "file": "hooks-cli.test.ts", "weight": 1 },
   { "file": "hooks-ask.test.ts", "weight": 10 },
-  { "file": "tui-hooks.test.ts", "weight": 74 },
+  { "file": "tui-hooks.test.ts", "weight": 89 },
   { "file": "notifications.test.ts", "weight": 6 },
   { "file": "oauth-keychain-migration.test.ts", "weight": 1 },
   { "file": "permission-errors.test.ts", "weight": 6 },
@@ -62,7 +63,7 @@
   { "file": "tui-keybindings.test.ts", "weight": 1 },
   { "file": "tui-mcp-deny-rules.test.ts", "weight": 6 },
   { "file": "tui-native-clear-recovery.test.ts", "weight": 38 },
-  { "file": "tui-permissions.test.ts", "weight": 70 },
+  { "file": "tui-permissions.test.ts", "weight": 82 },
   { "file": "tui-permissions-panel.test.ts", "weight": 32 },
   { "file": "tui-performance.test.ts", "weight": 5 },
   { "file": "tui-render-lab.test.ts", "weight": 39 },
@@ -98,5 +99,6 @@
   { "file": "web-search-permission-progress.test.ts", "weight": 1 },
   { "file": "yolo-permission-mode.test.ts", "weight": 20 },
   { "file": "sandbox-provider.test.ts", "weight": 2 },
-  { "file": "runner.test.ts", "weight": 134 }
+  { "file": "runner.test.ts", "weight": 134 },
+  { "file": "agent-profile-escalation.test.ts", "weight": 1 }
 ]

@@ -9,10 +9,27 @@
 // parent kills that child with SIGKILL once the mark is in the log. A second
 // child is the next start: it loads the session and asks it to continue.
 //
+// The core's "cancelled" answer to the prompt comes only once the turn's own
+// end, `turn_interrupted{reason: cancel}`, is synced to the log: an ACP prompt
+// answer is the turn's last message, and the agent loop saves the end before
+// it returns (`persistCancelledTurn` in `orchestrator.zig`). So a child holds
+// the turn's model request after the cancel until the core has taken the
+// cancel, which keeps the turn from ending, then lets it go. It reads the log
+// in the same step that first sees the answer, and the parent kills it right
+// after; the log must hold the turn's end, and the next start must again send
+// nothing (D108).
+//
+// On Linux a third child creates an engine with a session, which starts the
+// cancel marker, then closes and destroys it: the host's process keeps no
+// pipe of the engine's (`RULES.md` R3.9). The marker holds no descriptor, and
+// the end of the engine's last session stops its task (`session_adapter.zig`
+// test "the end of the session that watches a cancel stops the cancel marker
+// it started").
+//
 //   node sdk/tests/test-native-core-cancel-mark.mjs [libfx.node]
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -25,7 +42,9 @@ const STEP_MS = 10_000;
 
 const [mode, ...rest] = process.argv.slice(2);
 if (mode === "--cancel") await cancelChild(...rest);
+else if (mode === "--answered") await answeredChild(...rest);
 else if (mode === "--continue") await continueChild(...rest);
+else if (mode === "--destroy") await destroyChild(...rest);
 else await parent(resolve(mode || resolve(scriptDir, "../../zig-out/lib/libfx.node")));
 
 function openCore(addonPath, home, workspace) {
@@ -73,7 +92,11 @@ function openCore(addonPath, home, workspace) {
     send({ id, method, params });
     return waitFor(() => answers.get(id), method);
   };
-  return { addon, core, send, request, waitFor, fetches, pump, nextId: () => nextId++ };
+  return { addon, core, send, request, waitFor, answers, fetches, pump, nextId: () => nextId++ };
+}
+
+function logPathOf(home, sessionId) {
+  return join(home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
 }
 
 async function cancelChild(addonPath, home, workspace) {
@@ -85,6 +108,46 @@ async function cancelChild(addonPath, home, workspace) {
   await fx.waitFor(() => fx.fetches.length > 0, "the prompt's model request");
   fx.send({ method: "session/cancel", params: { sessionId } });
   console.log(JSON.stringify({ cancelled: true }));
+  // The parent kills this process; until then the host never answers.
+  for (;;) {
+    fx.pump();
+    await new Promise((resolveWait) => setTimeout(resolveWait, 2));
+  }
+}
+
+async function answeredChild(addonPath, home, workspace) {
+  const fx = openCore(addonPath, home, workspace);
+  assert.ok((await fx.request("initialize", { protocolVersion: 1, clientCapabilities: {} })).result);
+  const sessionId = (await fx.request("session/new", { cwd: workspace, mcpServers: [] })).result.sessionId;
+  console.log(JSON.stringify({ sessionId }));
+  const promptId = fx.nextId();
+  fx.send({ id: promptId, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "a task the host cancels" }] } });
+  await fx.waitFor(() => fx.fetches.length > 0, "the prompt's model request");
+  const read = () => readFileSync(logPathOf(home, sessionId), "utf8");
+  // The log is read in the same step that first sees the answer, so it holds
+  // no line the core wrote after the answer.
+  let seen = null;
+  let held = true;
+  const take = () => {
+    if (!seen && fx.answers.has(promptId)) seen = { answer: fx.answers.get(promptId), log: read(), held };
+    return seen;
+  };
+  // As the SDK's `turn.cancel()` does: the cancel, then the end of the host's
+  // fetches. Between the two the host still holds the turn's model request,
+  // so the turn cannot end. The core reads its input in order, so once it
+  // answers a request sent after the cancel, it has taken the cancel and
+  // written whatever it writes for it.
+  fx.send({ method: "session/cancel", params: { sessionId } });
+  const barrier = fx.nextId();
+  fx.send({ id: barrier, method: "fx/after_cancel", params: {} });
+  await fx.waitFor(() => {
+    take();
+    return fx.answers.get(barrier);
+  }, "the answer to the request after the cancel");
+  held = false;
+  fx.addon.abortCoreFetch(fx.core);
+  const { answer, log } = await fx.waitFor(take, "the prompt's answer");
+  console.log(JSON.stringify({ stopReason: answer.result?.stopReason ?? null, error: answer.error?.message ?? null, held: seen.held, log }));
   // The parent kills this process; until then the host never answers.
   for (;;) {
     fx.pump();
@@ -105,6 +168,33 @@ async function continueChild(addonPath, home, workspace, sessionId) {
     fx.addon.closeCore(fx.core);
     fx.addon.destroyCore(fx.core);
   }
+}
+
+// This process's pipe descriptors, as "fd:pipe:[inode]": Linux only.
+function pipeDescriptors() {
+  const pipes = [];
+  for (const fd of readdirSync("/proc/self/fd")) {
+    let target = "";
+    try {
+      target = readlinkSync(`/proc/self/fd/${fd}`);
+    } catch {
+      continue;
+    }
+    if (target.startsWith("pipe:")) pipes.push(`${fd}:${target}`);
+  }
+  return pipes;
+}
+
+async function destroyChild(addonPath, home, workspace) {
+  const before = pipeDescriptors();
+  const fx = openCore(addonPath, home, workspace);
+  assert.ok((await fx.request("initialize", { protocolVersion: 1, clientCapabilities: {} })).result);
+  assert.ok((await fx.request("session/new", { cwd: workspace, mcpServers: [] })).result.sessionId);
+  const open = pipeDescriptors().filter((pipe) => !before.includes(pipe));
+  fx.addon.closeCore(fx.core);
+  fx.addon.destroyCore(fx.core);
+  const left = pipeDescriptors().filter((pipe) => !before.includes(pipe));
+  console.log(JSON.stringify({ opened: open.length, left }));
 }
 
 function child(args, label) {
@@ -145,6 +235,34 @@ function kinds(log) {
   return log.split("\n").filter((line) => line.endsWith("}")).map((line) => JSON.parse(line).kind);
 }
 
+// The log's last turn: whether it is still open, and how it ended.
+function lastTurn(log) {
+  let open = false;
+  let end = null;
+  for (const line of log.split("\n")) {
+    if (!line.endsWith("}")) continue;
+    const record = JSON.parse(line);
+    if (record.kind === "turn_started") {
+      open = true;
+      end = null;
+    } else if (record.kind === "turn_committed") {
+      open = false;
+      end = "committed";
+    } else if (record.kind === "turn_interrupted") {
+      open = false;
+      end = record.reason;
+    }
+  }
+  return { open, end };
+}
+
+async function nextStartSendsNothing(addonPath, home, workspace, sessionId) {
+  const next = child(["--continue", addonPath, home, workspace, sessionId], "the next start");
+  const answer = await next.line((message) => "requests" in message);
+  assert.equal((await next.exited).code, 0);
+  assert.deepEqual(answer, { error: "No interrupted turn to resume", requests: 0 });
+}
+
 async function parent(addonPath) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "libfx-cancel-mark-")));
   const home = join(root, "home");
@@ -155,7 +273,7 @@ async function parent(addonPath) {
     const first = child(["--cancel", addonPath, home, workspace], "the cancelling core");
     const { sessionId } = await first.line((message) => message.sessionId);
     await first.line((message) => message.cancelled);
-    const logPath = join(home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
+    const logPath = logPathOf(home, sessionId);
     const read = () => (existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
     // Killed as soon as the mark is in the log.
     const deadline = Date.now() + STEP_MS;
@@ -164,13 +282,33 @@ async function parent(addonPath) {
     assert.equal((await first.exited).signal, "SIGKILL");
     assert.ok(kinds(read()).includes("turn_cancelling"), "the core wrote no cancel mark");
 
-    const next = child(["--continue", addonPath, home, workspace, sessionId], "the next start");
-    const answer = await next.line((message) => "requests" in message);
-    assert.equal((await next.exited).code, 0);
-    assert.deepEqual(answer, { error: "No interrupted turn to resume", requests: 0 });
+    await nextStartSendsNothing(addonPath, home, workspace, sessionId);
     const ends = read().split("\n").filter((line) => line.includes('"kind":"turn_interrupted"')).map((line) => JSON.parse(line).reason);
     assert.equal(ends.at(-1), "cancel");
     console.log("native core cancel mark passed: a killed host's cancelled turn ends cancelled and the next start sends nothing");
+
+    const answeredHome = join(root, "answered-home");
+    mkdirSync(join(answeredHome, ".fx"), { recursive: true });
+    const answered = child(["--answered", addonPath, answeredHome, workspace], "the answered core");
+    const answeredSession = (await answered.line((message) => message.sessionId)).sessionId;
+    const seen = await answered.line((message) => "stopReason" in message);
+    answered.proc.kill("SIGKILL");
+    assert.equal((await answered.exited).signal, "SIGKILL");
+    assert.deepEqual({ stopReason: seen.stopReason, error: seen.error }, { stopReason: "cancelled", error: null });
+    const heldNote = seen.held ? ", while the host still held the turn's model request" : "";
+    assert.deepEqual(lastTurn(seen.log), { open: false, end: "cancel" }, `the core said cancelled before the turn's end was in its log${heldNote}`);
+    await nextStartSendsNothing(addonPath, answeredHome, workspace, answeredSession);
+    console.log("native core cancel answer passed: the turn's end is in the log when the core says cancelled, and the next start sends nothing");
+
+    if (process.platform === "linux") {
+      const destroyed = child(["--destroy", addonPath, home, workspace], "the destroyed engine");
+      const pipes = await destroyed.line((message) => "left" in message);
+      assert.equal((await destroyed.exited).code, 0);
+      assert.deepEqual(pipes.left, [], `the destroyed engine left pipe descriptors open, of ${pipes.opened} it opened`);
+      console.log("native core destroy passed: the destroyed engine keeps no pipe");
+    } else {
+      console.log("native core destroy skipped: it reads /proc/self/fd");
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

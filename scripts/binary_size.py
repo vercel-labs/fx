@@ -7,6 +7,8 @@ import pathlib
 import re
 from collections.abc import Sequence
 
+from scripts.zig_imports import display
+
 
 MIB = 1_048_576
 DEFAULT_WARNING_BYTES = 52_429
@@ -286,7 +288,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             warning_bytes=args.warning_bytes,
         )
     except BinarySizeError as error:
-        raise SystemExit(str(error)) from error
+        # The error names paths from the command line.
+        raise SystemExit(display(str(error))) from error
 
     args.output_json.parent.mkdir(parents=True, exist_ok=True)
     args.output_markdown.parent.mkdir(parents=True, exist_ok=True)

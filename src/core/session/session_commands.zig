@@ -174,6 +174,12 @@ fn postCommitResolutionError(
             .invalid_additional_directories => return error.InvalidSettingsFormat,
             .invalid_skill_symlink_authorities,
             .invalid_ultrafast_mode_override,
+            .invalid_provider_order_override,
+            .invalid_provider_strict_override,
+            .invalid_review_model_override,
+            .invalid_permission_mode_override,
+            .invalid_max_agent_steps_override,
+            .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
             .ignored_project_user_only_setting,
@@ -328,6 +334,8 @@ pub fn Commands(comptime App: type) type {
         fn statusSnapshot(app: *App, agent: *AppAgent, preferred: ?types.CredentialSource, settings_error: ?[]const u8) !info_panel.Snapshot {
             const provider = provider_runtime.providerOf(app, agent);
             const auth = app.auth.statusSnapshot(provider, preferred);
+            const auth_help = try auth.missingHelpFor(app.alloc, .interactive, provider_runtime.configuredDefinition(app, provider));
+            defer if (auth_help) |text| app.alloc.free(text);
             const fx_home = try profile_paths.activeRoot(app.alloc, io_mod.homeDir());
             defer if (fx_home) |path| app.alloc.free(path);
             const session = shellSession(agent);
@@ -342,7 +350,7 @@ pub fn Commands(comptime App: type) type {
                 .build_channel = if (@hasDecl(App, "build_update_channel")) App.build_update_channel.label() else "stable",
                 .build_revision = if (@hasDecl(App, "build_revision")) App.build_revision else "",
                 .auth = auth,
-                .auth_help = auth.missingHelp(.interactive),
+                .auth_help = auth_help,
                 .permission_mode = app_permission_runtime.Runtime(App).viewOf(app, agent).mode,
                 .workspace_root = app.workspace_root,
                 .session = session,
@@ -351,7 +359,7 @@ pub fn Commands(comptime App: type) type {
                 .history_turns = agent.session.historyLen(),
                 .session_permission_grants = app_permission_runtime.Runtime(App).liveGrantCount(app, agent),
                 .agent_step_limit = app.agent_step_limit,
-                .ultrafast_requested = agent.worker.agent_turn_settings.ultrafast_mode,
+                .ultrafast_requested = agent.worker.ultrafastMode(),
             };
             var arena = std.heap.ArenaAllocator.init(app.alloc);
             errdefer arena.deinit();
@@ -872,7 +880,7 @@ pub fn Commands(comptime App: type) type {
         /// Reports the request, except that a model fx knows has no Ultrafast says so while nothing is requested.
         /// An active request always shows, because the footer and every prompt still use it.
         fn writeUltrafastStatus(app: *App, agent: *AppAgent) !void {
-            if (!agent.worker.agent_turn_settings.ultrafast_mode and ultrafastAvailabilityOf(app, agent) == .missing) {
+            if (!agent.worker.ultrafastMode() and ultrafastAvailabilityOf(app, agent) == .missing) {
                 try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = ultrafast_unavailable_notice }, true);
                 app.shell.render_requests.request(.footer);
                 return;
@@ -880,7 +888,7 @@ pub fn Commands(comptime App: type) type {
             try app.writeDomainNotice(.{
                 .topic = "ultrafast",
                 .tone = .neutral,
-                .body = if (agent.worker.agent_turn_settings.ultrafast_mode) "requested: on" else "requested: off",
+                .body = if (agent.worker.ultrafastMode()) "requested: on" else "requested: off",
             }, true);
         }
 
@@ -957,7 +965,7 @@ pub fn Commands(comptime App: type) type {
         pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             const availability = ultrafastAvailabilityOf(app, agent);
             const applies = !enabled or availability == .available;
-            if (enabled != agent.worker.agent_turn_settings.ultrafast_mode and applies) {
+            if (enabled != agent.worker.ultrafastMode() and applies) {
                 if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.ultrafast_mode, enabled))) return;
             }
             try applyUltrafastModeFrom(app, agent, enabled, availability, true, true);
@@ -989,18 +997,17 @@ pub fn Commands(comptime App: type) type {
         /// Applies fast mode from `availability`, the one read its caller decided on.
         fn applyFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
             const previous = fastModeOf(app, agent);
-            const previous_ultrafast = agent.worker.agent_turn_settings.ultrafast_mode;
+            const previous_ultrafast = agent.worker.ultrafastMode();
+            // Fast mode on turns ultrafast off.
+            const ultrafast = previous_ultrafast and !enabled;
             storeFastMode(app, agent, enabled);
             if (enabled) {
-                agent.worker.agent_turn_settings.ultrafast_mode = false;
                 if (comptime agents.hasAgentField(App, "session_persistence")) {
                     agent.session_persistence.process_ultrafast_override = false;
                 }
             }
             agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
-            if (previous_ultrafast != agent.worker.agent_turn_settings.ultrafast_mode) {
-                agent.worker.syncQueuedPromptUltrafastMode(agent.worker.agent_turn_settings.ultrafast_mode);
-            }
+            if (previous_ultrafast != ultrafast) agent.worker.syncQueuedPromptUltrafastMode(ultrafast);
             debug_trace.logf(
                 "session",
                 "fast mode changed old={s} new={s} ultrafast_old={s} ultrafast_new={s} model={s} supports_fast={s}",
@@ -1008,7 +1015,7 @@ pub fn Commands(comptime App: type) type {
                     if (previous) "true" else "false",
                     if (fastModeOf(app, agent)) "true" else "false",
                     if (previous_ultrafast) "true" else "false",
-                    if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
+                    if (ultrafast) "true" else "false",
                     provider_runtime.modelOf(app, agent),
                     if (availability == .available) "true" else "false",
                 },
@@ -1022,7 +1029,7 @@ pub fn Commands(comptime App: type) type {
                         .provider = provider_runtime.providerOf(app, agent),
                         .model = provider_runtime.modelOf(app, agent),
                         .fast_mode = fastModeOf(app, agent),
-                        .ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode,
+                        .ultrafast_mode = ultrafast,
                     },
                     "fast",
                     !announce,
@@ -1058,7 +1065,7 @@ pub fn Commands(comptime App: type) type {
             if (enabled and refused != null) {
                 // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
                 if (announce) {
-                    if (agent.worker.agent_turn_settings.ultrafast_mode) {
+                    if (agent.worker.ultrafastMode()) {
                         try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
                     } else {
                         try writeUltrafastOnRefused(app, refused.?);
@@ -1068,21 +1075,20 @@ pub fn Commands(comptime App: type) type {
                 return;
             }
 
-            const previous_ultrafast = agent.worker.agent_turn_settings.ultrafast_mode;
+            const previous_ultrafast = agent.worker.ultrafastMode();
             const previous_fast = fastModeOf(app, agent);
-            agent.worker.agent_turn_settings.ultrafast_mode = enabled;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.process_ultrafast_override = enabled;
             }
             if (enabled) storeFastMode(app, agent, false);
-            agent.worker.syncQueuedPromptUltrafastMode(agent.worker.agent_turn_settings.ultrafast_mode);
+            agent.worker.syncQueuedPromptUltrafastMode(enabled);
             if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
             debug_trace.logf(
                 "session",
                 "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} availability={s}",
                 .{
                     if (previous_ultrafast) "true" else "false",
-                    if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
+                    if (enabled) "true" else "false",
                     if (previous_fast) "true" else "false",
                     if (fastModeOf(app, agent)) "true" else "false",
                     provider_runtime.modelOf(app, agent),
@@ -1098,7 +1104,7 @@ pub fn Commands(comptime App: type) type {
                         .provider = provider_runtime.providerOf(app, agent),
                         .model = provider_runtime.modelOf(app, agent),
                         .fast_mode = fastModeOf(app, agent),
-                        .ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode,
+                        .ultrafast_mode = enabled,
                     },
                     "ultrafast",
                     !announce,
@@ -1109,7 +1115,7 @@ pub fn Commands(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "ultrafast",
                     .tone = .neutral,
-                    .body = if (agent.worker.agent_turn_settings.ultrafast_mode) "requested on" else "requested off",
+                    .body = if (enabled) "requested on" else "requested off",
                 }, true);
                 if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
             }
@@ -1152,6 +1158,13 @@ pub fn Commands(comptime App: type) type {
 
         fn applyEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, report: EffortReport, persist: bool) !void {
             agent.effort = effort;
+            // The person's latest choice wins over a launch --effort, also
+            // in the sessions this launch opens later.
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                agent.session_persistence.process_effort_override = null;
+                agent.session_persistence.launch_effort_choice = null;
+                agent.session_persistence.launch_choices.effort = null;
+            }
             agent.worker.syncQueuedPromptEffort(agent.effort);
 
             if (persist) {
@@ -1331,7 +1344,7 @@ pub fn Commands(comptime App: type) type {
 
         fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
             const speed = pickedSpeed(app, agent, pick.model, capabilities, pick.fast_mode, pick.ultrafast_mode);
-            const ultrafast_now = agent.worker.agent_turn_settings.ultrafast_mode;
+            const ultrafast_now = agent.worker.ultrafastMode();
             const fast_now = fastModeOf(app, agent);
             if (speed.ultrafast and !ultrafast_now) return .{ .setting = .ultrafast_mode, .enabled = true };
             if (speed.fast and !fast_now) return .{ .setting = .fast_mode, .enabled = true };
@@ -1728,7 +1741,7 @@ pub fn Commands(comptime App: type) type {
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
             }
-            if (model_changed and agent.worker.agent_turn_settings.ultrafast_mode) {
+            if (model_changed and agent.worker.ultrafastMode()) {
                 try applyUltrafastMode(app, agent, false, false, false);
             }
             if (change.announce) try announceModelSelection(app, agent);
@@ -1739,7 +1752,7 @@ pub fn Commands(comptime App: type) type {
                     .provider = provider_runtime.providerOf(app, agent),
                     .model = change.to,
                     .fast_mode = fastModeOf(app, agent),
-                    .ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode,
+                    .ultrafast_mode = agent.worker.ultrafastMode(),
                 },
                 "model",
                 !change.announce,
@@ -1767,11 +1780,11 @@ pub fn Commands(comptime App: type) type {
             if (speed.fast != fastModeOf(app, agent)) {
                 try applyFastModeFrom(app, agent, speed.fast, model_capabilities.fastAvailability(capabilities, provider), false, false);
             }
-            if (speed.ultrafast != agent.worker.agent_turn_settings.ultrafast_mode) {
+            if (speed.ultrafast != agent.worker.ultrafastMode()) {
                 try applyUltrafastModeFrom(app, agent, speed.ultrafast, model_capabilities.ultrafastAvailability(capabilities, provider, model), false, false);
             }
             patch.fast_mode = fastModeOf(app, agent);
-            patch.ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode;
+            patch.ultrafast_mode = agent.worker.ultrafastMode();
             try announceModelSelectionFrom(app, agent, model, capabilities);
             try persistPreferenceTargets(app, agent, patch, "model picker", false);
             // A view that changed a waiting subagent's model continues that
@@ -1876,7 +1889,7 @@ pub fn Commands(comptime App: type) type {
         /// subagent, since that choice never reaches the agent on screen.
         /// Caller owns the returned text.
         fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) ![]u8 {
-            const speed: []const u8 = if (agent.worker.agent_turn_settings.ultrafast_mode)
+            const speed: []const u8 = if (agent.worker.ultrafastMode())
                 "ultrafast"
             else if (fastModeOf(app, agent) or capabilities.intrinsic_fast)
                 "fast"
@@ -1939,7 +1952,7 @@ pub fn Commands(comptime App: type) type {
         /// Whether the agent's speed setting sends a model with `capabilities` at a speed Token
         /// Pass credit does not pay for.
         fn tokenPassModelRunsFast(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities) bool {
-            return agent.worker.agent_turn_settings.ultrafast_mode or
+            return agent.worker.ultrafastMode() or
                 (fastModeOf(app, agent) and capabilities.supports_fast_mode);
         }
 
@@ -2356,9 +2369,7 @@ const FakeWorker = struct {
     synced_model_alloc: ?std.mem.Allocator = null,
     synced_fast_mode: ?bool = null,
     fast_sync_count: usize = 0,
-    agent_turn_settings: struct {
-        ultrafast_mode: bool = false,
-    } = .{},
+    ultrafast_mode: bool = false,
     synced_ultrafast_mode: ?bool = null,
     ultrafast_sync_count: usize = 0,
     synced_effort: ?types.ReasoningEffort = null,
@@ -2395,8 +2406,13 @@ const FakeWorker = struct {
     }
 
     fn syncQueuedPromptUltrafastMode(self: *FakeWorker, enabled: bool) void {
+        self.ultrafast_mode = enabled;
         self.synced_ultrafast_mode = enabled;
         self.ultrafast_sync_count += 1;
+    }
+
+    fn ultrafastMode(self: *const FakeWorker) bool {
+        return self.ultrafast_mode;
     }
 
     fn syncQueuedPromptEffort(self: *FakeWorker, effort: types.ReasoningEffort) void {
@@ -3481,7 +3497,7 @@ test "session_commands rejects invalid ultrafast payloads without changing the r
 
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "status on");
 
-    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(!app.agent().worker.ultrafast_mode);
     try expectTranscriptContains(&app, "usage: /ultrafast [on|off|status]");
 }
 
@@ -3494,7 +3510,7 @@ test "session_commands /ultrafast on a model without Ultrafast says so once inst
 
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
-        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(!app.agent().worker.ultrafast_mode);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), unavailable));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "ultrafast:"));
@@ -3523,11 +3539,11 @@ test "session_commands /ultrafast status never hides an active request" {
         for ([_][]const u8{ "", "status" }) |payload| {
             var app = try FakeApp.init(alloc, "/tmp/workspace", model);
             defer app.deinit();
-            app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+            app.agent().worker.ultrafast_mode = true;
 
             try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
-            try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+            try std.testing.expect(app.agent().worker.ultrafast_mode);
             try expectTranscriptContains(&app, "* ultrafast: requested: on");
             try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
         }
@@ -3539,11 +3555,11 @@ test "session_commands /ultrafast on with a request already on reports it instea
     for ([_][]const u8{ "google/gemini-4-neon", "openai/gpt-6-astra" }) |model| {
         var app = try FakeApp.init(alloc, "/tmp/workspace", model);
         defer app.deinit();
-        app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+        app.agent().worker.ultrafast_mode = true;
 
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
 
-        try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(app.agent().worker.ultrafast_mode);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: requested on"));
         try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
         try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
@@ -3571,7 +3587,7 @@ test "session_commands /ultrafast does not say an OpenAI model lacks Ultrafast b
 
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
 
-        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(!app.agent().worker.ultrafast_mode);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), case.notice));
         try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
@@ -3588,7 +3604,7 @@ test "session_commands /ultrafast on an OpenAI model whose loaded catalog entry 
 
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
-        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(!app.agent().worker.ultrafast_mode);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
     }
 }
@@ -3605,7 +3621,7 @@ test "session_commands /ultrafast on refuses a model off the Ultrafast route eve
 
         try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
 
-        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expect(!app.agent().worker.ultrafast_mode);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
         try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
         try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
@@ -3625,7 +3641,7 @@ test "session_commands /ultrafast on decides and explains from one read of the c
 
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
 
-    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(!app.agent().worker.ultrafast_mode);
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(
         u8,
@@ -3644,7 +3660,7 @@ test "session_commands /ultrafast on asks its hook and applies from the same rea
     supported.setGatewayControls("openai/gpt-6-astra", &.{}, false);
     supported.gateway_metadata.supports_ultrafast_mode = true;
     try Commands(FakeApp).handleUltrafast(&supported, (&supported).agent(), "on");
-    try std.testing.expect(supported.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(supported.agent().worker.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 1), supported.capability_reads);
 
     var landing = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
@@ -3653,7 +3669,7 @@ test "session_commands /ultrafast on asks its hook and applies from the same rea
     landing.gateway_metadata.supports_ultrafast_mode = true;
     landing.catalog_misses_left = 1;
     try Commands(FakeApp).handleUltrafast(&landing, (&landing).agent(), "on");
-    try std.testing.expect(!landing.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(!landing.agent().worker.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 1), landing.capability_reads);
     try std.testing.expectEqual(@as(usize, 0), landing.preference_commit_count);
 }
@@ -3669,7 +3685,7 @@ test "session_commands /ultrafast on says still loading from the read it refused
 
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
 
-    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(!app.agent().worker.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(
         u8,
         app.text(),
@@ -3682,11 +3698,11 @@ test "session_commands /ultrafast off on a model without Ultrafast still turns a
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
     defer app.deinit();
-    app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+    app.agent().worker.ultrafast_mode = true;
 
     try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "off");
 
-    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(!app.agent().worker.ultrafast_mode);
     try expectTranscriptContains(&app, "* ultrafast: requested off");
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
@@ -3748,7 +3764,7 @@ test "session_commands applyFastChange refuses fast mode on an unlisted Gateway 
     try Commands(FakeApp).applyFastChange(&app, (&app).agent(), true);
 
     try std.testing.expect(!app.fast_mode);
-    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(!app.agent().worker.ultrafast_mode);
     try std.testing.expect(app.agent().worker.synced_fast_mode == null);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     try expectTranscriptContains(&app, "* fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
@@ -3929,7 +3945,7 @@ test "session_commands picker choice for Ultrafast reads capabilities once" {
 
     try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true });
 
-    try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(app.agent().worker.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
@@ -4277,11 +4293,11 @@ test "plain model switch notice does not report the previous model's speed" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
     defer app.deinit();
-    app.agent().worker.agent_turn_settings.ultrafast_mode = true;
+    app.agent().worker.ultrafast_mode = true;
     app.fail_fetch = true;
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/gpt-6-astra");
     try expectTranscriptContains(&app, "Switched to openai/gpt-6-astra (effort: default, speed: normal)");
-    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(!app.agent().worker.ultrafast_mode);
 }
 
 test "session_commands model picker emits one combined preference transaction" {
@@ -4652,6 +4668,65 @@ test "wait card: the picker's target holds while it is open, and the choice clea
     try std.testing.expect(app.model_choice_target == &child);
     Commands(ModelTargetFakeApp).clearModelChoiceTarget(&app);
     try std.testing.expect(Commands(ModelTargetFakeApp).modelChoiceTarget(&app) == null);
+}
+
+/// Just what a fast or ultrafast change reads and writes, with a real worker.
+const SpeedChangeFakeApp = struct {
+    alloc: std.mem.Allocator,
+    shell: struct {
+        render_requests: render_request.RenderRequestState = .{},
+    } = .{},
+    selected_model: std.ArrayList(u8) = .empty,
+    fast_mode: bool = false,
+    main_agent: agents.Agent = .{},
+
+    pub fn agent(self: *SpeedChangeFakeApp) *agents.Agent {
+        return &self.main_agent;
+    }
+
+    pub fn writeDomainNotice(_: *SpeedChangeFakeApp, _: types.SemanticNotice, _: bool) !void {}
+
+    // The test neither saves a change nor reports a failure to save one.
+    pub fn persistRuntimePreferences(_: *SpeedChangeFakeApp, _: anytype, _: app_session_runtime.SessionPreferencePatch) app_session_runtime.PreferenceCommitResult {
+        return .{};
+    }
+
+    pub fn loadDetailedSettingsForNotice(_: *SpeedChangeFakeApp) !config_runtime.DetailedSettings {
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "a fast or ultrafast change writes the worker's settings under its lock while its thread reads them" {
+    // A worker thread reads its settings under `worker_mutex` while a turn
+    // runs; under -Dsanitize-thread a change made without the lock is a
+    // reported race.
+    const Turns = struct {
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This(), worker: *worker_runtime.WorkerRuntime) void {
+            while (!self.stop.load(.acquire)) {
+                _ = worker.effectiveAgentTurnSettings();
+                worker.settleLaunchEffort(.auto);
+            }
+        }
+    };
+    var app = SpeedChangeFakeApp{ .alloc = std.testing.allocator };
+    const agent = &app.main_agent;
+    var turns: Turns = .{};
+    const thread = try std.Thread.spawn(.{}, Turns.run, .{ &turns, &agent.worker });
+    defer thread.join();
+    defer turns.stop.store(true, .release);
+
+    const C = Commands(SpeedChangeFakeApp);
+    for (0..200) |_| {
+        try C.applyUltrafastModeFrom(&app, agent, true, .available, false, false);
+        const ultrafast = agent.worker.effectiveAgentTurnSettings();
+        try std.testing.expect(ultrafast.ultrafast_mode and !ultrafast.fast_mode);
+        try C.applyFastModeFrom(&app, agent, true, .available, false, false);
+        // Fast mode on turns ultrafast off.
+        const fast = agent.worker.effectiveAgentTurnSettings();
+        try std.testing.expect(fast.fast_mode and !fast.ultrafast_mode);
+    }
 }
 
 /// Just what a model change's line needs: the agent on screen, a subagent

@@ -1021,11 +1021,15 @@ const fuzz_repair_pieces = [_][]const u8{
     "[]", "[1,\"a\"]", "{}",  "{\"a\":1}", "[",   "{",    "null", "\"x\"", "NaN",  "123456789012345678901234567890", "[[[[1]]]]", "",
 };
 
+/// The most bytes of an input that `fuzzArgumentRepair` reads. A saved input past it
+/// reads as empty.
+const mcp_argument_repair_buffer_bytes = 512;
+
 fn fuzzArgumentRepair(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var raw: [512]u8 = undefined;
+    var raw: [mcp_argument_repair_buffer_bytes]u8 = undefined;
     const text = raw[0..smith.slice(&raw)];
     // The bytes as the arguments, and as a schema.
     try expectRepairLaws(arena, fuzz_repair_schema, text);
@@ -1107,19 +1111,19 @@ test "MCP argument repair keeps its laws on fuzzed schemas and arguments" {
         &.{ .{ .int = 3 }, .{ .int = 0 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 2 }, .{ .int = 9 }, .{ .int = 2 }, .{ .int = 13 }, .{ .int = 2 }, .{ .int = 14 }, .{ .int = 3 }, .{ .int = 0 }, .{ .int = 3 }, .{ .int = 18 }, .{ .int = 1 }, .{ .int = 0 } },
         &.{ .{ .int = 0 }, .{ .int = 2 }, .{ .int = 8 }, .{ .int = 2 }, .{ .int = 6 }, .{ .int = 2 }, .{ .int = 11 }, .{ .int = 2 }, .{ .int = 16 } },
     };
-    try std.testing.fuzz({}, fuzzArgumentRepair, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "",
-            "40",
-            "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
-            "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
-            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
-        }, tails) ++ @import("fuzz_corpus").mcp_argument_repair.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "40",
+        "{\"n\":\"40\",\"i\":\"4.5\",\"b\":\"true\",\"a\":\"[1]\",\"o\":\"{}\",\"s\":\"40\",\"l\":\"40\"}",
+        "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\"},\"a\":{\"type\":\"array\"}}}",
+        "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzArgumentRepair, &seeds);
+    try std.testing.fuzz({}, fuzzArgumentRepair, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_argument_repair.*) });
 }
 
-test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_argument_repair);
+test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_argument_repair, mcp_argument_repair_buffer_bytes);
 }
 
 // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
@@ -1312,10 +1316,14 @@ const DepthScript = struct {
     }
 };
 
+/// The most bytes of an input that `fuzzJsonDepth` reads. A saved input past it
+/// reads as empty.
+const mcp_json_depth_buffer_bytes = 8;
+
 /// A fuzzed server JSON of a chosen site, shape and depth reaches its entry point. Whatever depth it has, the
 /// entry returns, never aborts, refuses it past 128 levels as nested too deep, and keeps it up to 128.
 fn fuzzJsonDepth(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [8]u8 = undefined;
+    var buffer: [mcp_json_depth_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var script: DepthScript = .{ .bytes = buffer[0..len] };
     const alloc = std.testing.allocator;
@@ -1361,8 +1369,8 @@ test "a server's JSON is refused past 128 levels and kept up to it, whatever its
     });
 }
 
-test "every saved input of the mcp_json_depth fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_json_depth);
+test "every saved input of the mcp_json_depth fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_json_depth, mcp_json_depth_buffer_bytes);
 }
 
 test "an error's data nested past the limit is left out and the error is kept, whatever its shape" {

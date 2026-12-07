@@ -101,8 +101,12 @@ test "a session label longer than Rex allows is refused" {
     try std.testing.expect(sessionLabel(arena.allocator(), &long, &out) == null);
 }
 
+/// The most bytes of an input that `fuzzAnswers` reads. A saved input past it
+/// reads as empty.
+const rex_rename_answers_buffer_bytes = 4096;
+
 fn fuzzAnswers(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [rex_rename_answers_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -127,6 +131,6 @@ test "Rex answer readers tolerate arbitrary bytes" {
     });
 }
 
-test "every saved input of the rex_rename_answers fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").rex_rename_answers);
+test "every saved input of the rex_rename_answers fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").rex_rename_answers, rex_rename_answers_buffer_bytes);
 }

@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const session_codec = @import("../session/session_codec.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const http_pool = @import("../shared/http_pool.zig");
 
 const Allocator = std.mem.Allocator;
@@ -142,6 +143,15 @@ fn subagentPreferencesMut(app: anytype, agent: anytype) ?*session_codec.DurableS
     if (agent == &app.main_agent) return null;
     if (agent.session_persistence.session_preferences) |*preferences| return preferences;
     return null;
+}
+
+/// The definition of the custom connection `provider` names, when `app` holds it.
+/// Null for a built-in provider, and for an app without a provider selection.
+pub fn configuredDefinition(app: anytype, id: model_provider.ProviderId) ?*const configured_provider.Definition {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "provider_selection")) return null;
+    if (id != .configured) return null;
+    return app.provider_selection.definitions.get(id.label());
 }
 
 /// The provider of the agent on screen, for main-loop screen code.

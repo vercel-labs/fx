@@ -4,6 +4,7 @@ bytes, resolves it to the file Zig reads, and prints every finding safely."""
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import shutil
@@ -11,8 +12,10 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from scripts import check_boundaries
+from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RAW_CONTROL = (b"\x1b", b"\x07", b"\x9b", b"\xff")
@@ -53,10 +56,22 @@ NAMED_FILES = (
     "src/core/session/session_adapter.zig",
     # The session log's owner, a folder the session-log-writer rule allows.
     "src/core/session_manager/api.zig",
+    # The tmux door.
+    "src/ui/tmux_command.zig",
+    # GatewayRouting's own file, which the gateway-routing rule allows.
+    "src/core/config/model_capabilities.zig",
+    # The turn settings' owner, a file the turn-settings rule allows.
+    "src/core/agent/worker_runtime.zig",
+    # The catalog's owner, a file the capability-resolver rule allows.
+    "src/core/gateway/gateway_provider.zig",
     # The process door's own files and the files its rule names.
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
     ),
+    # The files whose raw thread starts the thread-start rule lists.
+    *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
+    # A file of src/acp, the folder the session-store rule scans.
+    "src/acp/server.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -67,6 +82,20 @@ ODD_NAMES = (
     ("x:y.zig", "x:y.zig", "x:y.zig"),
     ("state\\xff.zig", "state\udcff.zig", "state\\xff.zig"),
 )
+
+
+# Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
+# other repository variable from the developer's shell or a git hook would
+# point git elsewhere (the review and the gate of #4560).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
@@ -84,7 +113,7 @@ class Repo:
         self.path.mkdir()
         git(self.path, "init", "-q")
         (self.path / "scripts").mkdir()
-        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py"):
+        for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json"):
             shutil.copy(ROOT / "scripts" / name, self.path / "scripts" / name)
         for check in (ROOT / "scripts").glob("check-*-boundary.sh"):
             shutil.copy(check, self.path / "scripts" / check.name)
@@ -129,7 +158,9 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door"):
+        # Every rule in the table, so a new rule is checked by being there
+        # and no pull request that adds one edits this line.
+        for name in check_boundaries.RULES:
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -236,6 +267,36 @@ class BoundaryCheckTests(unittest.TestCase):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
+
+    def test_a_git_that_cannot_start_fails_with_the_reason(self) -> None:
+        # The deep review of #4526: with no git that can start on PATH, such
+        # as one whose interpreter is missing, the check ended with a
+        # FileNotFoundError traceback and exit 1. Python tries each PATH
+        # folder in turn, so PATH holds only the tools the check needs.
+        tools = self.repo.path.parent / "tools"
+        tools.mkdir()
+        for name in ("bash", "python3", "zig"):
+            found = shutil.which(name)
+            assert found is not None, name
+            (tools / name).symlink_to(found)
+        (tools / "git").write_text("#!/no/such/interpreter/for/git\n")
+        (tools / "git").chmod(0o755)
+        git(self.repo.path, "add", "-A")
+        result = self.repo.check("compactor", env={**os.environ, "PATH": str(tools)}, add=False)
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertIn(b"boundary check: cannot run git ls-files: ", result.stderr)
+
+    def test_a_git_failure_with_no_message_gives_its_status_alone(self) -> None:
+        # The deep review of #4577: an empty stderr left ": " at the end.
+        cases = {"no message": (b"", "git ls-files failed with status 128"), "a message": (b"fatal: x\n", "git ls-files failed with status 128: fatal: x")}
+        for case, (stderr, message) in cases.items():
+            with self.subTest(case):
+                done = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+                with mock.patch.object(check_boundaries.child_process, "run", return_value=done):
+                    with self.assertRaises(check_boundaries.CheckError) as raised:
+                        check_boundaries.Tree(self.repo.path).files("src")
+                self.assertEqual(message, str(raised.exception))
 
     def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
         # The gate of #4220: with the module folders gone too, the check named
@@ -678,6 +739,74 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
 
 
+    def test_only_the_worker_reads_or_writes_its_turn_settings_outside_tests(self) -> None:
+        # The deep review of #4531: hosts changed agent_turn_settings with no
+        # lock while the worker thread read them, also in code below a test.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": "fn fastMode(self: *W) bool {\n    return self.agent_turn_settings.fast_mode;\n}\n",
+                "src/core/session/speed.zig": (
+                    "fn set(agent: *Agent) void {\n"
+                    "    agent.worker.agent_turn_settings.ultrafast_mode = false;\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    agent.worker.agent_turn_settings.fast_mode = true;\n"
+                    "}\n"
+                    "fn later(agent: *Agent) bool {\n"
+                    "    return agent.worker.agent_turn_settings.fast_mode;\n"
+                    "}\n"
+                    'const note = "agent.worker.agent_turn_settings";\n'
+                    "// .agent_turn_settings in a note\n"
+                    "const Fake = struct {\n"
+                    "    agent_turn_settings: u8 = 0,\n"
+                    "};\n"
+                    # The field named by a string (the gate of #4615).
+                    "fn byName(agent: *Agent) bool {\n"
+                    '    return @field(agent.worker, "agent_turn_settings").fast_mode;\n'
+                    "}\n"
+                    "// @field(agent.worker, \"agent_turn_settings\") in a note\n"
+                    'const field_note = "@field(worker, agent_turn_settings_name)";\n'
+                ),
+            }
+        )
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:2:     agent.worker.agent_turn_settings.ultrafast_mode = false;\n", result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"worker_runtime.zig"):
+            self.assertNotIn(line, result.stderr)
+
+    def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
+        # The deep review of #4553: two ACP checks read `state == .failed`
+        # where the others asked whether the catalog answered.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/gateway/gateway_provider.zig": "pub fn answered(self: *const R) bool {\n    return self.state == .loaded;\n}\n",
+                "src/acp/speed.zig": (
+                    "fn fast(state: *State) bool {\n"
+                    "    if (state.capability_resolver.state == .failed) return true;\n"
+                    "    return state.capability_resolver.answered();\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    try expect(resolver.state == .idle);\n"
+                    "}\n"
+                    'const note = "capability_resolver.state";\n'
+                    "// resolver.state in a note\n"
+                    "const other = session.state;\n"
+                ),
+            }
+        )
+        result = repo.check("capability-resolver")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/acp/speed.zig:2:     if (state.capability_resolver.state == .failed) return true;\n", result.stderr)
+        # Tests ask the one rule too.
+        self.assertIn(b"src/acp/speed.zig:6:     try expect(resolver.state == .idle);\n", result.stderr)
+        for line in (b"speed.zig:3:", b"speed.zig:8:", b"speed.zig:9:", b"speed.zig:10:", b"gateway_provider.zig"):
+            self.assertNotIn(line, result.stderr)
+
     def test_a_request_opened_past_net_proxy_open_is_found(self) -> None:
         repo = Repo(self)
         repo.write(
@@ -799,6 +928,141 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"api.zig", result.stderr)
 
 
+class GatewayRoutingTests(unittest.TestCase):
+    def test_routing_set_by_hand_is_found_in_code_and_tests_and_not_in_its_own_file(self) -> None:
+        text = (
+            "fn config(provider: ProviderId, settings: Settings) Config {\n"
+            "    return .{\n"
+            "        .provider_order = if (provider == .gateway) settings.provider_order else &.{},\n"
+            "        .provider_strict = provider == .gateway and settings.provider_strict,\n"
+            "        .gateway_routing = .on(provider, settings.provider_order, settings.provider_strict),\n"
+            "    };\n"
+            "}\n"
+            "fn summary(provider_options: *Options, settings: Settings) void {\n"
+            "    provider_options.provider_order = settings.provider_order;\n"
+            "    if (provider_options.provider_strict == settings.provider_strict) return;\n"
+            "}\n"
+            "// provider_options.provider_order = settings.provider_order;\n"
+            'test "x" {\n'
+            "    if (job.provider == .gateway) options.provider_strict = true;\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/app/agent.zig": text, "src/core/config/model_capabilities.zig": "fn apply(routed: *Options) void {\n    routed.provider_order = order;\n    options.provider_strict = strict;\n}\n"})
+        result = repo.check("gateway-routing")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (3, 4, 9, 14):
+            self.assertIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
+        # GatewayRouting.on, a comparison, and a comment are not hand routing,
+        # and GatewayRouting's own file may route.
+        for line in (5, 10, 12):
+            self.assertNotIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"model_capabilities.zig:", result.stderr)
+
+
+class SessionStoreTests(unittest.TestCase):
+    def test_the_rule_lists_no_site_that_reaches_a_store(self) -> None:
+        # Sink PR 3a listed the snapshot store's sites, and sink PR 3b moved
+        # them behind the sink: no site of src/acp may reach a store now.
+        for check in check_boundaries.RULES["session-store"]:
+            self.assertEqual((), getattr(check, "allowed_in", ()))
+
+    def test_a_store_import_or_a_reach_into_the_session_log_in_src_acp_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": (
+                    'const libfx_journal = @import("../core/session/libfx_journal.zig");\n'
+                    "fn any(session: anytype) void {\n"
+                    "    switch (session.sink) {\n"
+                    "        inline else => |payload| _ = payload,\n"
+                    "    }\n"
+                    '    _ = @field(session.sink, "v2");\n'
+                    "}\n"
+                    "// switch (session.sink) in a comment\n"
+                    "fn flush(state: anytype, session: anytype) void {\n"
+                    "    _ = beginOutboundRequest(state, .journal);\n"
+                    "    _ = session.sink.journal;\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    switch (session.sink) {}\n"
+                    "}\n"
+                    'extern "fx" fn fx_session_load(id_ptr: [*]const u8, id_len: usize) i32;\n'
+                    'const load = @extern(*const fn () callconv(.c) i32, .{ .name = "fx_session_load" });\n'
+                    'extern "\\x66x" fn fx_session_list(response_ptr: [*]u8, response_cap: usize) i32;\n'
+                    'extern "\\u{66}\\u{78}" fn fx_session_remove(id_ptr: [*]const u8, id_len: usize) i32;\n'
+                    'const note = "an external store";\n'
+                    "const store_pick = server.has_v2_session_store;\n"
+                    "const log_pick = runtime_profile.host.durable_sessions;\n"
+                ),
+                "src/acp/snapshot.zig": (
+                    'const store = @import("../core/session/js_host_session_store.zig");\n'
+                    "fn kept(session: anytype) bool {\n"
+                    "    return session.sink.keeps(.whole_session);\n"
+                    "}\n"
+                    'const persistence = @import("../core/session/session_persistence.zig");\n'
+                    'const journal_wait = @import("../core/hosts/js_host_journal.zig");\n'
+                ),
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        result = repo.check("session-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
+        for line in (3, 6, 16, 17, 18, 19, 21, 22):
+            self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
+        # A comment, an outbound request's kind, a test, the fact a snapshot
+        # keeps, and the sink itself are not. Nor is a reach into the
+        # journal's or the snapshot store's case: those cases are opaque, so
+        # the build refuses it.
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"snapshot.zig:3:", b"session_sink.zig:"):
+            self.assertNotIn(line, result.stderr)
+
+
+class ThreadStartTests(unittest.TestCase):
+    def test_a_raw_thread_start_or_detach_outside_the_list_is_found(self) -> None:
+        listed_path, listed_function = check_boundaries.THREAD_STARTS_BEFORE[1]
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/worker.zig": (
+                    'const std = @import("std");\n'
+                    "const Thread = std.Thread;\n"
+                    "fn start() !void {\n"
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                    "fn startAgain() !void {\n"
+                    "    const t = try Thread.spawn(.{}, run, .{});\n"
+                    "    t.join();\n"
+                    "}\n"
+                    "fn owned(io: std.Io) !void {\n"
+                    "    var task = try io.concurrent(run, .{});\n"
+                    "    task.await(io);\n"
+                    "}\n"
+                    'test "x" {\n'
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                ),
+                # A function the rule lists keeps its start until it moves.
+                listed_path: f'const std = @import("std");\nfn {listed_function}() !void {{\n    _ = try std.Thread.spawn(.{{}}, run, .{{}});\n}}\n',
+            }
+        )
+        result = repo.check("thread-start")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/worker.zig:4:     const thread = try std.Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertIn(b"src/core/worker.zig:5:     thread.detach();", result.stderr)
+        self.assertIn(b"src/core/worker.zig:8:     const t = try Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertNotIn(b"worker.zig:12:", result.stderr)
+        self.assertNotIn(b"worker.zig:16:", result.stderr)
+        self.assertNotIn(listed_path.encode(), result.stderr)
+
+
 class StartDoorTests(unittest.TestCase):
     def test_a_process_started_past_the_door_is_found(self) -> None:
         repo = Repo(self)
@@ -846,6 +1110,168 @@ class StartDoorTests(unittest.TestCase):
         # and the function the rule names are not production starts.
         for line in (b"run.zig:12:", b"run.zig:15:", b"run.zig:18:", b"process_group.zig:", b"app_entry_runtime.zig:3:"):
             self.assertNotIn(line, result.stderr)
+
+
+class TmuxDoorTests(unittest.TestCase):
+    """Only src/ui/tmux_command.zig runs tmux (FXC-3256): a unit test that ran
+    tmux itself cleared a live pane's history on the developer's server."""
+
+    def test_a_tmux_call_past_the_door_is_found_in_code_and_tests(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/pane.zig": (
+                    'const std = @import("std");\n'
+                    "fn check(gpa: std.mem.Allocator, io: std.Io) !void {\n"
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "tmux", "capture-pane", "-p" } });\n'
+                    "    const argv = [_][]const u8{\n"
+                    '        "tmux",\n'
+                    '        "clear-history",\n'
+                    "    };\n"
+                    "    _ = argv;\n"
+                    '    const exe = "tmux";\n'
+                    "    _ = exe;\n"
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "tmux kill-server" } });\n'
+                    '    _ = try std.process.run(gpa, io, .{ .argv = &.{ "/usr/bin/tmux", "ls" } });\n'
+                    "}\n"
+                    'test "the pane clears" {\n'
+                    '    _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });\n'
+                    '    _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });\n'
+                    "}\n"
+                ),
+                # Names that are not a tmux command: a TERM value, a message,
+                # and a test's name.
+                "src/ui/term.zig": (
+                    'const std = @import("std");\n'
+                    'fn inTmux(term: []const u8) bool {\n'
+                    '    return std.mem.startsWith(u8, term, "tmux");\n'
+                    "}\n"
+                    'const note = "tmux can\'t pass clipboard images to fx";\n'
+                    'test "tmux history clear keeps pane modes" {\n'
+                    '    try std.testing.expect(inTmux("tmux"));\n'
+                    "}\n"
+                ),
+                # The door itself.
+                "src/ui/tmux_command.zig": 'const argv = .{ "tmux", "-S", "s" };\n',
+            }
+        )
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (
+            b'src/ui/pane.zig:3:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "tmux", "capture-pane", "-p" } });',
+            b'src/ui/pane.zig:5:         "tmux",',
+            b'src/ui/pane.zig:9:     const exe = "tmux";',
+            b'src/ui/pane.zig:11:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "sh", "-c", "tmux kill-server" } });',
+            b'src/ui/pane.zig:12:     _ = try std.process.run(gpa, io, .{ .argv = &.{ "/usr/bin/tmux", "ls" } });',
+            # In a test too.
+            b'src/ui/pane.zig:15:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "tmux", "clear-history", "-t", "%0" } });',
+            b'src/ui/pane.zig:16:     _ = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "sh", "-c", "tmux -L x ls" } });',
+        ):
+            self.assertIn(line, result.stderr)
+        for line in (b"src/ui/term.zig:", b"src/ui/tmux_command.zig:", b"pane.zig:6:"):
+            self.assertNotIn(line, result.stderr)
+
+
+    def test_more_forms_of_a_tmux_call_are_found_and_names_that_run_nothing_are_not(self) -> None:
+        # The forms the test-review of #4482 found missed, and the names it
+        # found flagged that run nothing.
+        found = (
+            'try argv.append(gpa, "tmux");',
+            'argv.appendAssumeCapacity("tmux");',
+            '_ = try runProgram("tmux", &.{"kill-server"});',
+            'const exe = io_mod.getenv("FX_TMUX") orelse "tmux";',
+            'if (ok) return "tmux";',
+            'const exe = "tmux";',
+            '_ = .{ "env", "-u", "TMUX", "tmux", "ls" };',
+            '_ = .{ "sh", "-c", "tmux clearhist -t %0" };',
+            '_ = .{ "sh", "-c", "tmux capturep -p -t %0" };',
+            '_ = .{ "sh", "-c", "tmux ls" };',
+            '_ = .{ "sh", "-c", "tmux attach" };',
+            "_ = .{ \"sh\", \"-c\", \"tmux run 'clear-history'\" };",
+            '_ = .{ "sh", "-c", "exec tmux kill-server" };',
+            '_ = .{ "sh", "-c", "cd /tmp && tmux kill-server" };',
+            '_ = .{ "sh", "-c", "TMUX= tmux kill-server" };',
+            '_ = .{ "sh", "-c", "tmux -2 kill-server" };',
+            '_ = .{ "sh", "-c", "/usr/bin/tmux kill-server" };',
+            # The forms its second round found missed.
+            '_ = .{ .argv = &.{ "/usr/bin/env", "tmux", "kill-server" } };',
+            '_ = .{ .argv = &.{ "nice", "tmux", "kill-server" } };',
+            'try runProgram(gpa, "tmux", &.{"kill-server"});',
+            'try runCmd(.{ .program = "tmux", .args = &.{"kill-server"} });',
+            'argv[0] = "tmux";',
+            'exe = "tmux";',
+            'const fallback = if (custom) |name| name else "tmux";',
+            'const caught = getName() catch "tmux";',
+            'try argv.insert(gpa, 0, "tmux");',
+            # Shell operators right after the command, and a command in a
+            # shell variable, from its third round.
+            '_ = .{ "sh", "-c", "tmux kill-server; true" };',
+            '_ = .{ "sh", "-c", "tmux kill-server>/dev/null 2>&1" };',
+            '_ = .{ "sh", "-c", "tmux kill-server||true" };',
+            '_ = .{ "sh", "-c", "(tmux kill-server)" };',
+            '_ = .{ "sh", "-c", "echo $(tmux ls)" };',
+            '_ = .{ "sh", "-c", "tmux ls|grep fx" };',
+            '_ = .{ "sh", "-c", "tmux \\"$@\\"" };',
+            '_ = .{ "sh", "-c", "tmux $cmd" };',
+            "    \\\\tmux kill-server",
+        )
+        clean = (
+            'const supported = std.mem.startsWith(u8, term, "tmux");',
+            'const note = "tmux can\'t pass clipboard images to fx";',
+            '_ = supportedFor(.{ .term = "tmux", .term_program = "ghostty" });',
+            '_ = restore(.{ .tmux = "tmux" });',
+            'const hint = "tmux allow-passthrough is off, so images do not show";',
+            '_ = normalExitRestoreSequenceWithProgress("tmux", true);',
+            # Prose that names tmux before an English word.
+            'const has = "tmux has no clipboard here";',
+            'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
+            'const narrow = "the tmux display is narrower than fx needs";',
+            'const files = "tmux ls-files is not a tmux command";',
+            # A comment after a string runs nothing (#4482 deep review F4),
+            # nor does one on its own line.
+            'const x = "ok"; // never runs tmux kill-server',
+            '_ = .{ "a", "b" }; // "tmux", "ls"',
+            '// _ = .{ "sh", "-c", "tmux kill-server" };',
+        )
+        lines = ['const std = @import("std");', "fn found() !void {"]
+        lines += list(found[:-1]) + ["    const s =", found[-1], "    ;", "}", "fn clean() void {"] + list(clean) + ["}"]
+        repo = Repo(self)
+        repo.write({"src/ui/forms.zig": "\n".join(lines) + "\n"})
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        stderr = result.stderr.decode("utf-8", "surrogateescape")
+        reported = {int(line.split(":")[1]) for line in stderr.splitlines() if line.startswith("src/ui/forms.zig:")}
+        found_lines = set(range(3, 3 + len(found) - 1)) | {3 + len(found)}
+        clean_start = 3 + len(found) + 4
+        self.assertEqual(found_lines, reported, stderr)
+        self.assertFalse(reported & set(range(clean_start, clean_start + len(clean))), stderr)
+
+    def test_the_rule_catches_the_cases_the_test_call_scan_catches(self) -> None:
+        # tests/e2e/tmux-helpers.test.ts runs the same cases through
+        # tests/e2e/tmux-call-scan.ts; the #4557 deep review found the rule
+        # missed "tmux -Ldefault" and "tmux -uS" that the scan caught.
+        cases = json.loads((ROOT / "scripts" / "tmux_scan_cases.json").read_text(encoding="utf-8"))
+
+        def zig_string(text: str) -> str:
+            return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+        lines = ['const std = @import("std");']
+        expected: dict[int, str] = {}
+        for kind in ("shell", "argv"):
+            for verdict in ("catch", "pass"):
+                for case in cases[kind][verdict]:
+                    value = zig_string(case) if kind == "shell" else ".{ " + ", ".join(zig_string(word) for word in case) + " }"
+                    lines.append(f"pub const {kind}_{len(lines)} = {value};")
+                    expected[len(lines)] = verdict
+        repo = Repo(self)
+        repo.write({"src/ui/cases.zig": "\n".join(lines) + "\n"})
+        result = repo.check("tmux-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        stderr = result.stderr.decode("utf-8", "surrogateescape")
+        reported = {int(line.split(":")[1]) for line in stderr.splitlines() if line.startswith("src/ui/cases.zig:")}
+        for number, verdict in expected.items():
+            with self.subTest(line=lines[number - 1]):
+                self.assertEqual(verdict == "catch", number in reported, stderr)
 
 
 class NameFrontDoorTests(unittest.TestCase):

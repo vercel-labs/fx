@@ -769,23 +769,27 @@ fn expectCutLaws(value: []const u8, budget: usize, valid_utf8: bool) !void {
 test "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes" {
     // Each value under no budget, a budget of 3 bytes (inside a multi-byte letter), and the most budget.
     const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 3 }}, &.{.{ .int = 600 }} };
-    try std.testing.fuzz({}, fuzzTraceCuts, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "",
-            "plain text",
-            "\xc3\xa9\xc3\xa9\xc3\xa9",
-            "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
-            "\x80\x80\xff\xc3",
-        }, tails) ++ @import("fuzz_corpus").trace_cuts.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "plain text",
+        "\xc3\xa9\xc3\xa9\xc3\xa9",
+        "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
+        "\x80\x80\xff\xc3",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzTraceCuts, &seeds);
+    try std.testing.fuzz({}, fuzzTraceCuts, .{ .corpus = &(seeds ++ @import("fuzz_corpus").trace_cuts.*) });
 }
 
-test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_cuts);
+test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_cuts, trace_cuts_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzTraceCuts` reads. A saved input past it
+/// reads as empty.
+const trace_cuts_buffer_bytes = 512;
 
 fn fuzzTraceCuts(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [trace_cuts_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const value = buffer[0..len];
     const budget = smith.valueRangeAtMost(u16, 0, 600);

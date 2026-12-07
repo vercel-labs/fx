@@ -24,6 +24,7 @@ const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
+const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const provider_runtime = @import("provider_runtime.zig");
@@ -39,6 +40,7 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const testing_threads = @import("../shared/testing_threads.zig");
 const activity_status = @import("../output/activity_status.zig");
@@ -673,6 +675,9 @@ pub const Handoffs = struct {
     /// every slot thread waiting for a hand-off is released.
     closed: bool = false,
     posts: std.ArrayList(*Post) = .empty,
+    /// Signaled under `mutex` when a slot thread queues a post or withdraws
+    /// one, for a test that waits for the list to change.
+    changed: std.Io.Condition = .init,
     /// Children's reports for the agents that own their hosts, in the order
     /// they were posted.
     reports: std.ArrayList(*ReportPost) = .empty,
@@ -867,6 +872,7 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         // A cancel that is already set never queues the post, so the main loop cannot take it.
         if (handoffs.closed or cancel.load(.seq_cst)) return error.Cancelled;
         try handoffs.posts.append(handoff_alloc, post);
+        handoffs.changed.broadcast(io_mod.getIo());
     }
     while (true) {
         switch (post.state.load(.acquire)) {
@@ -904,6 +910,7 @@ fn withdraw(handoffs: *Handoffs, post: *Post) bool {
     defer handoffs.mutex.unlock(io_mod.getIo());
     for (handoffs.posts.items, 0..) |item, index| if (item == post) {
         _ = handoffs.posts.orderedRemove(index);
+        handoffs.changed.broadcast(io_mod.getIo());
         return true;
     };
     return false;
@@ -1596,7 +1603,7 @@ pub fn Runtime(comptime App: type) type {
         fn modelPickerHolds(app: *App) bool {
             if (comptime !@hasField(App, "input_runtime")) return false;
             const input = &app.input_runtime;
-            return input.picker.activeModelPickerQuery(&input.edit_state) != null;
+            return input.picker.activeModelCommand(&input.edit_state) != null;
         }
 
         /// Whether the view holds the `/model` picker for a subagent's wait.
@@ -3689,6 +3696,17 @@ pub fn Runtime(comptime App: type) type {
             return if (child) |value| value.id else "main";
         }
 
+        /// Drops the prompts each child agent, instance or subagent, waited to send, which no worker had, and
+        /// returns how many, for the exit line that says they were not sent (R3.8). Runs before
+        /// `shutdownChildren`, whose teardown then finds none.
+        pub fn discardChildSubmissions(app: *App) usize {
+            var dropped: usize = 0;
+            for (app.child_agents.items) |child| {
+                dropped += input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, &child.agent, "shutdown");
+            }
+            return dropped;
+        }
+
         /// Stops every child agent and closes its session, each in its own
         /// context: its worker stops and is joined, its last finished turns are
         /// saved, its session closes, and its state is freed. Runs before main's
@@ -4274,11 +4292,13 @@ pub fn Runtime(comptime App: type) type {
             const first = &app.main_agent;
             try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
+            dropInterruptedTurnHintOnClose(first);
             // A close the user chose leaves no monitors to restart, as a quit
             // does; after it no session is left to name the record by. It
             // clears the record only once the close can no longer fail and
             // leave this instance open with its monitors running.
             if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
+            dropUnsentPrompts(app, first);
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
@@ -4300,6 +4320,16 @@ pub fn Runtime(comptime App: type) type {
             if (intent == .none) return;
             debug_trace.logf("host", "resume_handoff_dropped reason=instance_closed instance={s} intent={s}", .{ name, @tagName(intent) });
             agent.session_persistence.resume_handoff_intent = .none;
+        }
+
+        /// The close resets the first instance, flag included, so the check
+        /// after the first frame (`collectInterruptedTurnHint`) would never
+        /// see a hint still waiting: the close drops it and says so
+        /// (`RULES.md` R3.8).
+        fn dropInterruptedTurnHintOnClose(first: *AppAgent) void {
+            if (!first.session_persistence.interrupted_turn_hint_pending) return;
+            first.session_persistence.interrupted_turn_hint_pending = false;
+            debug_trace.logf("session", "event=interrupted_turn_hint_dropped reason=first_instance_closed", .{});
         }
 
         /// Moves a resume request made on a subagent's screen to the instance
@@ -4419,6 +4449,14 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// Drops the prompts `agent` waited to send, which its worker never had, and says how many on the agent
+        /// that stays on screen (R3.8). It runs outside `agent`'s own screen, so the notice is not written into the
+        /// transcript that closes. At exit, `discardChildSubmissions` counts them for the exit line instead.
+        fn dropUnsentPrompts(app: *App, agent: *AppAgent) void {
+            const dropped = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
+            app_session_runtime.Runtime(App).noteUnsentPrompts(app, dropped);
+        }
+
         /// What an agent that leaves takes with it, in the one step both
         /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
         /// can take its address: a clipboard read it started finishes without
@@ -4456,6 +4494,7 @@ pub fn Runtime(comptime App: type) type {
             // its worker whole, so it reads no freed memory, rather than
             // freezing the screen.
             const released = child.bound.waitReleased(releaseTimeoutMs());
+            dropUnsentPrompts(app, &child.agent);
             const closed = if (released) visit(app, child, {}, shutdownInContext) else visit(app, child, {}, closeInContext);
             closed catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
@@ -4530,13 +4569,15 @@ pub fn Runtime(comptime App: type) type {
             endRun(run, outcome);
         }
 
-        /// The user stops a subagent's turn on its own screen (Esc, or
-        /// cancelling its approval or question) while it works for its
-        /// parent: the other agents' messages waiting in its queue are
-        /// dropped, and its parent's host drops those waiting there
-        /// (`subagent_tool_host.Runtime.userStopped`). A turn the user
-        /// started there has no parent's messages behind it.
+        /// The user stops a turn on its screen (Esc, cancelling its approval
+        /// or question, or a subagent card's cancel): the turn's own log
+        /// keeps the cancel, main's or a subagent's (D108). For a subagent's
+        /// turn while it works for its parent, the other agents' messages
+        /// waiting in its queue are dropped, and its parent's host drops
+        /// those waiting there (`subagent_tool_host.Runtime.userStopped`). A
+        /// turn the user started there has no parent's messages behind it.
         pub fn noteUserStop(app: *App, agent: *AppAgent) void {
+            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
@@ -4750,12 +4791,11 @@ pub fn Runtime(comptime App: type) type {
         /// unchanged and the caller still owns `run`.
         pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
             // Worker-owned memory uses the C allocator, matching worker deinit.
-            const settings = try worker_runtime.AgentTurnSettings.forChild(
+            const settings = try (firstInstance(app) orelse &app.main_agent).worker.childTurnSettings(
                 std.heap.c_allocator,
-                (firstInstance(app) orelse &app.main_agent).worker.agent_turn_settings,
                 .{
                     .effort = run.admission.effort,
-                    .fast_mode = child.agent.worker.agent_turn_settings.fast_mode,
+                    .fast_mode = child.agent.worker.fastMode(),
                     .ultrafast_allowed = run.admission.ultrafast_mode,
                 },
             );
@@ -4858,6 +4898,9 @@ pub fn Runtime(comptime App: type) type {
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
             if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
+            // Its waiting prompt and the ones held behind it never reached its worker. Their image snapshot
+            // files go with them, unless Up history names them (R3.9).
+            _ = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
             agent.worker.deinit(std.heap.c_allocator);
             // Only `agent`'s own images. The composer's image tokens are the
             // draft of the agent on screen, never this one's: a close shows
@@ -4919,26 +4962,43 @@ test "a slot thread's hand-off returns once the main loop takes it" {
     var post = Post{ .turn = undefined };
     var stopping = std.atomic.Value(bool).init(false);
     const Loop = struct {
-        fn take(box: *Handoffs, stop: *std.atomic.Value(bool)) void {
-            while (!stop.load(.acquire)) {
-                box.mutex.lockUncancelable(io_mod.getIo());
-                if (box.posts.pop()) |taken| {
-                    taken.settle(.taken);
-                    box.mutex.unlock(io_mod.getIo());
-                    return;
-                }
-                box.mutex.unlock(io_mod.getIo());
-                io_mod.sleep(std.time.ns_per_ms);
-            }
+        box: *Handoffs,
+        stop: *const std.atomic.Value(bool),
+
+        pub fn done(self: @This()) bool {
+            return self.stop.load(.acquire) or self.box.posts.items.len > 0;
+        }
+
+        /// Takes the post once `postAndWait` queues it, which broadcasts
+        /// `changed`. A post that never shows cancels the hand-off, so the
+        /// test fails instead of waiting forever.
+        fn take(box: *Handoffs, stop: *const std.atomic.Value(bool), give_up: *std.atomic.Value(bool)) void {
+            const io = io_mod.getIo();
+            box.mutex.lockUncancelable(io);
+            defer box.mutex.unlock(io);
+            const posted = cond_wait.waitUntil(io, &box.changed, &box.mutex, subagent_tool_host.test_wait_limit, @This(){ .box = box, .stop = stop }) catch false;
+            if (posted) if (box.posts.pop()) |taken| return taken.settle(.taken);
+            give_up.store(true, .seq_cst);
         }
     };
+    // The post goes in only once the loop waits, so the loop takes it only
+    // through the broadcast `postAndWait` sends with it.
+    var loop_waits: cond_wait.TestWaker = .{ .condition = &handoffs.changed, .mutex = &handoffs.mutex };
+    loop_waits.watch();
+    defer loop_waits.unwatch();
     // The loop thread joins once when this block ends, so a failing step below
-    // cannot leave it running; the loop waits for a post, so a failed post stops
-    // it before the join.
+    // cannot leave it running: a failed step sets `stopping` and wakes the
+    // loop's wait before the join.
     {
-        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping });
+        const thread = try std.Thread.spawn(.{}, Loop.take, .{ &handoffs, &stopping, &cancel });
         defer thread.join();
-        errdefer stopping.store(true, .release);
+        errdefer {
+            handoffs.mutex.lockUncancelable(io_mod.getIo());
+            stopping.store(true, .release);
+            handoffs.changed.broadcast(io_mod.getIo());
+            handoffs.mutex.unlock(io_mod.getIo());
+        }
+        loop_waits.waiting.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit) catch return error.LoopNeverWaited;
         try postAndWait(&handoffs, &post, &cancel);
     }
     try std.testing.expectEqual(Post.State.taken, post.state.load(.acquire));

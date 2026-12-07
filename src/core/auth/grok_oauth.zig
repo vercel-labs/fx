@@ -352,7 +352,7 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login grok with stdin hung up and stdout captured prints no address and makes no request").
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer {
@@ -1166,9 +1166,13 @@ test "reading the Team from a Grok access token gives back no block that still h
     }
 }
 
+/// The most bytes of an input that `fuzzTeamPrincipal` reads. A saved input past it
+/// reads as empty.
+const grok_access_token_buffer_bytes = 256;
+
 fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var raw: [256]u8 = undefined;
+    var raw: [grok_access_token_buffer_bytes]u8 = undefined;
     const bytes = raw[0..smith.slice(&raw)];
     var token: std.Io.Writer.Allocating = .init(alloc);
     defer token.deinit();
@@ -1216,13 +1220,18 @@ fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a Grok access token gives its Team, none, or a refusal on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzTeamPrincipal, .{
-        .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").grok_access_token.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each id as the whole token, as the payload of a three-part token, and as the principal_id of a
+    // Team in claims spelled either way, of a lowercase team, and of a User. The id with a space is
+    // refused for a Team.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .int = 1 }}, &.{ .{ .int = 2 }, .{ .int = 0 }, .{ .int = 0 } }, &.{ .{ .int = 2 }, .{ .int = 0 }, .{ .int = 1 } }, &.{ .{ .int = 2 }, .{ .int = 2 }, .{ .int = 0 } }, &.{ .{ .int = 2 }, .{ .int = 1 }, .{ .int = 0 } } };
+    const seeds = fuzz_seed.slicesThen(.{ "", "team_42", "team 42" }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzTeamPrincipal, &seeds);
+    try std.testing.fuzz({}, fuzzTeamPrincipal, .{ .corpus = &(seeds ++ @import("fuzz_corpus").grok_access_token.*) });
 }
 
-test "every saved input of the grok_access_token fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").grok_access_token);
+test "every saved input of the grok_access_token fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").grok_access_token, grok_access_token_buffer_bytes);
 }
 
 test "Grok refresh uses form encoding and accepts omitted token rotation" {
@@ -1386,7 +1395,11 @@ test "a Grok refresh frees each token once on fuzzed replies" {
         fuzz_seed.encode(&.{ .{ .int = 1 }, yes, .{ .int = 3 }, fuzz_seed.ranged(i64, 3600), yes }),
         // No rotation, and a lifetime below zero.
         fuzz_seed.encode(&.{ .{ .int = 2 }, no, .{ .int = 1 }, fuzz_seed.value(i64, -1), yes }),
-        // A rotated token whose lifetime added to now nearly overflows, for another account.
+        // A rotated token for the saved account whose lifetime overflows in milliseconds, then one
+        // whose lifetime in milliseconds overflows when added to now: each is refused.
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, -1000), yes }),
+        fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), yes }),
+        // The second for another account, which is refused before its lifetime is used.
         fuzz_seed.encode(&.{ .{ .int = 3 }, yes, .{ .int = 2 }, fuzz_seed.ranged(i64, 1000), no }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzRefreshReply, &seeds);

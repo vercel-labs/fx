@@ -756,22 +756,22 @@ fn fuzzAuthJson(_: void, smith: *std.testing.Smith) !void {
 test "auth.json parses to one of three results, and a token equals its JSON string, on fuzzed bytes" {
     // Each body read at 0, at the second the 1900000000 expiry is inside the margin, and a second before.
     const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{comptime @import("fuzz_seed").value(i64, 1_900_000_000 - expiry_margin_s)}, &.{comptime @import("fuzz_seed").value(i64, 1_900_000_000 - expiry_margin_s - 1)} };
-    try std.testing.fuzz({}, fuzzAuthJson, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{
-            "{\"token\":\"vca_fake_example_token\",\"expiresAt\":1900000000}",
-            "{\"token\":\"vca_fake_example_token\"}",
-            "{\"token\":\"\"}",
-            "{\"token\":1}",
-            "{\"token\":\"vca_fake\",\"expiresAt\":\"1900000000\"}",
-            "{\"token\":\"\\u0061bc\",\"expiresAt\":1900000000}",
-            "[]",
-            "",
-        }, tails) ++ @import("fuzz_corpus").vercel_auth_json.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "{\"token\":\"vca_fake_example_token\",\"expiresAt\":1900000000}",
+        "{\"token\":\"vca_fake_example_token\"}",
+        "{\"token\":\"\"}",
+        "{\"token\":1}",
+        "{\"token\":\"vca_fake\",\"expiresAt\":\"1900000000\"}",
+        "{\"token\":\"\\u0061bc\",\"expiresAt\":1900000000}",
+        "[]",
+        "",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzAuthJson, &seeds);
+    try std.testing.fuzz({}, fuzzAuthJson, .{ .corpus = &(seeds ++ @import("fuzz_corpus").vercel_auth_json.*) });
 }
 
-test "every saved input of the vercel_auth_json fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_auth_json);
+test "every saved input of the vercel_auth_json fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_auth_json, max_auth_file_bytes);
 }
 
 /// The fuzz oracle for config.json: the same rules, written again from the standard parser.
@@ -823,6 +823,6 @@ test "config.json gives a team id or none, and a team id is non-empty, bounded, 
     });
 }
 
-test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_cli_config);
+test "every saved input of the vercel_cli_config fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_cli_config, max_cli_config_bytes);
 }

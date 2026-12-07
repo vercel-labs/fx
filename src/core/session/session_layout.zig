@@ -33,12 +33,15 @@ pub fn validateSessionId(session_id: []const u8) !void {
 }
 
 /// The chat of the outer fx, when a command of another fx started this fx:
-/// the `FX_SESSION_ID` that this fx started with, if it is a session id.
-/// Null for an fx that no other fx started. Every program and hook of this
-/// fx gets it as `FX_PARENT_SESSION_ID` (`child_env.Identity.parent_session_id`).
-/// Borrows from fx's environment.
-pub fn outerChat() ?[]const u8 {
-    const id = io_mod.getenv(child_env.session_id_name) orelse return null;
+/// the `FX_SESSION_ID` that `environment` holds, if it is a session id.
+/// `environment` is the one a program starts from; null means fx's own, the
+/// environment this fx started with. Null for an fx that no other fx
+/// started. Every program and hook of this fx gets it as
+/// `FX_PARENT_SESSION_ID` (`child_env.Identity.parent_session_id`).
+/// Borrows from `environment`, or from fx's own.
+pub fn outerChat(environment: ?*const std.process.Environ.Map) ?[]const u8 {
+    const inherited = if (environment) |map| map.get(child_env.session_id_name) else io_mod.getenv(child_env.session_id_name);
+    const id = inherited orelse return null;
     validateSessionId(id) catch return null;
     return id;
 }
@@ -178,17 +181,28 @@ test "the outer chat is the session id fx started with, and nothing else is" {
 
     // An fx that no other fx started has none, whatever outer chat it inherited.
     try environment.put("FX_PARENT_SESSION_ID", "stale-parent");
-    try std.testing.expect(outerChat() == null);
+    try std.testing.expect(outerChat(null) == null);
 
     try environment.put("FX_SESSION_ID", "outer-chat_1.a");
-    try std.testing.expectEqualStrings("outer-chat_1.a", outerChat().?);
+    try std.testing.expectEqualStrings("outer-chat_1.a", outerChat(null).?);
 
     // A value that is not a session id names no chat: a subagent's path, a
     // path out of the sessions folder, or nothing at all.
     for ([_][]const u8{ "chat-1/reviewer", "..", "v2", "", "bad id" }) |value| {
         try environment.put("FX_SESSION_ID", value);
-        try std.testing.expect(outerChat() == null);
+        try std.testing.expect(outerChat(null) == null);
     }
+
+    // A program's own starting environment, when given, names the outer
+    // chat, and fx's own does not count.
+    try environment.put("FX_SESSION_ID", "fx-own-chat");
+    var start = std.process.Environ.Map.init(std.testing.allocator);
+    defer start.deinit();
+    try std.testing.expect(outerChat(&start) == null);
+    try start.put("FX_SESSION_ID", "start-chat");
+    try std.testing.expectEqualStrings("start-chat", outerChat(&start).?);
+    try start.put("FX_SESSION_ID", "bad/id");
+    try std.testing.expect(outerChat(&start) == null);
 }
 
 test "a session folder gives its id, with or without a trailing slash" {

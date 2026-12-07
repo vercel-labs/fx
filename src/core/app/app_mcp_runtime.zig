@@ -13,6 +13,7 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_config = @import("../mcp_host/config.zig");
 const catalog_state = @import("../mcp/catalog_state.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
+const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
 const login_words = @import("../mcp_host/login_words.zig");
 const config_file = @import("../mcp_host/config_file.zig");
@@ -25,6 +26,7 @@ const mod_registry = @import("../mods/registry.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const vt_emulator = @import("../terminal/engine.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -566,18 +568,22 @@ pub const State = struct {
             };
         }
 
+        /// The parameters of the typed login's link.
+        const sign_in_link_params = "id=fx-mcp-sign-in";
+
         fn safeText(arena: Allocator, raw: []const u8, max: usize) []const u8 {
             return (text_utils.encodeTerminalSafeInline(arena, raw, max) catch return "?").bytes;
         }
 
         /// What a typed login says once its address comes, owned by `alloc`:
-        /// a link to it, or, when it can't be a link target, the address
-        /// itself made safe, to copy.
+        /// a link to it, or, when it can't be a link target or its link is
+        /// longer than a terminal grid reads (`vt_emulator.linkFits`), the
+        /// address itself made safe, to copy.
         fn signInText(alloc: Allocator, arena: Allocator, server: []const u8, url: []const u8) ![]u8 {
             const name = safeText(arena, server, 160);
-            if (text_utils.isLinkTarget(url))
-                return alloc.print("Sign in to {s} in your browser. Didn't open? \x1b]8;id=fx-mcp-sign-in;{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
-            return alloc.print("Sign in to {s} in your browser. If it didn't open, go to:\n  {s}", .{ name, safeText(arena, url, 16 * 1024) });
+            if (text_utils.isLinkTarget(url) and vt_emulator.linkFits(sign_in_link_params, url))
+                return alloc.print("Sign in to {s} in your browser. Didn't open? \x1b]8;" ++ sign_in_link_params ++ ";{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
+            return alloc.print("Sign in to {s} in your browser. If it didn't open, go to:\n  {s}", .{ name, safeText(arena, url, mcp_menu.max_sign_in_text_bytes) });
         }
     };
 
@@ -637,13 +643,13 @@ pub const State = struct {
         return completionsFor(a, try lease.host.runtime.statusesNow(a));
     }
 
-    /// The verbs, then each verb's servers, every one described by the words the `/mcp` menu uses for its status.
+    /// The verbs, then each verb's servers, every one described by its status row, as `/mcp` and `fx mcp list` say it.
     fn completionsFor(a: Allocator, statuses: []const mcp_host.Status) ![]const mod_registry.ArgumentCompletion {
         var out: std.ArrayList(mod_registry.ArgumentCompletion) = .empty;
         try out.appendSlice(a, &verb_completions);
         for (statuses) |status| {
             if (!mcp_verbs.isValidServerName(status.name)) continue;
-            const description = try mcp_verbs.runStatusText(a, status);
+            const description = try mcp_status_words.row(a, status);
             const applies = [_]struct { verb: []const u8, ok: bool }{
                 .{ .verb = "show", .ok = true },
                 .{ .verb = "remove", .ok = true },
@@ -1658,7 +1664,7 @@ test "a swap test whose retired host is not gone in time and that has no process
     try std.testing.expect(left_by_itself);
 }
 
-test "the /mcp completions describe an idle server with a saved login as the menu does: not started" {
+test "the /mcp completions describe each server by its status row, a saved login and a known tool list included" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1667,14 +1673,21 @@ test "the /mcp completions describe an idle server with a saved login as the men
         .{ .name = "fresh", .source = .profile, .transport = .http, .state = .idle },
         .{ .name = "up", .source = .profile, .transport = .http, .state = .ready, .tools = 1, .signed_in = true },
         .{ .name = "proj", .source = .workspace, .transport = .stdio, .state = .idle },
+        .{ .name = "kept", .source = .profile, .transport = .stdio, .state = .idle, .tools = 2, .tools_known = true },
     };
     const entries = try State.completionsFor(a, &statuses);
     var described: usize = 0;
     for (entries) |e| {
         const server = if (std.mem.startsWith(u8, e.full, "/mcp show ")) e.full["/mcp show ".len..] else continue;
         described += 1;
-        const want: []const u8 = if (std.mem.eql(u8, server, "up")) "ready, 1 tool" else "not started";
-        try std.testing.expectEqualStrings(want, e.description.?);
+        const rows = [_][2][]const u8{
+            .{ "saved", "idle · saved login" },
+            .{ "fresh", "idle" },
+            .{ "up", "ready · 1 tool" },
+            .{ "proj", "idle · starts on demand" },
+            .{ "kept", "idle · 2 tools · starts on demand" },
+        };
+        for (rows) |r| if (std.mem.eql(u8, server, r[0])) try std.testing.expectEqualStrings(r[1], e.description.?);
     }
     try std.testing.expectEqual(statuses.len, described);
     // Every verb of the saved-login server says the same words about it, and stdio servers take no login verbs.
@@ -1683,7 +1696,7 @@ test "the /mcp completions describe an idle server with a saved login as the men
     for (entries) |e| {
         if (std.mem.endsWith(u8, e.full, " saved")) {
             saved_verbs += 1;
-            try std.testing.expectEqualStrings("not started", e.description.?);
+            try std.testing.expectEqualStrings("idle · saved login", e.description.?);
         }
         if (std.mem.eql(u8, e.full, "/mcp login proj")) proj_login = true;
     }
@@ -1890,4 +1903,35 @@ test "the host loads again when its config files change outside the session, onc
     try std.testing.expectEqual(@as(usize, 1), notices.len);
     try std.testing.expect(notices[0].warning);
     try std.testing.expectEqualStrings("The MCP config changed, but fx couldn't load it: ~/.fx/mcp.json isn't valid JSON. Your current servers are still active.", notices[0].text);
+}
+
+test "a typed login links its address only when its link fits what a terminal grid reads" {
+    const alloc = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const head = "https://auth.example/authorize?state=";
+    const params = State.HostSink.sign_in_link_params;
+    const room = vt_emulator.max_string_bytes - "8;".len - params.len - ";".len;
+    const fits = head ++ text_utils.repeat("x", room - head.len);
+    const linked = try State.HostSink.signInText(alloc, arena.allocator(), "linear", fits);
+    defer alloc.free(linked);
+    try std.testing.expect(std.mem.find(u8, linked, "\x1b]8;" ++ params ++ ";" ++ fits ++ "\x1b\\") != null);
+    // One byte longer, a terminal grid could not read the link, so the
+    // address shows as text to copy.
+    const text = try State.HostSink.signInText(alloc, arena.allocator(), "linear", fits ++ "x");
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "\x1b]8;") == null);
+    try std.testing.expect(std.mem.find(u8, text, "If it didn't open, go to:") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, fits ++ "x"));
+    // An address that can't be a link target shows as text too, however
+    // short it is, and its escapes show as text.
+    for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        const shown = try State.HostSink.signInText(alloc, arena.allocator(), "linear", odd);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "If it didn't open, go to:") != null);
+        try std.testing.expect(std.mem.findAny(u8, shown, "\x1b\x07") == null);
+    }
+    const escaped = try State.HostSink.signInText(alloc, arena.allocator(), "linear", head ++ "a\x1b]8;;https://evil.example\x07");
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.endsWith(u8, escaped, head ++ "a\\x1b]8;;https://evil.example\\x07"));
 }

@@ -347,7 +347,7 @@ pub fn streamPrepared(
         const retry_after = gateway_client.retryAfterSeconds(response.head);
         var transfer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer);
-        const body = reader.allocRemaining(alloc, .limited(max_error_body_bytes)) catch |err| switch (err) {
+        const body = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => try alloc.dupe(u8, "OpenAI Codex error response exceeded the local limit"),
             else => return err,
         };
@@ -805,6 +805,58 @@ test "OpenAI Codex rejects a wrong-origin credential before network I/O" {
         }),
     );
     try std.testing.expectEqual(stream_provider.DeliveryCertainty.State.definitely_unsent, delivery.load());
+}
+
+test "OpenAI Codex wipes the error body it reads and parses, over the limit too" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 16 * 1024, max_error_body_bytes }) |pad| {
+        // The mark stands for what a body can quote. It is not the token: the
+        // token's Bearer header is built elsewhere.
+        const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
+        defer alloc.free(body);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "429 Too Many Requests", body);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancelled = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var callback_context: u8 = 0;
+        const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+        const streamed = agent_stream_provider.stream(scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "codex-test-token", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+            .model = "gpt-5.6-sol",
+            .retry_count = 1,
+            .messages = &messages,
+            .tool_choice = .none,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &callback_context, .emit_fn = struct {
+                fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+            }.ignore },
+            .admission = .{ .context = &callback_context, .admit_fn = struct {
+                fn admit(_: *anyopaque) anyerror!void {}
+            }.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
+        // The detail is the caller's, past this adapter, so it goes back
+        // around the scan.
+        result.deinit(std.testing.allocator);
+        try scan.expectWiped();
+    }
 }
 
 test "host-managed Codex request auth omits bearer and account headers" {

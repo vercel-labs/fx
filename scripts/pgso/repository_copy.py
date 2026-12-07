@@ -31,7 +31,8 @@ from collections.abc import Iterator, Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.model import PgsoError
-from scripts.pgso.runner import emit_progress
+from scripts.pgso.runner import display_text, emit_progress
+from scripts.zig_imports import display
 
 GIT_TIMEOUT_S = 600
 
@@ -45,13 +46,22 @@ def placed_parts(relative: str) -> tuple[str, ...]:
     return parts
 
 
+def _reason(stderr: bytes) -> str:
+    """Git's message, made safe to print: it is outside text, such as a path
+    or a value from the repository's config. Its line breaks and tabs stay,
+    so a message of several lines, such as the safe.directory advice, stays
+    readable (`display_text`)."""
+    return display_text(os.fsdecode(stderr).strip())
+
+
 def _head(repo_root: pathlib.Path) -> str:
     try:
         result = child_process.run(("git", "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
-        raise PgsoError(f"git rev-parse HEAD failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
+        reason = _reason(result.stderr)
+        raise PgsoError(f"git rev-parse HEAD failed in {repo_root}" + (f": {reason}" if reason else ""))
     return result.stdout.decode("ascii").strip()
 
 
@@ -66,17 +76,20 @@ def require_committed(repo_root: pathlib.Path) -> None:
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's status: {error}") from error
     if result.returncode != 0:
-        raise PgsoError(f"git status failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
+        reason = _reason(result.stderr)
+        raise PgsoError(f"git status failed in {repo_root}" + (f": {reason}" if reason else ""))
     changed = []
     entries = iter(result.stdout.split(b"\0"))
     for entry in entries:
         if len(entry) > 3:
-            changed.append(os.fsdecode(entry[3:]))
+            # A tracked name is outside text: a line break or any other
+            # control byte in it is escaped too (the deep review of #4620).
+            changed.append(display(os.fsdecode(entry[3:])))
             # A rename or a copy is followed by its old name, with no status.
             if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
                 old = next(entries, b"")
                 if old:
-                    changed.append(os.fsdecode(old))
+                    changed.append(display(os.fsdecode(old)))
     if changed:
         shown = ", ".join(changed[:10]) + (f", and {len(changed) - 10} more" if len(changed) > 10 else "")
         raise PgsoError(f"tracked files have changes that are not committed: {shown}; commit or stash them; the pipeline runs on HEAD")
@@ -84,10 +97,11 @@ def require_committed(repo_root: pathlib.Path) -> None:
 
 def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None:
     """Writes the tree of `commit` into `folder`, as `git archive` gives it.
-    The child and its pipes end with the read, whatever ends it: an error, or
-    the PgsoError that the cancellation guard raises on SIGINT or SIGTERM.
-    When git fails, it writes no tree or a cut one, so its own error names the
-    cause, before the error of the read."""
+    The child and its pipes end with the read, whatever ends it: an error, the
+    time limit, or a signal. A signal stops git, the read meets the end, and
+    leaving the block raises the signal again, to the PgsoError of the
+    cancellation guard. When git fails, it writes no tree or a cut one, so its
+    own error names the cause, before the error of the read."""
     with contextlib.ExitStack() as owned:
         try:
             archive = owned.enter_context(
@@ -95,25 +109,23 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
             )
         except OSError as error:
             raise PgsoError(f"could not start git archive: {error}") from error
-        # This function reads both pipes, so it closes them, before the
-        # group is stopped.
-        owned.callback(archive.stderr.close)
-        owned.callback(archive.stdout.close)
+        # This function reads stdout itself; the child reads stderr meanwhile.
+        errors = archive.collect("stderr")
         read_error: OSError | tarfile.TarError | None = None
         try:
-            try:
-                with tarfile.open(fileobj=archive.stdout, mode="r|") as tree:
-                    # `tar` keeps the tracked links and modes as git holds them,
-                    # and refuses an entry whose own path leaves the folder.
-                    tree.extractall(folder, filter="tar")
-            except (OSError, tarfile.TarError) as error:
-                read_error = error
-                # A git still writing has nobody to read it now.
-                child_process.stop(archive)
-            status = archive.wait(timeout=GIT_TIMEOUT_S)
-        except subprocess.TimeoutExpired as error:
-            raise PgsoError(f"could not write the snapshot of {commit}: {error}") from error
-        reason = os.fsdecode(archive.stderr.read()).strip() if archive.stderr else ""
+            with tarfile.open(fileobj=archive.stream("stdout", GIT_TIMEOUT_S), mode="r|") as tree:
+                # `tar` keeps the tracked links and modes as git holds them,
+                # and refuses an entry whose own path leaves the folder.
+                tree.extractall(folder, filter="tar")
+        except (OSError, tarfile.TarError) as error:
+            read_error = error
+            # A git still writing has nobody to read it now.
+            archive.stop()
+        if not archive.wait(GIT_TIMEOUT_S):
+            raise PgsoError(f"could not write the snapshot of {commit}: git archive did not end in {GIT_TIMEOUT_S} s")
+        archive.finish()
+        status = archive.process.returncode
+        reason = _reason(errors())
         if status != 0 and reason:
             raise PgsoError(f"git archive {commit} failed: {reason}") from read_error
         if read_error is not None:
@@ -202,13 +214,19 @@ def repository_copy(
     wanted = {}
     for relative, source in placed.items():
         wanted[placed_parts(relative)] = source
-        if not source.is_file() or source.stat().st_size == 0:
+        try:
+            missing = not source.is_file() or source.stat().st_size == 0
+        except OSError as error:
+            # A file in a folder without search permission, which is_file()
+            # raises for before Python 3.14, is an error that names it.
+            raise PgsoError(f"could not read the file to place at {relative}: {display(str(source))}: {error.strerror or error}") from error
+        if missing:
             raise PgsoError(f"the file to place at {relative} is missing or empty: {source}")
     require_committed(repo_root)
     commit = _head(repo_root)
     folder = pathlib.Path(tempfile.mkdtemp(prefix=f"fx-pgso-{label}-"))
     try:
-        emit_progress(f"{label}: running from a snapshot of {commit} at {folder}")
+        emit_progress(f"{label}: running from a snapshot of {commit} at {display(str(folder))}")
         _extract(repo_root, commit, folder)
         for parts in _outermost(linked):
             name = "/".join(parts)
@@ -224,4 +242,4 @@ def repository_copy(
         except OSError as error:
             # The snapshot is in a temporary folder of its own, so one left
             # behind changes nothing the repository holds; say so and go on.
-            emit_progress(f"could not remove the repository snapshot {folder}: {error}")
+            emit_progress(f"could not remove the repository snapshot {display(str(folder))}: {display(str(error))}")

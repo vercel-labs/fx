@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import pathlib
+import shutil
+import socket
 import tempfile
 import unittest
 from unittest import mock
@@ -15,6 +19,7 @@ from scripts.pgso.corpus import (
     run_behavior_corpus,
     run_corpus,
 )
+from scripts.pgso import corpus as corpus_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import CommandResult
 
@@ -103,12 +108,14 @@ VERIFICATION_E2E_TESTS = (
     "web-search-permission-progress.test.ts",
     "yolo-permission-mode.test.ts",
     "doctor.test.ts",
+    "theme-cli.test.ts",
     "tui-custom-connection-errors.test.ts",
     "sandbox-provider.test.ts",
     "runner.test.ts",
     "mcp-shared.test.ts",
     "google-provider.test.ts",
     "google-sign-in.test.ts",
+    "agent-profile-escalation.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
@@ -306,9 +313,10 @@ class PgsoCorpusTests(unittest.TestCase):
             load_corpus(self.write_manifest(payload), repo_root=self.root)
 
     def test_load_rejects_an_empty_command_or_nonpositive_timeout(self) -> None:
-        cases = (("argv", []), ("timeout_seconds", 0))
+        # The deep review of #4559 (follow-up 1): JSON's NaN and Infinity passed.
+        cases = (("argv", []), ("timeout_seconds", 0), ("timeout_seconds", float("nan")), ("timeout_seconds", float("inf")))
         for field, value in cases:
-            with self.subTest(field=field):
+            with self.subTest(field=field, value=value):
                 payload = self.manifest()
                 scenarios = payload["scenarios"]
                 assert isinstance(scenarios, list)
@@ -443,7 +451,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(91, len(corpus.candidate_scenarios))
+        self.assertEqual(93, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,
@@ -812,6 +820,73 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertLess(len(f"{tmux_tmp}/tmux-501/default".encode()), 104)
         self.assertFalse(tmux_tmp.exists())
 
+    def test_cleanup_stops_each_tmux_server_under_the_folder_by_its_socket(self) -> None:
+        log = self.root / "tmux-calls"
+        fake_bin = self.root / "fake-bin-sockets"
+        fake_bin.mkdir()
+        tmux = fake_bin / "tmux"
+        tmux.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PGSO_TMUX_LOG\"\n")
+        tmux.chmod(0o755)
+        tmux_dir = corpus_module._new_tmux_dir()
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        sockets = []
+        for name in ("default", f"fx-e2e-{os.getpid()}"):
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(servers / name))
+            listener.close()
+            sockets.append(servers / name)
+        (servers / "notes").write_text("not a socket")
+        environment = {
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PGSO_TMUX_LOG": str(log),
+            "TMUX_TMPDIR": str(tmux_dir),
+        }
+
+        corpus_module._cleanup_tmux(environment, tmux_dir)
+
+        self.assertEqual(
+            [f"-S {path} kill-server" for path in sorted(sockets)] + ["kill-server"],
+            log.read_text().splitlines(),
+        )
+        self.assertFalse(tmux_dir.exists())
+
+    def test_cleanup_never_stops_a_server_that_a_link_leads_to(self) -> None:
+        # The deep review of #4557: a linked tmux-* folder led the cleanup to
+        # the sockets of a server outside the folder.
+        log = self.root / "tmux-calls"
+        fake_bin = self.root / "fake-bin-links"
+        fake_bin.mkdir()
+        tmux = fake_bin / "tmux"
+        tmux.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PGSO_TMUX_LOG\"\n")
+        tmux.chmod(0o755)
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="fxp-out-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        outside_socket = outside / "default"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(outside_socket))
+        listener.close()
+        tmux_dir = corpus_module._new_tmux_dir()
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        own = servers / "default"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(own))
+        listener.close()
+        (servers / "link").symlink_to(outside_socket)
+        (tmux_dir / "tmux-linked").symlink_to(outside, target_is_directory=True)
+        environment = {
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PGSO_TMUX_LOG": str(log),
+            "TMUX_TMPDIR": str(tmux_dir),
+        }
+
+        corpus_module._cleanup_tmux(environment, tmux_dir)
+
+        self.assertEqual([f"-S {own} kill-server", "kill-server"], log.read_text().splitlines())
+        self.assertFalse(tmux_dir.exists())
+        self.assertTrue(outside_socket.is_socket())
+
     def test_tmux_e2e_retries_once_with_fresh_state_and_profiles(self) -> None:
         scenario = dataclasses_replace_test_file(
             self.make_scenario("tui-retry", requires_tmux=True),
@@ -862,7 +937,8 @@ class PgsoCorpusTests(unittest.TestCase):
             cleaned_tmux_dirs.append(tmux_dir)
             tmux_dir.rmdir()
 
-        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux):
+        stderr = io.StringIO()
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), contextlib.redirect_stderr(stderr):
             result = run_corpus(
                 corpus,
                 binary,
@@ -878,6 +954,9 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertNotEqual(calls[0]["TMUX_TMPDIR"], calls[1]["TMUX_TMPDIR"])
         self.assertEqual(2, len(cleaned_tmux_dirs))
         self.assertEqual(["tui-retry-module-2-.profraw"], merged_profiles)
+        # The deep review of #4730: the retry line goes to stderr through
+        # emit_progress, with its prefix, and nothing else does.
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-retry\n", stderr.getvalue())
 
     def test_tmux_e2e_second_failure_remains_fatal(self) -> None:
         scenario = dataclasses_replace_test_file(
@@ -1036,7 +1115,12 @@ class PgsoCorpusTests(unittest.TestCase):
             raise KeyboardInterrupt()
 
         with (
-            mock.patch("scripts.pgso.corpus._cleanup_tmux") as cleanup,
+            # It removes the folder as the real cleanup does, so the test
+            # leaves no /tmp/fxp-tmux-* behind.
+            mock.patch(
+                "scripts.pgso.corpus._cleanup_tmux",
+                side_effect=lambda _environment, tmux_dir: shutil.rmtree(tmux_dir, ignore_errors=True),
+            ) as cleanup,
             self.assertRaises(KeyboardInterrupt),
         ):
             run_behavior_corpus(
@@ -1173,6 +1257,118 @@ class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
                 job = text.split("\n  behavior:\n", 1)[1].split("\n  startup:\n", 1)[0]
                 minutes = int(job.split("timeout-minutes: ", 1)[1].split("\n", 1)[0])
                 self.assertGreaterEqual(minutes, needed_minutes)
+
+
+class PgsoTmuxCleanupTests(unittest.TestCase):
+    def test_a_tmux_that_cannot_start_still_has_its_folder_removed(self) -> None:
+        # The deep review of #4536: a tmux that failed with an OSError other
+        # than FileNotFoundError, such as EACCES, escaped before the folder
+        # was removed, and /tmp/fxp-tmux-* was left behind.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(lambda: tmux_dir.exists() and tmux_dir.rmdir())
+        with mock.patch.object(corpus.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(PgsoError) as raised:
+                corpus._cleanup_tmux({}, tmux_dir)
+        self.assertEqual("cannot run tmux: Permission denied", str(raised.exception))
+        self.assertFalse(tmux_dir.exists())
+
+
+class PgsoCorpusListErrorTests(unittest.TestCase):
+    def test_a_missing_manifest_is_an_escaped_error_not_a_traceback(self) -> None:
+        # The gate of #4639: load_corpus ran outside the error handling, so
+        # a missing manifest ended in a traceback that printed its path raw.
+        import contextlib
+        import io
+
+        from scripts.pgso import corpus as corpus_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "no\x1b[2Jsuch\u202e.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        shown = stderr.getvalue()
+        self.assertIn("corpus manifest does not exist: ", shown)
+        self.assertIn("no\\x1b[2Jsuch\\u202e.json", shown)
+        self.assertNotIn("\x1b", shown)
+        self.assertNotIn("\u202e", shown)
+
+
+    def test_a_manifest_that_is_not_utf_8_is_an_error_not_a_traceback(self) -> None:
+        # The deep review of #4639: UnicodeDecodeError was not caught.
+        import contextlib
+        import io
+
+        from scripts.pgso import corpus as corpus_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "corpus.json"
+            manifest.write_bytes(b"\xff\xfe{}")
+            with self.assertRaises(PgsoError) as raised:
+                corpus_module.load_corpus(manifest)
+            self.assertIn("could not read corpus manifest: ", str(raised.exception))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        self.assertIn("could not read corpus manifest: ", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
+class PgsoCorpusListOutputTests(unittest.TestCase):
+    def test_a_manifest_field_cannot_start_a_workflow_command_in_the_list(self) -> None:
+        # The deep review of #4753: CI prints `corpus --list` in its log, and
+        # an exclusion's reason went out raw, so "##[add-mask]" or a line
+        # break before "::error::" started a workflow command.
+        from scripts.pgso import corpus as corpus_module
+
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        real_load = corpus_module.load_corpus
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "corpus.json"
+            document = json.loads((repo / "scripts/pgso/corpus.json").read_text(encoding="utf-8"))
+            document["intentional_exclusions"]["notifications.test.ts"] = "sound ##[add-mask]secret\n::error::forged\tcolumn"
+            manifest.write_text(json.dumps(document), encoding="utf-8")
+            stdout = io.StringIO()
+            with mock.patch.object(corpus_module, "load_corpus", lambda path: real_load(path, repo_root=repo)):
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(0, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        shown = stdout.getvalue()
+        self.assertNotIn("##[", shown)
+        self.assertFalse([line for line in shown.splitlines() if line.lstrip().startswith("::")], shown)
+        line = next(line for line in shown.splitlines() if line.startswith("notifications.test.ts\t"))
+        self.assertEqual(["notifications.test.ts", "sound ##\\x5badd-mask]secret\\x0a::error::forged\\x09column"], line.split("\t"))
+
+    def test_a_field_at_the_start_of_the_line_cannot_start_a_workflow_command(self) -> None:
+        # The gate of #4813: an exclusion's E2E file name is the first column,
+        # and a file named "::error::x.test.ts" started a "::" command.
+        from scripts.pgso import corpus as corpus_module
+
+        for name, shown in (
+            ("::error::forged.test.ts", "\\x3a:error::forged.test.ts"),
+            ("  ::warning::x.test.ts", "  \\x3a:warning::x.test.ts"),
+            ("\u00a0::notice::y.test.ts", "\u00a0\\x3a:notice::y.test.ts"),
+            ("a::error::z.test.ts", "a::error::z.test.ts"),
+            (":one.test.ts", ":one.test.ts"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(f"{shown}\tharness only", corpus_module._list_line(name, "harness only"))
+
+    def test_the_real_list_is_unchanged(self) -> None:
+        # Fields without control bytes or "##[" print as they did.
+        from scripts.pgso import corpus as corpus_module
+
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(0, corpus_module.main(["--manifest", str(repo / "scripts/pgso/corpus.json"), "--list"]))
+        corpus = corpus_module.load_corpus(repo / "scripts/pgso/corpus.json")
+        expected = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
+        expected += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+        expected.append("intentional exclusions:")
+        expected += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
+        self.assertEqual(expected, stdout.getvalue().splitlines())
 
 
 if __name__ == "__main__":

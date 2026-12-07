@@ -4,6 +4,7 @@
 //! `runner_main.zig` runs them in order. Outside code imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const cli_flags = @import("../../cli/cli_flags.zig");
 const flags = @import("../flags.zig");
 const command_specs = @import("../../slash_commands/command_specs.zig");
@@ -124,7 +125,7 @@ pub fn hostKey(arena: Allocator, user_id: []const u8, hostname: []const u8) Allo
 
 /// The prefix every isolated sandbox of this host shares, `fx-iso-{host_key}-` (I1).
 pub fn namePrefix(arena: Allocator, key: []const u8) Allocator.Error![]const u8 {
-    return arena.print("fx-iso-{s}-", .{key});
+    return fmt_rt.allocPrint(arena, "fx-iso-{s}-", .{key});
 }
 
 /// A new isolated sandbox name, `fx-iso-{host_key}-{12 hex}` (I2).
@@ -132,7 +133,7 @@ pub fn newSandboxName(arena: Allocator, key: []const u8) Allocator.Error![]const
     var bytes: [name_random_bytes]u8 = undefined;
     io_mod.getIo().random(&bytes);
     const hex = std.fmt.bytesToHex(bytes, .lower);
-    return arena.print("fx-iso-{s}-{s}", .{ key, hex[0..] });
+    return fmt_rt.allocPrint(arena, "fx-iso-{s}-{s}", .{ key, hex[0..] });
 }
 
 pub const Listed = struct {
@@ -178,7 +179,7 @@ fn cursorOf(arena: Allocator, pagination: ?std.json.Value) reply.ParseError!?[]c
     const object = try reply.objectOf(pagination orelse return null);
     return switch (object.get("next") orelse return null) {
         .null => null,
-        .integer => |number| try arena.print("{d}", .{number}),
+        .integer => |number| try fmt_rt.allocPrint(arena, "{d}", .{number}),
         .string => |text| if (text.len == 0) null else try arena.dupe(u8, text),
         else => return error.BadReply,
     };
@@ -385,8 +386,8 @@ test "a sandbox list page parses or is refused, and a parsed page has bounded na
     });
 }
 
-test "every saved input of the vercel_list_page fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_list_page);
+test "every saved input of the vercel_list_page fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_list_page, transport.max_response_bytes);
 }
 
 test "the profile's network arguments name one policy, and the first unknown word is named (I2)" {

@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
@@ -31,7 +31,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
-import { stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -2316,4 +2316,754 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     },
     TIMEOUT,
   );
+});
+
+/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx, as a tty
+/// another program left that way is: when tmux does not read fast enough,
+/// fx's writes stop part way with `EAGAIN`.
+const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+
+/// CPU seconds `pid` has used, from `/proc` on Linux and `ps` elsewhere.
+function cpuSeconds(pid: number): number {
+  try {
+    const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
+    return (Number(fields[11]) + Number(fields[12])) / 100;
+  } catch {
+    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+  }
+}
+
+async function waitForTrace(path: string, done: (trace: string) => boolean, what: string, timeoutMs = TIMEOUT) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (done(readFileSync(path, "utf8"))) return;
+    await Bun.sleep(25);
+  }
+  throw new Error(`Timed out waiting for ${what}.`);
+}
+
+/// A file whose approval screen, on a 240x72 terminal, is over 16 KiB.
+const LARGE_APPROVAL_FILE = Array.from({ length: 100 }, (_, i) =>
+  `export const msg_${String(i + 1).padStart(3, "0")} = "${"café naïve résumé 日本語テスト ".repeat(8)}"; // line ${i + 1}`
+).join("\n") + "\n";
+
+/// fx in its own tmux server, so a test can stop the terminal's reader, with
+/// only the environment the test gives it (no tmux variables, so fx treats
+/// the pane as the terminal `TERM` names).
+/// Sets the window size of the pane's terminal directly: stty would wait for
+/// a full output buffer to drain.
+function setPaneWindow(paneTty: string, cols: number, rows: number) {
+  execFileSync("python3", ["-c", `import fcntl, os, struct, sys, termios; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK); fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', ${rows}, ${cols}, 0, 0)); os.close(fd)`, paneTty]);
+}
+
+/// The fx process the pane started: the pane's own process runs fx's
+/// command line, so fx may be its child.
+function fxProcessUnder(panePid: number): number {
+  const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8" })
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/))
+    .filter((cols) => cols.length >= 3)
+    .map(([pid, ppid, comm]) => ({ pid: Number(pid), ppid: Number(ppid), comm: basename(comm!) }));
+  let level = [panePid];
+  while (level.length > 0) {
+    const found = rows.find((row) => level.includes(row.pid) && row.comm === "fx");
+    if (found) return found.pid;
+    level = rows.filter((row) => level.includes(row.ppid)).map((row) => row.pid);
+  }
+  throw new Error(`No fx process under pane process ${panePid}.`);
+}
+
+async function launchOwnServer(
+  root: IsolatedRoot,
+  gateway: ReturnType<typeof startFakeGateway>,
+  size: { width: number; height: number },
+  env: Record<string, string>,
+  nonblocking: boolean,
+) {
+  const stderrPath = join(root.root, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const socketName = `fx-permissions-busy-${process.pid}-${Date.now()}`;
+  const fxEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    TMPDIR: root.root,
+    FX_SOUND: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    ...Object.fromEntries(Object.entries(gatewayEnv(root, gateway)).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    ...env,
+  };
+  const launcher = nonblocking ? `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} ` : "";
+  activeSession = await TmuxSession.create({
+    cmd: `/usr/bin/env -i ${Object.entries(fxEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${launcher}${shellQuote(FX_BIN)}`,
+    cwd: root.workspace,
+    env: { HOME: root.home, FX_SOUND: "0" },
+    stderrPath,
+    isolated: true,
+    socketName,
+    width: size.width,
+    height: size.height,
+  });
+  await activeSession.waitForComposer(TIMEOUT);
+  const session = activeSession;
+  const tmux = (args: string[]) => session.run(args, { encoding: "utf8" }).trim();
+  return {
+    session: activeSession,
+    stderrPath,
+    serverPid: Number(tmux(["display-message", "-p", "#{pid}"])),
+    fxPid: Number(tmux(["display-message", "-p", "-t", activeSession.name, "#{pane_pid}"])),
+    paneTty: tmux(["display-message", "-p", "-t", activeSession.name, "#{pane_tty}"]),
+  };
+}
+
+describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal", () => {
+  test("an approval screen over 16 KiB opens on an idle terminal, and approving it writes the file", async () => {
+    // 260x85 of plain ASCII and 240x72 with three-byte characters: each
+    // screen is a paint of more than 16 KiB.
+    const cases = [
+      { width: 260, height: 85, content: Array.from({ length: 120 }, (_, i) => `export const row_${i} = "${"abcdefghij".repeat(20)}";`).join("\n") + "\n" },
+      { width: 240, height: 72, content: LARGE_APPROVAL_FILE },
+    ];
+    for (const size of cases) {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(tracePath, "");
+      const gateway = startFakeGateway([
+        toolCall("write_big", "write_file", { path: "big.ts", content: size.content }),
+        finalText("BIG_WRITE_DONE"),
+      ]);
+      const { session, stderrPath } = await launch(root, gateway, size, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "permission,terminal",
+      });
+      try {
+        await session.sendText("Create big.ts");
+        await waitForFileApproval(session);
+        expect(readFileSync(tracePath, "utf8")).not.toContain("approval_screen_failed");
+        await session.sendKeys("1");
+        await session.waitForText("BIG_WRITE_DONE", TIMEOUT);
+        expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(size.content);
+        expectCleanStderr(stderrPath);
+      } finally {
+        await session.kill();
+        activeSession = null;
+      }
+    }
+  }, TIMEOUT * 4);
+
+  test("an approval that arrives while the terminal is stopped stays open, paints once it reads, and fx sleeps meanwhile", async () => {
+    // The terminal's buffer is filled from outside while its reader is
+    // stopped, then the tool call asks for approval: the screen waits for
+    // the terminal, the request stays open (a busy terminal never decides
+    // it), and fx does not spin. The reply is short, so the stall cuts no
+    // history append (that cut is FXC-3246).
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    let filled!: () => void;
+    const terminalFilled = new Promise<void>((resolve) => { filled = resolve; });
+    let served = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      // Only the turn's own requests carry its tools; a title request gets a
+      // short reply.
+      if (!body.includes('"write_file"')) return finalText("Big file");
+      served++;
+      if (served === 1) {
+        await terminalFilled;
+        return toolCall("write_big", "write_file", { path: "big.ts", content: LARGE_APPROVAL_FILE });
+      }
+      return finalText("BUSY_WRITE_DONE");
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, serverPid, fxPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal,frame_commit",
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Create big.ts");
+      await session.waitForPane(() => served >= 1, TIMEOUT);
+      // Only what fx traces after the reader stops counts below.
+      const stoppedAt = readFileSync(tracePath, "utf8").length;
+      process.kill(serverPid, "SIGSTOP");
+      let cpu = 0;
+      try {
+        // Fills what the terminal can hold; the write waits for the reader.
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        // The terminal is full once a frame of the turn's working row meets
+        // WouldBlock; only then does the approval arrive.
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("WouldBlock"), "a frame the full terminal refused");
+        filled();
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("event=permission_requested"), "the approval request while the terminal is full");
+        const before = cpuSeconds(fxPid);
+        await Bun.sleep(3000);
+        cpu = cpuSeconds(fxPid) - before;
+        // Only the bytes already in the terminal's buffer go out before fx's.
+        filler.kill();
+        await filler.exited;
+      } finally {
+        filled();
+        process.kill(serverPid, "SIGCONT");
+      }
+      expect(cpu).toBeLessThan(0.5);
+      await waitForFileApproval(session, { timeoutMs: TIMEOUT * 2 });
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).not.toContain("approval_screen_failed");
+      // The paint is larger than one write of the busy terminal: it was cut,
+      // and its rest went out after the rows the terminal took.
+      expect(trace).toContain("screen paint cut");
+      expect(existsSync(join(root.workspace, "big.ts"))).toBe(false);
+      await session.sendKeys("1");
+      await session.waitForText("BUSY_WRITE_DONE", TIMEOUT);
+      expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(LARGE_APPROVAL_FILE);
+      expectCleanStderr(stderrPath);
+    } finally {
+      filled();
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 6);
+
+  test("a resize while a large approval paint is cut resets once, and the paint then finishes at the new size", async () => {
+    // The approval arrives while the terminal's reader is stopped, so its
+    // paint is cut, and fx's terminal is resized before it reads again.
+    // The resize requests one reset; after it, the approval paint, larger
+    // than one write, goes on from the rows the terminal took until it is
+    // whole. It never starts again from its first byte on every loop pass.
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    let filled!: () => void;
+    const terminalFilled = new Promise<void>((resolve) => { filled = resolve; });
+    let served = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"write_file"')) return finalText("Big file");
+      served++;
+      if (served === 1) {
+        await terminalFilled;
+        return toolCall("write_big", "write_file", { path: "big.ts", content: LARGE_APPROVAL_FILE });
+      }
+      return finalText("RESIZED_WRITE_DONE");
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal,frame_commit,resize",
+    }, true);
+    try {
+      await session.sendText("Create big.ts");
+      await session.waitForPane(() => served >= 1, TIMEOUT);
+      const stoppedAt = readFileSync(tracePath, "utf8").length;
+      let resizedAt = 0;
+      process.kill(serverPid, "SIGSTOP");
+      try {
+        // The approval paint itself fills the stopped terminal's buffer, and
+        // the terminal takes only its first part: the paint is cut.
+        filled();
+        await waitForTrace(tracePath, (trace) => /screen paint cut bytes=\d+ resumed_at=0 accepted_bytes=[1-9]/.test(trace.slice(stoppedAt)), "the approval paint the stopped terminal cut");
+        // fx's terminal is resized while the paint is cut. The window size is
+        // set directly: stty would wait for the full buffer to drain.
+        resizedAt = readFileSync(tracePath, "utf8").length;
+        execFileSync("python3", ["-c", "import fcntl, os, struct, sys, termios; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK); fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 70, 236, 0, 0)); os.close(fd)", paneTty]);
+        await waitForTrace(tracePath, (trace) => /\[resize\] apply .*settled=true/.test(trace.slice(resizedAt)), "fx's settled resize while the paint is cut");
+      } finally {
+        filled();
+        process.kill(serverPid, "SIGCONT");
+      }
+      await waitForFileApproval(session, { timeoutMs: TIMEOUT * 2 });
+      await session.sendKeys("1");
+      await session.waitForText("RESIZED_WRITE_DONE", TIMEOUT);
+      expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(LARGE_APPROVAL_FILE);
+      const afterResize = readFileSync(tracePath, "utf8").slice(resizedAt);
+      // One resize settles once, and so requests one reset; the paint starts
+      // from its first byte at most once after it, then goes on from the
+      // rows the terminal took until it is whole.
+      // tmux's own pane keeps 240x72, and a later resize back to it would be
+      // a resize of its own, so only the settles to 236x70 count.
+      expect(afterResize.match(/\[resize\] apply old=\d+x\d+ new=236x70 .*settled=true/g)?.length ?? 0).toBe(1);
+      expect(afterResize.match(/screen paint cut bytes=\d+ resumed_at=0 /g)?.length ?? 0).toBeLessThanOrEqual(1);
+      expect(afterResize.match(/screen paint cut dropped bytes=\d+ reason=terminal_reset/g)?.length ?? 0).toBeLessThanOrEqual(1);
+      expect(afterResize).not.toContain("approval_screen_failed");
+      expectCleanStderr(stderrPath);
+    } finally {
+      filled();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 6);
+
+  for (const kind of ["a duplicate signal, then a resize", "a duplicate signal, then the commit", "a resize out and back, then a resize"] as const) {
+    test(`while a resize's reset waits behind a cut approval paint, ${kind} keeps that one reset and paints no light frame`, async () => {
+      // The settled resize to 236x70 queued its reset, which the stopped
+      // terminal cannot commit yet. Signals that come before the commit
+      // move that reset; they never drop it, request a second one, or
+      // paint a light frame over it.
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(tracePath, "");
+      let filled!: () => void;
+      const terminalFilled = new Promise<void>((resolve) => { filled = resolve; });
+      let served = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"write_file"')) return finalText("Big file");
+        served++;
+        if (served === 1) {
+          await terminalFilled;
+          return toolCall("write_big", "write_file", { path: "big.ts", content: LARGE_APPROVAL_FILE });
+        }
+        return finalText("QUEUED_RESET_DONE");
+      });
+      gateways.push(gateway);
+      const { session, stderrPath, serverPid, fxPid: panePid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "permission,terminal,frame_commit,resize,frame_schedule",
+      }, true);
+      const fxPid = fxProcessUnder(panePid);
+      const traceLength = () => readFileSync(tracePath, "utf8").length;
+      const setWindow = (cols: number, rows: number) => execFileSync("python3", ["-c", `import fcntl, os, struct, sys, termios; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK); fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', ${rows}, ${cols}, 0, 0)); os.close(fd)`, paneTty]);
+      try {
+        await session.sendText("Create big.ts");
+        await session.waitForPane(() => served >= 1, TIMEOUT);
+        const stoppedAt = traceLength();
+        let resizedAt = 0;
+        let afterQueuedAt = 0;
+        process.kill(serverPid, "SIGSTOP");
+        try {
+          filled();
+          await waitForTrace(tracePath, (trace) => /screen paint cut bytes=\d+ resumed_at=0 accepted_bytes=[1-9]/.test(trace.slice(stoppedAt)), "the approval paint the stopped terminal cut");
+          resizedAt = traceLength();
+          setWindow(236, 70);
+          await waitForTrace(tracePath, (trace) => /\[resize\] apply .*new=236x70 .*settled=true/.test(trace.slice(resizedAt)), "the settled resize that queues the reset");
+          afterQueuedAt = traceLength();
+          if (kind === "a resize out and back, then a resize") {
+            setWindow(232, 69);
+            // fx reads 232x69 and its cursor measure ends, unanswered by the
+            // stopped terminal, before the size goes back.
+            await waitForTrace(tracePath, (trace) => /cursor_measure_(failed|skipped)/.test(trace.slice(afterQueuedAt)), "fx reading the 232x69 size");
+            const backAt = traceLength();
+            setWindow(236, 70);
+            await waitForTrace(tracePath, (trace) => trace.slice(backAt).includes("resize_block end"), "fx handling the size back at 236x70");
+          } else {
+            process.kill(fxPid, "SIGWINCH");
+            await waitForTrace(tracePath, (trace) => /resize_block begin[\s\S]*resize_block end/.test(trace.slice(afterQueuedAt)), "fx handling the duplicate signal");
+          }
+          if (kind !== "a duplicate signal, then the commit") {
+            const lastAt = traceLength();
+            setWindow(230, 68);
+            await waitForTrace(tracePath, (trace) => /\[resize\] apply .*new=230x68/.test(trace.slice(lastAt)), "fx applying 230x68");
+          }
+        } finally {
+          filled();
+          process.kill(serverPid, "SIGCONT");
+        }
+        await waitForFileApproval(session, { timeoutMs: TIMEOUT * 2 });
+        await session.sendKeys("1");
+        await session.waitForText("QUEUED_RESET_DONE", TIMEOUT);
+        expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(LARGE_APPROVAL_FILE);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace.slice(afterQueuedAt).match(/\[resize\] apply .*mode=resize_light/g) ?? []).toEqual([]);
+        expect(trace.slice(resizedAt).match(/\[resize\] settled_reset_committed/g)?.length ?? 0).toBe(1);
+        // One reset was requested: only it dropped the start of the cut paint.
+        expect(trace.slice(resizedAt).match(/screen paint cut dropped bytes=\d+ reason=terminal_reset/g)?.length ?? 0).toBeLessThanOrEqual(1);
+        expect(trace.slice(resizedAt)).not.toContain("approval_screen_failed");
+        expectCleanStderr(stderrPath);
+      } finally {
+        filled();
+        await session.kill();
+        activeSession = null;
+      }
+    }, TIMEOUT * 6);
+  }
+
+  test("a live resize, an unreadable size, then the same size again: its reset commits and the next approval answers key 1", async () => {
+    // The recovery from the unreadable size settles the resize. Its reset
+    // must commit and end the lifecycle, or no approval can be answered.
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    let served = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"write_file"')) return finalText("Small file");
+      served++;
+      if (served === 1) return toolCall("write_small", "write_file", { path: "small.ts", content: "export const ok = 1;\n" });
+      return finalText("RECOVERED_WRITE_DONE");
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, paneTty } = await launchOwnServer(root, gateway, { width: 160, height: 50 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal,frame_commit,resize,frame_schedule",
+    }, false);
+    const traceLength = () => readFileSync(tracePath, "utf8").length;
+    try {
+      let at = traceLength();
+      setPaneWindow(paneTty, 120, 40);
+      await waitForTrace(tracePath, (trace) => /\[resize\] apply .*new=120x40 .*mode=resize_light/.test(trace.slice(at)), "the light frame of 120x40");
+      at = traceLength();
+      setPaneWindow(paneTty, 0, 0);
+      await waitForTrace(tracePath, (trace) => trace.slice(at).includes("invalid_dimensions"), "the unreadable size");
+      at = traceLength();
+      setPaneWindow(paneTty, 120, 40);
+      await waitForTrace(tracePath, (trace) => trace.slice(at).includes("[resize] settled_reset_committed"), "the commit of the recovery's reset");
+      await session.sendText("Create small.ts");
+      await waitForFileApproval(session, { timeoutMs: TIMEOUT });
+      await session.sendKeys("1");
+      await session.waitForText("RECOVERED_WRITE_DONE", TIMEOUT);
+      expect(readFileSync(join(root.workspace, "small.ts"), "utf8")).toBe("export const ok = 1;\n");
+      expectCleanStderr(stderrPath);
+    } finally {
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 4);
+
+  // Each row of this file ends with its own marker, so a row the terminal
+  // lost shows as a gap in the markers on screen.
+  const MARKED_APPROVAL_FILE = Array.from({ length: 100 }, (_, i) =>
+    `export const row_${String(i).padStart(3, "0")} = "${"café 日本語 ".repeat(7)}_RIGHT_HALF_MARKER_${String(i).padStart(3, "0")}_END";`
+  ).join("\n") + "\n";
+
+  /// Starts a turn whose approval paint the stopped terminal cuts, runs
+  /// `whileStopped` with the terminal still stopped, then lets it read again
+  /// and approves. Returns the trace from the first resize on.
+  async function resizeWhileApprovalPaintIsCut(whileStopped: (setWindow: (cols: number, rows: number) => void, traceLength: () => number, tracePath: string) => Promise<void>) {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    let filled!: () => void;
+    const terminalFilled = new Promise<void>((resolve) => { filled = resolve; });
+    let served = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"write_file"')) return finalText("Big file");
+      served++;
+      if (served === 1) {
+        await terminalFilled;
+        return toolCall("write_big", "write_file", { path: "big.ts", content: MARKED_APPROVAL_FILE });
+      }
+      return finalText("MARKED_WRITE_DONE");
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal,frame_commit,resize,frame_schedule",
+    }, true);
+    const traceLength = () => readFileSync(tracePath, "utf8").length;
+    try {
+      await session.sendText("Create big.ts");
+      await session.waitForPane(() => served >= 1, TIMEOUT);
+      const stoppedAt = traceLength();
+      let resizedAt = 0;
+      process.kill(serverPid, "SIGSTOP");
+      try {
+        filled();
+        await waitForTrace(tracePath, (trace) => /screen paint cut bytes=\d+ resumed_at=0 accepted_bytes=[1-9]/.test(trace.slice(stoppedAt)), "the approval paint the stopped terminal cut");
+        resizedAt = traceLength();
+        await whileStopped((cols, rows) => setPaneWindow(paneTty, cols, rows), traceLength, tracePath);
+      } finally {
+        filled();
+        process.kill(serverPid, "SIGCONT");
+      }
+      // The question is the paint's last row: once it shows, the paint is
+      // whole, and every row it painted must be on screen.
+      await waitForFileApproval(session, { timeoutMs: TIMEOUT });
+      // Key 1 is refused while a resize still settles
+      // (`file_approval_confirmation_blocked`), so wait for the last one's
+      // reset to commit.
+      await waitForTrace(tracePath, (trace) => {
+        const sinceResize = trace.slice(resizedAt);
+        return sinceResize.lastIndexOf("settled_reset_committed") > sinceResize.lastIndexOf("resize_block begin");
+      }, "the last resize's reset to commit");
+      const markers = (await session.capturePaneGrid()).flatMap((row) => [...row.matchAll(/RIGHT_HALF_MARKER_(\d{3})/g)].map((m) => Number(m[1])));
+      expect(markers.length).toBeGreaterThan(10);
+      expect(markers).toEqual(Array.from({ length: markers.length }, (_, i) => markers[0]! + i));
+      await session.sendKeys("1");
+      await session.waitForText("MARKED_WRITE_DONE", TIMEOUT);
+      expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(MARKED_APPROVAL_FILE);
+      expectCleanStderr(stderrPath);
+      return readFileSync(tracePath, "utf8").slice(resizedAt);
+    } finally {
+      filled();
+      await session.kill();
+      activeSession = null;
+    }
+  }
+
+  // Drives fx on a terminal of its own, which it reads only as the test
+  // says, so the approval paint is cut, cut again after the settled resize's
+  // reset, and the terminal bounces while that second cut is kept. Prints
+  // what fx wrote after the bounce. tmux cannot do this: it reads everything
+  // the moment it runs.
+  const BOUNCE_DRIVER = String.raw`
+import fcntl, json, os, pty, re, select, signal, struct, subprocess, sys, termios, time
+fx_bin, cwd, home, trace_path, stderr_path, served_file, gate_file, base_url, chat_url, model, cols, rows = sys.argv[1:13]
+def trace():
+    with open(trace_path, "r", errors="replace") as f: return f.read()
+def wait_trace(at, pattern, what, timeout=15.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if re.search(pattern, trace()[at:]): return
+        time.sleep(0.02)
+    raise TimeoutError("timed out waiting for " + what + "\n" + trace()[-2000:])
+def drain(fd, quiet=0.1, most=None):
+    out = bytearray(); deadline = time.monotonic() + quiet
+    while time.monotonic() < deadline and (most is None or len(out) < most):
+        ready, _, _ = select.select([fd], [], [], 0.02)
+        if not ready: continue
+        data = os.read(fd, 4096 if most is None else min(4096, most - len(out)))
+        if not data: break
+        out += data; deadline = time.monotonic() + quiet
+    return bytes(out)
+def resize(fd, proc, c, r):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
+    os.kill(proc.pid, signal.SIGWINCH)
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 72, 240, 0, 0))
+env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "TMPDIR": os.path.dirname(trace_path), "TERM": "xterm-256color",
+       "FX_SOUND": "0", "FX_DISABLE_KEYCHAIN": "1", "FX_E2E_DISABLE_DOTENV": "1", "FX_TEST_SKIP_ONBOARDING": "1",
+       "AI_GATEWAY_API_KEY": "fake-file-approval-key", "FX_GATEWAY_BASE_URL": base_url, "FX_GATEWAY_CHAT_URL": chat_url,
+       "FX_MODEL": model, "FX_PERMISSION_MODE": "ask", "FX_AUTO_UPGRADE": "0", "FX_TRACE_LOG": trace_path,
+       "FX_TRACE_SCOPES": "permission,terminal,frame_commit,resize,frame_schedule"}
+nonblocking = "use Fcntl; fcntl(STDOUT, F_SETFL, fcntl(STDOUT, F_GETFL, 0) | O_NONBLOCK); exec @ARGV"
+proc = subprocess.Popen(["/usr/bin/perl", "-e", nonblocking, fx_bin], stdin=slave, stdout=slave, stderr=open(stderr_path, "wb"), cwd=cwd, env=env, start_new_session=True)
+os.close(slave)
+try:
+    deadline = time.monotonic() + 15
+    while "attempt_end outcome=committed" not in trace() and time.monotonic() < deadline: drain(master, 0.08)
+    drain(master)
+    os.write(master, b"Create big.ts\r")
+    deadline = time.monotonic() + 15
+    while not os.path.exists(served_file):
+        if time.monotonic() > deadline: raise TimeoutError("the turn never asked for the write")
+        drain(master, 0.05)
+    drain(master)
+    # Nothing reads now: the approval paint fills the terminal and is cut.
+    at = len(trace()); open(gate_file, "w").write("go")
+    wait_trace(at, r"screen paint cut bytes=\d+ resumed_at=0 accepted_bytes=[1-9]", "the first cut")
+    at = len(trace()); resize(master, proc, 236, 70)
+    wait_trace(at, r"\[resize\] apply .*new=236x70 .*settled=true", "the settled resize that queues the reset")
+    # fx writes no frame to the still full terminal. Free room with one read
+    # and wait for the paint fx writes into it; repeat until the terminal
+    # cuts that paint with its start kept.
+    cut = r"screen paint cut bytes=\d+ resumed_at=\d+ accepted_bytes=\d+ held=(\d+)"
+    stream = bytearray()
+    for _ in range(20):
+        at = len(trace())
+        if not select.select([master], [], [], 15.0)[0]:
+            raise TimeoutError("fx wrote nothing to read for 15 s")
+        stream += os.read(master, 4096)
+        wait_trace(at, cut, "a paint into the room one read made")
+        if re.search(cut, trace()[at:]).group(1) != "0": break
+    else:
+        raise TimeoutError("no cut that kept bytes")
+    at = len(trace()); resize(master, proc, int(cols), int(rows))
+    wait_trace(at, r"resize_block begin", "the bounce signal")
+    at = len(trace()); resize(master, proc, 236, 70)
+    wait_trace(at, r"resize_block begin", "the signal back to 236x70")
+    after = bytearray(); deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and "Apply this change?" not in after.decode("utf-8", "replace"):
+        after += drain(master, 0.1)
+    # The stream holds the first cut paint, the kept one, and what fx wrote
+    # after the bounce. A paint that starts again clears the screen and
+    # writes the kept paint's first row again; a resume past the kept start
+    # writes only the rows after it.
+    stream += after
+    end = stream.find(b"Apply this change?")
+    whole = []
+    for m in re.finditer(rb"\x1b\[\?25l\x1b\[H\x1b\[2J", stream[:end]):
+        row = re.compile(rb"_MARKER_(\d{3})_").search(stream, m.end(), end)
+        if row and stream.find(b"\x1b[2J", m.end(), row.start()) < 0: whole.append(int(row.group(1)))
+    print(json.dumps({"whole_paint_first_rows": whole}), file=sys.stderr)
+    print(json.dumps({"repainted_from_kept_start": len(whole) >= 3 and whole[-1] == whole[1], "approval_shown": end >= 0}))
+finally:
+    proc.kill(); proc.wait(timeout=5)
+`;
+
+  for (const [kind, cols, rows] of [["to 40 columns", 40, 70], ["to 4 rows", 236, 4]] as const) {
+    test(`a resize ${kind} and back while the approval paint is cut paints it again from its start`, async () => {
+      // The terminal cut or reflowed the rows the kept start painted, so fx
+      // must paint the approval screen whole again, never resume past them.
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.log");
+      const stderrPath = join(root.root, "stderr.log");
+      const servedFile = join(root.root, "served");
+      const gateFile = join(root.root, "gate");
+      writeFileSync(tracePath, "");
+      let served = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"write_file"')) return finalText("Big file");
+        served++;
+        if (served === 1) {
+          writeFileSync(servedFile, "1");
+          while (!existsSync(gateFile)) await Bun.sleep(10);
+          return toolCall("write_big", "write_file", { path: "big.ts", content: MARKED_APPROVAL_FILE });
+        }
+        return finalText("BOUNCE_DONE");
+      });
+      gateways.push(gateway);
+      const env = gatewayEnv(root, gateway);
+      // The fake gateway answers on this process's event loop, so the driver
+      // runs beside it, not in a call that blocks it.
+      const driver = Bun.spawn(["python3", "-c", BOUNCE_DRIVER, FX_BIN, root.workspace, root.home, tracePath, stderrPath, servedFile, gateFile,
+        env.FX_GATEWAY_BASE_URL!, env.FX_GATEWAY_CHAT_URL!, env.FX_MODEL!, String(cols), String(rows)], { stdout: "pipe", stderr: "pipe", timeout: TIMEOUT * 4 });
+      const [out, err, code] = await Promise.all([new Response(driver.stdout).text(), new Response(driver.stderr).text(), driver.exited]);
+      expect({ code, err: code === 0 ? "" : err.slice(-2000) }).toEqual({ code: 0, err: "" });
+      expect({ result: JSON.parse(out.trim().split("\n").at(-1)!), err: err.slice(-300) }).toEqual({ result: { repainted_from_kept_start: true, approval_shown: true }, err: expect.any(String) });
+      expect(readFileSync(stderrPath, "utf8")).not.toContain("panic");
+    }, TIMEOUT * 6);
+  }
+
+  test("a burst of resizes while the approval paint is cut ends with the whole approval screen, and key 1 works", async () => {
+    // A window drag: each signal drops the kept start and the paint starts
+    // again, once per signal. When the signals stop, the paint finishes
+    // (`tests/tla/resize_runtime/ResizeLifecycle.tla` SettlesAfterBurst).
+    const sizes = [[236, 70], [230, 68], [224, 66], [218, 64], [212, 62]] as const;
+    const signals = 20;
+    const afterResize = await resizeWhileApprovalPaintIsCut(async (setWindow) => {
+      for (let i = 0; i < signals; i++) {
+        const [cols, rows] = sizes[i % sizes.length]!;
+        setWindow(cols, rows);
+      }
+      setWindow(236, 70);
+    });
+    // At most one drop per signal, never one per loop pass.
+    expect(afterResize.match(/screen paint cut dropped bytes=\d+ reason=resize/g)?.length ?? 0).toBeLessThanOrEqual(signals + 1);
+  }, TIMEOUT * 6);
+
+  test("bytes a stopped terminal could not take go out once it reads again, with nothing on screen changing", async () => {
+    // A static approval screen: no frame is due. The terminal's buffer is
+    // filled from outside while its reader is stopped, so fx's next
+    // progress report (OSC 9;4, every 5 s while it waits) is owed.
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    const gateway = startFakeGateway([
+      toolCall("write_small", "write_file", { path: "small.txt", content: "small\n" }),
+      finalText("SMALL_WRITE_DONE"),
+    ]);
+    const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 100, height: 40 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal",
+      // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
+      WT_SESSION: "fx-permissions-busy",
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Create small.txt");
+      await waitForFileApproval(session);
+      const owedBefore = readFileSync(tracePath, "utf8").split("progress owed bytes=").length;
+      let resumedAt = 0;
+      process.kill(serverPid, "SIGSTOP");
+      try {
+        // Fills what the terminal can hold; the write waits for the reader.
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        await waitForTrace(tracePath, (trace) => trace.split("progress owed bytes=").length > owedBefore, "a progress report the stopped terminal could not take", TIMEOUT);
+        // Only the bytes already in the terminal's buffer go out before fx's.
+        filler.kill();
+        await filler.exited;
+      } finally {
+        // Read before the terminal reads again, so the drain it starts is
+        // never left out.
+        resumedAt = readFileSync(tracePath, "utf8").length;
+        process.kill(serverPid, "SIGCONT");
+      }
+      await waitForTrace(tracePath, (trace) => trace.slice(resumedAt).includes("owed bytes drained"), "the owed bytes to go out with no frame", 5_000);
+      await session.sendKeys("1");
+      await session.waitForText("SMALL_WRITE_DONE", TIMEOUT);
+      expectCleanStderr(stderrPath);
+    } finally {
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 4);
+});
+
+describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () => {
+  test("a terminal title that comes while the terminal is stopped waits in order and goes out whole once it reads", async () => {
+    // The terminal's reader stops while a turn runs, and its buffer is filled
+    // from outside until fx's frames meet WouldBlock. Only then does the
+    // session title arrive, so fx owes the title (OSC 0) to the busy
+    // terminal: it must wait behind what fx already owed, go out whole once
+    // the terminal reads again, and show as the pane's title.
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    const tapePath = join(root.root, "tape.fxtape");
+    writeFileSync(tracePath, "");
+    const title = "Busy Title 7q";
+    let releaseTitle!: () => void;
+    const titleHeld = new Promise<void>((resolve) => { releaseTitle = resolve; });
+    let releaseTurn!: () => void;
+    const turnHeld = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    let turnRequests = 0;
+    // The title model answers only once the terminal is full; the turn's
+    // reply waits until the title has shown.
+    const model = "openai/gpt-5.5";
+    const gateway = startDynamicFakeGateway(async () => {
+      turnRequests++;
+      await turnHeld;
+      return finalText("BUSY_TITLE_DONE");
+    }, {
+      models: [{ id: model, type: "language", tags: ["tool-use"] }],
+      titleResponses: [async () => {
+        await titleHeld;
+        return finalText(title);
+      }],
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 100, height: 30 }, {
+      FX_MODEL: model,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "terminal,frame_commit",
+      FX_RECORD: tapePath,
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Name this session.");
+      await session.waitForPane(() => turnRequests >= 1, TIMEOUT);
+      const stoppedAt = readFileSync(tracePath, "utf8").length;
+      const tapeAtStop = readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).length;
+      process.kill(serverPid, "SIGSTOP");
+      let titleOwed = "";
+      try {
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("WouldBlock"), "a frame the full terminal refused");
+        releaseTitle();
+        await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("title owed bytes="), "the title the full terminal could not take");
+        titleOwed = readFileSync(tracePath, "utf8").slice(stoppedAt).split("\n").find((row) => row.includes("title owed bytes="))!;
+        filler.kill();
+        await filler.exited;
+      } finally {
+        releaseTitle();
+        process.kill(serverPid, "SIGCONT");
+      }
+      const owedLine = /title owed bytes=(\d+) owed_total=(\d+) .*owed_titles=(\d+)/.exec(titleOwed);
+      expect(owedLine).not.toBeNull();
+      // The title waits whole, behind whatever was owed before it.
+      expect(Number(owedLine![2])).toBeGreaterThanOrEqual(Number(owedLine![1]));
+      expect(Number(owedLine![3])).toBe(1);
+      await waitForTrace(tracePath, (trace) => trace.slice(stoppedAt).includes("owed bytes drained"), "the owed bytes going out once the terminal reads");
+      const titleShown = async () => (await session.paneTitle()).includes(title);
+      const deadline = Date.now() + TIMEOUT;
+      while (!(await titleShown()) && Date.now() < deadline) await Bun.sleep(25);
+      expect(await session.paneTitle()).toContain(title);
+      releaseTurn();
+      await session.waitForReplyAndTurnEnd("BUSY_TITLE_DONE", TIMEOUT);
+
+      // On the wire after the stop, the title's sequence is whole and sent
+      // once, and nothing fx wrote cuts into it.
+      const wire = readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).slice(tapeAtStop).map((frame) => frame.payload.toString("latin1")).join("");
+      const sequence = `\x1b]0;${title}\x1b\\`;
+      expect(wire.split(sequence).length - 1).toBe(1);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("title dropped");
+      expectCleanStderr(stderrPath);
+    } finally {
+      releaseTitle();
+      releaseTurn();
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 4);
 });

@@ -14,8 +14,13 @@ import {
   cleanupIsolatedTestHome,
   createEvalHome,
   createIsolatedTestHome,
+  CREDENTIAL_ENV_KEYS,
+  DEFAULT_UNSET_ENV_KEYS,
   FX_BIN,
   fxChildEnv,
+  fxEnvChanges,
+  fxPaneEnvArgs,
+  PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
   runTeardownSync,
@@ -37,6 +42,59 @@ describe("eval helpers", () => {
     expect(fxChildEnv({ FX_SOUND: "1" }, { inherited: loud }).FX_SOUND).toBe("1");
     expect(fxChildEnv({ FX_SOUND: undefined }, { inherited: loud }).FX_SOUND).toBeUndefined();
     expect(fxChildEnv({}, { inherited: {} }).FX_SOUND).toBe("0");
+  });
+
+  test("fxEnvChanges removes the listed names, mutes sound, and lets the caller set or remove any name", () => {
+    const plain = fxEnvChanges();
+    expect(plain.set).toEqual({ FX_SOUND: "0" });
+    expect(new Set(plain.unset)).toEqual(new Set(DEFAULT_UNSET_ENV_KEYS));
+
+    const own = fxEnvChanges({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x", FX_HOME: undefined });
+    expect(own.set).toEqual({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x" });
+    expect(own.unset).not.toContain("AI_GATEWAY_API_KEY");
+    expect(own.unset).toContain("FX_HOME");
+
+    const silent = fxEnvChanges({ FX_SOUND: undefined });
+    expect(silent.set).toEqual({});
+    expect(silent.unset).toContain("FX_SOUND");
+
+    const kept = fxEnvChanges({}, { keepCredentials: true });
+    for (const key of CREDENTIAL_ENV_KEYS) expect(kept.unset).not.toContain(key);
+    expect(kept.unset).toContain("FX_TEST_GATEWAY_CHAT_URL");
+  });
+
+  test("fxPaneEnvArgs gives a pane's command the same changes, each quoted for the shell", () => {
+    const note = `it's "quoted" $HOME; echo gone`;
+    const args = fxPaneEnvArgs({ NOTE: note, FX_SOUND: undefined });
+    expect(args).toContain(`'NOTE=it'\\''s "quoted" $HOME; echo gone'`);
+    // A pane keeps the TMUX and TMUX_PANE that its own server sets.
+    expect(args.filter((arg) => arg === "-u")).toHaveLength(DEFAULT_UNSET_ENV_KEYS.length - PANE_OWN_ENV_KEYS.length + 1);
+    for (const key of PANE_OWN_ENV_KEYS) expect(args).not.toContain(`'${key}'`);
+    expect(fxPaneEnvArgs()).toContain("'FX_SOUND=0'");
+
+    // The words, read by a shell, give the pane exactly those changes.
+    const show = 'printf "%s|%s|%s|%s" "${FX_SOUND-unset}" "${FX_HOME-unset}" "$NOTE" "$KEEP"';
+    const result = Bun.spawnSync(["/bin/sh", "-c", `exec env ${args.join(" ")} /bin/sh -c '${show}'`], {
+      env: { FX_SOUND: "max", FX_HOME: "/tmp/stale-home", KEEP: "kept", PATH: process.env.PATH ?? "" },
+    });
+    expect(result.stdout.toString()).toBe(`unset|unset|${note}|kept`);
+  });
+
+  test("fxChildEnv, fxEnvChanges, and fxPaneEnvArgs refuse an own env that is a copy of process.env", () => {
+    const refused = (name: string) => `${name} env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.`;
+    expect(() => fxChildEnv({ ...process.env })).toThrow(refused("fxChildEnv"));
+    expect(() => fxChildEnv({ ...process.env, HOME: "/tmp/fx-home" }, { keepCredentials: true })).toThrow(refused("fxChildEnv"));
+    expect(() => fxEnvChanges({ ...process.env })).toThrow(refused("fxEnvChanges"));
+    expect(() => fxPaneEnvArgs({ ...process.env })).toThrow(refused("fxPaneEnvArgs"));
+    expect(() => fxPaneEnvArgs(Object.assign({}, process.env))).toThrow(refused("fxPaneEnvArgs"));
+
+    // fxChildEnv checks against the environment it copies, and takes the
+    // test's own names, even ones the shell holds with the same value.
+    const inherited = { PATH: "/usr/bin", FX_MODEL: "runner/model", FX_TEST_RUNNER_CANARY: "1" };
+    expect(() => fxChildEnv({ ...inherited }, { inherited })).toThrow(refused("fxChildEnv"));
+    expect(fxChildEnv({ FX_MODEL: "runner/model" }, { inherited }).FX_MODEL).toBe("runner/model");
+    expect(fxChildEnv({ FX_TEST_RUNNER_CANARY: undefined }, { inherited }).FX_TEST_RUNNER_CANARY).toBeUndefined();
+    expect(fxPaneEnvArgs({ FX_MODEL: "runner/model" })).toContain("'FX_MODEL=runner/model'");
   });
 
   test("passes the selected eval model to fx through FX_MODEL", () => {

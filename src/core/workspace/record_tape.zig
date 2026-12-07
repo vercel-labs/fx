@@ -1,6 +1,7 @@
 //! FX_RECORD tape writer and replay reader.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -96,8 +97,19 @@ fn resolve_startup_policy(input: StartupPolicyInput) StartupPolicy {
 }
 
 fn nowMs() i64 {
+    if (comptime builtin.is_test) {
+        if (test_clock_ms) |clock| {
+            clock.* += test_clock_step_ms;
+            return clock.*;
+        }
+    }
     return io_mod.milliTimestamp();
 }
+
+/// A clock for tests that moves `test_clock_step_ms` on every read, so a
+/// test sees which reads a tape's times come from.
+var test_clock_ms: if (builtin.is_test) ?*i64 else void = if (builtin.is_test) null else {};
+const test_clock_step_ms = 10;
 
 pub const CaptureStatus = union(enum) {
     inactive,
@@ -256,13 +268,15 @@ fn configureWithOptions(
     const owned_path = try alloc.dupe(u8, path);
     errdefer alloc.free(owned_path);
 
-    const header = buildHeader(initial_cols, initial_rows, fx_version);
+    // The header's start time is the time every frame's delta counts from,
+    // so a reader that adds the deltas to it gets each frame's real time.
+    const now = nowMs();
+    const header = buildHeader(initial_cols, initial_rows, fx_version, now);
     try file.writeStreamingAll(zio, &header.fixed);
     if (header.version_tail.len > 0) {
         try file.writeStreamingAll(zio, header.version_tail);
     }
 
-    const now = nowMs();
     state = .{
         .enabled = true,
         .show_inline_notice = show_inline_notice,
@@ -309,7 +323,7 @@ const Header = struct {
     version_tail: []const u8,
 };
 
-fn buildHeader(initial_cols: u16, initial_rows: u16, fx_version: []const u8) Header {
+fn buildHeader(initial_cols: u16, initial_rows: u16, fx_version: []const u8, start_ms: i64) Header {
     var header: Header = .{
         .fixed = undefined,
         .version_tail = fx_version,
@@ -320,7 +334,7 @@ fn buildHeader(initial_cols: u16, initial_rows: u16, fx_version: []const u8) Hea
     idx += 2;
     std.mem.writeInt(u16, header.fixed[idx..][0..2], initial_rows, .little);
     idx += 2;
-    std.mem.writeInt(i64, header.fixed[idx..][0..8], nowMs(), .little);
+    std.mem.writeInt(i64, header.fixed[idx..][0..8], start_ms, .little);
     idx += 8;
     header.fixed[idx] = @intCast(@min(fx_version.len, @as(usize, 255)));
     return header;
@@ -557,6 +571,35 @@ test "header construction round-trips" {
     try testing.expect(parser.header.epoch_ms > 0);
     try testing.expectEqualStrings("1.2.3", parser.header.version);
     try testing.expect((try parser.next()) == null);
+}
+
+test "a frame's time is the header's start time plus the deltas before it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tapePath(alloc, tmp.dir, "times.fxtape");
+    defer alloc.free(path);
+
+    var clock: i64 = 1_000;
+    test_clock_ms = &clock;
+    defer test_clock_ms = null;
+    shutdown();
+    defer shutdown();
+    try configure(alloc, path, 80, 24, "v");
+    recordStdout("first");
+    const first_at = clock;
+    recordStdout("second");
+    const second_at = clock;
+    shutdown();
+
+    const bytes = try readFile(alloc, path);
+    defer alloc.free(bytes);
+    var parser = try Parser.init(bytes);
+    var at = parser.header.epoch_ms;
+    at += (try parser.next()).?.delta_ms;
+    try testing.expectEqual(first_at, at);
+    at += (try parser.next()).?.delta_ms;
+    try testing.expectEqual(second_at, at);
 }
 
 test "writer helper frames parse back through Parser" {

@@ -110,6 +110,24 @@ pub const ProviderSelection = struct {
     model: []const u8,
 };
 
+/// Whether fx has a model of its own for `provider` when nothing names one:
+/// AI Gateway's default and Google's. Codex, Grok, and custom connections
+/// need a model from the settings, a flag, or `FX_MODEL`.
+pub fn hasDefaultModel(provider: ProviderId) bool {
+    return switch (provider) {
+        .gateway, .google => true,
+        .codex, .grok, .configured => false,
+    };
+}
+
+/// The model of a selection whose provider has none: no setting names one
+/// and fx has none of its own (`hasDefaultModel`). A session saves it as its
+/// model (`session_codec.no_model`), and a run takes a real model for the
+/// provider in its place (`config_runtime.settingsModelFor`). It is a valid
+/// model id that no provider serves: spaces and parentheses keep it apart
+/// from every real one.
+pub const no_model: []const u8 = "(no model selected)";
+
 fn configured_with_name(value: []const u8) ProviderId {
     var result: ProviderId = .{ .configured = .{ .len = @intCast(value.len) } };
     @memcpy(result.configured.bytes[0..value.len], value);
@@ -152,6 +170,23 @@ pub fn parse_saved(value: std.json.Value) error{InvalidProviderBinding}!Provider
     _ = std.fmt.hexToBytes(&binding, encoded.string) catch return error.InvalidProviderBinding;
     provider.configured.binding = binding;
     return provider;
+}
+
+/// True when requests on `provider`'s route carry no credential of fx's
+/// because the host adds one at its fetch edge: every route but Gateway, in a
+/// host that manages provider routes. ACP's agent and its subagents read it.
+pub fn hostManagesRoute(provider: ProviderId, host_manages_provider_routes: bool) bool {
+    return host_manages_provider_routes and provider != .gateway;
+}
+
+test "a host that manages provider routes manages every route but Gateway" {
+    const configured = parse("local").?;
+    for ([_]ProviderId{ .codex, .grok, .google, configured }) |provider| {
+        try std.testing.expect(hostManagesRoute(provider, true));
+        try std.testing.expect(!hostManagesRoute(provider, false));
+    }
+    try std.testing.expect(!hostManagesRoute(.gateway, true));
+    try std.testing.expect(!hostManagesRoute(.gateway, false));
 }
 
 pub fn authorizesCredential(provider: ProviderId, source: ?types.CredentialSource) bool {

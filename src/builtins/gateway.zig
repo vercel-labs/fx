@@ -805,25 +805,25 @@ fn streamAgentCompletion(
         );
         return err;
     };
-    const diagnostics = if (result.status == .ok)
-        vercel_failure_diagnostics.FailureDiagnostics{}
-    else
-        vercel_failure_diagnostics.collect(alloc, payload, result.err_body);
-    if (result.status != .ok) return .{
-        .failed = .{
-            .kind = gatewayFailureKind(alloc, result.status, result.err_body),
+    if (result.status != .ok) {
+        // The body can echo the credential it refused. Only the kind is read
+        // from the raw body, on `Wiping`; the detail and every diagnostic are
+        // made from the masked body, so no copy of the key outlives the masker.
+        const kind = gatewayFailureKind(alloc, result.status, result.err_body);
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null;
+        const diagnostics = vercel_failure_diagnostics.collect(alloc, payload, detail);
+        return .{ .failed = .{
+            .kind = kind,
             .http_status = result.status,
-            // The body can echo the credential it refused, and it reaches the
-            // screen and the trace.
-            .detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null,
+            .detail = detail,
             .diagnostics = .{
                 .schema = diagnostics.schema,
                 .request_shape = diagnostics.request_shape,
             },
             .retry_after_seconds = result.retry_after_seconds,
             .ownership = .owned,
-        },
-    };
+        } };
+    }
     return .{ .completed = .{
         .completion = result.completion,
         .ownership = .owned,
@@ -858,6 +858,79 @@ test "Gateway 429 naming a used-up quota is not a rate limit" {
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.rate_limited, gatewayFailureKind(alloc, .too_many_requests, null));
     // Only a 429 changes kind.
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.forbidden, gatewayFailureKind(alloc, .forbidden, quota_body));
+}
+
+test "a Gateway 400 that quotes the key in its schema fields keeps no key in its diagnostics, and wipes every block" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, schema: []const u8 }{
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input","param":["prompt",0,"SECRET_MARK"],"expected":"string","received":"SECRET_MARK"}}
+            ,
+            .schema = "path=prompt.0._ expected=string received=_",
+        },
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input","param":"\u0053ECRET_MARK","received":"\u0053ECRET_MARK"}}
+            ,
+            .schema = "path=_ received=_",
+        },
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input: expected SECRET_MARK, received SECRET_MARK","param":["prompt",0,"content"]}}
+            ,
+            .schema = "path=prompt.0.content",
+        },
+    };
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    for (cases) |case| {
+        const answer = try raw_answer_testing.httpAnswer(alloc, "400 Bad Request", case.body);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+        defer env.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(null, scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } },
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const failure = switch (result) {
+            .failed => |failed| failed,
+            .completed => return error.TestExpectedFailure,
+        };
+        const schema = try alloc.dupe(u8, failure.diagnostics.schema orelse "");
+        defer alloc.free(schema);
+        const detail_has_key = std.mem.find(u8, failure.detail orelse "", "SECRET_MARK") != null;
+        result.deinit(scan.allocator());
+
+        try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.invalid_request, failure.kind);
+        try std.testing.expectEqualStrings(case.schema, schema);
+        try std.testing.expect(!detail_has_key);
+        try scan.expectWiped();
+    }
 }
 
 fn fetchCredits(
@@ -949,7 +1022,13 @@ fn fetchCreditsWithFetch(
     defer result.deinit(alloc);
 
     if (result.status != .ok) {
-        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, result.body) catch {
+        // The refusal can quote the key the request sent. Only the masked copy
+        // is parsed and formatted; `result.deinit` wipes the raw body.
+        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, key) catch {
+            return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+        } else null;
+        defer if (masked) |detail| alloc.free(detail);
+        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked orelse result.body) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         return .{ .err_message = message };
@@ -1412,7 +1491,11 @@ pub fn executeGatewayWorker(
         .{ .role = .system, .content = web_search_system_prompt },
         .{ .role = .user, .content = request.query },
     };
-    const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, tools_json, &messages, request.max_output_tokens);
+    // The search worker is a model request on AI Gateway, so it is routed as
+    // a side request: under provider_strict it sends the `only` list. The
+    // search backends it calls are search engines, not model providers.
+    const options = request.gateway_routing.apply(.{}, .side);
+    const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, tools_json, &messages, options, request.max_output_tokens);
     defer alloc.free(payload);
 
     var delivery = gateway_client.DeliveryCertainty.init();
@@ -1912,6 +1995,37 @@ test "provider search result drops unsafe citation urls" {
     try std.testing.expectEqualStrings("https://example.com/docs", hits[0].url);
 }
 
+test "the web search worker sends the strict provider list, and no order alone" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const order = [_][]const u8{"azure"};
+    for ([_]struct { routing: model_capabilities.GatewayRouting, only: bool }{
+        .{ .routing = .{ .order = &order, .strict = true }, .only = true },
+        .{ .routing = .{ .order = &order }, .only = false },
+        .{ .routing = .{}, .only = false },
+    }) |case| {
+        var fake = FakeStream{};
+        var response = try executeGatewayWorker(alloc, .{
+            .api_key = "key",
+            .model = "provider/model",
+            .retry_count = 1,
+            .chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model",
+            .stream_ctx = @ptrCast(&fake),
+            .stream_fn = FakeStream.execute,
+        }, .{
+            .backend = exa_search_backend_id,
+            .query = "latest Zig release",
+            .max_results = 1,
+            .cancel_flag = &cancel_flag,
+            .gateway_routing = case.routing,
+        }, null, null);
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        try std.testing.expectEqual(case.only, fake.saw_only_azure);
+        try std.testing.expect(!fake.saw_order);
+    }
+}
+
 fn expectGatewayWorkerAdapterExecutes(backend: web_search_contract.SearchBackendId) !void {
     const alloc = std.testing.allocator;
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -2190,6 +2304,8 @@ const FakeStream = struct {
     saw_output_bound: bool = false,
     saw_required_tool_choice: bool = false,
     saw_expected_provider_tool: bool = false,
+    saw_only_azure: bool = false,
+    saw_order: bool = false,
 
     fn execute(
         raw_ctx: *anyopaque,
@@ -2220,6 +2336,8 @@ const FakeStream = struct {
         self.saw_inner_prompt = std.mem.find(u8, payload, "Research the user's query with the web_search tool and preserve sources for citation.") != null;
         self.saw_output_bound = std.mem.find(u8, payload, "\"maxOutputTokens\":4096") != null;
         self.saw_required_tool_choice = std.mem.find(u8, payload, "\"toolChoice\":{\"type\":\"required\"}") != null;
+        self.saw_only_azure = std.mem.find(u8, payload, "\"only\":[\"azure\"]") != null;
+        self.saw_order = std.mem.find(u8, payload, "\"order\":[") != null;
         const tool_name = if (self.saw_exa)
             "exa_search"
         else if (self.saw_parallel)
@@ -2567,6 +2685,45 @@ test "built-in credits provider maps Gateway HTTP denial" {
         "API access denied · HTTP 403 · credit_card_required: Buy credits to use AI Gateway.",
         snapshot.err_message.?,
     );
+}
+
+/// A key of no shape `text_utils.maskSecrets` knows, so only masking with the
+/// sent key hides it.
+const credits_canary_key = "credits-canary-3276";
+
+/// Answers 400 with a body that quotes the key it was sent, built with `dupe`,
+/// not `print`, so the stub itself gives back no block that holds the key.
+fn stubFetchCreditsRefusalQuotingKey(
+    alloc: Allocator,
+    api_key: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    if (!std.mem.eql(u8, api_key orelse "", credits_canary_key)) return error.TestUnexpectedResult;
+    const filler: [2000]u8 = @splat('x');
+    const body = "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Invalid key " ++ credits_canary_key ++
+        "\",\"param\":\"" ++ credits_canary_key ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}";
+    return .{ .status = .bad_request, .body = try alloc.dupe(u8, body) };
+}
+
+test "a credits refusal that quotes the key leaves it out of the message and wipes every copy" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = credits_canary_key };
+    var snapshot = fetchCreditsWithFetch(
+        scan.allocator(),
+        credits_canary_key,
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsRefusalQuotingKey,
+        stubRecordCreditsWait,
+    );
+    const message = try std.testing.allocator.dupe(u8, snapshot.err_message orelse "");
+    defer std.testing.allocator.free(message);
+    snapshot.deinit(scan.allocator());
+
+    try std.testing.expect(std.mem.find(u8, message, credits_canary_key) == null);
+    try std.testing.expect(std.mem.find(u8, message, "HTTP 400") != null);
+    try std.testing.expect(std.mem.find(u8, message, "Invalid key") != null);
+    try scan.expectWiped();
 }
 
 test "built-in credits provider rejects malformed JSON" {

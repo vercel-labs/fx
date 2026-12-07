@@ -65,9 +65,15 @@ describe("TUI gateway base URL", () => {
     await withHome(async (home, gateway, workspace) => {
       let tui: TmuxSession | null = null;
       try {
-        tui = await TmuxSession.create({ cwd: workspace, env: tuiEnv(home, gateway, "https://example.com/v1"), width: 240, height: 30 });
-        await tui.waitForText("FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address", 20000);
+        // The warning hides user info and credential values, and shows the rest of the URL.
+        const value = "https://user:tok_test_W0@example.com/v1?q=zig&token=tok_test_W1";
+        tui = await TmuxSession.create({ cwd: workspace, env: tuiEnv(home, gateway, value), width: 240, height: 30 });
+        await tui.waitForText(
+          "FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted] is ignored: it is not an http:// address",
+          20000,
+        );
         await tui.waitForComposer(15000);
+        expect(await tui.captureFullScrollback()).not.toContain("tok_test_");
       } finally {
         await tui?.kill();
       }

@@ -19,6 +19,7 @@ test {
     _ = @import("core/slack/install.zig");
     _ = @import("usage/cache.zig");
     _ = @import("core/auth/pending_revocation.zig");
+    _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/auth/login_flow.zig");
     _ = @import("core/auth/command_helper.zig");
@@ -89,6 +90,7 @@ test {
     _ = @import("core/shared/gateway_error_format.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/net_proxy.zig");
+    _ = @import("core/shared/provider_order.zig");
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/workspace/network_metrics.zig");
@@ -145,5 +147,6 @@ test {
     _ = @import("core/runner/vercel/sandbox.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/shared/base64_decode.zig");
+    _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/zstd_decompress.zig");
 }

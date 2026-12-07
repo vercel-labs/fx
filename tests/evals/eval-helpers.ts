@@ -645,10 +645,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
   // The fx session that started a developer's tmux server, the subagent in
-  // it, or the fx outside that one, would reach every test's fx.
+  // it, the fx outside that one, or that fx's binary, would reach every
+  // test's fx.
   "FX_SESSION_ID",
   "FX_AGENT",
   "FX_PARENT_SESSION_ID",
+  "FX_BIN",
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
@@ -673,7 +675,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT",
   "FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT",
   "FX_TEST_DOCTOR_DEADLINE_MS",
+  "FX_TEST_DOCTOR_SESSIONS_HELD",
+  "FX_TEST_DOCTOR_SESSIONS_RELEASE",
   "FX_TEST_FAIL_ON_DURABLE_MUTATION",
+  "FX_TEST_SESSION_TOOL_CALLS_FAIL",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
   "FX_TEST_INSTANCES",
   "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
@@ -727,9 +732,38 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
   RUNNER_CANARY_ENV_KEY,
+  // The tmux server and pane of the shell that ran the tests. An fx started
+  // with them runs tmux commands on that server, such as the history clear
+  // after a resize (src/ui/shell_runtime.zig clearTmuxScreenAndHistory).
+  "TMUX",
+  "TMUX_PANE",
 ] as const;
 
+/// The names on `DEFAULT_UNSET_ENV_KEYS` that tmux sets for each pane it
+/// starts, naming the pane's own server: a test's private one
+/// (tests/e2e/tmux-helpers.ts TEST_TMUX_SERVER). A pane's command keeps them.
+export const PANE_OWN_ENV_KEYS: readonly string[] = ["TMUX", "TMUX_PANE"];
+
 process.env[RUNNER_CANARY_ENV_KEY] = "1";
+
+/// Throws when `env`, which `door` (such as "TmuxSession") was given for fx,
+/// carries `RUNNER_CANARY_ENV_KEY` at the value `inherited` holds. Only a copy
+/// of this process's environment, such as `{ ...process.env }`, carries it,
+/// since no test sets it. A door does not unset a name the test sets, so the
+/// copy would hand fx every name on `DEFAULT_UNSET_ENV_KEYS` that the
+/// developer's or the runner's shell holds. A test's own value of such a name
+/// passes, even when the shell holds the same value. `advice` ends the error:
+/// what the caller of `door` should pass instead.
+export function refuseCopiedEnv(
+  door: string,
+  env: Record<string, string | undefined>,
+  inherited: Record<string, string | undefined> = process.env,
+  advice = "Build it with fxChildEnv(...), or set only the names the test needs.",
+): void {
+  const canary = inherited[RUNNER_CANARY_ENV_KEY];
+  if (canary === undefined || env[RUNNER_CANARY_ENV_KEY] !== canary) return;
+  throw new Error(`${door} env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ${advice}`);
+}
 
 /// How a test changes the environment it starts fx with: each name of
 /// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
@@ -744,6 +778,18 @@ export function fxEnvChanges(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean } = {},
 ): { unset: string[]; set: Record<string, string> } {
+  return envChanges("fxEnvChanges", own, options, process.env);
+}
+
+/// `fxEnvChanges` for `door`, which refuses an `own` that is a copy of
+/// `inherited`: `own` is what the test sets on top of the environment.
+function envChanges(
+  door: string,
+  own: Record<string, string | undefined>,
+  options: { keepCredentials?: boolean },
+  inherited: Record<string, string | undefined>,
+): { unset: string[]; set: Record<string, string> } {
+  refuseCopiedEnv(door, own, inherited, "Pass only the names the test sets on top of the environment that fx inherits.");
   const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
   const set: Record<string, string> = { FX_SOUND: "0" };
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
@@ -764,8 +810,9 @@ export function fxChildEnv(
   own: Record<string, string | undefined> = {},
   options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
 ): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...(options.inherited ?? process.env) };
-  const changes = fxEnvChanges(own, options);
+  const inherited = options.inherited ?? process.env;
+  const env: Record<string, string | undefined> = { ...inherited };
+  const changes = envChanges("fxChildEnv", own, options, inherited);
   for (const key of changes.unset) delete env[key];
   for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
   return { ...env, ...changes.set };
@@ -777,9 +824,10 @@ export function fxChildEnv(
 /// it, so a server that runs already, such as a developer's with
 /// `FX_SOUND=max`, would give the pane its own values without them.
 export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
-  const changes = fxEnvChanges(own);
+  const changes = envChanges("fxPaneEnvArgs", own, {}, process.env);
+  const kept = (key: string) => PANE_OWN_ENV_KEYS.includes(key) && !Object.prototype.hasOwnProperty.call(own, key);
   return [
-    ...changes.unset.flatMap((key) => ["-u", shellQuoteArg(key)]),
+    ...changes.unset.filter((key) => !kept(key)).flatMap((key) => ["-u", shellQuoteArg(key)]),
     ...Object.entries(changes.set).map(([key, value]) => shellQuoteArg(`${key}=${value}`)),
   ];
 }
@@ -800,6 +848,7 @@ export async function runFx(
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
+  refuseCopiedEnv("runFx", opts.env ?? {});
   if (!existsSync(FX_BIN)) {
     throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
   }

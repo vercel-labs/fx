@@ -5,12 +5,14 @@ import io
 import json
 import pathlib
 import posixpath
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 from scripts import fuzz_nightly
 from scripts.fuzz_nightly import (
+    COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
     FuzzNightlyError,
     INPUT_HEADER,
@@ -27,6 +29,7 @@ from scripts.fuzz_nightly import (
     matrix_names,
     recover_inputs,
     report,
+    run_counts,
 )
 from scripts import unit_test_shards, zig_facts, zig_text
 
@@ -42,6 +45,15 @@ CLEAN_ROUND = """\
 Step: run test fuzz
 Fuzz test: "gateway.sse.test.provider framing fuzzes chunk-invariant event data" (153f9ee4d2a0f02a)
 Runs: 0 -> 4113
+==============================
+"""
+
+# What Zig 0.17.1 printed, with exit status 0, for a one-iteration build of
+# a registered target whose test exists: the build runner did not read the
+# message that names the test before the test process exited.
+EMPTY_REPORT = """\
+======= FUZZING REPORT =======
+Values are accumulated across multiple runs when preserving the cache.
 ==============================
 """
 
@@ -97,6 +109,30 @@ class FakeRunner:
         if self.bad_input is not None and self.bad_input in saved:
             return Outcome("error: replay failed\n", 1)
         return Outcome("", 0)
+
+
+def add_runs(cache: pathlib.Path, runs: int) -> None:
+    """Adds `runs` to the run count of a coverage file in `cache`, as the
+    test process does while it fuzzes."""
+    path = cache / "v" / "153f9ee4d2a0f02a"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = COVERAGE_HEADER.unpack(path.read_bytes()[: COVERAGE_HEADER.size])[0] if path.exists() else 0
+    path.write_bytes(COVERAGE_HEADER.pack(count + runs, 0, 4) + bytes(64))
+
+
+class CountingRunner(FakeRunner):
+    """A FakeRunner whose fuzz runs each add their entry of `runs` to a
+    coverage file's run count."""
+
+    def __init__(self, rounds: list[Outcome], runs: list[int]) -> None:
+        super().__init__(rounds)
+        self.runs = runs
+
+    def __call__(self, command, cwd: pathlib.Path, timeout: float) -> Outcome:
+        outcome = super().__call__(command, cwd, timeout)
+        if any(arg.startswith("--fuzz=") for arg in command):
+            add_runs(cwd / ".zig-cache", self.runs.pop(0))
+        return outcome
 
 
 class RegistryTests(unittest.TestCase):
@@ -162,19 +198,51 @@ class RegistryTests(unittest.TestCase):
 
 class ClassifyTests(unittest.TestCase):
     def test_clean_round_is_ok(self) -> None:
-        self.assertEqual("ok", classify(Outcome(CLEAN_ROUND, 0), TARGET.test))
+        self.assertEqual("ok", classify(Outcome(CLEAN_ROUND, 0), TARGET.test, ran=True))
+
+    def test_a_report_that_names_the_test_is_missing_test_when_nothing_ran(self) -> None:
+        # A test that skips in fuzz mode, such as with error.SkipZigTest, is
+        # named in the report but runs nothing.
+        self.assertEqual("missing-test", classify(Outcome(CLEAN_ROUND, 0), TARGET.test, ran=False))
 
     def test_failure_is_found_even_with_exit_status_zero(self) -> None:
-        self.assertEqual("failure", classify(Outcome(FAILED_ROUND, 0), TARGET.test))
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND, 0), TARGET.test, ran=True))
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND, 0), TARGET.test, ran=False))
 
     def test_timeout_is_a_hang(self) -> None:
-        self.assertEqual("hang", classify(Outcome(CLEAN_ROUND, None), TARGET.test))
+        self.assertEqual("hang", classify(Outcome(CLEAN_ROUND, None), TARGET.test, ran=False))
 
     def test_nonzero_exit_without_a_test_failure_is_a_build_error(self) -> None:
-        self.assertEqual("build-error", classify(Outcome("error: compile failed\n", 1), TARGET.test))
+        self.assertEqual("build-error", classify(Outcome("error: compile failed\n", 1), TARGET.test, ran=False))
 
     def test_round_without_the_registered_test_is_reported(self) -> None:
-        self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test))
+        self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test, ran=True))
+
+    def test_a_report_that_names_only_other_tests_is_missing_test(self) -> None:
+        other = CLEAN_ROUND.replace("provider framing fuzzes chunk-invariant event data", "another fuzz test")
+        self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test, ran=True))
+
+    def test_a_report_with_no_entry_is_a_clean_run_only_when_the_test_ran(self) -> None:
+        self.assertEqual("ok", classify(Outcome(EMPTY_REPORT, 0), TARGET.test, ran=True))
+        self.assertEqual("missing-test", classify(Outcome(EMPTY_REPORT, 0), TARGET.test, ran=False))
+        # Without the report's frame the run is not one that lost a message.
+        self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test, ran=True))
+        # A run that fails is still a failure, report or not.
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND.replace(CLEAN_ROUND, EMPTY_REPORT), 0), TARGET.test, ran=True))
+        self.assertEqual("build-error", classify(Outcome(EMPTY_REPORT, 1), TARGET.test, ran=True))
+        # Runs of another test do not make a report of it clean.
+        other = CLEAN_ROUND.replace("provider framing fuzzes chunk-invariant event data", "another fuzz test")
+        self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test, ran=True))
+
+
+class RunCountTests(unittest.TestCase):
+    def test_reads_the_run_count_of_each_coverage_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = pathlib.Path(tmp)
+            self.assertEqual({}, run_counts(cache))
+            add_runs(cache, 3)
+            (cache / "v" / "short").write_bytes(b"\x01\x02")
+            self.assertEqual({"153f9ee4d2a0f02a": 3}, run_counts(cache))
 
 
 class RecoverInputsTests(unittest.TestCase):
@@ -234,7 +302,7 @@ class FuzzTargetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             ticks = iter([0, 10, 20, 30])
-            runner = FakeRunner([Outcome(CLEAN_ROUND, 0)] * 4)
+            runner = CountingRunner([Outcome(CLEAN_ROUND, 0)] * 4, [1, 4113, 4113, 4113])
 
             result = fuzz_target(
                 TARGET, root, root / "out", budget=25, runner=runner, clock=lambda: next(ticks)
@@ -247,7 +315,7 @@ class FuzzTargetTests(unittest.TestCase):
     def test_builds_first_so_no_round_waits_for_the_compiler(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            runner = FakeRunner([Outcome(CLEAN_ROUND, 0)] * 2)
+            runner = CountingRunner([Outcome(CLEAN_ROUND, 0)] * 2, [1, 4113])
 
             fuzz_target(
                 TARGET, root, root / "out", budget=0, build_timeout=900, round_timeout=600,
@@ -257,6 +325,31 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertIn("--fuzz=1", runner.calls[0])
             self.assertIn(f"--fuzz={TARGET.iterations}", runner.calls[1])
             self.assertEqual([900, 600], runner.timeouts)
+
+    def test_a_build_that_ran_but_lost_its_report_goes_on_to_fuzz(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = CountingRunner([Outcome(EMPTY_REPORT, 0), Outcome(CLEAN_ROUND, 0)], [1, 4113])
+
+            result = fuzz_target(TARGET, root, root / "out", budget=0, runner=runner, clock=lambda: 0)
+
+            self.assertEqual("ok", result["status"])
+            self.assertEqual(1, result["rounds"])
+            self.assertEqual(2, len(runner.calls))
+
+    def test_a_build_whose_test_ran_nothing_is_missing_test(self) -> None:
+        # A test that returns before it fuzzes exits 0 with an empty report
+        # and leaves the run counts as they were, here one an earlier run left.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            add_runs(root / ".zig-cache", 5)
+            runner = CountingRunner([Outcome(EMPTY_REPORT, 0)], [0])
+
+            result = fuzz_target(TARGET, root, root / "out", budget=0, runner=runner, clock=lambda: 0)
+
+            self.assertEqual("missing-test", result["status"])
+            self.assertEqual(0, result["rounds"])
+            self.assertEqual(1, len(runner.calls))
 
     def test_a_build_that_runs_out_of_time_is_a_build_error_not_a_hang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -279,6 +372,7 @@ class FuzzTargetTests(unittest.TestCase):
 
             def runner(command, cwd, timeout):
                 if "--fuzz=1" in command:
+                    add_runs(cwd / ".zig-cache", 1)
                     return Outcome(CLEAN_ROUND, 0)
                 if any(arg.startswith("--fuzz=") for arg in command):
                     write_input_file(inputs / "in0", bad)
@@ -302,7 +396,7 @@ class FuzzTargetTests(unittest.TestCase):
             corpus.mkdir()
 
             fuzz_target(
-                TARGET, root, root / "out", budget=0, runner=FakeRunner([Outcome(CLEAN_ROUND, 0)] * 2), clock=lambda: 0
+                TARGET, root, root / "out", budget=0, runner=CountingRunner([Outcome(CLEAN_ROUND, 0)] * 2, [1, 4113]), clock=lambda: 0
             )
 
             self.assertEqual([corpus], list(inputs.iterdir()))
@@ -371,9 +465,11 @@ class DebugFuzzCheckTests(unittest.TestCase):
 
         def runner(command, cwd, timeout):
             calls.append(list(command))
+            add_runs(cwd / ".zig-cache", 1000)
             return Outcome(self.GOOD_DEBUG_ROUND, 0)
 
-        status, outcome = check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=runner)
+        with tempfile.TemporaryDirectory() as tmp:
+            status, outcome = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=runner)
 
         self.assertEqual("ok", status)
         self.assertEqual(0, outcome.returncode)
@@ -410,9 +506,12 @@ class DebugFuzzCheckTests(unittest.TestCase):
             # Old workflow step only checked returncode == 0 and would pass here.
             self.assertEqual(0, outcome.returncode)
 
-            status, _ = check_debug_fuzz(
-                TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
-            )
+            def runner(command, cwd, timeout):
+                add_runs(cwd / ".zig-cache", 1000)
+                return outcome
+
+            with tempfile.TemporaryDirectory() as tmp:
+                status, _ = check_debug_fuzz(TARGET, pathlib.Path(tmp), iterations=1000, runner=runner)
 
             self.assertEqual("zero-coverage", status)
 
@@ -443,6 +542,8 @@ class DebugFuzzCheckTests(unittest.TestCase):
         stderr = io.StringIO()
         with (
             mock.patch.object(fuzz_nightly, "run_process", side_effect=ok_runner),
+            # The run counts before and after the run: the test ran.
+            mock.patch.object(fuzz_nightly, "run_counts", side_effect=[{}, {"153f9ee4d2a0f02a": 1000}]),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
         ):
@@ -490,6 +591,153 @@ class DebugFuzzCheckTests(unittest.TestCase):
             self.assertEqual(2, rc_usage)
             self.assertEqual("", stdout.getvalue())
             self.assertIn("error:", stderr.getvalue())
+
+
+class ToolStartTests(unittest.TestCase):
+    """A tool that cannot start fails the run with FuzzNightlyError, which
+    main turns into exit 2, never an OSError traceback (the deep review of
+    #4536)."""
+
+    def test_a_fuzzer_command_that_cannot_start_fails_with_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = pathlib.Path(tmp) / "tool"
+            tool.write_text("#!/no/such/interpreter/for/tool\n")
+            tool.chmod(0o755)
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_process([str(tool)], pathlib.Path(tmp), 5)
+        self.assertIn(f"cannot run {tool}: ", str(raised.exception))
+
+    def test_a_gh_that_cannot_start_fails_with_the_reason(self) -> None:
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("cannot run gh issue: Permission denied", str(raised.exception))
+
+
+class ReportWithoutResultTests(unittest.TestCase):
+    """The Fuzz workflow's "Report failure" step runs after any failed run,
+    also one that stopped before it wrote result.json (the gate of #4545)."""
+
+    def test_a_run_that_wrote_no_result_is_reported_as_failed_before_fuzzing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        body = issue_body(result, "https://example.invalid/run/1", "abc123")
+        self.assertIn("failed before it started fuzzing", body)
+        calls: list[list[str]] = []
+
+        def gh(args, stdin):
+            calls.append(list(args))
+            return "[]" if args[:2] == ["issue", "list"] else ""
+
+        report(result, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh)
+        self.assertEqual(["issue", "create"], calls[-1][:2])
+
+    def test_a_gh_that_fails_gives_its_status_and_reason(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh", "issue", "list"], output="", stderr="HTTP 401: Bad credentials\n")
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=failed):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 1: HTTP 401: Bad credentials", str(raised.exception))
+
+    def test_a_gh_that_fails_without_a_reason_gives_its_status_alone(self) -> None:
+        failed = subprocess.CalledProcessError(1, ["gh", "issue", "list"], output="", stderr=" \n")
+        with mock.patch.object(fuzz_nightly.child_process, "run", side_effect=failed):
+            with self.assertRaises(FuzzNightlyError) as raised:
+                fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 1", str(raised.exception))
+
+
+def opened_issue(result: dict) -> tuple[str, list[list[str]]]:
+    """What `report` does with `result` when no issue is open: its action and
+    the gh calls it made."""
+    calls: list[list[str]] = []
+
+    def gh(args, stdin):
+        calls.append(list(args))
+        return "[]" if args[:2] == ["issue", "list"] else ""
+
+    return report(result, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh), calls
+
+
+class SetupBodyTests(unittest.TestCase):
+    def test_a_run_that_wrote_no_result_points_at_the_workflow_log(self) -> None:
+        # The review of #4567: such a run stopped before it wrote fuzz.log.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        body = issue_body(result, "https://example.invalid/run/1", "abc123")
+        self.assertNotIn("`fuzz.log` in the artifact", body)
+        self.assertTrue(body.endswith("the workflow run's log has the output.\n"), body)
+
+
+class UnreadableResultTests(unittest.TestCase):
+    """A result.json that `issue_body` cannot read is reported as a run that
+    did not start, as a missing one is, never a traceback that opens no issue
+    (the gate of #4567)."""
+
+    def test_an_unreadable_result_opens_an_issue_that_says_so(self) -> None:
+        cases = {
+            "not JSON": b'{"target": "sse_framing", "sta',
+            "not UTF-8": b'{"target": "\xff"}',
+            "not an object": b'["sse_framing"]',
+            "no target": json.dumps({"test": "t", "status": "failure", "rounds": 1}).encode(),
+            "rounds as text": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": "1"}).encode(),
+            "timeout as text": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": "600"}
+            ).encode(),
+            "timeout NaN": b'{"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": NaN}',
+            "timeout Infinity": b'{"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": Infinity}',
+            "reproducer as a number": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "failure", "rounds": 1, "reproducer": 5}
+            ).encode(),
+            # The deep review of #4577: JSON's true and false load as bool,
+            # which isinstance counts as int.
+            "rounds as true": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": True}).encode(),
+            "timeout as false": json.dumps(
+                {"target": "sse_framing", "test": "t", "status": "hang", "rounds": 1, "round_timeout_seconds": False}
+            ).encode(),
+        }
+        for case, data in cases.items():
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                (pathlib.Path(tmp) / "result.json").write_bytes(data)
+                result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+                self.assertEqual(("sse_framing", "setup"), (result["target"], result["status"]))
+                body = issue_body(result, "https://example.invalid/run/1", "abc123")
+                self.assertIn("Nightly fuzzing of `sse_framing` failed before it started fuzzing.", body)
+                self.assertIn("`result.json` in the artifact could not be read", body)
+                action, calls = opened_issue(result)
+                self.assertEqual("opened an issue", action)
+                self.assertEqual(["issue", "create"], calls[-1][:2])
+
+    def test_a_result_that_cannot_be_read_from_disk_opens_an_issue_that_says_so(self) -> None:
+        # The deep review of #4577: an OSError from the read, such as a
+        # permission error, ended the report with a traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "result.json").write_text("{}")
+            denied = PermissionError(13, "Permission denied")
+            with mock.patch.object(pathlib.Path, "read_bytes", side_effect=denied):
+                result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        self.assertEqual(("sse_framing", "setup", True), (result["target"], result["status"], result.get("unreadable")))
+
+    def test_a_missing_result_does_not_say_it_could_not_be_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
+        self.assertNotIn("could not be read", issue_body(result, "u", "c"))
+
+
+class StatusBodyTests(unittest.TestCase):
+    """Each status `run` and `check` give has its own words in the issue (the
+    gate of #4567)."""
+
+    RESULT = {"target": "url_policy", "test": "url policy fuzz", "rounds": 0, "round_timeout_seconds": 600, "reproducer": None}
+
+    def test_zero_coverage_says_the_fuzzer_had_no_coverage(self) -> None:
+        body = issue_body({**self.RESULT, "status": "zero-coverage"}, "u", "c")
+        self.assertIn("Nightly fuzzing of `url_policy` ran `url policy fuzz` with no coverage, so the fuzzer had nothing to guide its search.", body)
+        self.assertNotIn("failed before it started fuzzing", body)
+
+    def test_a_run_that_passed_touches_no_issue(self) -> None:
+        action, calls = opened_issue({**self.RESULT, "status": "ok"})
+        self.assertEqual(("nothing to report: the run passed", []), (action, calls))
 
 
 if __name__ == "__main__":
