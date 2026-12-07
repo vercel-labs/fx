@@ -28705,6 +28705,62 @@ test(
   TIMEOUT,
 );
 
+test(
+  "a client that lists sh.fx/toolPresentation gets the start facts of a parallel batch's refused fetches, and a provider search's facts and query",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-presented-cards-");
+    const refused = "http://127.0.0.1/protocol/v1/prompt-turn";
+    const unnamed = "file://srv/share/x";
+    const query = "Agent Client Protocol prompt turn";
+    let step = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      step += 1;
+      if (step === 1) {
+        return fakeGatewaySse([
+          { type: "tool-input-start", id: "provider_search", toolName: "exa_search" },
+          { type: "tool-call", toolCallId: "provider_search", toolName: "exa_search", input: { query }, providerExecuted: true },
+          {
+            type: "tool-result",
+            toolCallId: "provider_search",
+            result: { requestId: "presented-cards", results: [{ id: "https://example.com/a", title: "A", url: "https://example.com/a", highlights: ["a"] }] },
+          },
+          // web_fetch refuses both addresses before it sends anything.
+          { type: "tool-call", toolCallId: "fetch_refused", toolName: "web_fetch", input: { url: refused } },
+          { type: "tool-call", toolCallId: "fetch_unnamed", toolName: "web_fetch", input: { url: unnamed } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return finalText("ACP_PRESENTED_CARDS_DONE");
+    }, { classifierDecision: "clear" });
+    const facts = (update: any) => update?._meta?.["sh.fx/toolCall"] ?? {};
+
+    let client: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      await startSessionListing(client, { _meta: { "sh.fx/toolCall": {}, "sh.fx/toolPresentation": {} } });
+      const turn = await runPrompt(client, "Search, then fetch two pages.", TIMEOUT);
+      expect(turn.promptResult.result.stopReason).toBe("end_turn");
+      const updates = sessionUpdates(turn.messages);
+      const card = (id: string) => updates.find((update) => update.sessionUpdate === "tool_call" && update.toolCallId === id);
+
+      // Each refused fetch's card says what its start says.
+      for (const [id, url] of [["fetch_refused", refused], ["fetch_unnamed", unnamed]] as const) {
+        expect(facts(card(id))).toMatchObject({ activity: "read", target: url });
+      }
+      // A provider's search has the facts a streamed card has, and its query follows.
+      expect(facts(card("provider_search"))).toMatchObject({ activity: "read" });
+      const searchFacts = updates.filter((update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "provider_search").map(facts);
+      expect(searchFacts.some((value) => value.target === query && value.providerLabel === query)).toBe(true);
+      expect(JSON.stringify(turn.messages)).not.toContain("exa_search");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
 // Session state and session/status: the "Session status and list changes" section of
 // src/protocol/spec/sh-fx.md, which tests/tla/acp/AcpSessionState.tla models.
 describe("acp: session state and status", () => {
