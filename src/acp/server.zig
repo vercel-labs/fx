@@ -7276,6 +7276,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
     active.sink = .{ .v2 = v2 };
+    active.run_sources = .{};
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);
     active.provider = .gateway;
@@ -7309,6 +7310,50 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer preferences.deinit(alloc);
     try std.testing.expect(!preferences.ultrafast_mode);
     try std.testing.expect(!active.turn_settings.ultrafast_mode);
+}
+
+test "ACP keeps a model the client picks on FX_PROVIDER's provider only once the client picks that provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("settings-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer v2.close();
+    var active: ActiveSessionState = undefined;
+    active.session_write_mutex = .init;
+    active.sink = .{ .v2 = v2 };
+    // The session runs on FX_PROVIDER's provider.
+    active.run_sources = .{ .provider = .env };
+    active.model = try alloc.dupe(u8, "env-provider-model");
+    defer alloc.free(active.model);
+    active.provider = .codex;
+    active.turn_settings.effort = .auto;
+    active.turn_settings.fast_mode = false;
+    active.turn_settings.ultrafast_mode = false;
+    const expectKept = struct {
+        fn expect(log: *session_adapter.Session, provider: model_provider.ProviderId, model: []const u8) !void {
+            var kept = try log.currentPreferences(std.testing.allocator);
+            defer kept.deinit(std.testing.allocator);
+            try std.testing.expect(kept.provider.eql(provider));
+            try std.testing.expectEqualStrings(model, kept.model);
+        }
+    }.expect;
+    try commitActiveSessionModel(alloc, &active, "picked-on-env-provider");
+    try std.testing.expectEqualStrings("picked-on-env-provider", active.model);
+    try expectKept(v2, .gateway, "settings-model");
+    // The provider the client picks is the session's own, and so is a model
+    // it picks on it after.
+    try commitActiveSessionProvider(alloc, &active, .codex, "chosen-model");
+    try expectKept(v2, .codex, "chosen-model");
+    try commitActiveSessionModel(alloc, &active, "chosen-other");
+    try expectKept(v2, .codex, "chosen-other");
 }
 
 test "ACP model commits honor the active session write boundary" {
