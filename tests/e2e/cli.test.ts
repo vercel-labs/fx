@@ -4080,6 +4080,62 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  // RULES.md R4.8: a redirect's body is not the issuer's answer, so an
+  // authorization_pending in it must not make fx send the device code again.
+  test(
+    "fx login vercel stops at its first device code poll when the token endpoint answers with a redirect",
+    async () => {
+      const home = createIsolatedTestHome();
+      const polls: string[] = [];
+      const reachedTarget: string[] = [];
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const base = `http://127.0.0.1:${issuer.port}`;
+          if (url.pathname === "/.well-known/openid-configuration") {
+            return Response.json({ issuer: base, device_authorization_endpoint: `${base}/oauth/device`, token_endpoint: `${base}/oauth/token` });
+          }
+          if (url.pathname === "/oauth/device") {
+            return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${base}/verify`, expires_in: 5, interval: 1 });
+          }
+          if (url.pathname === "/oauth/token") {
+            polls.push(await request.text());
+            return Response.json({ error: "authorization_pending" }, { status: 307, headers: { location: `${base}/elsewhere` } });
+          }
+          if (url.pathname === "/elsewhere") reachedTarget.push(await request.text());
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const fx = bunSpawnFx(["login", "vercel"], {
+          cwd: home,
+          env: {
+            HOME: home,
+            PATH: "/usr/bin:/bin",
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}`,
+          },
+          stdin: new Response(""),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const code = await fx.exited;
+        expect({ code, polls: polls.length, reachedTarget: reachedTarget.length }).toEqual({ code: 1, polls: 1, reachedTarget: 0 });
+        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      } finally {
+        issuer.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   // The hang-up check comes before the kept sign-outs go out
   // (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
   test.skipIf(!Bun.which("python3"))(
@@ -4586,6 +4642,7 @@ describe("cli: status", () => {
         ).toEqual([
           {
             name: "mcp_config",
+            area: "mcp",
             status: "fail",
             detail: "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
             fix: "fix or remove ~/.fx/mcp.json, then run fx doctor again",
@@ -4772,7 +4829,7 @@ describe("cli: status", () => {
         expect(doctor.mcp.configuration_issues).toEqual([note]);
         expect(doctor.mcp.inspection_error).toBeNull();
         const configChecks = doctor.checks.filter((check: { name: string }) => check.name === "mcp_config");
-        expect(configChecks).toEqual([{ name: "mcp_config", status: "fail", detail: note, fix }]);
+        expect(configChecks).toEqual([{ name: "mcp_config", area: "mcp", status: "fail", detail: note, fix }]);
         expect(doctorJson.code, doctorJson.stderr).toBe(1);
         expect(doctorText.stdout).toContain(`  \u2717 mcp_config ${note}\n               fix: ${fix}\n`);
         expect(doctorText.stdout).not.toContain("failed to load");
@@ -5285,6 +5342,7 @@ describe("cli: status", () => {
         });
         expect(doctorJson.checks).toContainEqual({
           name: "auth",
+          area: "auth",
           status: "fail",
           detail: MISSING_AUTH_MESSAGE,
           fix: "fx login",
@@ -5343,7 +5401,7 @@ describe("cli: status", () => {
               expect(value.auth_help).toBe(scenario.help);
             } else {
               expect(value.checks).toContainEqual({
-                name: "auth", status: "fail", detail: scenario.help, fix: scenario.fix ?? "fx login",
+                name: "auth", area: "auth", status: "fail", detail: scenario.help, fix: scenario.fix ?? "fx login",
               });
             }
           }
@@ -5408,6 +5466,7 @@ describe("cli: status", () => {
       expect(await skillChecks()).toEqual([
         {
           name: "skills",
+          area: "skills",
           status: "warn",
           detail: `${skills} could not be read, so some skills may be missing`,
           fix: "fix access to that folder",
@@ -6197,6 +6256,27 @@ describe("cli: fx ask --resume works in the session's folder", () => {
           expect(resumed.stderr).toContain(`fx ask: ${first} no longer exists · this session now works in ${other}`);
         },
         [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a session moved out of its removed folder still lists that folder as its origin (D113)",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          await ask(other, ["--resume", created.session_id, "Go on."]);
+          type Listed = { id: string; workspace_root: string; origin_workspace_root: string };
+          const listed = JSON.parse((await fx(other, ["sessions", "--all", "--json"])).stdout) as { sessions: Listed[] };
+          expect(listed.sessions.map((session) => [session.id, session.workspace_root, session.origin_workspace_root])).toEqual([
+            [created.session_id, other, first],
+          ]);
+          const last = JSON.parse((await fx(other, ["session", "last", "--json"])).stdout) as Listed;
+          expect([last.id, last.workspace_root, last.origin_workspace_root]).toEqual([created.session_id, other, first]);
+        },
+        [replyText("started"), replyText("done")],
       ),
     TIMEOUT,
   );
@@ -7134,6 +7214,7 @@ describe("cli: doctor", () => {
         expect(json).toHaveProperty("fail_count");
         expect(json.checks).toContainEqual({
           name: "auth",
+          area: "auth",
           status: "fail",
           detail: MISSING_AUTH_MESSAGE,
           fix: "fx login",
@@ -9067,6 +9148,72 @@ describe("cli: models", () => {
     },
     TIMEOUT,
   );
+
+  // The Gateway reads another provider's sign-in as no preference, so the key
+  // it signs in with is the automatic one, which may fall back; only a key the
+  // person chose keeps the refusal.
+  for (const scenario of [
+    { source: "chatgpt_subscription", fallsBack: true },
+    { source: "ai_gateway_api_key", fallsBack: false },
+  ]) {
+    test(
+      `fx models with the Gateway and a ${scenario.source} preference ${scenario.fallsBack ? "falls back to" : "keeps away from"} the public catalog when its key is rejected`,
+      async () => {
+        for (const rejectedStatus of [401, 403]) {
+          const home = createIsolatedTestHome();
+          const tracePath = join(home, "catalog-trace.log");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          writeFileSync(
+            join(home, ".fx", "settings.json"),
+            JSON.stringify({ provider: "gateway", credential_source: scenario.source }),
+          );
+          const gateway = startFakeGateway([], {
+            models(request) {
+              if (request.headers.get("authorization")) {
+                return Response.json({ error: "rejected" }, { status: rejectedStatus });
+              }
+              return [{ id: "public/fallback", type: "language", tags: ["tool-use"] }];
+            },
+          });
+
+          try {
+            const result = await runFx(["models", "--json"], {
+              env: {
+                ...modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`),
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "catalog",
+              },
+            });
+
+            expect(gateway.modelRequests[0]!.headers.get("authorization")).toBe(`Bearer ${SEEDED_GATEWAY_TOKEN}`);
+            if (scenario.fallsBack) {
+              expect(JSON.parse(result.stdout.trim())).toMatchObject({
+                kind: "models",
+                private_models_hidden: true,
+                ids: ["public/fallback"],
+              });
+              expect(result.code).toBe(0);
+              expect(result.stderr).toBe("");
+              expect(gateway.modelRequests).toHaveLength(2);
+              expect(gateway.modelRequests[1]!.headers.get("authorization")).toBeNull();
+              expect(gateway.modelRequests[1]!.headers.get("x-vercel-ai-gateway-team")).toBeNull();
+              const events = catalogTraceEvents(readFileSync(tracePath, "utf8"));
+              expect(events).toHaveLength(1);
+              expect(events[0]).toContain("anonymous_fallback=true outcome=loaded");
+            } else {
+              expect(JSON.parse(result.stdout.trim())).toMatchObject({ kind: "models", code: "AuthenticationRejected" });
+              expect(result.code).toBe(1);
+              expect(gateway.modelRequests).toHaveLength(1);
+            }
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "fx models --json describes each Gateway model's name, efforts, and speed lanes",
@@ -13063,7 +13210,7 @@ describe("cli: MCP profile", () => {
       expect(doctor.code).toBe(1);
       const doctorJson = JSON.parse(doctor.stdout.trim());
       expect(doctorJson.mcp.connection_check).toBe("checked");
-      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
+      expect(doctorJson.checks).toContainEqual({ name: "mcp", area: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
       expect(existsSync(pidPath)).toBe(true);
 
       const shown = await runFx(

@@ -34,6 +34,8 @@ const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
+const read_result_presentation = @import("../core/tooling/read_tool_result_presentation.zig");
+const history_pages = @import("history_pages.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const project_config = @import("../core/mcp/project_config.zig");
@@ -642,10 +644,10 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         if (sameSessionId(active.session_id, session_id)) {
             var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
             defer sources.deinit(alloc);
-            for (active.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
+            for (active.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, &sources, turn);
             try sendActiveSessionInfoUpdate(state, alloc);
             setObserverHooks(state, observer_hooks);
-            return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
+            return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks, null);
         }
     }
 
@@ -711,10 +713,10 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     session_rt_owned = false;
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    for (state.active_session.?.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
+    for (state.active_session.?.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, &sources, turn);
     try sendActiveSessionInfoUpdate(state, alloc);
     setObserverHooks(state, observer_hooks);
-    try writeLoadSessionResponse(state, alloc, msg, state.active_session.?.model, observer_hooks);
+    try writeLoadSessionResponse(state, alloc, msg, state.active_session.?.model, observer_hooks, null);
 }
 
 pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -869,9 +871,11 @@ fn handleRestoreSession(
             try server.releaseActiveSession(state);
         }
     }
+    // Only a load replays history, so only a load sends it in pages.
+    const paged = kind.replaysHistory() and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
-            return reloadActiveSession(state, alloc, msg, kind, &mcp_configs, session_host, &session_host_owned, observer_hooks);
+            return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks);
         }
     }
 
@@ -986,6 +990,7 @@ fn handleRestoreSession(
         .mcp_host = session_host,
         .client_system_prompt = client_system_prompt,
         .workspace = if (workspace) |*binding| binding else null,
+        .owed_reports = if (paged) .later else .now,
     }) catch
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -997,12 +1002,9 @@ fn handleRestoreSession(
     model_owned = false;
     session_rt_owned = false;
     session_host_owned = false;
-    // One map, so a recovered read can name a call from an earlier turn.
-    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-    defer sources.deinit(alloc);
-    if (kind.replaysHistory()) {
-        try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
-    }
+    const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    // A paged load finds the owed reports once its newest page is out.
+    if (paged) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
@@ -1015,6 +1017,7 @@ fn handleRestoreSession(
         msg,
         state.active_session.?.model,
         observer_hooks,
+        pages,
     );
 }
 
@@ -1192,6 +1195,7 @@ fn reloadActiveSession(
     alloc: Allocator,
     msg: *jsonrpc.Message,
     kind: RestoreKind,
+    paged: bool,
     mcp_configs: *const mcp_servers.OwnedServerConfigs,
     session_host: ?*mcp_host.Host,
     session_host_owned: *bool,
@@ -1236,18 +1240,31 @@ fn reloadActiveSession(
     if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
     // A session whose host did not build when it opened gets one now, as
     // every reload gave it before.
-    if (state.subagent_host == null) server.enableSubagentHost(state);
-    // One map, so a recovered read can name a call from an earlier turn.
-    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-    defer sources.deinit(alloc);
-    if (kind.replaysHistory()) {
-        try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
-    }
+    const owed_later = paged and state.subagent_host == null;
+    if (state.subagent_host == null) server.enableSubagentHostResuming(state, if (owed_later) .later else .now);
+    const pages = try sendLoadHistory(state, alloc, session_id, kind, paged);
+    if (owed_later) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
     try sendAvailableCommandsForState(state, alloc, session_id);
-    return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
+    return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks, pages);
+}
+
+/// Replays the active session's history for a load: whole, or, when the
+/// client asked for pages, its newest page and the marker after it. A
+/// resume replays nothing. Returns what a paged load's reply says is above
+/// the newest page, and null for a whole replay.
+fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []const u8, kind: RestoreKind, paged: bool) !?history_pages.LoadPages {
+    if (!kind.replaysHistory()) return null;
+    if (paged and state.active_session.?.sink.readsHistoryPages()) {
+        return try history_pages.sendNewestPage(state, alloc, session_id, state.active_session.?.sink);
+    }
+    // One map, so a recovered read can name a call from an earlier turn.
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
+    return null;
 }
 
 /// Sets the hook config of the active session under the lock its subagents
@@ -1264,6 +1281,8 @@ fn writeLoadSessionResponse(
     msg: *jsonrpc.Message,
     model: []const u8,
     observer_hooks: ?libfx_hooks.Config,
+    /// What a paged load says is above its newest page; null for any other.
+    pages: ?history_pages.LoadPages,
 ) !void {
     try takeCatalogForSetupReply(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
@@ -1280,7 +1299,12 @@ fn writeLoadSessionResponse(
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.cfg.mode_registry);
     try out.writer.writeByte('}');
-    if (observer_hooks != null) try out.writer.writeAll(",\"_meta\":{\"fx\":{\"hooksVersion\":1}}");
+    if (observer_hooks != null or pages != null) {
+        try out.writer.writeAll(",\"_meta\":{\"fx\":{");
+        if (observer_hooks != null) try out.writer.writeAll("\"hooksVersion\":1");
+        if (pages) |value| try value.writeMetaFields(&out.writer, observer_hooks != null);
+        try out.writer.writeAll("}}");
+    }
     try out.writer.writeByte('}');
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
@@ -1384,6 +1408,8 @@ const SessionActivation = struct {
     /// Workspace named by the request's `cwd`, installed once the previous
     /// session is released. Left empty after a successful activation.
     workspace: ?*workspace_binding.Binding = null,
+    /// When its subagent host posts the reports its log owes.
+    owed_reports: server.OwedReports = .now,
 };
 
 /// Returns the owned persisted client prompt of a restored session, or an
@@ -1447,7 +1473,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     // The session lives in `state.active_session` until the next switch,
     // which closes its store first (`releaseActiveSession`).
     state.active_session.?.sink.watchCancel(&state.active_session.?.cancel_intent);
-    server.enableSubagentHost(state);
+    server.enableSubagentHostResuming(state, activation.owed_reports);
 }
 
 /// A v2 storage fault as one sentence after `what`, such as "Session could
@@ -1779,40 +1805,54 @@ fn sendActiveHistoryUpdates(
             sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 
             pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
-                try sendHistoryTurnAsUpdates(self.state, self.alloc, self.session_id, self.sources, turn);
+                try sendHistoryTurnAsUpdates(.{ .state = self.state }, self.alloc, self.session_id, self.sources, turn);
             }
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
         return active.sink.visitHistory(alloc, &visitor);
     }
     for (active.session_rt.agent.history.items) |turn| {
-        try sendHistoryTurnAsUpdates(state, alloc, session_id, sources, turn);
+        try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, sources, turn);
     }
 }
 
-fn sendHistoryTurnAsUpdates(
+/// Where replayed history goes: to the client as each update is made, or
+/// into a history page that is still being built.
+pub const HistoryOut = struct {
     state: *server.ServerState,
+    page: ?*history_pages.Updates = null,
+
+    /// One `session/update`'s params. `message_id` names the message the
+    /// update is a chunk of when the next update may be a chunk of it too.
+    fn send(out: HistoryOut, alloc: Allocator, params: []const u8, message_id: ?[]const u8) !void {
+        if (out.page) |page| return page.add(params, message_id);
+        try out.state.writer.writeNotification(alloc, "session/update", params);
+    }
+};
+
+pub fn sendHistoryTurnAsUpdates(
+    out: HistoryOut,
     alloc: Allocator,
     session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
     turn: types.HistoryTurn,
 ) !void {
     switch (turn) {
-        .assistant => |assistant| try sendUserHistoryTurn(state, alloc, session_id, assistant.user),
-        .interrupted => |interrupted| try sendUserHistoryTurn(state, alloc, session_id, interrupted.user),
+        .assistant => |assistant| try sendUserHistoryTurn(out, alloc, session_id, assistant.user),
+        .interrupted => |interrupted| try sendUserHistoryTurn(out, alloc, session_id, interrupted.user),
         .compacted_summary => return,
     }
 
     switch (turn) {
         .assistant => |assistant| {
-            try sendExecutionHistory(state, alloc, session_id, sources, assistant.execution);
-            try sendAgentHistoryChunk(state, alloc, session_id, assistant.assistant);
+            try sendExecutionHistory(out, alloc, session_id, sources, assistant.execution);
+            try sendAgentHistoryChunkTo(out, alloc, session_id, assistant.assistant);
         },
         .interrupted => |i| {
-            try sendExecutionHistory(state, alloc, session_id, sources, i.execution);
-            if (i.assistant) |assistant| try sendAgentHistoryChunk(state, alloc, session_id, assistant);
-            try sendAgentHistoryChunk(
-                state,
+            try sendExecutionHistory(out, alloc, session_id, sources, i.execution);
+            if (i.assistant) |assistant| try sendAgentHistoryChunkTo(out, alloc, session_id, assistant);
+            try sendAgentHistoryChunkTo(
+                out,
                 alloc,
                 session_id,
                 session_runtime.interruptedTurnNotice(i).body,
@@ -1823,7 +1863,7 @@ fn sendHistoryTurnAsUpdates(
 }
 
 fn sendUserHistoryTurn(
-    state: *server.ServerState,
+    out: HistoryOut,
     alloc: Allocator,
     session_id: []const u8,
     user: types.UserTurn,
@@ -1831,7 +1871,7 @@ fn sendUserHistoryTurn(
     // A turn the terminal app sent to resume an interrupted request replays
     // as the line it showed, not as fx's note to the model.
     if (std.mem.eql(u8, user.text, session_runtime.resumed_request_prompt)) {
-        return sendAgentHistoryChunk(state, alloc, session_id, session_runtime.resumed_request_notice.body);
+        return sendAgentHistoryChunkTo(out, alloc, session_id, session_runtime.resumed_request_notice.body);
     }
     // A turn a subagent's report or message started is not the user's
     // words, so it never replays as theirs; the agent's reply still does.
@@ -1842,7 +1882,7 @@ fn sendUserHistoryTurn(
     var message_id: acp_types.MessageIdBuffer = undefined;
     const stable_message_id = acp_types.generateMessageId(&message_id);
     if (user.text.len > 0) {
-        try sendUserHistoryChunk(state, alloc, session_id, stable_message_id, user.text);
+        try sendUserHistoryChunk(out, alloc, session_id, stable_message_id, user.text);
     }
     for (user.images) |attachment| {
         var snapshot = image_attachments.loadVerifiedSnapshot(alloc, attachment, .{}) catch |err| {
@@ -1858,55 +1898,56 @@ fn sendUserHistoryTurn(
                 "Image #{d} unavailable",
                 .{attachment.id},
             );
-            try sendUserHistoryChunk(state, alloc, session_id, stable_message_id, notice);
+            try sendUserHistoryChunk(out, alloc, session_id, stable_message_id, notice);
             continue;
         };
         defer snapshot.deinit(alloc);
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try out.writer.writeAll("{\"sessionId\":");
-        try writeJsonStr(session_id, &out.writer);
-        try out.writer.writeAll(",\"update\":");
+        var buffer: std.Io.Writer.Allocating = .init(alloc);
+        defer buffer.deinit();
+        try buffer.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(session_id, &buffer.writer);
+        try buffer.writer.writeAll(",\"update\":");
         try acp_types.writeUserImageChunk(
-            &out.writer,
+            &buffer.writer,
             stable_message_id,
             snapshot.media_type,
             snapshot.bytes,
         );
-        try out.writer.writeAll("}");
-        try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+        try buffer.writer.writeAll("}");
+        try out.send(alloc, buffer.writer.buffered(), stable_message_id);
     }
 }
 
 fn sendUserHistoryChunk(
-    state: *server.ServerState,
+    out: HistoryOut,
     alloc: Allocator,
     session_id: []const u8,
     message_id: []const u8,
     text: []const u8,
 ) !void {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
+    var buffer: std.Io.Writer.Allocating = .init(alloc);
+    defer buffer.deinit();
+    try buffer.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &buffer.writer);
+    try buffer.writer.writeAll(",\"update\":");
     try acp_types.writeUserMessageChunk(
-        &out.writer,
+        &buffer.writer,
         message_id,
         text,
     );
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    try buffer.writer.writeAll("}");
+    try out.send(alloc, buffer.writer.buffered(), message_id);
 }
 
 fn sendExecutionHistory(
-    state: *server.ServerState,
+    out: HistoryOut,
     alloc: Allocator,
     session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
     execution: types.ExecutionMemory,
 ) !void {
     if (execution.isEmpty()) return;
+    const state = out.state;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(arena_state);
     const frames = try planExecutionReplay(
@@ -1918,12 +1959,13 @@ fn sendExecutionHistory(
             .alloc = alloc,
             .workspace_root = if (state.active_session) |*active| active.workspace_root else state.workspace_root,
             .sources = sources,
+            .note_read_misses = out.page != null,
         },
         execution,
     );
     for (frames) |frame| {
         switch (frame) {
-            .assistant_text => |text| try sendAgentHistoryChunk(state, alloc, session_id, text),
+            .assistant_text => |text| try sendAgentHistoryChunkTo(out, alloc, session_id, text),
             .steering_text => |text| {
                 // A subagent's report a boundary took is not the user's
                 // message, so it isn't replayed as one.
@@ -1934,7 +1976,7 @@ fn sendExecutionHistory(
                 // fx's resume notice is not the user's words: it replays as
                 // the notice the terminal app shows.
                 if (std.mem.eql(u8, text, turn_continuation.resume_notice)) {
-                    try sendAgentHistoryChunk(state, alloc, session_id, session_runtime.resumed_request_notice.body);
+                    try sendAgentHistoryChunkTo(out, alloc, session_id, session_runtime.resumed_request_notice.body);
                     continue;
                 }
                 // Nor is fx's own prompt to a stalled turn.
@@ -1942,14 +1984,14 @@ fn sendExecutionHistory(
                     debug_trace.logf("acp", "event=history_steering_skipped reason=recovery_prompt bytes={d}", .{text.len});
                     continue;
                 }
-                try sendSteeringHistoryChunk(state, alloc, session_id, text);
+                try sendSteeringHistoryChunk(out, alloc, session_id, text);
             },
-            .tool_call => |call| try sendHistoryToolCall(state, alloc, session_id, call),
+            .tool_call => |call| try sendHistoryToolCall(out, alloc, session_id, call),
         }
     }
 }
 
-const ReplayToolCall = struct {
+pub const ReplayToolCall = struct {
     id: []const u8,
     name: []const u8,
     title: []const u8,
@@ -1958,6 +2000,17 @@ const ReplayToolCall = struct {
     status: acp_types.ToolCallStatus,
     raw_input: ?std.json.Value,
     content_text: ?[]const u8,
+    /// A `read_tool_result` row whose saved output no earlier call of the
+    /// replay saved, when the replay notes such rows.
+    read_miss: ?ReadMiss = null,
+};
+
+/// A read row a history page titles without the call that saved its output,
+/// which an older page may hold. Borrows from the frame's arena.
+pub const ReadMiss = struct {
+    handle: []const u8,
+    /// The call as the history holds it, to title the row again.
+    call: types.ToolCall,
 };
 
 const ReplayFrame = union(enum) {
@@ -1984,13 +2037,16 @@ fn findToolResultIndex(results: []const types.PersistedToolResult, call_id: []co
 
 /// Calls whose saved output later replayed reads name, kept across the turns
 /// of one replay.
-const ReplaySources = struct {
+pub const ReplaySources = struct {
     alloc: Allocator,
     workspace_root: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
+    /// Notes each read row whose saved output no earlier call saved: a
+    /// history page replays from its own start, not the log's.
+    note_read_misses: bool = false,
 };
 
-fn planToolCallFrame(
+pub fn planToolCallFrame(
     arena: Allocator,
     registry: tool_dispatch.Registry,
     session_host: ?*mcp_host.Host,
@@ -2006,6 +2062,10 @@ fn planToolCallFrame(
         call,
         replay_sources.sources,
     );
+    const read_miss: ?ReadMiss = if (replay_sources.note_read_misses)
+        try readMiss(arena, registry, replay_sources.sources, replayed_call)
+    else
+        null;
     if (result) |saved| try replay_sources.sources.record(
         replay_sources.alloc,
         registry,
@@ -2056,10 +2116,25 @@ fn planToolCallFrame(
             else
                 null;
         } else null,
+        .read_miss = read_miss,
     };
 }
 
-fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
+/// `call` as a miss when it reads a saved output that `sources` has no call for.
+fn readMiss(
+    arena: Allocator,
+    registry: tool_dispatch.Registry,
+    sources: *const runtime_tool_presentation.ReplayedSavedOutputSources,
+    call: types.ToolCall,
+) !?ReadMiss {
+    const spec = registry.lookup(call.name) orelse return null;
+    if (spec.executor_kind != .read_tool_result) return null;
+    const handle = (try read_result_presentation.requestedHandle(arena, call.arguments_json)) orelse return null;
+    if ((try sources.find(arena, handle)) != null) return null;
+    return .{ .handle = handle, .call = call };
+}
+
+pub fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
     if (comptime host_target.is_wasm) return null;
     if (!state.cfg.allowsAcpMcp()) return null;
     const session = if (state.active_session) |*active| active else return null;
@@ -2139,64 +2214,74 @@ fn appendSteeringReplay(
 }
 
 fn sendHistoryToolCall(
-    state: *server.ServerState,
+    out: HistoryOut,
     alloc: Allocator,
     session_id: []const u8,
     call: ReplayToolCall,
 ) !void {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeToolCall(&out.writer, call.id, call.name, call.title, call.kind, .pending, call.raw_input, call.meta);
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    var buffer: std.Io.Writer.Allocating = .init(alloc);
+    defer buffer.deinit();
+    try writeHistoryToolCallParams(&buffer.writer, session_id, call);
+    if (out.page) |page| if (call.read_miss) |miss| try page.noteReadMiss(miss);
+    try out.send(alloc, buffer.writer.buffered(), null);
     if (call.status == .pending) return;
-    out.clearRetainingCapacity();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeToolCallUpdate(&out.writer, call.id, call.status, call.content_text);
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    buffer.clearRetainingCapacity();
+    try buffer.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &buffer.writer);
+    try buffer.writer.writeAll(",\"update\":");
+    try acp_types.writeToolCallUpdate(&buffer.writer, call.id, call.status, call.content_text);
+    try buffer.writer.writeAll("}");
+    try out.send(alloc, buffer.writer.buffered(), null);
+}
+
+/// The params of a replayed call's `tool_call` update.
+pub fn writeHistoryToolCallParams(w: *std.Io.Writer, session_id: []const u8, call: ReplayToolCall) !void {
+    try w.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, w);
+    try w.writeAll(",\"update\":");
+    try acp_types.writeToolCall(w, call.id, call.name, call.title, call.kind, .pending, call.raw_input, call.meta);
+    try w.writeAll("}");
 }
 
 /// Replays absorbed steering. The original request ID is not persisted, so the
 /// frame carries a null `requestId`.
-fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
+fn sendSteeringHistoryChunk(out: HistoryOut, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
     var message_id: acp_types.MessageIdBuffer = undefined;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
+    var buffer: std.Io.Writer.Allocating = .init(alloc);
+    defer buffer.deinit();
+    try buffer.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &buffer.writer);
+    try buffer.writer.writeAll(",\"update\":");
     try acp_types.writeSteeringUserMessageChunk(
-        &out.writer,
+        &buffer.writer,
         acp_types.generateMessageId(&message_id),
         text,
         null,
         null,
     );
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    try buffer.writer.writeAll("}");
+    try out.send(alloc, buffer.writer.buffered(), null);
 }
 
 fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
+    return sendAgentHistoryChunkTo(.{ .state = state }, alloc, session_id, text);
+}
+
+fn sendAgentHistoryChunkTo(out: HistoryOut, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
     const chunk = acp_types.ChunkText.of(text) orelse return;
     var message_id: acp_types.MessageIdBuffer = undefined;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
+    var buffer: std.Io.Writer.Allocating = .init(alloc);
+    defer buffer.deinit();
+    try buffer.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &buffer.writer);
+    try buffer.writer.writeAll(",\"update\":");
     try acp_types.writeAgentMessageChunk(
-        &out.writer,
+        &buffer.writer,
         acp_types.generateMessageId(&message_id),
         chunk,
     );
-    try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    try buffer.writer.writeAll("}");
+    try out.send(alloc, buffer.writer.buffered(), null);
 }
 
 fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 {
@@ -3278,7 +3363,7 @@ test "execution replay plan interleaves assistant text and orphan results" {
 fn sendTestHistoryTurn(state: *server.ServerState, alloc: Allocator, session_id: []const u8, turn: types.HistoryTurn) !void {
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    return sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
+    return sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, &sources, turn);
 }
 
 test "execution replay titles reads with the call whose saved output they read" {
@@ -3368,12 +3453,12 @@ test "ACP load titles a read with the call from an earlier turn" {
 
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(arena);
-    try sendHistoryTurnAsUpdates(&state, arena, "session-1", &sources, .{ .assistant = .{
+    try sendHistoryTurnAsUpdates(.{ .state = &state }, arena, "session-1", &sources, .{ .assistant = .{
         .user = .{ .text = @constCast("run the tests") },
         .assistant = @constCast("done"),
         .execution = .{ .tool_steps = run_steps[0..] },
     } });
-    try sendHistoryTurnAsUpdates(&state, arena, "session-1", &sources, .{ .assistant = .{
+    try sendHistoryTurnAsUpdates(.{ .state = &state }, arena, "session-1", &sources, .{ .assistant = .{
         .user = .{ .text = @constCast("find the failure") },
         .assistant = @constCast("found it"),
         .execution = .{ .tool_steps = read_steps[0..] },
@@ -3538,7 +3623,7 @@ test "the history replay sends no empty agent chunk" {
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(arena);
     // A turn that answered with no text of its own.
-    try sendHistoryTurnAsUpdates(&state, arena, "session-1", &sources, .{ .assistant = .{
+    try sendHistoryTurnAsUpdates(.{ .state = &state }, arena, "session-1", &sources, .{ .assistant = .{
         .user = .{ .text = @constCast("list the files") },
         .assistant = @constCast(""),
     } });
@@ -3699,7 +3784,8 @@ fn acpSessionTestConfig() server.Config {
     };
 }
 
-fn initAcpSessionTestState(
+/// A server state for tests that load sessions, writing what it sends to `capture`.
+pub fn initAcpSessionTestState(
     alloc: Allocator,
     workspace_root: []const u8,
     capture: std.Io.File,
@@ -4980,7 +5066,11 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     {
         var f = try tmp.dir.openFile(io_mod.getIo(), log_rel, .{ .mode = .read_write });
         defer f.close(io_mod.getIo());
-        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", 0);
+        // The open input's own line: the restore reads only the lines of the
+        // inputs still open, so a damaged line elsewhere doesn't stop it.
+        const at = std.mem.find(u8, saved_log, "keep across failed acp scan").?;
+        const line_start = if (std.mem.findScalarLast(u8, saved_log[0..at], '\n')) |end| end + 1 else 0;
+        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", line_start);
     }
 
     try notifyPendingAcceptedInputs(&state, alloc, sid);

@@ -369,7 +369,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             // does. What the save left to say is printed once the terminal is back.
             const report: CrashReportOutcome = if (comptime @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
             defer report.deinit(app.alloc);
-            app.releaseTerminal();
+            releaseTerminalNamed(App, app);
             reportUnexpectedInteractiveError(deps, err);
             reportCrashReport(deps, report);
             return err;
@@ -401,7 +401,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // report reads is still the one that failed.
         const report: CrashReportOutcome = if (comptime !cooperative and @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
         defer report.deinit(app.alloc);
-        app.releaseTerminal();
+        releaseTerminalNamed(App, app);
         if (hung_up) {
             app_needs_deinit = false;
             if (comptime cooperative) {
@@ -520,6 +520,13 @@ fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
         std.mem.print(&buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch return;
     // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
     deps.write_stdout(deps.stdout_ctx, text) catch {};
+}
+
+/// Gives the terminal back on an error path, before the shutdown that follows: restoring a terminal can wait, so
+/// the trace names the step first.
+fn releaseTerminalNamed(comptime App: type, app: *App) void {
+    debug_trace.logf("shutdown", "stage_begin name=terminal_release", .{});
+    app.releaseTerminal();
 }
 
 fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
@@ -1831,6 +1838,42 @@ test "app entry releases terminal before reporting worker start errors" {
     try std.testing.expectEqualStrings("fx: test worker start failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
+}
+
+const terminal_release_line = "[shutdown] stage_begin name=terminal_release";
+
+test "a worker start failure names the terminal release before it gives the terminal back" {
+    const alloc = std.testing.allocator;
+    var trace = try TestShutdownTrace.start(alloc);
+    defer trace.deinit(alloc);
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.worker_error = error.TestWorkerStartFailed;
+
+    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+
+    const text = try trace.read(alloc);
+    defer alloc.free(text);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+}
+
+test "a run error and a hang-up name the terminal release before they give the terminal back" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.TestRunFailed, error.TerminalInputClosed }) |run_error| {
+        var trace = try TestShutdownTrace.start(alloc);
+        defer trace.deinit(alloc);
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.run_error = run_error;
+
+        _ = runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()) catch |err| {
+            try std.testing.expectEqual(error.TestRunFailed, err);
+        };
+
+        const text = try trace.read(alloc);
+        defer alloc.free(text);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+    }
 }
 
 test "app entry saves a crash report when a worker thread fails to start, before it releases the terminal" {

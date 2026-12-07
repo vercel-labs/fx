@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("core/agents/agents.zig");
+const wait = @import("core/wait/wait.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
@@ -562,6 +563,11 @@ const App = struct {
 
     pub fn cooperativeTransportPulse(self: *Self, agent: *agents.Agent) !void {
         if (comptime !host_target.is_wasm) return;
+        // The turn runs on this stack, so fx exits only once it returns. Each
+        // step below can ask to exit, by input or by a command it replays,
+        // so the turn stops whichever step asked, as a native exit's
+        // `requestShutdown` does.
+        defer if (self.should_exit) agent.worker.requestShutdown();
         try self.endHeldTerminalReplies();
         if (try event_loop.pump_ready_input(
             self.terminal,
@@ -569,15 +575,16 @@ const App = struct {
             RenderAppRuntime.eventLoopCallbacks(self),
         )) |exit_cause| {
             if (exit_cause == .input_closed) self.should_exit = true;
-            // The turn runs on this stack, so fx exits only once it returns:
-            // stop it here, as a native exit's `requestShutdown` does.
-            agent.worker.requestShutdown();
             return;
         }
-        // The decoder ends a quiet sequence, such as a lone Esc, after its timeout.
+        // As the loop's fact collection does: armed gestures expire, a stalled
+        // paste ends, and the decoder ends a quiet sequence, such as a lone Esc.
+        const input_now_ms = io_mod.milliTimestamp();
+        try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
+        try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
         try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
             self,
-            io_mod.milliTimestamp(),
+            input_now_ms,
             input_escape_timeout_ms,
         ));
         try WorkerAppRuntime.tick(
@@ -1358,7 +1365,7 @@ const App = struct {
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // Failed startups (no TTY, too small) never earn a shutdown report.
-        const was_interactive = self.terminal.raw_enabled or self.terminal.signal_handler_installed;
+        const was_interactive = self.holdsTerminal();
         // Hand the terminal back first; nothing below renders. Keep close
         // handlers installed until persistence finishes (`TuiClose.tla` CloseSavesRequest).
         self.releaseTerminalTraced(&shutdown_trace);
@@ -1447,6 +1454,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinitForProcessExit();
         if (comptime !build_options.libfx) {
+            // It waits up to 2 s for mod servers to stop.
+            shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
@@ -1486,7 +1495,7 @@ const App = struct {
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
-        const was_interactive = self.terminal.raw_enabled or self.terminal.signal_handler_installed;
+        const was_interactive = self.holdsTerminal();
         shutdown_trace.begin("stream_stop");
         self.auth.stopProviderPreparation();
         // Client.deinit releases the herdr pane (clear agent + label) when enabled.
@@ -1508,7 +1517,7 @@ const App = struct {
         WorkspaceAppRuntime.requestStop(self);
         shutdown_trace.mark("background_stops_requested");
 
-        shutdown_trace.begin("terminal_release");
+        if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminal();
         shutdown_trace.begin("children_stop");
         // Main's worker can be waiting on a subagent call.
@@ -1586,6 +1595,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
         if (comptime !build_options.libfx) {
+            // It waits up to 2 s for mod servers to stop.
+            shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
         }
@@ -1608,6 +1619,8 @@ const App = struct {
 
         shutdown_trace.begin("credentials_save");
         self.auth.deinit(self.alloc);
+        // It joins the directory completion thread.
+        shutdown_trace.begin("workspace_stop");
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
@@ -1622,8 +1635,13 @@ const App = struct {
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
+    /// Whether fx still holds the terminal: its raw mode or its signal handlers, which a release gives back.
+    fn holdsTerminal(self: *const App) bool {
+        return self.terminal.raw_enabled or self.terminal.signal_handler_installed;
+    }
+
     pub fn releaseTerminal(self: *App) void {
-        if (!self.terminal.raw_enabled and !self.terminal.signal_handler_installed) return;
+        if (!self.holdsTerminal()) return;
         app_lifecycle.shutdownInteractiveShell(
             &self.terminal,
             &self.shell,
@@ -1633,14 +1651,15 @@ const App = struct {
     }
 
     /// Process exit's first step: hands the terminal back, and names the step in the trace before it can wait.
+    /// A terminal an error path already gave back leaves nothing to wait for, so no second begin is written.
     fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) void {
-        shutdown_trace.begin("terminal_release");
+        if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminalForProcessExit();
         shutdown_trace.mark("terminal_released");
     }
 
     pub fn releaseTerminalForProcessExit(self: *App) void {
-        if (!self.terminal.raw_enabled and !self.terminal.signal_handler_installed) return;
+        if (!self.holdsTerminal()) return;
         app_lifecycle.shutdownInteractiveShellForProcessExit(
             &self.terminal,
             &self.shell,
@@ -1796,6 +1815,7 @@ const App = struct {
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
+            .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3185,14 +3205,30 @@ const App = struct {
     }
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        {
+            const hold = holdModelListWait(self, agent);
+            defer agent.worker.releaseTurnWait(hold);
+            _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
+        }
         return self.resolvedModelCapabilitiesOf(agent, model);
+    }
+
+    /// While the model cache fetches the list, the turn's wait for it shows
+    /// over the turn's row (`WorkerRuntime.holdTurnWait`) until the caller
+    /// gives back the hold it returns. A subagent's model check on a tool's
+    /// thread holds it too, and holds given back in any order leave no wait
+    /// behind. A read that does not wait holds nothing.
+    fn holdModelListWait(self: *App, agent: *agents.Agent) ?wait.TurnWait.Hold {
+        if (!self.model_cache.fetchPending()) return null;
+        return agent.worker.holdTurnWait(.loading_models);
     }
 
     /// `model`'s capabilities for a turn that checks a launch `--effort`,
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+        const hold = holdModelListWait(self, agent);
+        defer agent.worker.releaseTurnWait(hold);
         const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
@@ -5840,12 +5876,36 @@ test "app teardown names each step that can wait when it starts" {
         .{ "mcp_children_terminate", "mcp_deinit" },
         .{ "credentials_save", "complete" },
     });
+    // Every begin, in the order the teardown runs its steps. A test app holds no terminal, so its release has
+    // nothing to wait for and writes no begin; it holds no interactive session, so it writes no report.
+    try expectStageBeginsInOrder(alloc, trace, &.{
+        "stream_stop",        "background_stops",        "children_stop",           "worker_join",
+        "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
+        "session_close",      "transcript_loads_stop",   "persistence_finalize",    "hook_job_join",
+        "folder_trust_stop",  "mcp_children_terminate",  "mods_stop",               "file_index_join",
+        "hook_runtimes_stop", "credentials_save",        "workspace_stop",
+    });
+}
+
+/// Fails unless the `stage_begin` lines in `trace` name exactly `steps`, in this order.
+fn expectStageBeginsInOrder(alloc: Allocator, trace: []const u8, steps: []const []const u8) !void {
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(alloc);
+    const marker = "[shutdown] stage_begin name=";
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        const at = std.mem.find(u8, line, marker) orelse continue;
+        const rest = line[at + marker.len ..];
+        try names.append(alloc, rest[0 .. std.mem.findScalar(u8, rest, ' ') orelse rest.len]);
+    }
+    try std.testing.expectEqual(steps.len, names.items.len);
+    for (steps, names.items) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
 // The step alone, not the whole exit: `shutdownForProcessExit` sets process-wide state, such as the MCP servers'
-// exit flag, that would stop later tests from starting a server. tests/e2e/tui-hooks.test.ts checks that exit
-// begins this step first.
-test "process exit's terminal release is named before it waits" {
+// exit flag, that would stop later tests from starting a server. A test app holds no terminal, as after an error
+// path gave it back; tests/e2e/tui-hooks.test.ts checks that a quit begins this step first while fx holds it.
+test "process exit's terminal release writes no second begin once the terminal was given back" {
     const alloc = std.testing.allocator;
     const trace = try shutdownTraceOf(alloc, struct {
         fn run(app: *App) void {
@@ -5855,7 +5915,8 @@ test "process exit's terminal release is named before it waits" {
     }.run);
     defer alloc.free(trace);
 
-    try expectEachStageBegins(trace, &.{.{ "terminal_release", "terminal_released" }});
+    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage_begin name=terminal_release") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage name=terminal_released ") != null);
 }
 
 test "fresh session resize preflight keeps a pending draft until geometry settles" {
@@ -11517,6 +11578,50 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     try std.testing.expect(app.lentApproval() == null);
 }
 
+test "a subagent's fx mcp call approval lent to main's screen in a run main started still reports the subagent blocked on it" {
+    const alloc = std.testing.allocator;
+    // A switch writes the tab title, so keep it off the test runner's stdout.
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| agent.approval_prompt.deinit(alloc);
+    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var child_run = try testChildRun(alloc, &resolver, false, null);
+    child_run.work_id = try alloc.dupe(u8, "work-1");
+    try App.AgentsAppRuntime.installChildRun(&app, writer, child_run);
+    // Only whether a turn is set is read: main's run is going.
+    var turn: subagent_execution.TurnContext = undefined;
+    writer.agent.child_run.?.turn = &turn;
+    defer writer.agent.child_run.?.turn = null;
+    const request: permission_request.PermissionRequest = .{ .id = 7, .label = "fx mcp call docs.search", .origin = .{ .subagent = "writer" } };
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, request);
+    writer.agent.approval_prompt.any_time = true;
+
+    var buffer: ui_program_status.SubagentReportBuffer = undefined;
+    var message: ui_program_status.MessageBuilder = .{};
+    var blocked: ui_program_status.SubagentRecord = .{};
+    _ = blocked.update(&buffer, writer.id, writer.displayName(), .{ .blocked = .{
+        .kind = .permission,
+        .message = @import("ui/footer/approval_ui.zig").programStatusMessage(request, &message),
+    } });
+
+    // A command's call asks the person, never main, so main's screen shows
+    // it, and the subagent's record says it waits on the person, not that
+    // it works.
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expectEqual(@as(?*app_agents_runtime.ChildAgent, writer), app.approval_lender);
+    App.AgentsAppRuntime.reportSubagentStatus(&app);
+    try std.testing.expectEqual(true, writer.status_slot);
+    try std.testing.expectEqual(blocked.last_hash, writer.status_record.last_hash);
+}
+
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -14049,7 +14154,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
 
     // The person leaves the picker without a choice: Esc dismisses it this
     // way, and the card returns with the choices its own screen offers.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -15425,7 +15530,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
 
     // And the same when the person leaves the picker without a choice.
     try app.openModelPickerFor(&refuser.agent);
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 5), app.input_runtime.edit_state.cursor);
@@ -15490,7 +15595,7 @@ test "wait card: the picker the out-of-credits answer opens keeps the view's dra
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 
     // Closing the picker without a choice gives the draft back exactly.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings("keep me", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.edit_state.cursor);
@@ -15609,7 +15714,7 @@ test "wait card: the view lends the oldest item again once the picker closes" {
     try std.testing.expect(app.wait_card_lender == null);
 
     // Closed without a choice: the oldest item is lent again.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == payer);

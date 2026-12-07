@@ -2687,6 +2687,23 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     defer result.deinit(alloc);
 }
 
+test "chat completions consume_stream wipes the framing of an error event that quotes the key, cut off and read in small pieces" {
+    // The stream ends inside the event, so no parse sees it: only the
+    // framing's lines hold the key, and they grow as the pieces arrive.
+    const wire = "data: " ++ test_text ++ "\n\n" ++
+        "data: {\"error\":{\"message\":\"refused SECRET_MARK" ++ text_utils.repeat("x", 512) ++ "\",\n" ++
+        "data: \"code\":\"invalid_api_key\"}}\n";
+    for ([_]usize{ 1, 7, 64 }) |size| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        const cancelled = std.atomic.Value(bool).init(false);
+        try std.testing.expectError(error.IncompleteStream, consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null));
+        try scan.expectWiped();
+    }
+}
+
 const stream_fuzz = @import("stream_fuzz_testing.zig");
 
 fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
