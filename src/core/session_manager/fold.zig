@@ -333,8 +333,9 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
         out[i] = switch (event) {
             .turn_started => blk: {
                 if (open_turn != null) return error.InvalidTransition;
-                // No turn follows the largest number (R3.1).
-                last_turn = std.math.add(u64, last_turn, 1) catch return error.InvalidTransition;
+                // No turn follows the largest number a reader accepts (R3.1).
+                if (last_turn >= schema.max_turn) return error.InvalidTransition;
+                last_turn += 1;
                 open_turn = last_turn;
                 cancelling = false;
                 break :blk .{ .turn_started = .{ .turn = last_turn } };
@@ -502,8 +503,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
     // than ended ones, or counts that overflow, are a damaged snapshot (R3.1).
     const ended = std.math.add(u64, state.committed, state.interrupted) catch return error.BadBody;
     if (state.continued > ended) return error.BadBody;
-    // The next turn's number must exist (R3.1).
-    if (state.last_turn == std.math.maxInt(u64)) return error.BadBody;
+    if (state.last_turn > schema.max_turn) return error.BadBody;
     return .{ .state = state, .counts_continued = continued != null };
 }
 
@@ -1042,5 +1042,14 @@ test "a snapshot whose last turn has no next number is damaged, and no turn star
     try testing.expectError(error.BadBody, decodeSnapshotState(testing.allocator, arena.allocator(), raw));
     const top: State = .{ .last_turn = std.math.maxInt(u64) };
     var out: [1]schema.Body = undefined;
+    try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
+}
+
+test "plan starts a turn at the largest number a reader accepts, and none after it (R3.1)" {
+    var out: [1]schema.Body = undefined;
+    const below: State = .{ .last_turn = schema.max_turn - 1 };
+    try plan(&below, &.{.turn_started}, &out);
+    try testing.expectEqual(schema.max_turn, out[0].turn_started.turn);
+    const top: State = .{ .last_turn = schema.max_turn };
     try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
 }
