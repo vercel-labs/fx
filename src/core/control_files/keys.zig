@@ -50,6 +50,62 @@ fn appendScope(arena: std.mem.Allocator, out: *std.ArrayList(Entry), item: items
     }
 }
 
+/// Whether a workspace's value of `key` replaces the top level's, as fx reads its settings
+/// (`config_runtime.mergeWorkspaceOverridesFromValue`): `experimental` flag by flag, the others whole. The other guarded
+/// keys are each workspace's own.
+pub fn inheritsTopLevel(key: []const u8) bool {
+    const inherited = [_][]const u8{ "permission", "permission_mode", "provider", "providers", "review_model", "yolo_acknowledged", "skill_symlink_authorities", "experimental" };
+    for (inherited) |name| if (std.mem.eql(u8, name, key)) return true;
+    return false;
+}
+
+/// Every workspace that `a` or `b` names, each once.
+pub fn workspaceNames(arena: std.mem.Allocator, a: []const Entry, b: []const Entry) std.mem.Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for ([_][]const Entry{ a, b }) |entries| for (entries) |entry| {
+        const name = entry.workspace orelse continue;
+        for (names.items) |seen| {
+            if (std.mem.eql(u8, seen, name)) break;
+        } else try names.append(arena, name);
+    };
+    return names.items;
+}
+
+/// `entries` as they apply in each of `workspaces`: the top level's entries, then each workspace's, where a key the
+/// workspace inherits and does not set takes the top level's value, and its `experimental` takes the top level's flags
+/// beneath its own. Memory belongs to `arena`.
+pub fn effective(arena: std.mem.Allocator, entries: []const Entry, workspaces: []const []const u8) std.mem.Allocator.Error![]const Entry {
+    var out: std.ArrayList(Entry) = .empty;
+    for (entries) |entry| if (entry.workspace == null) try out.append(arena, entry);
+    for (workspaces) |workspace| {
+        for (entries) |entry| {
+            const own = entry.workspace orelse continue;
+            if (!std.mem.eql(u8, own, workspace)) continue;
+            const top = find(entries, null, entry.key);
+            const value = if (std.mem.eql(u8, entry.key, "experimental") and top != null) try flagsOver(arena, top.?.value, entry.value) else entry.value;
+            try out.append(arena, .{ .workspace = workspace, .key = entry.key, .value = value });
+        }
+        for (entries) |entry| {
+            if (entry.workspace != null or !inheritsTopLevel(entry.key)) continue;
+            if (find(entries, workspace, entry.key) != null) continue;
+            try out.append(arena, .{ .workspace = workspace, .key = entry.key, .value = entry.value });
+        }
+    }
+    return out.items;
+}
+
+/// The top level's `experimental` flags with a workspace's own over them, as canonical JSON; the workspace's value
+/// alone when either is not an object.
+fn flagsOver(arena: std.mem.Allocator, top_text: []const u8, own_text: []const u8) std.mem.Allocator.Error![]const u8 {
+    const top = std.json.parseFromSliceLeaky(std.json.Value, arena, top_text, .{}) catch return own_text;
+    const own = std.json.parseFromSliceLeaky(std.json.Value, arena, own_text, .{}) catch return own_text;
+    if (top != .object or own != .object) return own_text;
+    var merged: std.json.ObjectMap = .empty;
+    for (top.object.keys(), top.object.values()) |name, value| try merged.put(arena, name, value);
+    for (own.object.keys(), own.object.values()) |name, value| try merged.put(arena, name, value);
+    return canonical(arena, .{ .object = merged });
+}
+
 /// The entry for `key` in `workspace` (null: top level), or null.
 pub fn find(entries: []const Entry, workspace: ?[]const u8, key: []const u8) ?Entry {
     for (entries) |entry| {

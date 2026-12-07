@@ -8,8 +8,18 @@ const plan = @import("plan.zig");
 
 const Value = std.json.Value;
 
-/// The change between the accepted guarded entries and the ones the file holds now.
+/// The change between the accepted guarded entries and the ones the file holds now. It narrows only when each value
+/// narrows where it is set and where it applies: a workspace that stops setting a key it inherits takes the top level's
+/// value, which can allow more (`keys.effective`).
 pub fn classifyKeys(arena: std.mem.Allocator, old: []const keys.Entry, new: []const keys.Entry) std.mem.Allocator.Error!plan.Change {
+    if (keys.sameEntries(old, new)) return .none;
+    if (try classifyEntries(arena, old, new) == .widens) return .widens;
+    const names = try keys.workspaceNames(arena, old, new);
+    if (try classifyEntries(arena, try keys.effective(arena, old, names), try keys.effective(arena, new, names)) == .widens) return .widens;
+    return .narrows;
+}
+
+fn classifyEntries(arena: std.mem.Allocator, old: []const keys.Entry, new: []const keys.Entry) std.mem.Allocator.Error!plan.Change {
     if (keys.sameEntries(old, new)) return .none;
     for (new) |entry| {
         const before = keys.find(old, entry.workspace, entry.key);
@@ -384,6 +394,23 @@ test "permission rules moved so an allow comes after a deny widens, since fx tak
     // A deny put in anywhere, and an allow taken out, still only narrow.
     const deny_first = try entriesOf(arena, "{\"permission\":{\"read\":{\"*.env\":\"deny\",\"*\":\"allow\",\"secret*\":\"deny\"}}}");
     try testing.expectEqual(plan.Change.narrows, try classifyKeys(arena, denied_last, deny_first));
+}
+
+test "a workspace that stops setting a key it inherits widens when the top level's value allows more" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The workspace's own rules replace the top level's: without them, the top level's allow applies there.
+    const own_rules = try entriesOf(arena, "{\"permission\":{\"bash\":{\"*\":\"allow\"}},\"workspaces\":{\"/w\":{\"permission\":{\"read\":{\"x\":\"allow\"}}}}}");
+    const top_rules = try entriesOf(arena, "{\"permission\":{\"bash\":{\"*\":\"allow\"}}}");
+    try testing.expectEqual(plan.Change.widens, try classifyKeys(arena, own_rules, top_rules));
+    // With no top-level rules, taking out an allow-only workspace set still narrows.
+    const only_workspace = try entriesOf(arena, "{\"workspaces\":{\"/w\":{\"permission\":{\"read\":{\"x\":\"allow\"}}}}}");
+    try testing.expectEqual(plan.Change.narrows, try classifyKeys(arena, only_workspace, try entriesOf(arena, "{}")));
+    // A workspace's hooks switch off, taken out under a top level that turns hooks on, turns them on there.
+    const off_here = try entriesOf(arena, "{\"experimental\":{\"hooks\":true},\"workspaces\":{\"/w\":{\"experimental\":{\"hooks\":false}}}}");
+    const on = try entriesOf(arena, "{\"experimental\":{\"hooks\":true}}");
+    try testing.expectEqual(plan.Change.widens, try classifyKeys(arena, off_here, on));
 }
 
 test "permission rules are read as fx's loader reads them: bare actions, spaces and any case" {

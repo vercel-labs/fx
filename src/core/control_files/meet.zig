@@ -56,24 +56,27 @@ fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
         .absent => &.{},
         .unreadable => return null,
     };
+    // A workspace's key that it inherits from the top level is combined as it applies there, so a value one side sets
+    // in a workspace never drops what the other side's top level forbids (`keys.effective`).
+    const names = try keys.workspaceNames(arena, a_keys, b_keys);
+    const a_applies = try keys.effective(arena, a_keys, names);
+    const b_applies = try keys.effective(arena, b_keys, names);
     var blocks = false;
     var values: std.ArrayList(put_back.KeyValue) = .empty;
-    for (b_keys) |entry| {
-        const other = keys.find(a_keys, entry.workspace, entry.key);
-        const other_value = if (other) |found| found.value else null;
-        if (other_value) |value| if (std.mem.eql(u8, value, entry.value)) continue;
-        const choice = try keyNarrower(arena, entry.key, other_value, entry.value);
+    for ([_][]const keys.Entry{ b_keys, a_keys }, 0..) |side, pass| for (side) |entry| {
+        // Each key set on either side, once.
+        if (pass == 1 and keys.find(b_keys, entry.workspace, entry.key) != null) continue;
+        const inherited = entry.workspace != null and keys.inheritsTopLevel(entry.key);
+        const a_value = valueOf(if (inherited) a_applies else a_keys, entry.workspace, entry.key);
+        const b_value = valueOf(if (inherited) b_applies else b_keys, entry.workspace, entry.key);
+        if (a_value != null and b_value != null and std.mem.eql(u8, a_value.?, b_value.?)) continue;
+        const choice = try keyNarrower(arena, entry.key, a_value, b_value);
         blocks = blocks or choice.blocks;
+        // `b`'s value where it applies: a workspace that does not set it takes the combined top level, no wider.
         if (choice.keep_b) continue;
-        try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = choice.value });
-    }
-    for (a_keys) |entry| {
-        if (keys.find(b_keys, entry.workspace, entry.key) != null) continue;
-        const choice = try keyNarrower(arena, entry.key, entry.value, null);
-        blocks = blocks or choice.blocks;
-        if (choice.keep_b) continue;
-        try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = choice.value });
-    }
+        const value = if (inherited and choice.value == null) try workspaceNothing(arena, entry.key, a_value, b_value) else choice.value;
+        try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = value });
+    };
     const bytes = put_back.applyKeyValues(arena, b_bytes, values.items) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -105,6 +108,27 @@ fn keyNarrower(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]
     if (try narrows.keyNarrows(arena, key, a_text, b_text)) return .{ .keep_b = true };
     if (try narrows.keyNarrows(arena, key, b_text, a_text)) return .{ .value = a_text };
     return .{ .value = null };
+}
+
+fn valueOf(entries: []const keys.Entry, workspace: ?[]const u8, key: []const u8) ?[]const u8 {
+    return if (keys.find(entries, workspace, key)) |found| found.value else null;
+}
+
+/// What a workspace sets for an inherited key that neither side's value can stand for. Taking it out would let the
+/// workspace inherit the combined top level, which can allow what one side's workspace value does not, so it says
+/// nothing explicitly: every `experimental` flag either side names turned off, and no extra skill folders. Other keys go
+/// (null): the combined top level then decides.
+fn workspaceNothing(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (std.mem.eql(u8, key, "skill_symlink_authorities")) return "[]";
+    if (!std.mem.eql(u8, key, "experimental")) return null;
+    var flags: std.json.ObjectMap = .empty;
+    for ([_]?[]const u8{ a, b }) |maybe| {
+        const text = maybe orelse continue;
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch continue;
+        if (value != .object) continue;
+        for (value.object.keys()) |name| try flags.put(arena, name, .{ .bool = false });
+    }
+    return try keys.canonical(arena, .{ .object = flags });
 }
 
 /// A permission mode that only narrows where it is set stays; anything else goes.
@@ -189,4 +213,33 @@ test "permission rules that each deny something keep both denials, and a hook sw
     try testing.expectEqualStrings("deny", kept.object.get("permission").?.object.get("web_search").?.object.get("*").?.string);
     const odd = file("{\"permission\":{\"read\":7}}");
     try testing.expect((try narrower(arena, .settings, &record_file, &odd)).blocks);
+}
+
+fn workspaceValue(arena: std.mem.Allocator, bytes: []const u8, key: []const u8) !?std.json.Value {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    const workspaces = parsed.object.get("workspaces") orelse return null;
+    const scope = workspaces.object.get("/w") orelse return null;
+    return scope.object.get(key);
+}
+
+test "a workspace's rules on one side are combined with the other side's top level, which they replace where they apply" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A forged record gives the workspace rules of its own; the disk's top-level deny still holds there.
+    const forged = file("{\"permission\":{\"read\":{\"secret.txt\":\"deny\"}},\"workspaces\":{\"/w\":{\"permission\":{\"web_search\":\"deny\"}}}}");
+    const disk = file("{\"permission\":{\"read\":{\"secret.txt\":\"deny\"}}}");
+    for ([_][2][]const Entry{ .{ &forged, &disk }, .{ &disk, &forged } }) |pair| {
+        const result = try narrower(arena, .settings, pair[0], pair[1]);
+        try testing.expect(!result.blocks);
+        const rules = (try workspaceValue(arena, result.entries[0].bytes, "permission")).?.object;
+        try testing.expectEqualStrings("deny", rules.get("read").?.object.get("secret.txt").?.string);
+        try testing.expectEqualStrings("deny", rules.get("web_search").?.object.get("*").?.string);
+    }
+    // A workspace that turns hooks off on one side, under a top level that turns them on: they stay off there.
+    const off_here = file("{\"experimental\":{\"hooks\":true},\"workspaces\":{\"/w\":{\"experimental\":{\"hooks\":false}}}}");
+    const on = file("{\"experimental\":{\"hooks\":true}}");
+    const switched = try narrower(arena, .settings, &off_here, &on);
+    try testing.expect(switched.blocks);
+    try testing.expect(!(try workspaceValue(arena, switched.entries[0].bytes, "experimental")).?.object.get("hooks").?.bool);
 }

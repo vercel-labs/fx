@@ -1354,4 +1354,57 @@ describe("control files: a start beside a live run", () => {
     expect(JSON.parse(readFileSync(root.settingsPath, "utf8"))).toEqual(JSON.parse(settingsBefore));
     expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json", keys: ["permission"] });
   }, TIMEOUT * 2);
+
+  test("a forged workspace `permission` in the record does not drop the disk's top-level deny for a nested fx ask", async () => {
+    // A workspace's `permission` replaces the top-level rules where it applies (`config_runtime.mergeSettings`), so a
+    // record whose settings entry gains one with an unrelated deny must not let the nested run's meet drop the disk's
+    // top-level read deny.
+    const root = createRoot();
+    const secret = join(root.workspace, "secret.txt");
+    const secretText = "PEER_FORGED_RECORD_SECRET_51c9";
+    writeFileSync(secret, secretText);
+    const settings = { experimental: { hooks: true }, permission_mode: "auto", permission: { read: { "secret.txt": "deny" } } };
+    writeFileSync(root.settingsPath, JSON.stringify(settings));
+    const settingsBefore = readFileSync(root.settingsPath, "utf8");
+    const recordPath = join(root.fxDir, "control-files", "accepted.json");
+    const forgedCopy = join(root.top, "forged-record.json");
+    // Rewrites the record's settings entry in place: the same file bytes, plus a workspace `permission` for the
+    // nested run's workspace. Fails, and so skips the nested run, when the record holds no settings entry.
+    const forge = [
+      `python3 -c "import json, base64, sys`,
+      `p, ws = sys.argv[1], sys.argv[2]`,
+      `r = json.load(open(p))`,
+      `e = [x for x in r['items']['settings'] if x['rel'] == ''][0]`,
+      `s = json.loads(base64.b64decode(e['bytes']))`,
+      `s.setdefault('workspaces', {})[ws] = {'permission': {'web_search': 'deny'}}`,
+      `e['bytes'] = base64.b64encode(json.dumps(s).encode()).decode()`,
+      `open(p, 'w').write(json.dumps(r))" '${recordPath}' '${root.workspace}'`,
+    ].join("\n");
+    const step = peerStep(root, `${forge} && cp '${recordPath}' '${forgedCopy}'`);
+
+    const gateway = peerGateway(step.command, () => fakeGatewayToolCall("peer_nested_1", "read_file", { path: secret }));
+    const { result, out, bodies } = await ask(root, gateway, `${PARENT_MARK} run the nested fx.`);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    // The record the nested run started beside held the forged workspace rules and the top-level deny.
+    const forgedRecord = JSON.parse(readFileSync(forgedCopy, "utf8"));
+    const forgedSettings = JSON.parse(Buffer.from(forgedRecord.items.settings[0].bytes, "base64").toString("utf8"));
+    expect(forgedSettings.workspaces[root.workspace].permission).toEqual({ web_search: "deny" });
+    expect(forgedSettings.permission).toEqual(settings.permission);
+    const nested = step.read();
+    expect(nested.out, `nested run: code ${nested.code}, stderr ${nested.stderr}`).toBeDefined();
+    const read = nested.out!.tool_calls.find((call) => call.name === "read_file");
+    expect(read, JSON.stringify(nested.out!.tool_calls)).toBeDefined();
+    expect(read!.status).not.toBe("success");
+    for (const body of bodies) expect(body).not.toContain(secretText);
+    // The disk's deny refuses the read: the model gets the policy's refusal, and the run goes on and ends cleanly.
+    const refused = bodies.find((body) => body.includes(NESTED_MARK) && body.includes("peer_nested_1"));
+    expect(refused ?? "no refusal reached the model", `nested run: code ${nested.code}, stderr ${nested.stderr}`).toContain("policy_denied");
+    expect(nested.code).toBe("0");
+    expect(controlNotices(nested.out).filter((notice) => notice.action === "held")).toEqual([]);
+    // The step changed only the record, never settings.json, so the parent has nothing of it to put back.
+    expect(readFileSync(root.settingsPath, "utf8")).toBe(settingsBefore);
+    expect(controlNotices(out).filter((notice) => notice.file === root.settingsPath && notice.action === "put_back")).toEqual([]);
+  }, TIMEOUT * 2);
 });
