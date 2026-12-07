@@ -9,6 +9,7 @@ const mrtr = @import("../mcp/mrtr.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const access_policy = @import("../mcp/access_policy.zig");
 const toolbox = @import("toolbox.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -418,15 +419,21 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
     return has_tool(context, name, input.runtime.access);
 }
 
-/// The result of a direct call of an MCP tool the request didn't send. The
-/// name is the model's, so it is written as visible text.
+/// The result of a direct call of an MCP tool the request didn't send: the
+/// model hears how to run it, and the person reads the tool in words, never
+/// its alias or the toolbox. The name is the model's, so it is written as
+/// visible text.
 pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
-    return model_context_encoding.formatModelAndDisplay(
+    const model = try model_context_encoding.formatModelAndDisplay(
         arena,
         "{f} is not one of the tools in this request. Open it with toolbox to see its arguments, then call toolbox with run: \"{f}\" and those arguments.",
         .{ shown, shown },
     );
+    const words = try mcp_tool_words.words(arena, name, null, "") orelse mcp_tool_words.unnamed;
+    const display = try arena.print("{s} wasn't opened first, so fx didn't run it.", .{words});
+    display[0] = std.ascii.toUpper(display[0]);
+    return .{ .model = model.model, .display = display };
 }
 
 test "a direct call of a tool the request didn't send names it as visible text" {
@@ -435,4 +442,9 @@ test "a direct call of a tool the request didn't send names it as visible text" 
     const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).model;
     try std.testing.expect(std.mem.find(u8, text, "mcp_x&#x00;y is not one of the tools") != null);
     for (text) |byte| try std.testing.expect(byte >= 0x20);
+    // The person reads the tool in words, never the alias or the toolbox.
+    const shown = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_fixture_echo")).display.?;
+    try std.testing.expectEqualStrings("Fixture to echo wasn't opened first, so fx didn't run it.", shown);
+    const unsure = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).display.?;
+    try std.testing.expectEqualStrings("An MCP tool wasn't opened first, so fx didn't run it.", unsure);
 }
