@@ -565,11 +565,57 @@ fn sendLineNoWait(fd: posix.socket_t, line: []const u8) !bool {
     return @as(usize, @intCast(rc)) == line.len;
 }
 
-test "a client that never reads cannot hold up stop: it returns within 3 s and removes the socket and folder" {
+/// The size of each answer in the stall test. `StallRunner` writes two for each line, so its fifth
+/// write cannot fit in the 4 MiB outbox (`RunningCopy.outbox_limit_bytes`) while the drain holds
+/// the first one in a write that the client blocks.
+const stall_answer_bytes = 1024 * 1024;
+/// How long the stall test waits for the client's refusal and for the runner's waiting write.
+const stall_wait_ms = 10_000;
+
+/// Answers each request with two large frames, and counts the writes it started and the ones that
+/// returned, so a test can see a write that waits for room in the outbox. A failed write does not
+/// stop it, as the ACP handlers do not stop.
+const StallRunner = struct {
+    payload: []const u8,
+    started: std.atomic.Value(usize) = .init(0),
+    returned: std.atomic.Value(usize) = .init(0),
+
+    fn run(context: ?*anyopaque, reader: transport.Reader, writer: frame_writer.Writer) void {
+        const self: *StallRunner = @ptrCast(@alignCast(context.?));
+        var input = reader;
+        var output = writer;
+        while (true) {
+            const read = (input.readLine(testing.allocator) catch return) orelse return;
+            switch (read) {
+                .overflow => return,
+                .line => |line| {
+                    defer testing.allocator.free(line);
+                    for (0..2) |_| {
+                        _ = self.started.fetchAdd(1, .acq_rel);
+                        output.writeResponse(testing.allocator, jsonrpc.RequestId{ .integer = 7 }, self.payload) catch {};
+                        _ = self.returned.fetchAdd(1, .acq_rel);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Whether the runner is inside its fifth write, which waits for room in the full outbox.
+    fn waitsForRoom(self: *StallRunner) bool {
+        return self.returned.load(.acquire) == 4 and self.started.load(.acquire) == 5;
+    }
+};
+
+test "a client that never reads cannot hold up stop: with its outbox full, it returns within 300 ms and removes the socket and folder" {
     const io = testing.io;
     const alloc = testing.allocator;
-    var fake: FakeRunner = .{};
-    const leader = try Leader.start(alloc, io, null, .{ .context = &fake, .run = FakeRunner.run });
+    const payload = try alloc.alloc(u8, stall_answer_bytes);
+    defer alloc.free(payload);
+    @memset(payload, 'a');
+    payload[0] = '"';
+    payload[payload.len - 1] = '"';
+    var stall: StallRunner = .{ .payload = payload };
+    const leader = try Leader.start(alloc, io, null, .{ .context = &stall, .run = StallRunner.run });
     var stopped = false;
     defer if (!stopped) leader.stop(io);
     const socket_copy = try alloc.dupe(u8, leader.socket_path);
@@ -581,17 +627,20 @@ test "a client that never reads cannot hold up stop: it returns within 3 s and r
     const client = try address.connect(io);
     var client_closed = false;
     defer if (!client_closed) client.close(io);
-    // The client sends and never reads. The leader's answers fill the
-    // connection, so its writes block. The client stops when it can send no
-    // more, because its buffer is full or the leader has dropped it.
+    // The client sends and never reads, until its sends are refused.
     var send_refused = false;
-    for (0..never_read_lines) |_| {
+    const deadline = io_mod.milliTimestamp() + stall_wait_ms;
+    while (io_mod.milliTimestamp() < deadline) {
         if (!try sendLineNoWait(client.socket.handle, request_line)) {
             send_refused = true;
             break;
         }
     }
     try testing.expect(send_refused);
+    // The drain's write of the first answer blocks on the client, and the runner's fifth write
+    // waits for room in the full outbox: both of the leader's writers now wait on the client.
+    while (!stall.waitsForRoom() and io_mod.milliTimestamp() < deadline) io_mod.sleep(std.time.ns_per_ms);
+    try testing.expect(stall.waitsForRoom());
 
     const started = io_mod.milliTimestamp();
     leader.stop(io);
@@ -599,7 +648,7 @@ test "a client that never reads cannot hold up stop: it returns within 3 s and r
     const elapsed_ms = io_mod.milliTimestamp() - started;
     client.close(io);
     client_closed = true;
-    try testing.expect(elapsed_ms < 3000);
+    try expectStopWithinBound(elapsed_ms);
     try testing.expect(pathGone(io, socket_copy));
     try testing.expect(pathGone(io, folder_copy));
 }
