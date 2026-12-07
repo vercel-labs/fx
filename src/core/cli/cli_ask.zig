@@ -71,6 +71,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const resume_folder = @import("../session/resume_folder.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
@@ -103,6 +104,7 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
@@ -879,6 +881,10 @@ const AskContext = struct {
     response_restart_pending: bool = false,
     raw_trailing_newlines: u8 = 0,
     raw_has_output: bool = false,
+    /// The answer on stdout was written last and did not end its line. A
+    /// pipe can merge stdout and stderr, so runtime text on stderr starts a
+    /// line of its own then.
+    answer_line_open: bool = false,
     has_model_output: bool = false,
     command_output_line_open: bool = false,
     assistant_output: std.ArrayList(u8) = .empty,
@@ -955,6 +961,13 @@ const AskContext = struct {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
+        // A command's end never waits for its `fx mcp call` request, whose
+        // check reads this context: the run's end stops those checks and
+        // waits for the requests before anything goes.
+        if (comptime mcp_call_bridge.supported) {
+            const mcp_call_agent_id = self.mcp_call_agent_id.load(.acquire);
+            if (mcp_call_agent_id != 0) mcp_call_bridge.agentEnded(mcp_call_agent_id);
+        }
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
         if (self.v2_children) |children| {
@@ -1274,8 +1287,7 @@ const AskContext = struct {
             .max_read_file_lines = self.cfg.max_read_file_lines,
             .max_read_file_line_len = self.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = self.turn_settings.max_tool_result_bytes,
-            .auto_compact_percent = self.turn_settings.auto_compact_percent,
+            .agent_settings = self.turn_settings,
             .api_key = self.api_key,
             .agent_stream_provider = self.agentStreamProvider(),
             .gateway_team = self.gateway_team,
@@ -1286,17 +1298,10 @@ const AskContext = struct {
             .oauth_transport = self.cfg.gateway_provider.oauth_transport,
             .secret_store = self.cfg.secret_store,
             .model = self.model,
-            .reviewer_model = self.turn_settings.review_model,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
             .gateway_models_path = self.cfg.gateway_models_path,
             .agent_step_limit = self.agent_step_limit,
-            .fast_mode = self.turn_settings.fast_mode,
-            .ultrafast_mode = self.turn_settings.ultrafast_mode,
-            .effort = self.turn_settings.effort,
-            .provider_order = self.turn_settings.provider_order,
-            .provider_strict = self.turn_settings.provider_strict,
-            .first_call_tool_choice = self.turn_settings.first_call_tool_choice,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
             .permission_rules = self.permission_rules,
@@ -1431,6 +1436,7 @@ const AskContext = struct {
 
     fn writeStderr(self: *AskContext, text: []const u8) !void {
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
+        if (text.len > 0) self.answer_line_open = false;
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -1696,6 +1702,114 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     };
 }
 
+/// Makes the session `id` last worked in this process's folder, before the
+/// run reads its settings, instructions, and tools from the folder, and says
+/// so on stderr. A folder that is gone leaves the run here with a warning
+/// (`resume_folder.zig`). No terminal can answer a question here (R5.2), so
+/// the run takes the default the terminal app offers: the session's folder.
+/// Returns the folder the run started in when the run moved away from it,
+/// so paths the person typed keep naming what they named there; the caller
+/// owns it.
+fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bool, deps: RunDeps) !?[]u8 {
+    const home = io_mod.homeDir() orelse return null;
+    const saved = session_adapter.sessionFolderInProfile(alloc, home, id) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            // The resume itself reports a session it cannot read.
+            debug_trace.logf("session", "event=resume_folder_unread err={s}", .{@errorName(err)});
+            return null;
+        },
+    };
+    defer if (saved) |folder| alloc.free(folder);
+    // A folder that is gone has no real path; the run reports it unless the
+    // session's own folder still exists.
+    const here: ?[]u8 = io_mod.realpathAlloc(alloc, ".") catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    errdefer if (here) |folder| alloc.free(folder);
+    const saved_real = if (saved) |folder| try io_mod.realFolderAlloc(alloc, folder) else null;
+    defer if (saved_real) |folder| alloc.free(folder);
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    try line.writer.writeAll("fx ask: ");
+    switch (resume_folder.choose(saved, saved_real, here)) {
+        .here => {
+            if (here) |folder| alloc.free(folder);
+            return null;
+        },
+        .elsewhere => |folder| {
+            // From a folder that is gone, a relative --add-dir names nothing,
+            // and the run reports it as before, never finds it in the
+            // session's folder.
+            if (here == null and relative_directories) return null;
+            std.process.setCurrentPath(io_mod.getIo(), folder) catch |err| {
+                debug_trace.logf("session", "event=resume_folder_enter_failed err={s}", .{@errorName(err)});
+                if (here) |current| {
+                    try resume_folder.writeGone(&line.writer, folder, current);
+                    try line.writer.writeByte('\n');
+                    try deps.write_stderr(deps.stderr_ctx, line.written());
+                    alloc.free(current);
+                }
+                return null;
+            };
+            try resume_folder.writeWentBack(&line.writer, folder);
+        },
+        // `choose` names a gone folder only while fx runs in one that exists.
+        .gone => |folder| {
+            try resume_folder.writeGone(&line.writer, folder, here.?);
+            try line.writer.writeByte('\n');
+            try deps.write_stderr(deps.stderr_ctx, line.written());
+            alloc.free(here.?);
+            return null;
+        },
+    }
+    try line.writer.writeByte('\n');
+    try deps.write_stderr(deps.stderr_ctx, line.written());
+    return here;
+}
+
+/// `directories` as the person meant them in `launch_folder`: a relative
+/// path there names a folder under it, wherever the run then works. Caller
+/// owns the list and each path.
+fn directoriesFrom(alloc: Allocator, launch_folder: []const u8, directories: []const []const u8) ![][]const u8 {
+    const resolved = try alloc.alloc([]const u8, directories.len);
+    var filled: usize = 0;
+    errdefer {
+        for (resolved[0..filled]) |path| alloc.free(path);
+        alloc.free(resolved);
+    }
+    for (directories) |path| {
+        resolved[filled] = if (std.Io.Dir.path.isAbsolute(path))
+            try alloc.dupe(u8, path)
+        else
+            try std.Io.Dir.path.resolveAlloc(alloc, &.{ launch_folder, path });
+        filled += 1;
+    }
+    return resolved;
+}
+
+fn hasRelativePath(paths: []const []const u8) bool {
+    for (paths) |path| {
+        if (!std.Io.Dir.path.isAbsolute(path)) return true;
+    }
+    return false;
+}
+
+fn freeDirectories(alloc: Allocator, directories: [][]const u8) void {
+    for (directories) |path| alloc.free(path);
+    alloc.free(directories);
+}
+
+test "a relative --add-dir names the folder under the one the run started in" {
+    const alloc = std.testing.allocator;
+    const resolved = try directoriesFrom(alloc, "/b", &.{ "./extra", "/abs", "../up" });
+    defer freeDirectories(alloc, resolved);
+    try std.testing.expectEqualStrings("/b/extra", resolved[0]);
+    try std.testing.expectEqualStrings("/abs", resolved[1]);
+    try std.testing.expectEqualStrings("/up", resolved[2]);
+}
+
 fn runWithParsedOptions(
     alloc: Allocator,
     options: *AskOptions,
@@ -1709,9 +1823,21 @@ fn runWithParsedOptions(
         defer alloc.free(workspace_root);
         if (!try preflightAskImages(alloc, workspace_root, options, deps)) return 1;
     }
+    const launch_folder: ?[]u8 = if (options.resume_target) |target| switch (target) {
+        .id => |id| try enterSessionFolder(alloc, id, hasRelativePath(cfg.additional_directories), deps),
+        // The newest session of this folder already works here.
+        .last => null,
+    } else null;
+    defer if (launch_folder) |folder| alloc.free(folder);
+    const directories: ?[][]const u8 = if (launch_folder) |folder|
+        try directoriesFrom(alloc, folder, cfg.additional_directories)
+    else
+        null;
+    defer if (directories) |list| freeDirectories(alloc, list);
     if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
 
     var effective_cfg = cfg;
+    if (directories) |list| effective_cfg.additional_directories = list;
     if (options.system_prompt_override) |sp| {
         effective_cfg.prompt_policy.system_prompt = sp;
     }
@@ -2148,14 +2274,18 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.initialize_session_stores(&ctx);
         try ctx.checkCancellation();
         // A --provider flag or FX_PROVIDER pins the provider over a resumed
-        // session's, with the model startup resolved for that provider.
-        if (options.provider_override != null or config_runtime.providerEnvOverride() != null) {
-            ctx.provider = startup.provider;
-            ctx.model = startup.selected_model;
-        }
-        if (startup.model_source == .process_override) {
-            ctx.model = startup.selected_model;
-        } else if (ctx.requested_resume != null) {
+        // session's, with the model startup resolved for that provider, and
+        // --model or FX_MODEL the model (`session_codec.resumedRunPair`).
+        const pair = session_codec.resumedRunPair(.{ .provider = ctx.provider, .model = ctx.model }, .{
+            .provider = if (options.provider_override != null or config_runtime.providerEnvOverride() != null)
+                .{ .provider = startup.provider, .model = startup.selected_model }
+            else
+                null,
+            .model = if (startup.model_source == .process_override) startup.selected_model else null,
+        });
+        ctx.provider = pair.provider;
+        ctx.model = pair.model;
+        if (startup.model_source != .process_override and ctx.requested_resume != null) {
             scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
             ctx.model = scope.owned_resumed_model.?;
         }
@@ -2190,10 +2320,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.model = model;
         run_values.model = .{ .value = model, .source = .flag };
     }
-    // A session saved with no model (`session_codec.no_model`) runs only
-    // with one from a flag or FX_MODEL, as a new run with the same settings
-    // does: it stops here, before any request.
-    if (ctx.model.len == 0) return config_runtime.modelNotSelectedError(ctx.provider) orelse error.InvalidSessionFormat;
+    // A session saved with no model (`session_codec.no_model`) keeps its
+    // provider and takes the model a new run takes for it: a flag or
+    // FX_MODEL above, else the settings' model for it, else the not-selected
+    // refusal, here, before any request.
+    if (session_codec.isNoModel(ctx.model)) ctx.model = try startup.settingsModelFor(ctx.provider);
     if (options.effort_override) |effort| {
         ctx.turn_settings.effort = effort;
         run_values.effort = .{ .value = effort, .source = .flag };
@@ -2509,16 +2640,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
-        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
-        .auto_compact_percent = ctx.turn_settings.auto_compact_percent,
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
-        .fast_mode = ctx.turn_settings.fast_mode,
-        .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
-        .effort = ctx.turn_settings.effort,
-        .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
-        .first_call_tool_choice = ctx.turn_settings.first_call_tool_choice,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -3061,7 +3185,6 @@ fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?boo
     if (!bundle.capabilities.authoritative_model_catalog) return null;
     // A cancelled or failed load leaves the pair that ran to stand.
     _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
-    if (ctx.capability_resolver.state == .failed) return null;
     const entries = ctx.capability_resolver.catalogEntries() orelse return null;
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.id, model)) return true;
@@ -3088,7 +3211,7 @@ fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.Reaso
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
     // Only a catalog that answered names the model's levels; a provider with
     // no catalog leaves the resolver idle, and the effort stands.
-    const catalog_read = ctx.capability_resolver.catalogEntries() != null;
+    const catalog_read = ctx.capability_resolver.answered();
     return switch (try model_capabilities.effortVerdict(alloc, capabilities, catalog_read, effort, ctx.model)) {
         .listed, .catalog_unread => null,
         .unlisted => |reason| reason,
@@ -3565,7 +3688,7 @@ fn executeToolCallAuthorized(
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     tool_ctx.session_grants = request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-    tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    tool_ctx.agent_settings = request.agent_settings;
     const result = tool_runtime.executeToolCallAuthorized(
         tool_ctx,
         request,
@@ -4076,7 +4199,12 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
+            .quiet, .json, .stream_events, .raw => {
+                // No tool row ends the answer's line here, as it does in
+                // the terminal, so a cut tool start leaves it open.
+                if (ctx.answer_line_open and text.len > 0 and text[0] != '\n') try ctx.writeStderr("\n");
+                try ctx.writeStderr(text);
+            },
         },
     }
 }
@@ -4126,6 +4254,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
     }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
     if (text.len == 0) return;
+    if (ctx.output_mode == .raw) ctx.answer_line_open = text[text.len - 1] != '\n';
     ctx.raw_has_output = true;
     var trailing: usize = 0;
     while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
@@ -5581,12 +5710,7 @@ fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !
 /// named theme records its source so the presentation layer can resolve it
 /// once terminal detection picks the variant.
 fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
-    var configured: ?[]const u8 = settings_theme;
-    if (io_mod.getenv("FX_THEME")) |value| {
-        if (value.len > 0) configured = value;
-    }
-    const value = if (configured) |text| themes.parseValue(text) orelse return else return;
-    switch (value) {
+    switch (themes.configured(settings_theme).value) {
         inline .light, .dark => |_, tag| {
             shared_theme.setSource(null, if (tag == .light) .light else .dark);
             ui_render.initTheme(tag == .light, null);
@@ -6434,6 +6558,27 @@ test "CLI lifecycle action preserves dynamic MCP availability boundaries" {
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
+test "a chosen effort stands on a provider with no catalog, which leaves the resolver idle" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var cfg = testConfig();
+    var bundle = test_builtin_gateway.provider_bundle;
+    bundle.model_catalog = null;
+    cfg.provider_set = provider_set.gateway_only(bundle);
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    // No catalog can name the model's levels, so no effort is refused, the
+    // ones its fallback lists or not, and no load starts.
+    inline for (.{ "low", "xhigh", "future-tier" }) |level| {
+        try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&ctx, alloc, types.ReasoningEffort.literal(level)));
+    }
+    try std.testing.expect(!ctx.capability_resolver.answered());
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+}
+
 test "fx ask's report sink queues a report as its subagent's message" {
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
@@ -6594,7 +6739,7 @@ test "CLI prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes },
     });
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -9193,25 +9338,17 @@ fn expectRunTurnSettings(settings: worker_runtime.AgentTurnSettings) !void {
     try std.testing.expectEqual(types.ToolChoice.required, settings.first_call_tool_choice);
 }
 
-fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
+fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
     // The job carries the run's settings, as the terminal's and fx acp's
-    // jobs do, and the turn's config is built from the same value. fx ask
-    // sets no recovery checkpoint, so the loop does not read them here.
+    // jobs do: the loop reads them only there.
     try expectRunTurnSettings(job.agent_settings);
-    try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
-    try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
-    try std.testing.expectEqual(job.agent_settings.ultrafast_mode, cfg.ultrafast_mode);
-    try std.testing.expectEqualDeep(job.agent_settings.provider_order, cfg.gateway_routing.order);
-    try std.testing.expectEqual(job.agent_settings.provider_strict, cfg.gateway_routing.strict);
-    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, cfg.max_tool_result_bytes);
-    try std.testing.expectEqual(job.agent_settings.auto_compact_percent, cfg.auto_compact_percent);
-    try std.testing.expectEqual(job.agent_settings.first_call_tool_choice, cfg.first_call_tool_choice);
-    // So is the context its tools and its safety review get.
+    // The context its tools and its safety review get is built from the
+    // same value.
     const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
     const tools = ctx.toolContext();
-    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.reviewer_model);
-    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.provider_order);
-    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.max_tool_result_bytes);
+    try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.agent_settings.review_model);
+    try std.testing.expectEqualDeep(job.agent_settings.provider_order, tools.agent_settings.provider_order);
+    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, tools.agent_settings.max_tool_result_bytes);
     try testPushAssistantText(deps, "assistant text");
 }
 
@@ -10222,7 +10359,7 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 4096,
+        .agent_settings = .{ .max_tool_result_bytes = 4096 },
     }, error.ExecutionNotFound);
 
     const records = try takeToolCallRecords(&ctx, alloc);
@@ -10269,7 +10406,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 4096,
+        .agent_settings = .{ .max_tool_result_bytes = 4096 },
     }, error.ExecutionNotFound);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -10469,7 +10606,7 @@ test "fx ask JSON captures parallel tool results without corrupting records" {
                     .authority = .ordinary,
                     .session_grants = &.{},
                     .advertised_dynamic_tool_names = &.{},
-                    .max_tool_result_bytes = 4096,
+                    .agent_settings = .{ .max_tool_result_bytes = 4096 },
                 }) catch {
                     self.failed.store(true, .seq_cst);
                     arena_state.deinit();
@@ -11011,6 +11148,61 @@ test "fx ask raw output still propagates prompt failure" {
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
 
+test "piped fx ask starts a notice on its own line after an unended answer line" {
+    const alloc = std.testing.allocator;
+    const Case = struct { answer: []const u8, notices: []const []const u8, stderr: []const u8 };
+    const cases = [_]Case{
+        // Text, then a cut tool start: no tool row ends the line in piped output.
+        .{ .answer = "Writing numbers.txt now.", .notices = &.{ "The reply reached the limit.", "\n" }, .stderr = "\nThe reply reached the limit.\n" },
+        // The runtime already ended the line, so no blank line follows.
+        .{ .answer = "I'll write it in one call.", .notices = &.{ "\n", "The reply reached the limit.", "\n" }, .stderr = "\nThe reply reached the limit.\n" },
+        .{ .answer = "Plan:\n", .notices = &.{ "The reply reached the limit.", "\n" }, .stderr = "The reply reached the limit.\n" },
+    };
+    for (cases) |case| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = case.answer });
+        for (case.notices) |notice| try deps.push_text(deps.ctx, .{ .operational = notice });
+
+        try std.testing.expectEqualStrings(case.answer, stdout_capture.bytes.items);
+        try std.testing.expectEqualStrings(case.stderr, stderr_capture.bytes.items);
+    }
+}
+
+test "fx ask --json keeps a notice as it is after unended answer text" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+    try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+
+    try std.testing.expectEqualStrings("The reply reached the limit.", stderr_capture.bytes.items);
+}
+
 test "CLI tagged stream routes source output rendering and diagnostics by mode" {
     const alloc = std.testing.allocator;
     const source_spans = [_][]const u8{
@@ -11146,7 +11338,7 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
                 .authority = .ordinary,
                 .session_grants = &.{},
                 .advertised_dynamic_tool_names = &.{},
-                .max_tool_result_bytes = 4096,
+                .agent_settings = .{ .max_tool_result_bytes = 4096 },
             });
             try deps.push_text(deps.ctx, .{ .assistant_source = "Done after the question." });
 

@@ -19,6 +19,7 @@ from scripts.pgso.pipeline import (
     apply_profile,
     build_control,
     build_instrumented,
+    collect_no_merge_functions,
     emit_bitcode,
     exempt_cold_startup_functions,
     link_candidate,
@@ -36,10 +37,11 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, display_text, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -51,21 +53,28 @@ REQUIRED_HYPERFINE_VERSION = "1.20.0"
 
 def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
-    if path.exists():
-        if not path.is_dir():
-            raise PgsoError(f"PGSO output is not a directory: {path}")
-        if any(path.iterdir()):
-            raise PgsoError(f"PGSO output directory is not empty: {path}")
+    try:
+        if path.exists():
+            if not path.is_dir():
+                raise PgsoError(f"PGSO output is not a directory: {path}")
+            if any(path.iterdir()):
+                raise PgsoError(f"PGSO output directory is not empty: {path}")
+    except OSError as error:
+        # A folder that cannot be listed, or a path in a folder without
+        # search permission, is an error that names it, not a traceback.
+        raise PgsoError(f"could not read PGSO output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
 
 
 def load_read_only_manifest(path: pathlib.Path) -> Mapping[str, object]:
     manifest_path = path.resolve() / "manifest.json"
-    if not manifest_path.is_file():
-        raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not manifest_path.is_file():
+            raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read PGSO manifest: {error}") from error
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise PgsoError("unsupported PGSO manifest")
@@ -452,10 +461,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             expected_sha256=bitcode_sha256,
         )
         startup_exemption = None
+        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+        if any(profile is None for profile in benchmark_profiles):
+            raise PgsoError("benchmark training profile is incomplete")
         if startup_scenarios:
-            benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
-            if any(profile is None for profile in benchmark_profiles):
-                raise PgsoError("benchmark training profile is incomplete")
             startup_exemption = exempt_cold_startup_functions(
                 toolchain,
                 paths,
@@ -463,12 +472,19 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
                 startup_scenarios,
                 benchmark_profiles=benchmark_profiles,
             )
+        no_merge_functions = collect_no_merge_functions(
+            toolchain,
+            paths,
+            benchmark_profiles=benchmark_profiles,
+            startup_scenarios=startup_scenarios,
+        )
         apply_profile(
             toolchain,
             paths,
             bitcode_sha256,
             opt_size_functions=paths.startup_exempt if startup_scenarios else None,
             no_outline_functions=paths.startup_order if startup_scenarios else None,
+            no_merge_functions=no_merge_functions,
         )
         link_candidate(toolchain, paths)
         linked_benchmarks = relink_profile_linked_benchmarks(
@@ -604,7 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments = parse_args(argv)
             if arguments.command == "report":
                 payload = load_read_only_manifest(arguments.output_dir)
-                show_result(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+                show_result(json_result(payload, indent=2, sort_keys=True))
                 return 0
             if arguments.command == "unit-tests":
                 output_dir = ensure_fresh_output(arguments.output_dir)
@@ -616,13 +632,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     update_channel=arguments.update_channel,
                     shard=arguments.shard,
                 )
-                show_result(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+                show_result(json_result(summary, indent=2, sort_keys=True))
                 return 0
             manifest_path = run_command(arguments)
             show_result(f"{manifest_path}\n")
             return 0
-    except PgsoError as error:
-        show(sys.stderr, f"PGSO failed: {display_text(str(error))}\n")
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
+        show(sys.stderr, f"PGSO failed: {entry_text(str(error))}\n")
         return 1
 
 

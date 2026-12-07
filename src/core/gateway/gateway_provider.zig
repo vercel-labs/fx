@@ -575,6 +575,13 @@ pub const CapabilityResolver = struct {
         return self.catalog.items;
     }
 
+    /// Whether the catalog answered, so it can name the models it lists and
+    /// what each supports: the one rule for every check that depends on it.
+    /// An idle, failed or given-up catalog did not answer.
+    pub fn answered(self: *const CapabilityResolver) bool {
+        return self.catalogEntries() != null;
+    }
+
     pub fn adoptOwnedCatalog(
         self: *CapabilityResolver,
         alloc: Allocator,

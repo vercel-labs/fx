@@ -8,6 +8,7 @@ import { completion, createConfiguredProviderFixture, toolCompletion } from "./f
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
 import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -412,7 +413,8 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
     }
   }, 60_000);
 
-  // Neither mod asks before it updates, so the hang-up is found only by the result line that the batch writes after each mod.
+  // Neither mod asks before it updates. The terminal hung up before the batch starts, so the check before alpha's change ends the batch
+  // before any mod changes, and alpha keeps its version even when it has a change to take.
   test.each([
     ["with --yes, when alpha and beta change only their version", ["mod", "update", "--yes"], true],
     ["without --yes, when alpha and beta change only their version", ["mod", "update"], true],
@@ -432,8 +434,165 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")("
       expect(result.exited).toBe(true);
       expect(result.code).toBe(129);
       const mods = (await listJson(f)).mods;
-      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: alphaChanges ? "1.1.0" : "1.0.0" });
+      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: "1.0.0" });
       expect(mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("a single fx mod update of a version-only change with stdout on a hung-up terminal ends with 129 and keeps the version", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("http://127.0.0.1:1/v1", null, "2.0.0")));
+      const result = await runFxAfterHangUp(f, "update-plain-yes", ["mod", "update", "glm", "--yes"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).toBe("");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("a batch fx mod update --yes whose first mod changes only its version, on a hung-up terminal, changes no mod and exits 129", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const alpha = makeModFolder(f, "alpha", { name: "alpha", version: "1.0.0", description: "Alpha" });
+      const beta = makeModFolder(f, "beta", { name: "beta", version: "1.0.0", description: "Beta" });
+      expect((await fxMod(f, ["add", "--yes", alpha])).code).toBe(0);
+      expect((await fxMod(f, ["add", "--yes", beta])).code).toBe(0);
+      writeFile(alpha, "mod.json", JSON.stringify({ name: "alpha", version: "1.1.0", description: "Alpha" }));
+      writeFile(beta, "mod.json", JSON.stringify({ name: "beta", version: "2.0.0", description: "Beta" }));
+      const result = await runFxAfterHangUp(f, "batch-first-plain-yes", ["mod", "update", "--yes"], null, true);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      const mods = (await listJson(f)).mods;
+      expect(mods.find((m) => m.name === "alpha")).toMatchObject({ version: "1.0.0" });
+      expect(mods.find((m) => m.name === "beta")).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod rm with stdout on a hung-up terminal ends with 129 and keeps the mod", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const result = await runFxAfterHangUp(f, "rm", ["mod", "rm", "glm"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", status: "on" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod off with stdout on a hung-up terminal ends with 129 and leaves the mod on", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const result = await runFxAfterHangUp(f, "off", ["mod", "off", "glm"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", status: "on", on: true });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod on with stdout on a hung-up terminal ends with 129 and leaves the mod off", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      expect((await fxMod(f, ["off", "glm"])).code).toBe(0);
+      const result = await runFxAfterHangUp(f, "on", ["mod", "on", "glm"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect((await listJson(f)).mods[0]).toMatchObject({ name: "glm", status: "off", on: false });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod add --yes with stderr to a file and stdout on a hung-up terminal ends with 129 and installs nothing", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const result = await runFxAfterHangUp(f, "add-yes-stderr-file", ["mod", "add", "--yes", folder]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).toBe("");
+      expect(isModLink(f, "glm")).toBe(false);
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod update --yes that shows a preview, with stdout on a hung-up terminal and stderr in a file, ends with 129, writes no preview, and keeps the version", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const base = "http://127.0.0.1:1/v1";
+      const folder = makeModFolder(f, "glm", glmManifest(base, ["bin/auth-v1"], "1.0.0"), { "bin/auth-v1": "#!/bin/sh\necho tok-1\n", "bin/auth-v2": "#!/bin/sh\necho tok-2\n" }, ["bin/auth-v1", "bin/auth-v2"]);
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      // A changed sign-in command shows a preview before the update.
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest(base, ["bin/auth-v2"], "2.0.0")));
+      const result = await runFxAfterHangUp(f, "update-preview-yes", ["mod", "update", "glm", "--yes"]);
+      expect(result.exited).toBe(true);
+      expect(result.code).toBe(129);
+      expect(result.stderr).toBe("");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "1.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+});
+
+/** Runs fx with stdout and stderr sent where `redirect` says in a shell, as a script sends them to files or /dev/null. */
+async function fxModRedirected(f: Fixture, args: string[], redirect: string): Promise<number> {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
+  const child = Bun.spawn(["/bin/sh", "-c", `exec "$0" "$@" ${redirect}`, FX_BIN, "mod", ...args], {
+    cwd: f.workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+  });
+  return child.exited;
+}
+
+// With no terminal, a change still runs and exits 0: the hang-up check passes only for a terminal that hung up.
+describe("fx mod with stdout and stderr in files or on /dev/null still changes mods", () => {
+  test("a version-only fx mod update with stdout and stderr in files exits 0 and updates", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("http://127.0.0.1:1/v1", null, "2.0.0")));
+      const out = join(f.home, "update.stdout");
+      const err = join(f.home, "update.stderr");
+      expect(await fxModRedirected(f, ["update", "glm", "--yes"], `>"${out}" 2>"${err}"`)).toBe(0);
+      expect(readFileSync(out, "utf8")).toContain("Updated glm from folder.");
+      expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("fx mod off, on, and rm with stdout and stderr on /dev/null exit 0 and change the mod", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      expect(await fxModRedirected(f, ["off", "glm"], ">/dev/null 2>&1")).toBe(0);
+      expect((await listJson(f)).mods[0]).toMatchObject({ status: "off" });
+      expect(await fxModRedirected(f, ["on", "glm"], ">/dev/null 2>&1")).toBe(0);
+      expect((await listJson(f)).mods[0]).toMatchObject({ status: "on" });
+      expect(await fxModRedirected(f, ["rm", "glm"], ">/dev/null 2>&1")).toBe(0);
+      expect((await listJson(f)).count).toBe(0);
     } finally {
       f.close();
     }
@@ -567,7 +726,7 @@ describe("fx mod add", () => {
           Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0", GIT_SSH_COMMAND: join(f.home, "fake-ssh.sh") }))
             .filter((entry): entry is [string, string] => entry[1] !== undefined),
         );
-        const child = Bun.spawn([FX_BIN, "mod", "add", "--yes", "ssh://example.invalid/repo.git"], {
+        const child = bunSpawnFx(["mod", "add", "--yes", "ssh://example.invalid/repo.git"], {
           cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
         });
         const started = await waitForCondition(() => existsSync(pidFile) && existsSync(childPidFile), 10000);
@@ -1759,6 +1918,265 @@ describe("mods change a running fx", () => {
     } finally {
       locks?.release();
       if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  // The same hold as the test above: a prompt sent now waits about 5 s for its
+  // skill refresh, in the adopted phase. Returns once the composer shows.
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+    const mods: Array<{ link: string; target: string; pin: string }> = [];
+    for (let i = 1; i <= 4; i++) {
+      const name = `locked-${i}`;
+      const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Locked" }, { [`skills/${name}/SKILL.md`]: skillMd(name, "A locked mod's skill") });
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const link = join(modsDir(f), name);
+      mods.push({ link, target: readlinkSync(link), pin: join(modsDir(f), ".locks", "pins", realpathSync(link).split("/").pop()!) });
+    }
+    mkdirSync(join(modsDir(f), ".locks", "pins"), { recursive: true, mode: 0o700 });
+    const locks = await holdExclusiveLocks(mods.map(mod => mod.pin));
+    let session: TmuxSession | null = null;
+    try {
+      for (const mod of mods) rmSync(mod.link);
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
+      await session.waitForComposer(TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
+      for (const mod of mods) symlinkSync(mod.target, mod.link);
+    } catch (err) {
+      locks.release();
+      if (session) await session.kill();
+      throw err;
+    }
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      locks.release();
+    };
+    return { session, locks: { release } };
+  }
+
+  async function sendAndWaitForAdoption(session: TmuxSession, tracePath: string, prompt: string) {
+    await session.sendText(prompt);
+    expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_adopted turn_id="), TIMEOUT_MS)).toBe(true);
+  }
+
+  test.skipIf(!tmuxAvailable())("/trace runs while a prompt waits for a skill refresh that mod pin locks hold back", async () => {
+    // A local command typed while the prompt waits runs at once
+    // (`src/core/session/submission_state.zig` pendingEnter).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("/trace");
+      // macOS copies the report to the clipboard; Linux saves it in a file.
+      const traced = process.platform === "darwin" ? "Trace copied to clipboard" : "Trace saved at";
+      const pane = await waitForPane(held.session, p => p.includes(traced));
+      expect(pane).toContain(traced);
+      // The prompt still waits for its refresh, and the command left the composer.
+      expect(f.requests.length).toBe(first);
+      expect(pane).not.toMatch(/^┃ \/trace/m);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_local_command_routed turn_id=\d+ phase=adopted/);
+
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/new while a prompt waits for a skill refresh says the prompt was not sent", async () => {
+    // The worker does not have the waiting prompt yet, so no session log
+    // keeps it, and /new drops it with a notice (RULES.md R3.8).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("/new");
+      const notice = "Your last prompt had not started, so it was not sent.";
+      expect(await waitForPane(held.session, p => p.includes(notice))).toContain(notice);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_cleared turn_id=\d+ reason=session_transition phase=adopted/);
+
+      held.locks.release();
+      await held.session.sendText("second in the new session");
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      const sent = sentSince(f, first);
+      expect(sent).toContain("second in the new session");
+      expect(sent).not.toContain("first under locked pins");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a second Ctrl+C quits with the prompt that took the first one's place, and fx says it was not sent", async () => {
+    // Each Ctrl+C arms the exit, so the second one quits while the promoted prompt waits. It never reached the
+    // worker, so fx says so after the terminal is restored, next to the resume line (R3.8).
+    const f = fixture(body => completion(body.model, "locked reply"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { remainOnExit: true });
+      const session = held.session;
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(session, tracePath, "first under locked pins");
+      await session.sendText("second under locked pins");
+      await waitForPane(session, p => p.includes("┋ second under locked pins"));
+      await session.sendKeys("C-c");
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=held_prompt_promoted"), TIMEOUT_MS)).toBe(true);
+      await session.sendKeys("C-c");
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT_MS)).toBe(true);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(printed).toContain("1 prompt had not started, so it was not sent.");
+      expect(f.requests.length).toBe(first);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_cleared turn_id=\d+ reason=shutdown/);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  // The messages of each chat request sent since `from`, each as one string, so the order of two prompts in it can be read.
+  function chatMessagesSince(f: Fixture, from: number): string[] {
+    return f.requests.slice(from).filter(request => request.path === "/v1/chat/completions").map(request => JSON.stringify(request.body.messages));
+  }
+
+  test.skipIf(!tmuxAvailable())("a prompt sent while another waits for a skill refresh shows as queued and reaches the model after it", async () => {
+    // The second prompt leaves the composer at once and waits behind the first
+    // (`src/core/session/submission_state.zig` pendingEnter), and the worker
+    // gets it after the first (`tests/tla/submit_gate/SubmitGate.tla` InOrder).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("second while the first waits");
+      const pane = await waitForPane(held.session, p => p.includes("┋ second while the first waits"));
+      expect(pane).toContain("┋ second while the first waits");
+      expect(pane).not.toMatch(/^┃ second while the first waits/m);
+      // The first prompt still waits for its refresh, so nothing reached the model.
+      expect(f.requests.length).toBe(first);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=prompt_held_for_pending turn_id=\d+ phase=adopted held=1/);
+
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      // A plain held prompt joins the first prompt's turn: one request carries
+      // both, the second after the first as the person's steering.
+      const chats = chatMessagesSince(f, first);
+      expect(chats).toHaveLength(1);
+      const messages = chats[0]!;
+      expect(messages.indexOf("first under locked pins")).toBeGreaterThanOrEqual(0);
+      expect(messages.indexOf("first under locked pins")).toBeLessThan(messages.indexOf("<user_steering>"));
+      expect(messages.indexOf("<user_steering>")).toBeLessThan(messages.indexOf("second while the first waits"));
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+C on a prompt that waits for a skill refresh lets the prompt held behind it go", async () => {
+    // The first held prompt takes the cancelled one's place, with its
+    // turn-start hold (`src/core/app/input_submit_runtime.zig` cancelPendingSubmission).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("second while the first waits");
+      expect(await waitForPane(held.session, p => p.includes("┋ second while the first waits"))).toContain("┋ second while the first waits");
+
+      await held.session.sendKeys("C-c");
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=held_prompt_promoted turn_id="), TIMEOUT_MS)).toBe(true);
+      held.locks.release();
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      const sent = sentSince(f, first);
+      expect(sent).toContain("second while the first waits");
+      expect(sent).not.toContain("first under locked pins");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/quit counts another instance's prompts that had not started in the exit line", async () => {
+    // Every agent's prompts that no worker had are counted, not only the first instance's (RULES.md R3.8).
+    const f = fixture(body => completion(body.model, "locked reply"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { remainOnExit: true });
+      const session = held.session;
+      const first = f.requests.length;
+      await session.sendText("/launch");
+      await waitForPane(session, p => p.includes("fx 2/2"));
+      await session.waitForComposer(TIMEOUT_MS);
+      await sendAndWaitForAdoption(session, tracePath, "first on the second instance");
+      await session.sendText("second on the second instance");
+      await waitForPane(session, p => p.includes("┋ second on the second instance"));
+
+      await session.sendText("/quit");
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT_MS)).toBe(true);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(printed).toContain("2 prompts had not started, so they were not sent.");
+      expect(f.requests.length).toBe(first);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/close on an instance whose prompts wait for a skill refresh says on the instance left that they were not sent", async () => {
+    // The worker never had them, so no session keeps them (RULES.md R3.8).
+    const f = fixture(body => completion(body.model, "locked reply"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      const first = f.requests.length;
+      await session.sendText("/launch");
+      await waitForPane(session, p => p.includes("fx 2/2"));
+      await session.waitForComposer(TIMEOUT_MS);
+      await sendAndWaitForAdoption(session, tracePath, "first on the second instance");
+      await session.sendText("second on the second instance");
+      await waitForPane(session, p => p.includes("┋ second on the second instance"));
+
+      await session.sendText("/close");
+      const notice = "Your last 2 prompts had not started, so they were not sent.";
+      const pane = await waitForPane(session, p => p.includes(notice) && !p.includes("fx 2/2"));
+      expect(pane).toContain(notice);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toMatch(/event=pending_prompt_cleared turn_id=\d+ reason=agent_closed phase=adopted/);
+      expect(trace).toMatch(/event=held_prompt_dropped turn_id=\d+ kind=prompt prompt_bytes=\d+ images=0 reason=agent_closed/);
+
+      held.locks.release();
+      await session.sendText("third on the first instance");
+      await session.waitForReplyAndTurnEnd("locked reply", TIMEOUT_MS);
+      const sent = sentSince(f, first);
+      expect(sent).toContain("third on the first instance");
+      expect(sent).not.toContain("on the second instance");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
       f.close();
     }
   }, 90000);

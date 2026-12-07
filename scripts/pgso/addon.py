@@ -38,7 +38,7 @@ from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_sa
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
 from scripts.pgso.repository_copy import repository_copy
-from scripts.pgso.runner import cancellation_guard, display_text, emit_progress, hermetic_environment, run_checked
+from scripts.pgso.runner import cancellation_guard, emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
 
 
@@ -772,8 +772,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with cancellation_guard():
             return _run_command(arguments)
-    except PgsoError as error:
-        emit_progress(f"error: {display_text(str(error))}")
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
+        # emit_progress makes the message safe to show, as for every caller.
+        emit_progress(f"error: {error}")
         return 1
 
 

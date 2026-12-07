@@ -377,8 +377,9 @@ pub fn fetchUsageGet(
 /// The same GET as `fetchUsageGet`, through a host transport instead of
 /// fx's own HTTP client: the JS host in WebAssembly, which cannot open
 /// sockets. Pulses `cooperative_pulse` while the host has nothing ready.
-/// Redirects are the host's: `fetch` follows them and drops `authorization`
-/// when one leaves the origin.
+/// Redirects are refused here too: the JS host sends the GET with
+/// `redirect: "manual"` and reports a redirect as its 3xx or as status 0,
+/// never as the answer (`sdk/wasm-runtime.js` `streamOpen`).
 pub fn fetchUsageGetThroughHost(
     alloc: std.mem.Allocator,
     transport: host_stream_provider.Transport,
@@ -489,8 +490,10 @@ const UsageGetOperation = struct {
         var response = try req.receiveHead(&.{});
         var transfer_buffer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
-        const body = reader.allocRemaining(
+        // A refusal's body can quote the bearer, so it is read and freed wiped.
+        const body = secret.allocRemaining(
             self.alloc,
+            reader,
             .limited(usage_response_max_bytes),
         ) catch |err| switch (err) {
             error.StreamTooLong => return error.UsageResponseTooLarge,
@@ -498,7 +501,7 @@ const UsageGetOperation = struct {
             else => return err,
         };
         if (plainBodyCutOff(&response, body.len)) {
-            self.alloc.free(body);
+            secret.zeroAndFree(self.alloc, body);
             return error.HttpBodyCutOff;
         }
         return .{ .status = response.head.status, .body = body };
@@ -853,9 +856,13 @@ test "gateway JSON reader returns the gzip decoder's error for a body marked gzi
     ));
 }
 
+/// The most bytes of an input that `fuzzGatewayJsonDecode` reads. A saved input past it
+/// reads as empty.
+const gateway_json_decode_buffer_bytes = 4096;
+
 fn fuzzGatewayJsonDecode(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var buf: [4096]u8 = undefined;
+    var buf: [gateway_json_decode_buffer_bytes]u8 = undefined;
     const raw = buf[0..smith.slice(&buf)];
     const max_bytes: usize = 4096;
 
@@ -906,8 +913,8 @@ test "gateway JSON body decode stays bounded and round-trips gzip on fuzzed byte
     });
 }
 
-test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_json_decode);
+test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_json_decode, gateway_json_decode_buffer_bytes);
 }
 
 fn failedGatewayJsonStatus(status: std.http.Status) ?std.http.Status {
@@ -12114,6 +12121,46 @@ test "usage GET keeps the status of a 503 whose body is short" {
     var fetched = try result;
     defer fetched.deinit(alloc);
     try std.testing.expectEqual(std.http.Status.service_unavailable, fetched.status);
+}
+
+const usage_canary_bearer = "usage-bearer-canary-3276";
+/// Long enough that the body read grows past its first block.
+const usage_canary_filler: [3000]u8 = @splat('x');
+const usage_canary_body = "{\"error\":{\"message\":\"invalid token " ++ usage_canary_bearer ++ "\",\"detail\":\"" ++ usage_canary_filler[0..] ++ "\"}}";
+
+test "a usage refusal that quotes the bearer is read and freed wiped" {
+    // The read's growth gives back blocks by realloc, which shows in every
+    // build mode; the wipe in `deinit` shows only in ReleaseFast and ReleaseSmall.
+    const answer = std.fmt.comptimePrint("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{usage_canary_body.len}) ++ usage_canary_body;
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, answer);
+    const url = try server.url(std.testing.allocator, "/v1/usage");
+    defer std.testing.allocator.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = usage_canary_bearer };
+    const result = fetchUsageGet(scan.allocator(), usage_canary_bearer, null, .none, url, &cancel);
+    try server.finish();
+    var fetched = try result;
+    const read_whole = std.mem.eql(u8, usage_canary_body, fetched.body);
+    const status = fetched.status;
+    fetched.deinit(scan.allocator());
+    try std.testing.expectEqual(std.http.Status.unauthorized, status);
+    try std.testing.expect(read_whole);
+    try scan.expectWiped();
+}
+
+test "a cut-off usage answer that quotes the bearer is freed wiped" {
+    // Safe build modes overwrite every block `free` gives back, so the cut-off
+    // body's wipe shows only in ReleaseFast and ReleaseSmall builds.
+    const answer = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{usage_canary_body.len * 2}) ++ usage_canary_body;
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, answer);
+    const url = try server.url(std.testing.allocator, "/v1/usage");
+    defer std.testing.allocator.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = usage_canary_bearer };
+    const result = fetchUsageGet(scan.allocator(), usage_canary_bearer, null, .none, url, &cancel);
+    try server.finish();
+    try std.testing.expectError(error.HttpBodyCutOff, result);
+    try scan.expectWiped();
 }
 
 test "usage GET reports a chunked answer cut before its last chunk as HttpChunkTruncated" {

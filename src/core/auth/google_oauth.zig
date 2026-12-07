@@ -588,7 +588,7 @@ pub fn runLoginWithOptions(
     url_opener: host.UrlOpener,
     options: SignInOptions,
 ) ![]u8 {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login google with stdin hung up and stdout captured prints no address and makes no request").
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer {
@@ -2605,8 +2605,12 @@ test "HTTP-date formatter rejects years after 9999 without panicking" {
     try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, std.math.maxInt(i64)));
 }
 
+/// The most bytes of an input that `fuzzHttpDate` reads. A saved input past it
+/// reads as empty.
+const google_http_date_buffer_bytes = 128;
+
 fn fuzzHttpDate(_: void, smith: *testing.Smith) !void {
-    var buffer: [128]u8 = undefined;
+    var buffer: [google_http_date_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const parsed = parseHttpDate(buffer[0..len]) orelse return;
     var formatted_buf: [http_date_len]u8 = undefined;
@@ -2627,12 +2631,16 @@ test "HTTP-date parser handles fuzzed bytes and round-trips formatted dates" {
     });
 }
 
-test "every saved input of the google_http_date fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_http_date);
+test "every saved input of the google_http_date fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_http_date, google_http_date_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzCallback` reads. A saved input past it
+/// reads as empty.
+const google_oauth_callback_buffer_bytes = 512;
+
 fn fuzzCallback(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [google_oauth_callback_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     const alloc = testing.allocator;
@@ -2663,8 +2671,8 @@ test "Google OAuth callback parsers handle fuzzed URLs and targets cleanly" {
     });
 }
 
-test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_oauth_callback);
+test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_oauth_callback, google_oauth_callback_buffer_bytes);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {

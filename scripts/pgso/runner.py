@@ -13,7 +13,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import TextIO
+from typing import Any, TextIO
 
 from scripts import child_process
 from scripts.zig_imports import display
@@ -92,17 +92,60 @@ class _BoundedCapture:
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
 
 
+# GitHub Actions also reads the older "##[command]" form of a workflow
+# command, and finds it anywhere in a line, not only at its start, so no
+# gutter can stop it. The runner looks for these exact three characters.
+LEGACY_COMMAND_MARKER = "##["
+
+
+def display_line(text: str) -> str:
+    """`text` made safe to print on one line, as `display` makes it, and safe
+    in a CI log too: the "[" of every LEGACY_COMMAND_MARKER is written as
+    \\x5b, as display() writes a byte it escapes, so outside text such as a
+    path cannot start a "##[add-mask]" or "##[error]" command. The result
+    holds no marker, so it stays the same when it is shown again."""
+    return display(text).replace(LEGACY_COMMAND_MARKER, "##\\x5b")
+
+
 def display_text(text: str) -> str:
-    """`text` made safe to print, as `display` makes it, but with its line
-    breaks and tabs kept: an error can hold outside text of several lines,
-    such as git's advice or a tool's stderr, and it must stay readable. Each
-    line, and each part between tabs, is escaped on its own, so a carriage
-    return or any other control byte still cannot drive the terminal."""
-    return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in text.split("\n"))
+    """`text` made safe to print, as `display_line` makes it, but with its
+    line breaks and tabs kept: an error can hold outside text of several
+    lines, such as git's advice or a tool's stderr, and it must stay readable.
+    Each line, and each part between tabs, is escaped on its own, so a
+    carriage return or any other control byte still cannot drive the
+    terminal."""
+    return "\n".join("\t".join(display_line(part) for part in line.split("\t")) for line in text.split("\n"))
 
 
-def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
-    show(sys.stdout, f"[pgso] {message}\n", give_up)
+PROGRESS_PREFIX = "[pgso] "
+
+# Every line after the first of one entry starts with this gutter, as wide as
+# PROGRESS_PREFIX. It is not only spaces: GitHub Actions strips the white space
+# at the start of a line before it looks for a "::command::", so a gutter of
+# spaces alone would let outside text such as "\n::error::" start one.
+CONTINUATION_GUTTER = " " * (len(PROGRESS_PREFIX) - 2) + "| "
+
+
+def entry_text(text: str) -> str:
+    """`text` made safe as display_text makes it, with each line after the
+    first behind CONTINUATION_GUTTER, so a line break in outside text cannot
+    start a line that looks like a progress entry, an error, or a workflow
+    command. Text a caller already escaped stays the same, because display()
+    leaves a backslash."""
+    return display_text(text).replace("\n", "\n" + CONTINUATION_GUTTER)
+
+
+def emit_progress(
+    message: str,
+    give_up: Callable[[], bool] | None = None,
+    sink: TextIO | None = None,
+) -> None:
+    """Writes one progress entry to `sink`, stdout unless a caller names
+    another. Its message often names outside text, such as a command's
+    arguments, a log path under TMPDIR, or a tool's error, so it goes through
+    entry_text here, once for every caller. A message of several lines, such
+    as git's advice, keeps its lines."""
+    show(sys.stdout if sink is None else sink, f"{PROGRESS_PREFIX}{entry_text(message)}\n", give_up)
 
 
 def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:
@@ -136,6 +179,15 @@ def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> 
             if not _writable(fd, deadline, give_up):
                 return False
     return True
+
+
+def json_result(value: object, **dumps_options: Any) -> str:
+    """`value` as one JSON result line, as `json.dumps(value, **dumps_options)`
+    writes it, with every LEGACY_COMMAND_MARKER written as "##\\u005b". A
+    result can hold outside text, such as a child's error, and json.dumps
+    leaves "##[" as it is; "#" appears in JSON only inside a string, so the
+    escape is always valid there and the value reads back the same."""
+    return json.dumps(value, **dumps_options).replace(LEGACY_COMMAND_MARKER, "##\\u005b") + "\n"
 
 
 def show_result(text: str) -> None:

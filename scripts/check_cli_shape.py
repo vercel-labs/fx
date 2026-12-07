@@ -4,8 +4,10 @@ The check reads the real source rather than a model of it:
 
   env       every FX_* name in src/ is registered with a job and a stability,
             test hooks and only test hooks start with FX_TEST_, every other
-            env var read by name is listed, nothing is stale, and the
-            overrides fx config list reports are stable
+            env var read by name is listed, nothing is stale, the
+            overrides fx config list reports are stable, and each setting
+            override is read by name in one place only, the reader its entry
+            names, so one rule reads it on every surface
   flags     flags are kebab-case and carry no value inside their name
   parsing   CLI code reads flags through cli_flags and the option lists help
             renders, so no command compares an argument with a flag by hand
@@ -65,6 +67,9 @@ SHORT_FLAG = re.compile(r"^-[A-Za-z0-9]$")
 SNAKE_KEY = re.compile(r"^[a-z][a-z0-9_]*$")
 FX_LITERAL = re.compile(r'"(FX_[A-Z0-9_]+)"')
 GETENV_LITERAL = re.compile(r'getenv\("([A-Za-z_][A-Za-z0-9_]*)"\)')
+# A read of an FX_* variable by its name: the raw value, or an override's
+# trimmed text (io_mod.envOverrideText, and config_runtime.envBoolOverride on it).
+ENV_READ = re.compile(r'\b(?:getenv|envOverrideText|envBoolOverride)\("(FX_[A-Z0-9_]+)"\)')
 FLAG_LITERAL = re.compile(r'"(--?[A-Za-z0-9][A-Za-z0-9_<>-]*)=?"')
 KEY_READ = re.compile(r'\.(?:get|getPtr|contains)\("([^"]+)"\)')
 # An ACP config option as sessions.zig writes it: {\"id\":\"model\",\"name\":...
@@ -130,6 +135,14 @@ def code_only(text: str) -> str:
         return {'"': '""', "'": "' '"}.get(match.group(0)[0], "")
 
     return LITERAL_OR_COMMENT.sub(blank, text)
+
+
+def code_part(text: str) -> str:
+    """`text` up to its line comment, if it has one outside a string."""
+    for match in LITERAL_OR_COMMENT.finditer(text):
+        if match.group(0).startswith("//"):
+            return text[: match.start()]
+    return text
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:
@@ -232,6 +245,7 @@ class Checker:
 
     def run(self) -> list[Problem]:
         self.check_env()
+        self.check_env_readers()
         self.check_documented_overrides()
         self.check_flags()
         self.check_parsing()
@@ -301,6 +315,37 @@ class Checker:
                 )
         for name in sorted(external - set(seen_external)):
             self.report(None, "env", f"external_env lists {name}, which src/ no longer reads; remove it")
+
+    def check_env_readers(self) -> None:
+        """Each setting override is read by name once outside tests, in the
+        file its registry entry names as its reader; every other caller asks
+        that reader, so a blank or padded value reads the same everywhere. A
+        read through a variable, not a literal name, is not seen."""
+        reads: dict[str, list[Line]] = {}
+        for source in sorted((self.root / "src").rglob("*.zig")):
+            for line in self.lines(source.relative_to(self.root).as_posix()):
+                for match in ENV_READ.finditer(code_part(line.text)):
+                    reads.setdefault(match.group(1), []).append(line)
+        for name, entry in sorted(self.registry.get("env", {}).items()):
+            reader = entry.get("reader")
+            if entry.get("job") not in JOBS:
+                continue  # check_env reports the job.
+            if entry.get("job") != "setting-override":
+                if reader is not None:
+                    self.report(None, "env", f"{name} names a reader, but only a setting override has one; remove it")
+                continue
+            if not isinstance(reader, str):
+                self.report(None, "env", f"{name} is a setting override; name the file that reads it as its reader")
+                continue
+            found = reads.get(name, [])
+            own = [line for line in found if line.path == reader]
+            for line in found:
+                if line.path != reader:
+                    self.report(line, "env", f"{name} is read here and in its reader {reader}; call the reader, so one rule reads it")
+            if not own:
+                self.report(None, "env", f"{name}'s reader {reader} does not read it by name")
+            for line in own[1:]:
+                self.report(line, "env", f"{reader} reads {name} more than once; read it in one function and call that")
 
     def check_documented_overrides(self) -> None:
         """fx config list shows the variables env_settings.collect reads as the

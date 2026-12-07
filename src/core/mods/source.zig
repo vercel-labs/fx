@@ -739,14 +739,18 @@ test "a source record decodes or is refused on fuzzed bytes, and its fields obey
     });
 }
 
-test "every saved input of the mod_source_record fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mod_source_record);
+test "every saved input of the mod_source_record fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mod_source_record, mod_source_record_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzRecord` reads. A saved input past it
+/// reads as empty.
+const mod_source_record_buffer_bytes = 4096;
 
 fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [mod_source_record_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const record = decodeRecord(arena_state.allocator(), bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,

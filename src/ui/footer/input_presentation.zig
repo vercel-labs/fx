@@ -9,6 +9,7 @@ const list_window = @import("../../core/shared/list_window.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const types = @import("../../core/shared/types.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const visual_layout = @import("../input/visual_layout.zig");
 const ui_render = @import("../render.zig");
@@ -1203,6 +1204,9 @@ fn appendLayoutUnitContent(
                 return;
             }
             var writer = std.Io.Writer.Allocating.fromArrayList(alloc, row);
+            // The writer holds the row's bytes, so a write that fails gives
+            // them back.
+            errdefer row.* = writer.toArrayList();
             const attachment = source.images[badge.attachment_index];
             try image_attachments.writeImageBadgeClipped(&writer.writer, attachment.id, attachment.path, emit_cells);
             row.* = writer.toArrayList();
@@ -1256,6 +1260,42 @@ test "composer badge labels a later-turn image with its own id" {
     try std.testing.expectEqual(@as(usize, 1), composed.rows.items.len);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "[Image 2]") != null);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "[Image 1]") == null);
+}
+
+test "composer rows that run out of memory while an image badge grows are freed" {
+    // From #4679's deep review: the badge hands the row to a writer, and a
+    // write that failed left the writer holding the row's bytes.
+    const path = "/tmp/" ++ text_utils.repeat("p", 300) ++ ".png";
+    const images = [_]types.ImageAttachment{
+        .{ .id = 2, .path = @constCast(path), .media_type = @constCast("image/png") },
+    };
+    const input = "before the badge [Image #2]";
+    const image_tokens = [_]visual_layout.ImageTokenSpan{.{
+        .id = 2,
+        .span = .{ .raw_start = "before the badge ".len, .raw_end = input.len },
+    }};
+    const source = visual_layout.Source{
+        .input = input,
+        .cursor = input.len,
+        .terminal_cols = 80,
+        .images = &images,
+        .image_tokens = &image_tokens,
+    };
+    const summary = visual_layout.summarize(source, null);
+    const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 4);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        if (composeVisibleInputRows(failing.allocator(), source, window)) |composed| {
+            var rows = composed;
+            rows.deinit(failing.allocator());
+        } else |err| {
+            const any: anyerror = err;
+            if (any != error.OutOfMemory and any != error.WriteFailed) return err;
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_index > 2);
 }
 
 test "composer skill token shows only its name" {

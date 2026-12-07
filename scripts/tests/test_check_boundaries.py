@@ -62,12 +62,16 @@ NAMED_FILES = (
     "src/core/config/model_capabilities.zig",
     # The turn settings' owner, a file the turn-settings rule allows.
     "src/core/agent/worker_runtime.zig",
+    # The catalog's owner, a file the capability-resolver rule allows.
+    "src/core/gateway/gateway_provider.zig",
     # The process door's own files and the files its rule names.
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
     ),
     # The files whose raw thread starts the thread-start rule lists.
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
+    # A file of src/acp, the folder the session-store rule scans.
+    "src/acp/server.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -154,7 +158,9 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing"):
+        # Every rule in the table, so a new rule is checked by being there
+        # and no pull request that adds one edits this line.
+        for name in check_boundaries.RULES:
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -755,6 +761,12 @@ class ScanTests(unittest.TestCase):
                     "const Fake = struct {\n"
                     "    agent_turn_settings: u8 = 0,\n"
                     "};\n"
+                    # The field named by a string (the gate of #4615).
+                    "fn byName(agent: *Agent) bool {\n"
+                    '    return @field(agent.worker, "agent_turn_settings").fast_mode;\n'
+                    "}\n"
+                    "// @field(agent.worker, \"agent_turn_settings\") in a note\n"
+                    'const field_note = "@field(worker, agent_turn_settings_name)";\n'
                 ),
             }
         )
@@ -762,7 +774,37 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"src/core/session/speed.zig:2:     agent.worker.agent_turn_settings.ultrafast_mode = false;\n", result.stderr)
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"worker_runtime.zig"):
+        self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"worker_runtime.zig"):
+            self.assertNotIn(line, result.stderr)
+
+    def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
+        # The deep review of #4553: two ACP checks read `state == .failed`
+        # where the others asked whether the catalog answered.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/gateway/gateway_provider.zig": "pub fn answered(self: *const R) bool {\n    return self.state == .loaded;\n}\n",
+                "src/acp/speed.zig": (
+                    "fn fast(state: *State) bool {\n"
+                    "    if (state.capability_resolver.state == .failed) return true;\n"
+                    "    return state.capability_resolver.answered();\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    try expect(resolver.state == .idle);\n"
+                    "}\n"
+                    'const note = "capability_resolver.state";\n'
+                    "// resolver.state in a note\n"
+                    "const other = session.state;\n"
+                ),
+            }
+        )
+        result = repo.check("capability-resolver")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/acp/speed.zig:2:     if (state.capability_resolver.state == .failed) return true;\n", result.stderr)
+        # Tests ask the one rule too.
+        self.assertIn(b"src/acp/speed.zig:6:     try expect(resolver.state == .idle);\n", result.stderr)
+        for line in (b"speed.zig:3:", b"speed.zig:8:", b"speed.zig:9:", b"speed.zig:10:", b"gateway_provider.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_a_request_opened_past_net_proxy_open_is_found(self) -> None:
@@ -916,6 +958,69 @@ class GatewayRoutingTests(unittest.TestCase):
         for line in (5, 10, 12):
             self.assertNotIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"model_capabilities.zig:", result.stderr)
+
+
+class SessionStoreTests(unittest.TestCase):
+    def test_the_rule_lists_no_site_that_reaches_a_store(self) -> None:
+        # Sink PR 3a listed the snapshot store's sites, and sink PR 3b moved
+        # them behind the sink: no site of src/acp may reach a store now.
+        for check in check_boundaries.RULES["session-store"]:
+            self.assertEqual((), getattr(check, "allowed_in", ()))
+
+    def test_a_store_import_or_a_reach_into_the_session_log_in_src_acp_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": (
+                    'const libfx_journal = @import("../core/session/libfx_journal.zig");\n'
+                    "fn any(session: anytype) void {\n"
+                    "    switch (session.sink) {\n"
+                    "        inline else => |payload| _ = payload,\n"
+                    "    }\n"
+                    '    _ = @field(session.sink, "v2");\n'
+                    "}\n"
+                    "// switch (session.sink) in a comment\n"
+                    "fn flush(state: anytype, session: anytype) void {\n"
+                    "    _ = beginOutboundRequest(state, .journal);\n"
+                    "    _ = session.sink.journal;\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    switch (session.sink) {}\n"
+                    "}\n"
+                    'extern "fx" fn fx_session_load(id_ptr: [*]const u8, id_len: usize) i32;\n'
+                    'const load = @extern(*const fn () callconv(.c) i32, .{ .name = "fx_session_load" });\n'
+                    'extern "\\x66x" fn fx_session_list(response_ptr: [*]u8, response_cap: usize) i32;\n'
+                    'extern "\\u{66}\\u{78}" fn fx_session_remove(id_ptr: [*]const u8, id_len: usize) i32;\n'
+                    'const note = "an external store";\n'
+                    "const store_pick = server.has_v2_session_store;\n"
+                    "const log_pick = runtime_profile.host.durable_sessions;\n"
+                ),
+                "src/acp/snapshot.zig": (
+                    'const store = @import("../core/session/js_host_session_store.zig");\n'
+                    "fn kept(session: anytype) bool {\n"
+                    "    return session.sink.keeps(.whole_session);\n"
+                    "}\n"
+                    'const persistence = @import("../core/session/session_persistence.zig");\n'
+                    'const journal_wait = @import("../core/hosts/js_host_journal.zig");\n'
+                ),
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        result = repo.check("session-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
+        for line in (3, 6, 16, 17, 18, 19, 21, 22):
+            self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
+        # A comment, an outbound request's kind, a test, the fact a snapshot
+        # keeps, and the sink itself are not. Nor is a reach into the
+        # journal's or the snapshot store's case: those cases are opaque, so
+        # the build refuses it.
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"snapshot.zig:3:", b"session_sink.zig:"):
+            self.assertNotIn(line, result.stderr)
 
 
 class ThreadStartTests(unittest.TestCase):

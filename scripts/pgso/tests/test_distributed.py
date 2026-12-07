@@ -894,5 +894,19 @@ class StartupProfileShardTests(unittest.TestCase):
                     )
 
 
+
+class ReadJsonTests(unittest.TestCase):
+    def test_a_file_that_is_not_utf_8_is_a_pgso_error(self) -> None:
+        # The deep review of #4639: UnicodeDecodeError was not caught.
+        from scripts.pgso import distributed as distributed_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "manifest.json"
+            path.write_bytes(b"\xff\xfe{}")
+            with self.assertRaises(PgsoError) as raised:
+                distributed_module._read_json(path, "seed manifest")
+        self.assertIn("could not read seed manifest: ", str(raised.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

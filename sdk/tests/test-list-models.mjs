@@ -2,6 +2,7 @@
 import { strict as assert } from "node:assert";
 import { listModels as listBrowserModels } from "../browser.js";
 import { listModels as listNodeModels } from "../node.js";
+import { opaqueRedirect, redirectingIssuer } from "./redirecting-issuer.mjs";
 
 for (const [surface, listModels] of [["node", listNodeModels], ["browser", listBrowserModels]]) {
   let calls = 0;
@@ -74,6 +75,26 @@ for (const [surface, listModels] of [["node", listNodeModels], ["browser", listB
     }),
     (error) => error instanceof RangeError && error.message.includes("4194304"),
   );
+
+  // The request carries the API key, so it never follows a redirect.
+  const issuer = await redirectingIssuer({ object: "list", data: [{ id: "a/model", type: "language" }] });
+  try {
+    const error = await listModels({ apiKey: "catalog-key", fetch: issuer.send }).then(() => null, (failure) => failure);
+    assert.deepEqual(issuer.reached, [], `${surface} listModels must not follow a redirect`);
+    assert.equal(error?.code, "LIBFX_REDIRECT_REFUSED");
+    assert.equal(error.message.includes("catalog-key"), false);
+    // A host fetch that drops `redirect: "manual"` follows the 307 to a 200;
+    // listModels refuses that catalog.
+    const followed = await listModels({ apiKey: "catalog-key", fetch: issuer.follow }).then(() => null, (failure) => failure);
+    assert.equal(issuer.reached.length, 1, `${surface} host fetch followed the redirect`);
+    assert.equal(followed?.code, "LIBFX_REDIRECT_REFUSED");
+    assert.equal(followed.message.includes("catalog-key"), false);
+  } finally {
+    await issuer.close();
+  }
+  const opaque = await listModels({ apiKey: "catalog-key", fetch: opaqueRedirect }).then(() => null, (failure) => failure);
+  assert.equal(opaque?.code, "LIBFX_REDIRECT_REFUSED");
+  assert.equal(opaque.status, 0);
 }
 
 console.log("explicit Node and browser model discovery passed");

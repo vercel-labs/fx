@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, onlySessionId, parseCompleteJsonlLines, savedSession, savedText, savedToolCallIds, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
@@ -15,9 +15,9 @@ const {
   hasEmptyComposer, tmuxAvailable,
   turnSettled,
 } = await import("./tmux-helpers");
-const { HAS_API_KEY } = await import("../evals/eval-helpers");
+const { FX_BIN, HAS_API_KEY } = await import("../evals/eval-helpers");
+const { bunSpawnFx } = await import("./fx-spawn");
 
-const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 const HEAD = "HISTORY_HEAD_29b7";
 const TAIL = "HISTORY_TAIL_16d3";
 // A fact entry, which the compacted conversation keeps whatever the turn
@@ -187,7 +187,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
   const stderrPaths: string[] = [];
   const tapes: string[] = [];
   async function cli(args: string[], expectedStderr = "") {
-    const child = Bun.spawn([binary, ...args], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = bunSpawnFx(args, { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const timer = setTimeout(() => child.kill(), 30_000);
     try {
       const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -211,7 +211,7 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
       delete terminalEnv.FX_TRACE_SCOPES;
     }
     // Do not inherit provider overrides, credentials, shell startup or dotenv state.
-    const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --resume ${shellQuote(sessionId)}`;
+    const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath: stderr, width: 90, height: 32, minimumHistoryLines: 25_000,
@@ -413,7 +413,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   async function launch(resume: string | null) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}${resume ? ` --resume ${shellQuote(resume)}` : ""}`;
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}${resume ? ` --resume ${shellQuote(resume)}` : ""}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: 100, height: 40, startupWaitMs: 0,
@@ -1065,7 +1065,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     };
     const command = `/usr/bin/env -i ${Object.entries(env)
-      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}`;
+      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}`;
     let terminal: InstanceType<typeof TmuxSession> | undefined;
     let passed = false;
     try {
@@ -1169,7 +1169,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
       FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "full_transcript_cache,transcript_window",
     };
     const command = `/usr/bin/env -i ${Object.entries(env)
-      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)}`;
+      .map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}`;
     const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
     let terminal: InstanceType<typeof TmuxSession> | undefined;
     let passed = false;
@@ -1259,7 +1259,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
     let passed = false;
     try {
       terminal = await TmuxSession.create({
-        cmd: shellQuote(binary),
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         isolated: true,
         env: {
@@ -1422,7 +1422,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
   async function launch(args: string) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} ${args}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: 100, height: 40, startupWaitMs: 0,
@@ -1593,7 +1593,7 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
     const samples: { at: number; turn?: number; compaction?: number; percent?: number }[] = [];
     let passed = false;
     try {
-      const seed = Bun.spawn([binary, "ask", "--json", "--auto", "Read seed.txt."], {
+      const seed = bunSpawnFx(["ask", "--json", "--auto", "Read seed.txt."], {
         cwd: workspace, stdin: "ignore", stdout: "pipe", stderr: "pipe",
         env: {
           PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root, AI_GATEWAY_API_KEY: "synthetic-seed-key",
@@ -1608,7 +1608,7 @@ describe.skipIf(!tmuxAvailable() || !LIVE)("tui: compaction activity with a live
       const sessionId = JSON.parse(seedOut).session_id as string;
 
       terminal = await TmuxSession.create({
-        cmd: `${shellQuote(binary)} --resume ${shellQuote(sessionId)}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`,
         cwd: workspace,
         env: {
           HOME: home, TMPDIR: root,
@@ -1950,7 +1950,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
     const launchEnv = scenario.tapes ? { ...env, FX_RECORD: tapePathOf(stderrPath) } : env;
-    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} ${args}`;
+    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} ${args}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: cols, height: 90, startupWaitMs: 0,

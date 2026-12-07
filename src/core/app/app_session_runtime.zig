@@ -92,6 +92,29 @@ const TitleGenerationLoad = session_persistence.TitleGenerationLoad;
 const JsHostSessionStore = session_persistence.JsHostSessionStore;
 const PendingCancelledCommand = session_persistence.PendingCancelledCommand;
 pub const Persistence = session_persistence.Persistence;
+
+/// Starts an agent's `storage`, with fx-term.wasm's host snapshot store.
+/// Only the terminal app gives the host's store: a `JsHostSessionStore`
+/// made anywhere else reaches none.
+pub fn initPersistence(storage: *Persistence) void {
+    Persistence.initInto(storage);
+    if (comptime host_target.is_wasm) storage.js_host_store = host_js_store;
+}
+
+/// The wasm host's snapshot store, for the terminal app's sessions.
+const host_js_store: JsHostSessionStore = .{ .load_fn = hostLoad, .commit_fn = hostCommit, .list_fn = hostList };
+
+fn hostLoad(_: ?*anyopaque, alloc: Allocator, id: []const u8) anyerror!?js_host_session_store.Loaded {
+    return js_host_session_store.load(alloc, id);
+}
+
+fn hostCommit(_: ?*anyopaque, alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8 {
+    return js_host_session_store.commit(alloc, state, expected_revision);
+}
+
+fn hostList(_: ?*anyopaque, alloc: Allocator) anyerror![]js_host_session_store.Metadata {
+    return js_host_session_store.list(alloc);
+}
 pub const TranscriptArchiveBoundaries = session_persistence.TranscriptArchiveBoundaries;
 const optionalStringEql = session_persistence.optionalStringEql;
 const applySessionPickerCatalogPage = session_persistence.applySessionPickerCatalogPage;
@@ -531,6 +554,9 @@ pub const ResumeHandoff = struct {
 pub const ShutdownOutcome = struct {
     handoff: ?ResumeHandoff = null,
     failure: ?anyerror = null,
+    /// Prompts the exit dropped before the worker had them, which no session
+    /// keeps, so the exit says they were not sent (R3.8).
+    unsent_prompts: usize = 0,
 
     pub fn deinit(self: *ShutdownOutcome, alloc: Allocator) void {
         if (self.handoff) |*handoff| handoff.deinit(alloc);
@@ -602,6 +628,9 @@ test "a resumed file change shows its diff for the call fx ran, also through too
     try std.testing.expect(!showsCommittedFilePresentation(read, saved));
     try std.testing.expect(!showsCommittedFilePresentation(edit, failed));
 }
+
+/// The notice for a prompt that a session switch dropped before it started.
+const dropped_unstarted_prompt_notice = "Your last prompt had not started, so it was not sent.";
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -687,9 +716,137 @@ pub fn Runtime(comptime App: type) type {
         /// `/new`, the model the launch chose with `--model`, `--provider`, or
         /// `FX_MODEL`, which the first instance takes through the app's
         /// selection at startup. An instance's
-        /// model is its own session preference, and its fresh session still
-        /// saves the one it started with, its profile's or the configured one,
-        /// as the first instance's does.
+        /// model is its own session preference. Its fresh session saves the
+        /// model the launch's `--model` or `--provider` chose
+        /// (`launch_choices`), else the one it started with, its profile's or
+        /// the configured one, as the first instance's does; `FX_MODEL` is
+        /// never saved.
+        /// Keeps a copy of what the launch's flags chose for `agent`'s
+        /// sessions (`session_codec.runChoices`), in place of the one before.
+        /// Its `--effort` waits in `launch_effort_choice` until a turn's check
+        /// accepts it (`saveLaunchEffort`), and its provider and model wait in
+        /// `launch_pair_choice` until the model's catalog answers
+        /// (`settleLaunchPair`).
+        pub fn adoptLaunchChoices(app: *App, agent: *AppAgent, choices: session_codec.RunChoices) !void {
+            const persistence = &agent.session_persistence;
+            const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try app.alloc.dupe(u8, value.model) } else null;
+            if (persistence.launch_choices.pair) |old| app.alloc.free(old.model);
+            if (persistence.launch_pair_choice) |old| app.alloc.free(old.model);
+            persistence.launch_choices = choices;
+            persistence.launch_choices.pair = null;
+            persistence.launch_pair_choice = pair;
+            // The startup notes borrow the flags' text and are shown once.
+            persistence.launch_choices.provider_not_kept = null;
+            persistence.launch_choices.model_not_kept = null;
+            persistence.launch_choices.effort = null;
+            persistence.launch_effort_choice = choices.effort;
+        }
+
+        /// A turn's check accepted the launch `--effort` (#4479): the session
+        /// keeps it as the person's choice, and so does every session this
+        /// launch starts or resumes later. Only the effort changes.
+        pub fn saveLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+            agent.session_persistence.launch_choices.effort = effort;
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            preferences.effort = effort;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            saved.effort = effort;
+            v2.setPreferences(saved) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// Settles the provider and model the launch's flags chose for
+        /// `agent` once the catalog of the provider it runs on answers: the
+        /// session keeps them when the catalog lists the model or cannot say,
+        /// and saves them; otherwise fx says that they are not kept, as fx ask
+        /// does (`cli_ask.catalogListsModel`). The run uses them either way
+        /// (`process_model_override`). Returns whether it settled.
+        pub fn settleLaunchPair(app: *App, agent: *AppAgent) !bool {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            const persistence = &agent.session_persistence;
+            const pair = persistence.launch_pair_choice orelse return false;
+            const has_catalog = comptime @hasDecl(App, "providerSet") and @hasDecl(App, "snapshotCachedModelIds") and
+                @hasDecl(App, "isModelCacheFailed") and @hasField(App, "model_cache");
+            // An app with no model catalog has nothing that can refuse it.
+            if (comptime !has_catalog) {
+                keepLaunchPair(app, agent, pair);
+                return true;
+            }
+            var ids: ?std.ArrayList([]u8) = null;
+            defer if (ids) |*list| {
+                for (list.items) |id| app.alloc.free(id);
+                list.deinit(app.alloc);
+            };
+            const catalog: LaunchCatalog = catalog: {
+                if (!pair.provider.eql(provider_runtime.providerOf(app, agent))) break :catalog .none;
+                if (!app.providerSet().select(pair.provider).capabilities.authoritative_model_catalog) break :catalog .none;
+                if (app.isModelCacheFailed()) break :catalog .failed;
+                if (!app.model_cache.isReady()) break :catalog .loading;
+                ids = try app.snapshotCachedModelIds(app.alloc);
+                break :catalog if (ids) |list| .{ .ready = list.items } else .none;
+            };
+            switch (launchPairVerdict(catalog, pair.model)) {
+                .wait => return false,
+                .keep => keepLaunchPair(app, agent, pair),
+                .drop => {
+                    persistence.launch_pair_choice = null;
+                    defer app.alloc.free(pair.model);
+                    const body = try (session_codec.ModelNotKept{ .model = pair.model, .provider = pair.provider, .why = .not_served }).text(app.alloc);
+                    defer app.alloc.free(body);
+                    // Into this agent's own transcript: an instance that is
+                    // not on screen settles too.
+                    try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{ .topic = "session", .tone = .warning, .body = body });
+                },
+            }
+            return true;
+        }
+
+        /// Makes the launch's waiting provider and model the session's
+        /// choice, and saves them into `agent`'s open session.
+        fn keepLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
+            agent.session_persistence.launch_pair_choice = null;
+            agent.session_persistence.launch_choices.pair = pair;
+            saveLaunchPair(app, agent, pair);
+        }
+
+        /// Saves the launch's provider and model into `agent`'s open session,
+        /// once its catalog let the session keep them (`settleLaunchPair`).
+        fn saveLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            app.alloc.free(preferences.model);
+            preferences.provider = pair.provider;
+            preferences.model = model;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// Saves `agent`'s session preferences into its open session.
+        fn saveSessionPreferences(app: *App, agent: *AppAgent) void {
+            const preferences = agent.session_persistence.session_preferences orelse return;
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            v2.setPreferences(preferences) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// A preference save failed, so the session keeps what it saved
+        /// before, and the person is told.
+        fn warnPreferenceSaveFailed(app: *App, agent: *AppAgent, err: anyerror) void {
+            // The warning is best effort: the failed save has nothing to
+            // undo, and the session goes on with what it saved.
+            warnDegraded(app, agent, err) catch {};
+        }
+
         pub fn applyProcessModelOverride(app: *App, agent: *AppAgent) !void {
             const model = agent.session_persistence.process_model_override orelse return;
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
@@ -943,8 +1100,14 @@ pub fn Runtime(comptime App: type) type {
                 return error.SessionPreferencesUnavailable;
             var preferences = try seed.dupe(app.alloc);
             defer preferences.deinit(app.alloc);
+            // A later instance starts in its own profile's model and effort,
+            // which its run takes from its session. The launch profile is a
+            // settings source: it reaches the first agent's run through the
+            // launch's process overrides while it is active, and its session
+            // keeps only what it keeps without one (ruling A of FXC-3190).
+            const later_instance = if (comptime @hasField(App, "main_agent")) agent != &app.main_agent else true;
             if (comptime agents.hasAgentField(App, "profile")) {
-                if (start == .instance_start) {
+                if (start == .instance_start and later_instance) {
                     const profile = &agent.profile.profile;
                     if (profile.model) |model| {
                         const owned = try app.alloc.dupe(u8, model);
@@ -954,6 +1117,9 @@ pub fn Runtime(comptime App: type) type {
                     if (profile.effort) |effort| preferences.effort = effort;
                 }
             }
+            // A session that carries the preferences of the one before has
+            // the launch's flags in them already, with any change made since.
+            if (carried == null) try takeLaunchChoices(app.alloc, &preferences, agent.session_persistence.launch_choices);
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
@@ -984,8 +1150,10 @@ pub fn Runtime(comptime App: type) type {
         /// `carried`, when given, is what the new session starts with in
         /// place of the workspace's preferences, as in `beginFresh`.
         fn beginFreshJsHostSession(app: *App, agent: *AppAgent, carried: ?session_codec.DurableSessionPreferences) !void {
-            const preferences = carried orelse agent.session_persistence.workspace_preferences orelse
+            const seed = carried orelse agent.session_persistence.workspace_preferences orelse
                 return error.SessionPreferencesUnavailable;
+            // Borrows the launch's model; both copies below own theirs.
+            const preferences = if (carried == null) seed.withRunChoices(agent.session_persistence.launch_choices) else seed;
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
@@ -1224,7 +1392,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.session_persistence.pending_live_session_wait = null;
                 releaseLiveSessionTransitionHold(app, agent);
             }
-            errdefer noteSwitchSaveFailure(app, agent);
+            errdefer noteSwitchLosses(app, agent);
             // The new session keeps what the one it replaces had saved: its
             // profile's model and effort, or a /model or /effort choice, never
             // a run flag.
@@ -1240,6 +1408,7 @@ pub fn Runtime(comptime App: type) type {
             if (keeps_process_model) try applyProcessModelOverride(app, agent);
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
+            noteDroppedUnstartedPrompt(app, agent);
             try noteKeptQueuedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
         }
@@ -1253,6 +1422,43 @@ pub fn Runtime(comptime App: type) type {
             const failure = agent.session_persistence.switch_deferred_save_failure orelse return;
             agent.session_persistence.switch_deferred_save_failure = null;
             writeDroppedSaveFailureNotice(app, failure, "session_switch");
+        }
+
+        /// What a switch says on its way out, whether it opened a session or failed after it began: the save
+        /// failure it held and the prompts it dropped before they started.
+        fn noteSwitchLosses(app: *App, agent: *AppAgent) void {
+            noteDroppedUnstartedPrompt(app, agent);
+            noteSwitchSaveFailure(app, agent);
+        }
+
+        /// Says how many prompts that had not started were not sent: the waiting one and the ones held behind
+        /// it. It says so in the session the switch opened, or in the one it kept when it failed. The worker never
+        /// had them, so the session the switch left keeps no record of them (R3.8).
+        fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts"))
+            {
+                return;
+            }
+            const dropped = agent.session_persistence.switch_dropped_unstarted_prompts;
+            agent.session_persistence.switch_dropped_unstarted_prompts = 0;
+            noteUnsentPrompts(app, dropped);
+        }
+
+        /// Says on the screen that `dropped` prompts had not started and were not sent: the worker never had
+        /// them, so no session keeps them (R3.8).
+        pub fn noteUnsentPrompts(app: *App, dropped: usize) void {
+            if (dropped == 0) return;
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            var body_buf: [128]u8 = undefined;
+            const body = if (dropped == 1)
+                dropped_unstarted_prompt_notice
+            else
+                std.mem.print(&body_buf, "Your last {d} prompts had not started, so they were not sent.", .{dropped}) catch
+                    "Your last prompts had not started, so they were not sent.";
+            app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true) catch |err| {
+                debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} err={s}", .{ dropped, @errorName(err) });
+            };
         }
 
         fn noteKeptQueuedPrompts(app: *App, agent: *AppAgent) !void {
@@ -1348,7 +1554,7 @@ pub fn Runtime(comptime App: type) type {
             } else {
                 beginLiveSessionCancellation(app, agent);
             }
-            errdefer noteSwitchSaveFailure(app, agent);
+            errdefer noteSwitchLosses(app, agent);
             agent.worker.waitUntilIdle();
             try applyIdleLiveSessionTransition(app, agent, background_policy, preserve_scrollback);
         }
@@ -1378,7 +1584,13 @@ pub fn Runtime(comptime App: type) type {
             }
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "session_switch");
             if (comptime @hasDecl(App, "clearPendingSubmissionForSessionTransition")) {
-                App.clearPendingSubmissionForSessionTransition(app, agent);
+                // A switch can begin its cancellation twice, and only the first finds the prompt.
+                const dropped = App.clearPendingSubmissionForSessionTransition(app, agent);
+                if (comptime agents.hasAgentField(App, "session_persistence") and
+                    @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts"))
+                {
+                    agent.session_persistence.switch_dropped_unstarted_prompts += dropped;
+                }
             } else {
                 if (comptime @hasDecl(App, "clearPendingSubmission")) {
                     App.clearPendingSubmission(app, "session_transition");
@@ -1420,7 +1632,7 @@ pub fn Runtime(comptime App: type) type {
             // keeps the chat, and the name with it.
             if (comptime @hasDecl(App, "markHeldModelQueryStale")) app.markHeldModelQueryStale();
             carryUnpaintedSaveFailure(agent, unpainted_save_failure);
-            errdefer noteSwitchSaveFailure(app, agent);
+            errdefer noteSwitchLosses(app, agent);
             retireLiveSessionCompaction(agent);
             clearCachedSessionTitle(app, agent);
             agent.worker.discardEvents(std.heap.c_allocator);
@@ -1696,7 +1908,13 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer display.deinit(app.alloc);
-            hydrateResumedSession(app, agent, loaded.state, &display, notice) catch |err| {
+            const resume_model = resumeModel(app, agent, loaded.state.preferences) catch |err| {
+                traceJsHostRestoreFailure("model", session_id, err);
+                try continueWithFreshJsHostSession(app, agent);
+                return;
+            };
+            defer if (resume_model) |model| app.alloc.free(model);
+            hydrateResumedSession(app, agent, loaded.state, &display, notice, resume_model) catch |err| {
                 traceJsHostRestoreFailure("hydrate", session_id, err);
                 try continueWithFreshJsHostSession(app, agent);
                 return;
@@ -1709,6 +1927,7 @@ pub fn Runtime(comptime App: type) type {
             };
             loaded_owned = false;
             loaded = undefined;
+            if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
             try app.commitStartupResumeReplayAnchor();
             if (resend) {
                 // A reload here reads as a close: this host keeps no session log to count crashes in.
@@ -1898,7 +2117,7 @@ pub fn Runtime(comptime App: type) type {
             const body = if (picker.active)
                 moved orelse session_catalog.resumeFailureText(failure)
             else
-                config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.";
+                config_runtime.sessionConnectionNotice(err) orelse config_runtime.modelNotSelectedMessage(err) orelse "Unable to resume selected session.";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
         }
@@ -2018,9 +2237,14 @@ pub fn Runtime(comptime App: type) type {
                 // the replay's diff ids would collide with it.
                 if (replay.?.first_diff_id != agent.next_diff_id) return error.SessionPickerOpenStale;
             }
+            // Every check that can refuse the open runs here, before the open
+            // session closes, so a refusal keeps it as it was
+            // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
+            const resume_model = try resumeModel(app, agent, task.resumed.?.state.preferences);
+            defer if (resume_model) |model| app.alloc.free(model);
             const startup_pick = if (comptime @hasDecl(App, "takeStartupPickerGroupRestore")) app.takeStartupPickerGroupRestore(agent) else false;
             try app.prepareLiveSessionResume(agent);
-            errdefer noteSwitchSaveFailure(app, agent);
+            errdefer noteSwitchLosses(app, agent);
             var resumed = task.resumed.?;
             task.resumed = null;
             defer resumed.deinit(std.heap.c_allocator);
@@ -2032,7 +2256,7 @@ pub fn Runtime(comptime App: type) type {
             setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             const previous_provider = provider_runtime.providerOf(app, agent);
-            try restoreResumedAgentState(app, agent, resumed.state);
+            try restoreResumedAgentState(app, agent, resumed.state, resume_model);
             if (comptime @hasDecl(App, "beginResumeProjection")) {
                 const held = replay.?;
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
@@ -2070,6 +2294,7 @@ pub fn Runtime(comptime App: type) type {
             startResumedSessionWarmup(app);
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
+            noteDroppedUnstartedPrompt(app, agent);
             try noteKeptQueuedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
             // What the conversion said shows in the session it opened, never
@@ -2159,6 +2384,16 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(source_id);
             const prompt = try app.alloc.dupe(u8, point.prompt);
             errdefer app.alloc.free(prompt);
+            // A fork takes the preferences the source had at its fork point.
+            // When they saved no model, it forks only while its provider has
+            // one now, as a resume does (`resumeModel`); the refusal comes
+            // before the fork exists and before the source closes
+            // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
+            {
+                var fork_preferences = try source.forkPreferences(app.alloc, point.turn);
+                defer fork_preferences.deinit(app.alloc);
+                if (try resumeModel(app, agent, fork_preferences)) |model| app.alloc.free(model);
+            }
             const fork = try source.fork(app.alloc, .{
                 .before_turn = point.turn,
                 .workspace = app.workspace_root,
@@ -2169,7 +2404,7 @@ pub fn Runtime(comptime App: type) type {
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
             try app.prepareLiveSessionResume(agent);
-            errdefer noteSwitchSaveFailure(app, agent);
+            errdefer noteSwitchLosses(app, agent);
             fork_owned = false;
             // The fork is committed: it keeps the source's captures from
             // retention (D98), copied off the UI thread. `copies` and the fork
@@ -2181,6 +2416,7 @@ pub fn Runtime(comptime App: type) type {
             startResumedSessionWarmup(app);
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
+            noteDroppedUnstartedPrompt(app, agent);
             try noteKeptQueuedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
             return prompt;
@@ -2198,6 +2434,9 @@ pub fn Runtime(comptime App: type) type {
             else
                 try session_display_metadata.deriveFromHistory(app.alloc, resumed.state.history);
             defer display.deinit(app.alloc);
+            // Before the open session closes, so a refusal keeps it.
+            const resume_model = try resumeModel(app, agent, resumed.state.preferences);
+            defer if (resume_model) |model| app.alloc.free(model);
 
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
@@ -2211,7 +2450,7 @@ pub fn Runtime(comptime App: type) type {
             // come from another session's workspace.
             setSavedCallsRoot(app, if (notice != .fork and try v2.ranOnlyIn(app.workspace_root)) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
-            try hydrateResumedSession(app, agent, resumed.state, &display, notice);
+            try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
             // A fork is a new session: it continues nothing on its own.
@@ -2371,7 +2610,7 @@ pub fn Runtime(comptime App: type) type {
                         _ = app.input_runtime.edit_state.setCursor(existing_len);
                         const suffix = try std.mem.concat(app.alloc, u8, &.{ "\n\n", combined_text.items });
                         defer app.alloc.free(suffix);
-                        try app.input_runtime.insertionState().insertSlice(app.alloc, suffix, .preserve);
+                        try app.input_runtime.insertionState().insertSlice(app.alloc, suffix);
                     }
                     if (has_images_owner) {
                         for (staged_tokens.items) |token| {
@@ -2779,16 +3018,9 @@ pub fn Runtime(comptime App: type) type {
 
         /// The agent's conversation, preferences, and totals from a resumed
         /// session's state; the transcript comes from its replay.
-        fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState) !void {
-            // A session saved with no model (`session_codec.no_model`)
-            // resumes only with one for this launch, as a new launch with the
-            // same settings does; it stops before the agent takes anything.
-            if (state.preferences.model.len == 0 and agent.session_persistence.process_model_override == null and
-                config_runtime.providerEnvOverride() == null)
-            {
-                const provider = agent.session_persistence.process_provider_override orelse state.preferences.provider;
-                return config_runtime.modelNotSelectedError(provider) orelse error.InvalidSessionFormat;
-            }
+        /// `resume_model` is the model a session that saved none runs with
+        /// (`resumeModel`); the session keeps saving no model.
+        fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
@@ -2799,12 +3031,23 @@ pub fn Runtime(comptime App: type) type {
                 state.permission_state,
             );
             updateStaleShellHandles(app, agent, state.history);
+            // The launch's flags are the person's choices for the session it
+            // resumes too, so they replace what the session saved, and the
+            // session keeps them. Borrows the launch's model.
+            const choices = resumedLaunchChoices(&agent.session_persistence, state.preferences);
+            // A launch pair that still waits for its catalog goes with this
+            // session's provider too (`settleLaunchPair`).
+            if (agent.session_persistence.launch_pair_choice) |*pair| {
+                if (agent.session_persistence.process_provider_override == null) pair.provider = state.preferences.provider;
+            }
+            const preferences = state.preferences.withRunChoices(choices);
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
-                state.preferences,
+                preferences,
             );
-            try restoreRuntimePreferences(app, agent, state.preferences);
+            try restoreRuntimePreferences(app, agent, preferences, resume_model);
+            if (choices.any()) saveSessionPreferences(app, agent);
 
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
@@ -2817,10 +3060,11 @@ pub fn Runtime(comptime App: type) type {
             loaded_state: session_codec.DurableSessionState,
             display: *const session_display_metadata.DisplayMetadata,
             notice: ResumeNotice,
+            resume_model: ?[]const u8,
         ) !void {
             const state = loaded_state;
             const previous_provider = provider_runtime.providerOf(app, agent);
-            try restoreResumedAgentState(app, agent, state);
+            try restoreResumedAgentState(app, agent, state, resume_model);
 
             var historical_labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
             defer historical_labels.deinit(app.alloc);
@@ -7165,31 +7409,58 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// The model a resumed session that saved none (`session_codec.no_model`)
+        /// runs with: on its own provider, the model a new run takes for it
+        /// from the settings now (`config_runtime.settingsModelFor`), else the
+        /// not-selected refusal, which a resume raises before it changes
+        /// anything. Null when the session saved a model, or when `--model`,
+        /// FX_MODEL, `--provider` or FX_PROVIDER decides, as each does for any
+        /// session (`restoreRuntimePreferences`). Caller owns it.
+        fn resumeModel(app: *App, agent: *AppAgent, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
+            if (!session_codec.isNoModel(preferences.model)) return null;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                const persistence = &agent.session_persistence;
+                if (persistence.process_model_override != null or persistence.process_provider_override != null) return null;
+            }
+            if (config_runtime.providerEnvOverride() != null) return null;
+            var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
+            defer settings.deinit(app.alloc);
+            const default_model = if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
+            return try app.alloc.dupe(u8, try config_runtime.settingsModelFor(default_model, &settings.models, preferences.provider, null));
+        }
+
         fn restoreRuntimePreferences(
             app: *App,
             agent: *AppAgent,
             preferences: session_codec.DurableSessionPreferences,
+            resume_model: ?[]const u8,
         ) !void {
             const fast_mode_model_bound = restoredFastModeModelBound(
                 agent.session_persistence.fast_mode_model_bound,
                 agent.session_persistence.workspace_preferences,
                 preferences,
             );
-            if (agent.session_persistence.process_provider_override) |override_provider| {
+            // The settings an FX_PROVIDER pair borrows its model from.
+            var settings: ?config_runtime.Settings = null;
+            defer if (settings) |*value| value.deinit(app.alloc);
+            const process_provider: ?session_codec.ProviderModel = if (agent.session_persistence.process_provider_override) |override_provider|
                 // --provider pins the provider for this resumed launch; the
                 // resolved model arrives through process_model_override below.
-                try provider_runtime.replaceSelection(app, override_provider, preferences.model);
-            } else if (config_runtime.providerEnvOverride() != null) {
-                var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
-                defer settings.deinit(app.alloc);
-                const selected = settings.provider orelse return error.InvalidProviderValue;
-                const model = settings.models.get(selected) orelse fallback: {
+                .{ .provider = override_provider, .model = preferences.model }
+            else if (config_runtime.providerEnvOverride() != null) env: {
+                settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
+                const selected = settings.?.provider orelse return error.InvalidProviderValue;
+                const model = settings.?.models.get(selected) orelse fallback: {
                     const seeded = agent.session_persistence.workspace_preferences orelse return error.ConfiguredModelNotSelected;
                     if (!seeded.provider.eql(selected)) return error.ConfiguredModelNotSelected;
                     break :fallback seeded.model;
                 };
-                try provider_runtime.replaceSelection(app, selected, model);
-            } else try provider_runtime.replaceSelection(app, preferences.provider, preferences.model);
+                break :env .{ .provider = selected, .model = model };
+            } else null;
+            // A session saved with no model resumes on its provider with the
+            // settings' model for it (`resume_model`).
+            const pair = session_codec.resumedRunPair(.{ .provider = preferences.provider, .model = resume_model orelse preferences.model }, .{ .provider = process_provider });
+            try provider_runtime.replaceSelection(app, pair.provider, pair.model);
             if (agent.session_persistence.process_model_override) |model| {
                 try provider_runtime.replaceModel(app, model);
             }
@@ -7197,8 +7468,10 @@ pub fn Runtime(comptime App: type) type {
                 std.heap.c_allocator,
                 provider_runtime.modelOf(app, agent),
             );
-            // Launch flags (fx --effort/--fast) win over the resumed session's
-            // stored preferences for this launch, without rewriting them.
+            // The launch's flags are in `preferences` already, and the session
+            // keeps them (`launch_choices`). A launch profile's effort and an
+            // environment value, such as `FX_ULTRAFAST`, win here for this
+            // launch only.
             const effective_effort = agent.session_persistence.process_effort_override orelse preferences.effort;
             const effective_fast_mode = agent.session_persistence.process_fast_override orelse preferences.fast_mode;
             const effective_ultrafast_mode = resolveUltrafastMode(
@@ -7279,6 +7552,65 @@ fn replacePreferences(
     const replacement = try source.dupe(alloc);
     if (target.*) |*current| current.deinit(alloc);
     target.* = replacement;
+}
+
+/// What can speak for a launch's provider and model (`settleLaunchPair`).
+const LaunchCatalog = union(enum) {
+    /// No catalog can: the agent runs on another provider, or its provider's
+    /// catalog does not list every model it serves.
+    none,
+    loading,
+    failed,
+    ready: []const []const u8,
+};
+
+/// Whether a session keeps a launch's provider and model: when the catalog
+/// lists the model or cannot say, as fx ask's run does, and only once a
+/// loading catalog has answered.
+fn launchPairVerdict(catalog: LaunchCatalog, model: []const u8) enum { keep, drop, wait } {
+    return switch (catalog) {
+        .none, .failed => .keep,
+        .loading => .wait,
+        .ready => |ids| for (ids) |id| {
+            if (std.mem.eql(u8, id, model)) break .keep;
+        } else if (ids.len == 0) .keep else .drop,
+    };
+}
+
+test "a launch's model is kept once its catalog lists it or cannot say, and only then" {
+    const listed = [_][]const u8{ "openai/gpt-5", "anthropic/claude-opus-4.6" };
+    try std.testing.expectEqual(.keep, launchPairVerdict(.{ .ready = &listed }, "openai/gpt-5"));
+    try std.testing.expectEqual(.drop, launchPairVerdict(.{ .ready = &listed }, "acme/unlisted"));
+    // A catalog that lists nothing says nothing.
+    try std.testing.expectEqual(.keep, launchPairVerdict(.{ .ready = &.{} }, "acme/unlisted"));
+    try std.testing.expectEqual(.wait, launchPairVerdict(.loading, "acme/unlisted"));
+    try std.testing.expectEqual(.keep, launchPairVerdict(.failed, "acme/unlisted"));
+    try std.testing.expectEqual(.keep, launchPairVerdict(.none, "acme/unlisted"));
+}
+
+/// What the launch's flags chose for a session it resumes, which ran on
+/// `saved.provider`. A flagged model runs on the provider the resume runs on:
+/// the launch's `--provider`, else the session's own, so the conversation
+/// stays with its provider unless a flag moves it, as an fx ask resume does
+/// (`session_codec.runChoices`, `.session`). Borrows the launch's model.
+fn resumedLaunchChoices(persistence: *const session_persistence.Persistence, saved: session_codec.DurableSessionPreferences) session_codec.RunChoices {
+    var choices = persistence.launch_choices;
+    if (choices.pair) |*pair| {
+        if (persistence.process_provider_override == null) pair.provider = saved.provider;
+    }
+    return choices;
+}
+
+/// `preferences` with what the launch's flags chose, in place. Owns its
+/// model, as `preferences` does.
+fn takeLaunchChoices(alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_codec.RunChoices) !void {
+    const model = if (choices.pair) |pair| try alloc.dupe(u8, pair.model) else null;
+    const next = preferences.withRunChoices(choices);
+    if (model) |owned| {
+        alloc.free(preferences.model);
+        preferences.* = next;
+        preferences.model = owned;
+    } else preferences.* = next;
 }
 
 fn resolveUltrafastMode(preference: bool, process_override: ?bool) bool {
@@ -8185,6 +8517,118 @@ test "js-host resume restores transcript context preferences and revision" {
         "revision-1",
         app.agent().session_persistence.js_host_session.?.revision.?,
     );
+}
+
+test "a launch's flagged model resumes on the session's own provider, unless its --provider moves it" {
+    var persistence: session_persistence.Persistence = .{};
+    persistence.launch_choices = .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false };
+    var saved_model = "saved/model".*;
+    const saved: session_codec.DurableSessionPreferences = .{ .provider = .codex, .model = &saved_model, .effort = .auto, .fast_mode = true };
+    // `fx --resume --model flag/model`: the conversation stays with the
+    // provider it ran on, with the flagged model.
+    const kept = resumedLaunchChoices(&persistence, saved);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, kept.pair.?.provider);
+    try std.testing.expectEqualStrings("flag/model", kept.pair.?.model);
+    try std.testing.expectEqual(@as(?bool, false), kept.fast_mode);
+    // `fx --resume --provider gateway --model flag/model` moves it.
+    persistence.process_provider_override = .gateway;
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, resumedLaunchChoices(&persistence, saved).pair.?.provider);
+    // The launch's own choices stay as they were, for its next session.
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, persistence.launch_choices.pair.?.provider);
+}
+
+test "a launch's flags replace what a resumed session saved, and the session keeps them" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{
+        .state = try makeJsHostTestState(alloc, "restored-session", "remember this prompt", "remembered reply"),
+        .updated_at_ms = 99,
+    };
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    // `fx --resume --model flag/model --no-fast`, with FX_ULTRAFAST=1 in its
+    // environment.
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "startup/model",
+        .process_override,
+        "flag/model",
+        .auto,
+        false,
+        false,
+        false,
+        true,
+        null,
+        false,
+        null,
+    );
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false });
+    // This app has no model catalog, so nothing can refuse the model.
+    try std.testing.expect(try Runtime(TestApp).settleLaunchPair(&app, (&app).agent()));
+    app.agent().session_persistence.js_host_store = fake.store();
+    app.requested_resume = .last;
+
+    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+
+    const preferences = app.agent().session_persistence.session_preferences.?;
+    try std.testing.expectEqualStrings("flag/model", preferences.model);
+    try std.testing.expect(!preferences.fast_mode);
+    // The session's own effort stays, and Ultrafast from the environment is
+    // this launch's only.
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), preferences.effort);
+    try std.testing.expect(!preferences.ultrafast_mode);
+    // The test app's profile turns the host's commits off; the snapshot it
+    // would commit holds the choices.
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "preferences", .keep);
+    const saved = fake.committed_state.?.preferences;
+    try std.testing.expectEqualStrings("flag/model", saved.model);
+    try std.testing.expect(!saved.fast_mode and !saved.ultrafast_mode);
+    try std.testing.expectEqualStrings("flag/model", app.selected_model.items);
+    try std.testing.expect(!app.fast_mode);
+}
+
+test "a new session keeps the launch's flags, and its --effort only once a turn accepts it" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const agent = (&app).agent();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        agent,
+        .gateway,
+        "startup/model",
+        .user_global,
+        "startup/model",
+        .auto,
+        false,
+        false,
+        false,
+        null,
+        .literal("low"),
+        null,
+        null,
+    );
+    try Runtime(TestApp).adoptLaunchChoices(&app, agent, .{ .effort = .literal("low"), .ultrafast_mode = true });
+    agent.session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, agent, null);
+
+    const persistence = &agent.session_persistence;
+    try std.testing.expect(persistence.session_preferences.?.ultrafast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, persistence.session_preferences.?.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, persistence.workspace_preferences.?.effort);
+    try std.testing.expect(persistence.launch_effort_choice.?.eql(.literal("low")));
+
+    Runtime(TestApp).saveLaunchEffort(&app, agent, .literal("low"));
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), persistence.session_preferences.?.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), persistence.launch_choices.effort.?);
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, agent, "preferences", .keep);
+    const saved = fake.committed_state.?.preferences;
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), saved.effort);
+    try std.testing.expect(saved.ultrafast_mode);
 }
 
 /// Opens a v2 session in `workspace` for `agent`, whose newest history turn
@@ -14010,12 +14454,16 @@ test "session titles keep their rules on fuzzed input" {
     });
 }
 
-test "every saved input of the session_title fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_title);
+test "every saved input of the session_title fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_title, session_title_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzSessionTitle` reads. A saved input past it
+/// reads as empty.
+const session_title_buffer_bytes = 512;
+
 fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
-    var bytes: [512]u8 = undefined;
+    var bytes: [session_title_buffer_bytes]u8 = undefined;
     const raw = bytes[0..@intCast(smith.slice(&bytes))];
     const title = Runtime(TestApp).validateSessionTitle(raw) catch |err| switch (err) {
         error.EmptyTitle, error.TitleTooLong, error.InvalidTitle, error.MultilineTitle => return,
@@ -14695,6 +15143,8 @@ const Eb03SwitchApp = struct {
         authority_mutex: std.Io.Mutex = .init,
     } = .{},
     notices: std.ArrayList([]u8) = .empty,
+    /// How many prompts the worker never had the next session change finds.
+    drops_unstarted_prompts: usize = 0,
 
     fn init(alloc: Allocator, workspace_root: []const u8) !Eb03SwitchApp {
         return .{
@@ -14733,6 +15183,12 @@ const Eb03SwitchApp = struct {
 
     pub fn writeDomainNotice(self: *Eb03SwitchApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.append(self.alloc, try self.alloc.dupe(u8, notice.body));
+    }
+
+    pub fn clearPendingSubmissionForSessionTransition(self: *Eb03SwitchApp, target: *agents.Agent) usize {
+        target.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
+        defer self.drops_unstarted_prompts = 0;
+        return self.drops_unstarted_prompts;
     }
 
     fn writeTranscriptClassified(
@@ -15071,6 +15527,52 @@ test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and fa
     try std.testing.expect(std.mem.find(u8, trace, "kind=user") != null);
     try std.testing.expect(std.mem.find(u8, trace, "bytes=15") != null);
     try std.testing.expect(std.mem.find(u8, trace, "secret-text") == null);
+}
+
+test "a /new that drops prompts which had not started says once how many were not sent" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try Eb03SwitchApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(Eb03SwitchApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(Eb03SwitchApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(Eb03SwitchApp).enableSessionStores(&app, app.agent());
+
+    const countNotices = struct {
+        fn count(notices: []const []u8, text: []const u8) usize {
+            var n: usize = 0;
+            for (notices) |notice| {
+                if (std.mem.eql(u8, notice, text)) n += 1;
+            }
+            return n;
+        }
+    }.count;
+    const plural_notice = "Your last 3 prompts had not started, so they were not sent.";
+
+    app.drops_unstarted_prompts = 1;
+    try Runtime(Eb03SwitchApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, dropped_unstarted_prompt_notice));
+
+    // The prompts held behind the one that had not started are counted with it.
+    app.drops_unstarted_prompts = 3;
+    try Runtime(Eb03SwitchApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, plural_notice));
+
+    // A switch with no such prompt says nothing more.
+    try Runtime(Eb03SwitchApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, dropped_unstarted_prompt_notice));
+    try std.testing.expectEqual(@as(usize, 1), countNotices(app.notices.items, plural_notice));
+    try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_dropped_unstarted_prompts);
 }
 
 test "eb03: /new switch keeps accepted records and shows singular and plural switch notice" {
@@ -15563,7 +16065,7 @@ test "eb03-b4d: restore arriving after user typed appends after blank line" {
     try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.input_runtime.insertionState().insertSlice(alloc, "typed meanwhile", .preserve);
+    try app.input_runtime.insertionState().insertSlice(alloc, "typed meanwhile");
     try eb03DrainPendingInputRestore(&app, (&app).agent());
 
     try std.testing.expectEqualStrings("typed meanwhile\n\nrestored prompt", app.input_runtime.edit_state.input.items);
@@ -16721,6 +17223,8 @@ const SwitchSaveNoticeApp = struct {
     /// Makes the next welcome write fail, so a test can fail a fresh switch
     /// after it cleared the transcript.
     fail_welcome: bool = false,
+    /// How many prompts the worker never had the next session change finds.
+    drops_unstarted_prompts: usize = 0,
 
     fn init(alloc: Allocator, workspace_root: []const u8) !SwitchSaveNoticeApp {
         return .{
@@ -16757,6 +17261,12 @@ const SwitchSaveNoticeApp = struct {
 
     pub fn writeDomainNotice(self: *SwitchSaveNoticeApp, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
+    }
+
+    pub fn clearPendingSubmissionForSessionTransition(self: *SwitchSaveNoticeApp, target: *agents.Agent) usize {
+        target.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
+        defer self.drops_unstarted_prompts = 0;
+        return self.drops_unstarted_prompts;
     }
 
     fn writeTranscriptClassified(
@@ -17162,6 +17672,38 @@ test "a fresh switch that fails after it cleared the transcript still shows the 
     try std.testing.expectError(error.InjectedWelcomeFailure, Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent()));
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
     try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "a fresh switch that fails after it dropped a prompt which had not started still says so" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    app.drops_unstarted_prompts = 1;
+    app.fail_welcome = true;
+    try std.testing.expectError(error.InjectedWelcomeFailure, Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent()));
+    var notices: usize = 0;
+    for (app.shell.notebook.entries.items) |entry| {
+        switch (entry) {
+            .semantic_notice => |notice| {
+                if (std.mem.eql(u8, notice.body, dropped_unstarted_prompt_notice)) notices += 1;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), notices);
+    // The next switch has nothing left to say about it.
+    try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_dropped_unstarted_prompts);
 }
 
 test "FXC-2245: TUI resume uses display_output when present and falls back to output" {

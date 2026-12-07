@@ -309,14 +309,32 @@ class ReaderTests(unittest.TestCase):
         # The gate of #4620: a right-to-left override can make a name read as
         # another, and a line separator breaks a line in some terminals.
         self.assertEqual("a\\u202egiz.b", zig_imports.display("a\u202egiz.b"))
-        for o in (0x061C, 0x200E, 0x200F, 0x202A, 0x202E, 0x2066, 0x2069, 0x2028, 0x2029):
+        # Each of the 14, by name, not by the set the code uses.
+        for o in (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x2028, 0x2029):
             with self.subTest(hex(o)):
                 self.assertEqual(f"a\\u{o:04x}b", zig_imports.display(f"a{chr(o)}b"))
         # Text that only looks alike stays: right-to-left letters, a joiner in
         # an emoji sequence, CJK.
-        for text in ("\u05e9\u05dc\u05d5\u05dd", "\U0001f469\u200d\U0001f4bb", "\u6f22\u5b57"):
+        for text in ("\u05e9\u05dc\u05d5\u05dd", "\U0001f469\u200d\U0001f4bb", "\u6f22\u5b57", ""):
             with self.subTest(text):
                 self.assertEqual(text, zig_imports.display(text))
+        # The neighbours of each range stay (the deep review of #4629).
+        for o in (0x061B, 0x061D, 0x200D, 0x2010, 0x2027, 0x202F, 0x2065, 0x206A):
+            with self.subTest(hex(o)):
+                self.assertEqual(f"a{chr(o)}b", zig_imports.display(f"a{chr(o)}b"))
+
+    def test_the_rule_is_the_same_as_the_zig_skill_s(self) -> None:
+        # scripts/zig_imports.py display names the zig skill's zig_source.py
+        # display as its rule; the deep review of #4629 asked to pin that.
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("zig_source", ROOT / ".fx" / "skills" / "zig" / "scripts" / "zig_source.py")
+        assert spec is not None and spec.loader is not None
+        zig_source = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(zig_source)
+        self.assertEqual(zig_source.INVISIBLE_LAYOUT, zig_imports.INVISIBLE_LAYOUT)
+        sample = "".join(chr(o) for o in range(0x3000) if not 0xD800 <= o < 0xE000) + "\udc80\udcff\U0001f469\U000e0001"
+        self.assertEqual(zig_source.display(sample), zig_imports.display(sample))
 
     def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
         text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
@@ -694,7 +712,11 @@ class ZigTextTests(unittest.TestCase):
 # why their text is safe to show (R4.6). Every other write to stderr shows
 # outside text through zig_imports.show_error or display(). The writes
 # themselves, not only the function, so a new raw write in an allowed
-# function fails, and so does one put in place of another.
+# function fails, and so does one put in place of another. The list holds
+# each write's text, not where its names get their values: a change that
+# keeps a write's text but gives a name other values, such as
+# `for problem in problems + argv` before `print(problem, file=sys.stderr)`,
+# still passes, so a review reads such a change in the diff.
 RAW_STDERR = {
     ("scripts/check_libfx_boundary.py", "main"): (
         (
@@ -708,10 +730,6 @@ RAW_STDERR = {
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
         "adds only line numbers to parts made with display()",
-    ),
-    ("scripts/pgso/ir_size.py", "main"): (
-        ("sys.stderr.write(f'ir_size: {error}\\n')",),
-        "runs only as a child of pgso's run_checked, which shows a command's output as the command wrote it",
     ),
     ("scripts/pgso/runner.py", "run_checked"): (
         ("_Shown(sys.stderr, stderr_capture, signalled)",),
@@ -733,15 +751,23 @@ def is_status(node: ast.AST) -> bool:
 def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
     """The texts that `call` writes to stderr: `print(..., file=sys.stderr)`,
     `sys.stderr.write(...)`, a call that takes `sys.stderr` as its sink,
-    such as pgso's `show`, or the message of `SystemExit(...)` or
-    `sys.exit(...)`, which Python writes there; else None."""
+    by position or by keyword, such as pgso's `show`, or the message of
+    `SystemExit(...)` or `sys.exit(...)`, which Python writes there; else
+    None. `scripts/pgso/runner.py` emit_progress writes no raw text: it
+    shows its message through entry_text itself, whatever its sink."""
     function = call.func
     if isinstance(function, ast.Name) and function.id == "print" and any(keyword.arg == "file" and is_stderr(keyword.value) for keyword in call.keywords):
         return list(call.args)
     if isinstance(function, ast.Attribute) and function.attr == "write" and is_stderr(function.value):
         return list(call.args)
-    if any(is_stderr(argument) for argument in call.args):
-        return [argument for argument in call.args if not is_stderr(argument)]
+    sink_keyword = any(keyword.arg is not None and is_stderr(keyword.value) for keyword in call.keywords)
+    if sink_keyword or any(is_stderr(argument) for argument in call.args):
+        if isinstance(function, ast.Name) and function.id == "emit_progress":
+            return []
+        texts = [argument for argument in call.args if not is_stderr(argument)]
+        # A keyword's value is text too, but for `show`'s `give_up`, which is
+        # a callable, not text.
+        return texts + [keyword.value for keyword in call.keywords if not is_stderr(keyword.value) and keyword.arg != "give_up"]
     if (isinstance(function, ast.Name) and function.id == "SystemExit") or ast.unparse(function) == "sys.exit":
         return [argument for argument in call.args if not is_status(argument)]
     return None
@@ -752,14 +778,15 @@ def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
     written string or number, a name that holds only such text
     (`safe_names`), the module's doc, a display() call or a call of
     `scripts/pgso/runner.py` display_text(), which is display() with the line
-    breaks and tabs kept, or an f-string, a
+    breaks and tabs kept, or of its entry_text(), which is display_text()
+    with each later line behind a gutter, or an f-string, a
     sum, or a conditional made of those, where a part that formats a whole
     number, such as `{status:d}`, counts too."""
     if isinstance(text, ast.Constant):
         return True
     if isinstance(text, ast.Name) and text.id in safe_names:
         return True
-    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id in ("display", "display_text"):
+    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id in ("display", "display_text", "entry_text"):
         return True
     if isinstance(text, ast.JoinedStr):
         return all(isinstance(part, ast.Constant) or (isinstance(part, ast.FormattedValue) and (shown_safely(part.value, safe_names) or writes_digits(part))) for part in text.values)
@@ -893,6 +920,28 @@ class StderrTests(unittest.TestCase):
             found += [(relative.as_posix(), *call) for call in raw_stderr_calls(path.read_bytes(), relative.as_posix())]
         self.assertEqual([], stderr_problems(found, RAW_STDERR), "show outside text on stderr through zig_imports.show_error or display()")
 
+    def test_a_sink_given_by_keyword_is_a_stderr_write_too(self) -> None:
+        # The deep review of #4730: a call such as `show(sink=sys.stderr,
+        # text=raw)` passed the check, which looked for sys.stderr only among
+        # the positional arguments.
+        raw = {
+            "show(sink=sys.stderr, text=raw)": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, text=raw)\n',
+            "show(raw, sink=sys.stderr)": 'import sys\ndef f(raw):\n    show(raw, sink=sys.stderr)\n',
+            "show(text=f'{raw}', sink=sys.stderr, give_up=stop)": 'import sys\ndef f(raw, stop):\n    show(text=f"{raw}", sink=sys.stderr, give_up=stop)\n',
+        }
+        for name, source in raw.items():
+            with self.subTest(raw=name):
+                self.assertEqual(1, len(raw_stderr_calls(source.encode(), "a.py")))
+        safe = {
+            "show(sink=sys.stderr, text='plain')": 'import sys\ndef f():\n    show(sink=sys.stderr, text="plain")\n',
+            "show(sink=sys.stderr, text=display(raw), give_up=stop)": 'import sys\ndef f(raw, stop):\n    show(sink=sys.stderr, text=display(raw), give_up=stop)\n',
+            "emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(f"{raw}", sink=sys.stderr)\n',
+            "emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(raw, None, sys.stderr)\n',
+        }
+        for name, source in safe.items():
+            with self.subTest(safe=name):
+                self.assertEqual([], raw_stderr_calls(source.encode(), "a.py"))
+
     def test_an_allowed_function_keeps_its_raw_writes_as_listed(self) -> None:
         # The #4586 gate: the list allowed a function, so one more raw write
         # in it passed (M3, run 1), and then a count, so one raw write put in
@@ -903,6 +952,8 @@ class StderrTests(unittest.TestCase):
         self.assertEqual([], stderr_problems([listed], allowed))
         self.assertEqual(1, len(stderr_problems([listed, other], allowed)), "one more raw write")
         self.assertEqual(1, len(stderr_problems([other], allowed)), "one raw write in place of another")
+        # The #4586 gate (N1): a compare of sets would pass this.
+        self.assertEqual(1, len(stderr_problems([listed, listed], allowed)), "a second copy of a listed write")
         self.assertEqual(["a.py: main no longer writes raw text to stderr; RAW_STDERR lists 1"], stderr_problems([], allowed))
         self.assertEqual(["b.py:4: f"], stderr_problems([listed, ("b.py", 4, "f", "print(x, file=sys.stderr)")], allowed))
 
@@ -954,12 +1005,16 @@ class StderrTests(unittest.TestCase):
                 raise SystemExit(f"status {error.returncode}")
                 raise SystemExit(f"status {error.returncode:d}" + (f": {reason}" if reason else ""))
                 raise SystemExit(f"status {error.returncode:d}" + (f": {given}" if given else ""))
+                raise SystemExit(f"status {error.returncode:d}" + ("" if given else f": {given}"))
             if __name__ == "__main__":
                 sys.exit(main())
                 raise SystemExit(main())
             '''
         ).encode()
-        self.assertEqual(["x.py:5: f", "x.py:9: f", "x.py:14: f", "x.py:15: f", "x.py:20: f", "x.py:22: f", "x.py:24: f"], raw_stderr_writes(source, "x.py"))
+        # The last raw case has the outside text in the `else` side (the
+        # merge check of #4586, N5), so a rule that reads only the `if` side
+        # misses it.
+        self.assertEqual(["x.py:5: f", "x.py:9: f", "x.py:14: f", "x.py:15: f", "x.py:20: f", "x.py:22: f", "x.py:24: f", "x.py:25: f"], raw_stderr_writes(source, "x.py"))
 
 
 class ImportPathTests(unittest.TestCase):

@@ -67,7 +67,7 @@ pub fn Runtime(comptime App: type) type {
         /// Applies the profile's theme when it differs from the one showing.
         /// `FX_THEME` wins over the setting, as it does when fx starts.
         fn followSettings(app: *App) !void {
-            if (io_mod.getenv("FX_THEME")) |value| if (value.len > 0) return;
+            if (themes.envOverride() != null) return;
             const home = io_mod.homeDir() orelse return;
             const state = &app.theme_sync;
             const stamp = try profile_shortcuts.stampOf(app.alloc, home);

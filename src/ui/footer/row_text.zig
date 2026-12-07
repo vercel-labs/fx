@@ -43,6 +43,7 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
     const width_usize: usize = width;
     if (width_usize == 0) return;
 
+    const start_len = out.items.len;
     var visible: usize = 0;
     var i: usize = 0;
     // The escape sequences after the last drawn character start here.
@@ -71,8 +72,14 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
         escapes_start = i;
     }
     if (i >= bytes.len) return out.appendSlice(alloc, bytes[escapes_start..]);
+    // A cut that draws no column draws nothing: a style or a link that opens
+    // before a zero-width mark, and the mark, would reach what the caller
+    // writes next.
+    if (visible == 0) return out.shrinkRetainingCapacity(start_len);
 
-    try appendStylesOff(alloc, out, bytes[escapes_start..i]);
+    // A style off ends a style of the drawn text; with none drawn, it would
+    // end the caller's own style instead.
+    if (escapes_start > 0) try appendStylesOff(alloc, out, bytes[escapes_start..i]);
     if (transcript_blocks.linkOpenAfter(bytes[0..escapes_start])) try out.appendSlice(alloc, transcript_blocks.link_close);
 }
 
@@ -410,6 +417,19 @@ test "a cut keeps the escapes after the drawn text that only turn styles off" {
     try expectClipped("\x1b[1mabc\x1b[m\x1b[31mdef", 3, "\x1b[1mabc\x1b[m");
     try expectClipped("\x1b[1mabc\x1b[22m\x1b[38;5;75mdef", 3, "\x1b[1mabc\x1b[22m");
     try expectClipped("\x1b[4;31mabc\x1b[24;39m\x1b[2Gdef", 3, "\x1b[4;31mabc\x1b[24;39m");
+}
+
+test "a cut that draws nothing writes nothing, not even a style off" {
+    // The reset is for text the cut leaves out; written, it would end the
+    // caller's own style before what the caller writes next.
+    try expectClipped("\x1b[0m\u{754c}", 1, "");
+    try expectClipped("\x1b[22m\x1b]8;;https://fx.sh/a\x1b\\\u{754c}", 1, "");
+    // From #4712's deep review: a zero-width mark fits any width, so the cut
+    // wrote the style or link before it, and the mark, with no column drawn.
+    try expectClipped("\x1b[1m\u{0301}\u{754c}", 1, "");
+    try expectClipped("\x1b]8;;https://fx.sh/a\x1b\\\u{0301}\u{754c}", 1, "");
+    // A mark after a drawn character stays with it.
+    try expectClipped("a\u{0301}\u{754c}", 2, "a\u{0301}");
 }
 
 test "a cut closes the link that the drawn text leaves open, once" {

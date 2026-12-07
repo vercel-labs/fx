@@ -5,6 +5,7 @@ const io_mod = @import("../core/shared/io.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const url_reader = @import("../core/shared/url_reader.zig");
+const execution_memory = @import("../core/agent/execution_memory.zig");
 const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
@@ -827,10 +828,10 @@ test "full projection matches file details to full diffs by marker and lifecycle
     const source = try renderProjectionViewportSource(alloc, &projection, null, 48, @intCast(measurement.total_rows), 0);
     defer alloc.free(source);
 
-    try std.testing.expect(std.mem.find(u8, source, "  │     FULL_FIRST_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, source, "  │     \x1b[0m\x1b[38;5;252m\x1b[38;5;203m\x1b[38;5;252mFULL_FIRST_TAIL") != null);
     try std.testing.expect(std.mem.find(u8, source, "COMPACT_FIRST_TAIL") == null);
     try std.testing.expect(std.mem.find(u8, source, "RAW_FIRST") == null);
-    try std.testing.expect(std.mem.find(u8, source, "  │     COMPACT_SECOND_TAIL") != null);
+    try std.testing.expect(std.mem.find(u8, source, "  │     \x1b[0m\x1b[38;5;252m\x1b[38;5;77m\x1b[38;5;252mCOMPACT_SECOND_TAIL") != null);
     try std.testing.expect(std.mem.find(u8, source, "RAW_SECOND") != null);
 
     var wide_projection = try buildProjectionWithResolver(
@@ -7257,6 +7258,21 @@ fn showUrlField(scratch: Allocator, arguments: std.json.ObjectMap) Allocator.Err
     url.* = .{ .string = try url_reader.displayAlloc(scratch, url.string) };
 }
 
+fn isFetchDetail(detail: *const ToolDetailRecord) bool {
+    return std.mem.eql(u8, detail.tool_name, "web_fetch");
+}
+
+/// Writes arguments that are not a JSON object. A fetch's show as ACP and
+/// `fx ask` show them (`execution_memory.redactToolArgumentsJson`), since no
+/// reader can tell its URL in them; other calls' show as written, as their
+/// parsed arguments do.
+fn writeUnreadArguments(alloc: Allocator, writer: *std.Io.Writer, detail: *const ToolDetailRecord, arguments_json: []const u8) !void {
+    if (!isFetchDetail(detail)) return writer.writeAll(arguments_json);
+    const shown = try execution_memory.redactToolArgumentsJson(alloc, detail.tool_name, arguments_json);
+    defer alloc.free(shown);
+    try writer.writeAll(shown);
+}
+
 fn appendFullSemanticArguments(
     writer: *std.Io.Writer,
     alloc: Allocator,
@@ -7274,7 +7290,7 @@ fn appendFullSemanticArguments(
         var fallback: std.Io.Writer.Allocating = .init(alloc);
         defer fallback.deinit();
         try fallback.writer.writeAll("arguments: ");
-        try fallback.writer.writeAll(arguments_json);
+        try writeUnreadArguments(alloc, &fallback.writer, detail, arguments_json);
         try appendTerminalSafeToolOutputInterruptible(
             writer,
             alloc,
@@ -7292,7 +7308,11 @@ fn appendFullSemanticArguments(
             var fallback: std.Io.Writer.Allocating = .init(alloc);
             defer fallback.deinit();
             try fallback.writer.writeAll("arguments: ");
-            try text_utils.writeJsonCompact(parsed.value, &fallback.writer);
+            if (isFetchDetail(detail)) {
+                try writeUnreadArguments(alloc, &fallback.writer, detail, arguments_json);
+            } else {
+                try text_utils.writeJsonCompact(parsed.value, &fallback.writer);
+            }
             try appendTerminalSafeToolOutputInterruptible(
                 writer,
                 alloc,
@@ -10062,6 +10082,39 @@ test "viewport selector keeps pinned command line past row cap and refreshes pla
     defer alloc.free(viewport);
     var lines = std.mem.splitScalar(u8, viewport, '\n');
     try std.testing.expect(std.mem.find(u8, lines.first(), "C3 000011") != null);
+}
+
+test "full projection shows none of a fetch's arguments that do not parse, as ACP shows them, and other calls' as written" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: []const u8 }{
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_C1/x\"", .row = "arguments: \"[redacted URL]\"" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"http://user:tok_test_C2@example.com/p\",", .row = "arguments: \"[redacted URL]\"" },
+        .{ .tool_name = "web_fetch", .arguments_json = "[\"https://user:tok_test_C3@example.com/p\"]", .row = "arguments: \"[redacted URL]\"" },
+        .{ .tool_name = "read_file", .arguments_json = "{\"path\":\"a.txt\"", .row = "arguments: {\"path\":\"a.txt\"" },
+    };
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    for (cases) |case| {
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .bytes = @constCast("⊘ Failed [redacted URL]\n"),
+            .class = .tool_status,
+        } }};
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, case.tool_name),
+            .activity_kind = .read,
+            .arguments_json = try alloc.dupe(u8, case.arguments_json),
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+        defer projection.deinit(alloc);
+        const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+        defer alloc.free(painted);
+        errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool_name, painted });
+        try std.testing.expect(std.mem.find(u8, painted, "tok_test_") == null);
+        try std.testing.expect(std.mem.find(u8, painted, case.row) != null);
+    }
 }
 
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {

@@ -1263,6 +1263,22 @@ pub fn getenv(key: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The text of an `FX_*` override, by `overrideText`, or null when it is
+/// unset. Every reader of an override's text goes through it. Borrows
+/// process environment storage.
+pub fn envOverrideText(name: []const u8) ?[]const u8 {
+    return overrideText(getenv(name) orelse return null);
+}
+
+/// An override's text: `raw` trimmed, or null when it is blank. A blank
+/// override names no value, so it never applies and is never refused. A host
+/// that hands in such a value another way, such as libfx's native `model`
+/// option, reads it by this rule too.
+pub fn overrideText(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
 /// The value of `key` when it is an absolute path, else null. A test control
 /// reads its file path with this: the absolute file calls take no other kind,
 /// and a relative path would crash fx or put a file in the workspace.
@@ -2250,6 +2266,42 @@ test "makeDirRecursive: threads that create one deep folder at once all succeed"
         var dir = try std.Io.Dir.openDirAbsolute(getIo(), deep, .{});
         dir.close(getIo());
     }
+}
+
+/// The real path of the folder absolute `path` names, when this process can
+/// open it now; null otherwise. Caller owns the result.
+pub fn realFolderAlloc(alloc: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {
+    if (!std.Io.Dir.path.isAbsolute(path)) return null;
+    var dir = std.Io.Dir.openDirAbsolute(getIo(), path, .{}) catch return null;
+    dir.close(getIo());
+    return realpathAlloc(alloc, path) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Gone or unreadable since the open: it names no folder now.
+        else => null,
+    };
+}
+
+test "realFolderAlloc resolves a link to the folder it names, and names no folder for a file or a relative path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(getIo(), "real", .default_dir);
+    try tmp.dir.symLink(getIo(), "real", "link", .{ .is_directory = true });
+    (try tmp.dir.createFile(getIo(), "file", .{})).close(getIo());
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const real = try std.Io.Dir.path.join(alloc, &.{ root, "real" });
+    defer alloc.free(real);
+    const link = try std.Io.Dir.path.join(alloc, &.{ root, "link" });
+    defer alloc.free(link);
+    const file = try std.Io.Dir.path.join(alloc, &.{ root, "file" });
+    defer alloc.free(file);
+
+    const through_link = (try realFolderAlloc(alloc, link)).?;
+    defer alloc.free(through_link);
+    try std.testing.expectEqualStrings(real, through_link);
+    try std.testing.expect((try realFolderAlloc(alloc, file)) == null);
+    try std.testing.expect((try realFolderAlloc(alloc, "real")) == null);
 }
 
 pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {

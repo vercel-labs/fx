@@ -1840,8 +1840,8 @@ fn toolboxOpensSkill(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 test "a toolbox open of a skill counts as a skill in its group's header" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched toolbox signature account\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "● Searched toolbox settings\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched skills and tools for signature account\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Searched skills and tools for settings\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran MCP mcp_bloop_get_account\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 4, .bytes = "● Opened ste-english\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 5, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
@@ -1856,7 +1856,7 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("skill:\n{s}\n", .{text});
-    try std.testing.expectEqualStrings("● Searched the toolbox, used an MCP tool, opened a skill, and more", firstLineForTest(text));
+    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a skill, and more", firstLineForTest(text));
     try std.testing.expect(std.mem.find(u8, text, "├ Opened ste-english\n") != null);
 
     // An open of an MCP server or a tool still opens a tool.
@@ -1864,7 +1864,7 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     details[3].result = @constCast("{\"server\":\"linear\",\"tools\":[]}");
     const tool = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(tool);
-    try std.testing.expectEqualStrings("● Searched the toolbox, used an MCP tool, opened a tool, and more", firstLineForTest(tool));
+    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a tool, and more", firstLineForTest(tool));
 }
 
 /// What a row of main's `subagent` calls says its latest call did, which
@@ -2345,7 +2345,7 @@ fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]
         .web_searches => try webSearchWorkPhrase(scratch, tally),
         .tool_opens => if (one) "opened a tool" else "opened tools",
         .skill_opens => if (one) "opened a skill" else "opened skills",
-        .toolbox_searches => "searched the toolbox",
+        .toolbox_searches => "searched skills and tools",
         .reads => if (one) "read a file" else "read files",
         .output_reads => "read more output",
         .searches => "searched",
@@ -5172,13 +5172,15 @@ fn fetchedUrl(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const
 
 /// A fetched page's name: the last part of its URL's path as
 /// `url_reader.shownSegment` shows it, or the host when the path has none.
+/// `parts` is the URL as `url_reader.writeDisplay` shows it, so a name is
+/// never a part the reader hid, such as the user info of a URL in the path.
 fn fetchPageName(parts: url_reader.Url) []const u8 {
     const name = pathFileName(parts.path) orelse return parts.host_and_port;
     return url_reader.shownSegment(name);
 }
 
-/// The last two parts of a fetched page's path, each as
-/// `url_reader.shownSegment` shows it. Null for a path of one part or none.
+/// The last two parts of a fetched page's shown path (`fetchPageName`), each
+/// as `url_reader.shownSegment` shows it. Null for a path of one part or none.
 fn pathLastTwoParts(scratch: std.mem.Allocator, path: []const u8) !?[]const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     const last_slash = std.mem.findScalarLast(u8, trimmed, '/') orelse return null;
@@ -5196,7 +5198,8 @@ fn pathLastTwoParts(scratch: std.mem.Allocator, path: []const u8) !?[]const u8 {
 fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const []const u8 {
     const names = try scratch.alloc([]const u8, urls.len);
     for (urls, names) |url, *name| {
-        name.* = if (readUrl(url)) |parts| fetchPageName(parts) else try url_reader.displayAlloc(scratch, url);
+        const shown = try url_reader.displayAlloc(scratch, url);
+        name.* = if (readUrl(shown)) |parts| fetchPageName(parts) else shown;
     }
     const shown = try scratch.dupe([]const u8, names);
     for (urls, names, shown, 0..) |url, name, *show, index| {
@@ -5204,7 +5207,7 @@ fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const
             if (other_index != index and std.mem.eql(u8, other, name)) break true;
         } else false;
         if (!clashes) continue;
-        const parts = readUrl(url) orelse continue;
+        const parts = readUrl(try url_reader.displayAlloc(scratch, url)) orelse continue;
         show.* = try pathLastTwoParts(scratch, parts.path) orelse name;
     }
     return shown;
@@ -5214,7 +5217,8 @@ fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const
 /// host, the host alone for a URL with no path, or the redacted URL when the
 /// row cannot name its host.
 fn fetchTargetText(scratch: std.mem.Allocator, url: []const u8) ![]const u8 {
-    const parts = readUrl(url) orelse return terminalSafeText(scratch, try url_reader.displayAlloc(scratch, url));
+    const shown = try url_reader.displayAlloc(scratch, url);
+    const parts = readUrl(shown) orelse return terminalSafeText(scratch, shown);
     const host = try terminalSafeText(scratch, parts.host_and_port);
     const page = fetchPageName(parts);
     if (std.mem.eql(u8, page, parts.host_and_port)) return host;
@@ -5445,6 +5449,41 @@ test "fetches from one host share a row that names each page once, and another h
     }
 }
 
+test "a fetch row names its pages from the path the URL reader shows, so a URL inside the path never shows its user info" {
+    const alloc = std.testing.allocator;
+    const first = "https://example.com/r/https://user:tok_test_R1@other.com/x";
+    const second = "https://example.com/s/https://user:tok_test_R2@third.com/x";
+    const last_part = "https://example.com/r/https://user:tok_test_R3@other.com";
+    const docs = "https://example.com/docs";
+    const Case = struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, rows: []const u8 };
+    const cases = [_]Case{
+        // Two pages named "x" add the part of the shown path before it.
+        .{
+            .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(first)), fetchEntryForTest(2, liveFetchStatusForTest(second)) },
+            .details = &.{ fetchDetailForTest(1, first, .completed), fetchDetailForTest(2, second, .completed) },
+            .rows = "● Fetched [redacted]@other.com/x, [redacted]@third.com/x · example.com",
+        },
+        .{
+            .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(last_part))},
+            .details = &.{fetchDetailForTest(1, last_part, .completed)},
+            .rows = "● Fetched [redacted]@other.com · example.com",
+        },
+        // A shared row names each page from its shown path too.
+        .{
+            .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(last_part)), fetchEntryForTest(2, liveFetchStatusForTest(docs)) },
+            .details = &.{ fetchDetailForTest(1, last_part, .completed), fetchDetailForTest(2, docs, .completed) },
+            .rows = "● Fetched [redacted]@other.com, docs · example.com",
+        },
+    };
+    for (cases) |case| {
+        const text = try groupTextForTest(alloc, case.entries, case.details);
+        defer alloc.free(text);
+        errdefer std.debug.print("rows:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "tok_test_") == null);
+        try std.testing.expectEqualStrings(case.rows, std.mem.trim(u8, text, "\n"));
+    }
+}
+
 test "a narrow row of fetched pages leaves out the oldest pages first, and one too narrow for a page clips at its end" {
     const alloc = std.testing.allocator;
     const site = "https://agentclientprotocol.com/protocol/v1/";
@@ -5623,10 +5662,22 @@ fn fileLinkTarget(link: FileLink) ?[]const u8 {
     return target;
 }
 
+/// The `file://` address of `absolute`, percent-encoded, in `buf`. Null when
+/// its link would not fit the terminal engine (`vt_emulator.linkFits`), so
+/// the name draws unlinked: every grid that reads the row keeps its bytes.
+fn fileLinkAddress(buf: *[vt_emulator.max_string_bytes]u8, absolute: []const u8) ?[]const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    out.writeAll("file://") catch return null;
+    writeFileUrlPath(&out, absolute) catch return null;
+    const address = out.buffered();
+    return if (vt_emulator.linkFits("", address)) address else null;
+}
+
 /// A file by its name, in place of its whole path. The name links to the
 /// file core resolved (`fileLinkTarget`), so Cmd+click opens it, when both
-/// the name and that file open safely. A path with no name shows whole. The
-/// text is terminal-safe, and the link's path is percent-encoded.
+/// the name and that file open safely and the link fits the terminal engine
+/// (`fileLinkAddress`). A path with no name shows whole. The text is
+/// terminal-safe, and the link's path is percent-encoded.
 fn writeFileName(writer: *std.Io.Writer, path: []const u8, link: FileLink) !void {
     const base = std.Io.Dir.path.basename(path);
     const name = if (base.len == 0) path else base;
@@ -5634,13 +5685,11 @@ fn writeFileName(writer: *std.Io.Writer, path: []const u8, link: FileLink) !void
     // The file the link opens can have another name than the row shows,
     // such as a symlink's target, which must open safely too.
     const opens = if (target) |absolute| linkOpensSafely(std.Io.Dir.path.basename(absolute)) else false;
-    if (opens) {
-        try writer.writeAll("\x1b]8;;file://");
-        try writeFileUrlPath(writer, target.?);
-        try writer.writeAll("\x1b\\");
-    }
+    var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
+    const address = if (opens) fileLinkAddress(&address_buf, target.?) else null;
+    if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
     try writeTerminalSafe(writer, name);
-    if (opens) try writer.writeAll(link_close);
+    if (address != null) try writer.writeAll(link_close);
 }
 
 test "a file name links only to the file core resolved, when that file opens safely" {
@@ -5677,6 +5726,39 @@ test "a file name links only to the file core resolved, when that file opens saf
         try writeFileName(&out, case.path, case.link);
         errdefer std.debug.print("path {s}: {s}\n", .{ case.path, out.buffered() });
         try std.testing.expectEqualStrings(case.want, out.buffered());
+    }
+}
+
+test "a file name links only while the terminal engine reads its link" {
+    const alloc = std.testing.allocator;
+    // The engine reads `8;;file://` and the encoded path as one payload.
+    const longest_encoded = vt_emulator.max_string_bytes - "8;;file://".len;
+    const file = "/plan.md";
+    const Case = struct { body: u8, len: usize, linked: bool };
+    for ([_]Case{
+        .{ .body = 'a', .len = longest_encoded, .linked = true },
+        .{ .body = 'a', .len = longest_encoded + 1, .linked = false },
+        // A space takes three bytes in the address, so a short path can be
+        // too long to link.
+        .{ .body = ' ', .len = 1400, .linked = false },
+        .{ .body = 'a', .len = 9000, .linked = false },
+    }) |case| {
+        const resolved = try alloc.alloc(u8, case.len);
+        defer alloc.free(resolved);
+        resolved[0] = '/';
+        @memset(resolved[1 .. resolved.len - file.len], case.body);
+        @memcpy(resolved[resolved.len - file.len ..], file);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try writeFileName(&out.writer, "docs/plan.md", .{ .resolved = resolved });
+        if (!case.linked) try std.testing.expectEqualStrings("plan.md", out.written());
+        // The row reaches a grid that fails on a payload it cannot read.
+        var grid = try vt_emulator.Grid.init(alloc, 20, 1);
+        defer grid.deinit();
+        try grid.feed(out.written());
+        const link_id = grid.cellAt(1, 1).?.style.hyperlink_id;
+        try std.testing.expectEqual(case.linked, link_id != 0);
+        if (case.linked) try std.testing.expectEqual("file://".len + resolved.len, grid.hyperlinkUrl(link_id).?.len);
     }
 }
 
@@ -7635,7 +7717,9 @@ fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]co
     for (verbs) |entry| if (std.mem.eql(u8, record.tool_name, entry.tool)) return entry.verb;
     if (std.mem.eql(u8, record.tool_name, "subagent")) return null;
     if (toolbox.isCall(record.tool_name)) {
-        for ([_][]const u8{ "open", "run", "search" }) |action| if (storyArgString(scratch, record, action) != null) return action;
+        // An empty search still searched, so the key alone names the verb.
+        const json = record.arguments_json orelse return "use";
+        for ([_][]const u8{ "open", "run", "search" }) |action| if (jsonField(scratch, json, action) != null) return action;
         return "use";
     }
     return "run";
@@ -11904,6 +11988,8 @@ test "a toolbox run of a built-in tool reads as a direct call of it, by the tool
         // An MCP tool's run keeps toolbox's record and reads as a direct
         // call of that tool.
         .{ .status = "● Failed mcp_fixture_echo\n", .tool_name = "toolbox", .activity_kind = .mcp, .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .outcome = .failed, .row = "● Couldn't use Fixture to echo" },
+        // A search with no words failed, but it still searched.
+        .{ .status = "● Failed skills and tools\n", .tool_name = "toolbox", .activity_kind = .read, .arguments_json = "{\"search\":\"\"}", .outcome = .failed, .row = "● Couldn't search skills and tools" },
     };
     for (cases) |case| {
         const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } };
@@ -16496,8 +16582,12 @@ fn skipFileLink(text: []const u8, index: *usize) enum { none, open, close } {
     return .open;
 }
 
+/// The most bytes of an input that `fuzzStoryRows` reads. A saved input past it
+/// reads as empty.
+const tool_story_rows_buffer_bytes = 2048;
+
 fn fuzzStoryRows(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [tool_story_rows_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkStoryRows(buffer[0..len]);
 }
@@ -16512,8 +16602,8 @@ test "story rows fit the width and stay plain text for fuzzed arguments and outp
     });
 }
 
-test "every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_story_rows);
+test "every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_story_rows, tool_story_rows_buffer_bytes);
 }
 
 test "a session's input joins the run that started it, though the run's record keeps no session id" {

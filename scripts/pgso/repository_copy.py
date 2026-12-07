@@ -214,13 +214,19 @@ def repository_copy(
     wanted = {}
     for relative, source in placed.items():
         wanted[placed_parts(relative)] = source
-        if not source.is_file() or source.stat().st_size == 0:
+        try:
+            missing = not source.is_file() or source.stat().st_size == 0
+        except OSError as error:
+            # A file in a folder without search permission, which is_file()
+            # raises for before Python 3.14, is an error that names it.
+            raise PgsoError(f"could not read the file to place at {relative}: {display(str(source))}: {error.strerror or error}") from error
+        if missing:
             raise PgsoError(f"the file to place at {relative} is missing or empty: {source}")
     require_committed(repo_root)
     commit = _head(repo_root)
     folder = pathlib.Path(tempfile.mkdtemp(prefix=f"fx-pgso-{label}-"))
     try:
-        emit_progress(f"{label}: running from a snapshot of {commit} at {folder}")
+        emit_progress(f"{label}: running from a snapshot of {commit} at {display(str(folder))}")
         _extract(repo_root, commit, folder)
         for parts in _outermost(linked):
             name = "/".join(parts)
@@ -236,4 +242,4 @@ def repository_copy(
         except OSError as error:
             # The snapshot is in a temporary folder of its own, so one left
             # behind changes nothing the repository holds; say so and go on.
-            emit_progress(f"could not remove the repository snapshot {folder}: {error}")
+            emit_progress(f"could not remove the repository snapshot {display(str(folder))}: {display(str(error))}")
