@@ -2248,8 +2248,18 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return {"pass": "minsize-functions", "defined_functions": len(defined), "minsize_functions": len(small)}
 
 
+def _function_names(functions: pathlib.Path) -> set[str]:
+    """The function names listed in `functions`, one to a line. A file that is
+    not UTF-8 is a PassError, which main reports, not a traceback."""
+    try:
+        text = functions.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise PassError(f"{functions} is not UTF-8: {error}") from error
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
 def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    names = _function_names(functions)
     ctx, mod = llvm.load(source)
     marked = 0
     fn = llvm.FirstFunction(mod)
@@ -2265,7 +2275,7 @@ def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions
 
 
 def opt_size(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    names = _function_names(functions)
     ctx, mod = llvm.load(source)
     optsize = llvm.kind("optsize")
     marked = 0
