@@ -513,17 +513,33 @@ def zig_code(node: ast.AST, text_names: set[str], facts_names: set[str], map_nam
     return is_zig_text(node, text_names)
 
 
+def keyword_items(call: ast.Call) -> list[tuple[str | None, ast.AST]]:
+    """Each keyword of `call` as its name and value. A dict written in place
+    after `**` gives each of its entries, by its key when the key is a
+    written string; any other `**` gives its value with no name, since it
+    can hold any keyword."""
+    items: list[tuple[str | None, ast.AST]] = []
+    for keyword in call.keywords:
+        if keyword.arg is None and isinstance(keyword.value, ast.Dict):
+            for key, value in zip(keyword.value.keys, keyword.value.values):
+                items.append(((key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None), value))
+        else:
+            items.append((keyword.arg, keyword.value))
+    return items
+
+
 def split_separator(call: ast.Call) -> object:
     """The separator a `.split(...)` call gives, its first argument or its
-    `sep=` keyword, when it is written as a constant; else None."""
-    written = call.args[0] if call.args else next((keyword.value for keyword in call.keywords if keyword.arg == "sep"), None)
+    `sep=` keyword, also in a dict written after `**`, when it is written as
+    a constant; else None."""
+    written = call.args[0] if call.args else next((value for name, value in keyword_items(call) if name == "sep"), None)
     return written.value if isinstance(written, ast.Constant) else None
 
 
 def open_mode(call: ast.Call, at: int) -> str | None:
     """The mode a call to an open function gives, from its argument at `at`
     or its `mode=` keyword, when it is written as a string."""
-    written = call.args[at] if len(call.args) > at else next((keyword.value for keyword in call.keywords if keyword.arg == "mode"), None)
+    written = call.args[at] if len(call.args) > at else next((value for name, value in keyword_items(call) if name == "mode"), None)
     return written.value if isinstance(written, ast.Constant) and isinstance(written.value, str) else None
 
 
@@ -555,7 +571,7 @@ def zig_text_reads(source: bytes, shown: str) -> list[str]:
             on_path = isinstance(call, ast.Attribute) and names_zig(call.value, zig_names)
             if name == "read_text" and on_path:
                 found.add((node.lineno, "read_text"))
-            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names)) or any(keyword.arg in ("file", "filename") and names_zig(keyword.value, zig_names) for keyword in node.keywords)):
+            elif name == "open" and (on_path or (node.args and names_zig(node.args[0], zig_names)) or any(name in ("file", "filename", None) and names_zig(value, zig_names) for name, value in keyword_items(node))):
                 mode = open_mode(node, 0 if on_path else 1)
                 if mode is None or not set(mode) & set("bwax"):
                     found.add((node.lineno, "open"))
@@ -674,6 +690,22 @@ class ZigTextTests(unittest.TestCase):
         ).encode()
         # `codecs.open` and `tokenize.open` name it `filename` (the #4831 gate).
         self.assertEqual(["k.py:4: open", "k.py:5: open", "k.py:8: open", "k.py:9: open"], zig_text_reads(source, "k.py"))
+
+    def test_the_check_reads_open_and_split_keywords_in_a_double_star(self) -> None:
+        # The deep review of #4880: `open(**{"file": path})` and
+        # `.split(**{"sep": "\\n"})` were missed, because only named
+        # keywords were read.
+        source = textwrap.dedent(
+            """
+            def f(src):
+                for path in src.rglob("*.zig"):
+                    open(**{"file": path}).read()
+                    open(**{"file": path, "mode": "rb"}).read()
+                zig_text.read(src).split(**{"sep": "\\n"})
+                zig_text.read(src).split(**{"sep": " "})
+            """
+        ).encode()
+        self.assertEqual(["s.py:4: open", "s.py:6: split"], zig_text_reads(source, "s.py"))
 
     def test_the_check_finds_zig_text_read_with_its_path_by_keyword(self) -> None:
         # The deep review of #4831: `.text(path)` counted as Zig text only
@@ -798,12 +830,8 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
     function = call.func
     if isinstance(function, ast.Name) and function.id == "print" and any(keyword.arg == "file" and is_stderr(keyword.value) for keyword in call.keywords):
         # `**options` can hold `sep` or `end`, so it counts as text too; a
-        # dict written in place counts by its values.
-        texts = list(call.args) + [keyword.value for keyword in call.keywords if keyword.arg in ("sep", "end")]
-        for keyword in call.keywords:
-            if keyword.arg is None:
-                texts += [value for value in keyword.value.values] if isinstance(keyword.value, ast.Dict) else [keyword.value]
-        return texts
+        # dict written in place counts by its `sep` and `end` entries.
+        return list(call.args) + [value for name, value in keyword_items(call) if name in ("sep", "end", None)]
     if isinstance(function, ast.Attribute) and function.attr == "write" and is_stderr(function.value):
         return list(call.args)
     sink_keyword = any(keyword.arg is not None and is_stderr(keyword.value) for keyword in call.keywords)
@@ -817,10 +845,18 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
         # or through its module, as `runner.show`; another function's
         # `give_up` counts.
         is_show = (isinstance(function, ast.Name) and function.id == "show") or (isinstance(function, ast.Attribute) and function.attr == "show")
-        return texts + [keyword.value for keyword in call.keywords if not is_stderr(keyword.value) and not (is_show and keyword.arg == "give_up")]
+        # A dict written after `**` counts by its entries, as for `print`.
+        return texts + [value for name, value in keyword_items(call) if not is_stderr(value) and not (is_show and name == "give_up")]
     if (isinstance(function, ast.Name) and function.id == "SystemExit") or ast.unparse(function) == "sys.exit":
         return [argument for argument in call.args if not is_status(argument)]
     return None
+
+
+# The helpers that escape outside text for showing: `scripts/zig_imports.py`
+# display(), and `scripts/pgso/runner.py` display_line(), display_text() and
+# entry_text(); and the modules they live in.
+SHOWING_HELPERS = ("display", "display_line", "display_text", "entry_text")
+SHOWING_MODULES = ("zig_imports", "runner")
 
 
 def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
@@ -836,7 +872,12 @@ def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
         return True
     if isinstance(text, ast.Name) and text.id in safe_names:
         return True
-    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id in ("display", "display_text", "entry_text"):
+    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id in SHOWING_HELPERS:
+        return True
+    # The same helpers called through their own modules, as
+    # `zig_imports.display(raw)` or `runner.entry_text(raw)`; a method of
+    # another object with the same name is not trusted.
+    if isinstance(text, ast.Call) and isinstance(text.func, ast.Attribute) and text.func.attr in SHOWING_HELPERS and isinstance(text.func.value, ast.Name) and text.func.value.id in SHOWING_MODULES:
         return True
     if isinstance(text, ast.JoinedStr):
         return all(isinstance(part, ast.Constant) or (isinstance(part, ast.FormattedValue) and (shown_safely(part.value, safe_names) or writes_digits(part))) for part in text.values)
@@ -987,6 +1028,10 @@ class StderrTests(unittest.TestCase):
             # The deep review of #4831: `**options` can supply `sep` or `end`.
             "print('ok', file=sys.stderr, **options)": 'import sys\ndef f(options):\n    print("ok", file=sys.stderr, **options)\n',
             "print('ok', file=sys.stderr, **{'sep': raw})": 'import sys\ndef f(raw):\n    print("ok", file=sys.stderr, **{"sep": raw})\n',
+            # The deep review of #4880: a written dict counts by its entries
+            # for any sink, and only the escaping modules are trusted.
+            "show(sink=sys.stderr, **{'text': raw})": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, **{"text": raw})\n',
+            "print(other.display(raw), file=sys.stderr)": 'import sys\ndef f(other, raw):\n    print(other.display(raw), file=sys.stderr)\n',
         }
         for name, source in raw.items():
             with self.subTest(raw=name):
@@ -1006,6 +1051,14 @@ class StderrTests(unittest.TestCase):
             "runner.emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(raw, None, sys.stderr)\n',
             # The #4880 gate: a dict written in place counts by its values.
             "print('ok', file=sys.stderr, **{'sep': ' '})": 'import sys\ndef f():\n    print("ok", file=sys.stderr, **{"sep": " "})\n',
+            # The deep review of #4880: the escaping helpers called through
+            # their modules, and written dicts read by their entries.
+            "print(zig_imports.display(raw), file=sys.stderr)": 'import sys\ndef f(raw):\n    print(zig_imports.display(raw), file=sys.stderr)\n',
+            "show(sys.stderr, runner.entry_text(raw))": 'import sys\ndef f(raw):\n    show(sys.stderr, runner.entry_text(raw))\n',
+            "runner.show(sys.stderr, runner.display_text(raw))": 'import sys\ndef f(raw):\n    runner.show(sys.stderr, runner.display_text(raw))\n',
+            "show(sink=sys.stderr, **{'text': 'plain'})": 'import sys\ndef f():\n    show(sink=sys.stderr, **{"text": "plain"})\n',
+            "show(sys.stderr, **{'give_up': stop, 'text': 'plain'})": 'import sys\ndef f(stop):\n    show(sys.stderr, **{"give_up": stop, "text": "plain"})\n',
+            "print('ok', file=sys.stderr, **{'flush': flag})": 'import sys\ndef f(flag):\n    print("ok", file=sys.stderr, **{"flush": flag})\n',
         }
         for name, source in safe.items():
             with self.subTest(safe=name):
