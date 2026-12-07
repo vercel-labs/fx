@@ -291,19 +291,22 @@ pub const Outlives = enum {
 
 /// Starts a child that must outlive fx, as `std.process.spawn` does. It
 /// holds from a close's save as `spawn` does, and is not listed, so no stop
-/// reaches it. Its pid is kept for `reapOutliving`, which waits for it if it
-/// exits while fx lives; the caller never waits for it.
+/// reaches it. An owner's pid is kept for `reapOutliving`, which waits for it
+/// if it exits while fx lives; the caller never waits for it. The stop
+/// helper's is not: its owner, `src/mcp/io/process.zig` `tell`, sends SIGKILL
+/// to its pid, and a reaped pid can belong to another process by then, while
+/// an unreaped zombie keeps its pid.
 pub fn spawnOutliving(io: std.Io, options: std.process.SpawnOptions, why: Outlives) std.process.SpawnError!std.process.Child {
     try takeStart();
     defer endStart();
     debug_trace.logf("process_group", "start kind=outliving reason={s}", .{@tagName(why)});
     const child = try std.process.spawn(io, options);
-    if (child.id) |pid| keepOutliving(&outliving, pid, why);
+    if (why == .mcp_owner) if (child.id) |pid| keepOutliving(&outliving, pid, why);
     return child;
 }
 
-/// The most children `spawnOutliving` keeps at once: an owner and a stop
-/// helper each, with room for owners that exit while fx lives.
+/// The most owners `spawnOutliving` keeps at once, with room for owners that
+/// exit while fx lives.
 pub const max_outliving = 16;
 
 /// The children `spawnOutliving` started that fx has not reaped, by pid; 0 is
@@ -1324,9 +1327,19 @@ test "an outliving child goes in a free slot, and a full table keeps no record a
     try std.testing.expect(std.mem.find(u8, trace, "pid=6") == null);
 }
 
+test "a stop helper is never kept for the reap, so the pid its owner may still kill stays its own" {
+    const io = std.testing.io;
+    const helper = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 }, .mcp_stop_helper);
+    const helper_pid = helper.id.?;
+    // Its own cleanup: the test waits for it, as nothing in fx does.
+    defer _ = std.c.waitpid(helper_pid, null, 0);
+    var kept: [max_outliving]std.posix.pid_t = undefined;
+    try std.testing.expect(std.mem.findScalar(std.posix.pid_t, outlivingForTest(&kept), helper_pid) == null);
+}
+
 test "an outliving child is reaped once it exits, and the reap never waits for one that runs" {
     const io = std.testing.io;
-    const long = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 }, .mcp_stop_helper);
+    const long = try spawnOutliving(io, .{ .argv = &.{ "/bin/sh", "-c", "sleep 30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 }, .mcp_owner);
     const long_pid = long.id.?;
     defer {
         // Cleanup only: the sleeper may already be gone and reaped.
