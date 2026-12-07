@@ -3634,7 +3634,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 return;
             }
-            app.skills.syncMentionMenu(app.alloc, app.input_runtime.edit_state.input.items);
+            app.skills.syncMentionMenu(app.alloc, app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor);
         }
 
         /// The `$` word at the cursor shows the skill list, as an `@` path
@@ -3652,7 +3652,7 @@ pub fn Runtime(comptime App: type) type {
             if (app.input_runtime.picker.inlinePickerTriggerKind(editor) != .skill) return false;
             if (paste_rt.composerBorrowedAsQuery(app)) return false;
             app.skills.openMenuWithQuery(.dollar, .{ .start = query.dollar_offset, .end = query.token_start }, "");
-            app.skills.syncMentionMenu(app.alloc, editor.input.items);
+            app.skills.syncMentionMenu(app.alloc, editor.input.items, editor.cursor);
             return true;
         }
 
@@ -6939,6 +6939,35 @@ test "app_input_runtime a $ typed before text opens the skills menu, Esc hides i
     try std.testing.expectEqualStrings("$scale fix this", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items[0].raw_start);
+    try std.testing.expectEqual(@as(usize, "$scale".len), app.input_runtime.entities.skill_tokens.items[0].raw_end);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+}
+
+test "app_input_runtime a $ typed right before a word reads its query to the cursor, and Enter keeps the word after it, as @ does" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "scale",
+        .description = "",
+        .path = "/tmp/scale/SKILL.md",
+        .source = .global_fx,
+    }};
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "x tail");
+    _ = app.input_runtime.edit_state.setCursor(0);
+
+    try feedRoutingBytes(&app, "$sc");
+    try std.testing.expectEqualStrings("$scx tail", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expectEqualStrings("sc", app.skills.menu.query());
+    try std.testing.expectEqual(@as(usize, 0), app.skills.menu.target.?.start);
+    try std.testing.expectEqual(@as(usize, "$sc".len), app.skills.menu.target.?.end);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 103);
+    try std.testing.expect(!app.skills.menu.active);
+    try std.testing.expectEqualStrings("$scale x tail", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
     try std.testing.expectEqual(@as(usize, "$scale".len), app.input_runtime.entities.skill_tokens.items[0].raw_end);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }

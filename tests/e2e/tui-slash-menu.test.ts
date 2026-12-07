@@ -7473,6 +7473,28 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
   );
 
   test(
+    "a $ typed right before a word reads the list's query to the cursor, and Enter keeps that word, as @ does",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("s tail");
+      await open.waitForPane((pane) => composerContains(pane, "s tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => composerContains(pane, "$zigs tail") && listRow(pane, "zig-best-practices"), 5_000);
+      // The bound skill draws as its name, without the `$`.
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (pane) => composerContains(pane, "zig-best-practices s tail") && !listRow(pane, "zig-best-practices"),
+        5_000,
+      );
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "the $ skill list comes back when Down brings its draft back after Up",
     async () => {
       const fixture = createSkillRankingFixture();
