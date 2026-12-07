@@ -26,6 +26,7 @@ const mod_registry = @import("../mods/registry.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const local_time = @import("../shared/local_time.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -482,6 +483,13 @@ pub const State = struct {
                 },
                 // The status line says so for as long as it's true.
                 .needs_login => {},
+                // A login the shell held dropped: the transcript says so once, with the step to log
+                // in again, and the status line keeps its hint until it's fixed (`mcp_menu.unseen`).
+                .login_dropped => |n| {
+                    const at = if (n.reason.at_ms) |ms| local_time.local(ms) else null;
+                    const words = (login_words.droppedNotice(aa, n.server, n.reason, at) catch return) orelse return;
+                    sink.pushLocked(a.dupe(u8, words) catch return, true);
+                },
                 .not_saved => |n| {
                     const server = safeText(aa, n.server, 160);
                     const text = a.print("Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;

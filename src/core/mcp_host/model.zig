@@ -1047,24 +1047,14 @@ fn needsLoginText(alloc: Allocator, server: []const u8, how: SignIn, refused: ?[
     return fmt_rt.allocPrint(alloc, "MCP server '{s}' needs a login. Ask the user to {s}, then try again.", .{ server, step });
 }
 
-/// Where the user signs in: fx's shell takes `/mcp login`; `fx ask` and an
-/// editor have no slash commands, so it's a terminal. A server the editor
-/// supplied isn't in fx's config, so its credentials go in the editor's.
-const SignIn = enum { shell, terminal, editor };
+const SignIn = login_words.SignIn;
 
 fn signIn(slash_commands: bool, source: mcp_contract.ConfigSource) SignIn {
     if (source == .acp) return .editor;
     return if (slash_commands) .shell else .terminal;
 }
 
-/// What the user does, as the rest of a sentence. Caller owns the text.
-fn signInStep(alloc: Allocator, server: []const u8, how: SignIn) ![]u8 {
-    return switch (how) {
-        .shell => fmt_rt.allocPrint(alloc, "run /mcp login {s}", .{server}),
-        .terminal => fmt_rt.allocPrint(alloc, "run fx mcp login {s} in a terminal", .{server}),
-        .editor => fmt_rt.allocPrint(alloc, "add an Authorization header for {s} in the editor's MCP server settings", .{server}),
-    };
-}
+const signInStep = login_words.signInStep;
 
 /// The operations `wire` installs, for contexts whose `mcp_ctx` is a `Source`.
 fn Operations(comptime Source: type) type {
