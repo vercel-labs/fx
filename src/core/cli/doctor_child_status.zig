@@ -266,8 +266,12 @@ test "child status reader cuts a long error at a whole character" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(parsed.err.?));
 }
 
+/// The most bytes of an input that `fuzzChildStatus` reads. A saved input past it
+/// reads as empty.
+const doctor_child_status_buffer_bytes = 4096;
+
 fn fuzzChildStatus(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [doctor_child_status_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var whole: ChildStatusReader = undefined;
     const expected = parseChildStatus(&whole, bytes);
@@ -306,6 +310,6 @@ test "doctor child status parser tolerates arbitrary bytes" {
     try std.testing.fuzz({}, fuzzChildStatus, .{ .corpus = &(seeds ++ @import("fuzz_corpus").doctor_child_status.*) });
 }
 
-test "every saved input of the doctor_child_status fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").doctor_child_status);
+test "every saved input of the doctor_child_status fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").doctor_child_status, doctor_child_status_buffer_bytes);
 }

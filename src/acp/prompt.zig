@@ -352,8 +352,12 @@ test "noticeTitle trims a notice and drops whitespace alone" {
     try std.testing.expect(noticeTitle("") == null);
 }
 
+/// The most bytes of an input that `fuzzNoticeTitle` reads. A saved input past it
+/// reads as empty.
+const acp_notice_title_buffer_bytes = 1024;
+
 fn fuzzNoticeTitle(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [acp_notice_title_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     const title = noticeTitle(text) orelse {
@@ -388,8 +392,8 @@ test "a notice title is trimmed text or none on fuzzed text" {
     });
 }
 
-test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_notice_title);
+test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_notice_title, acp_notice_title_buffer_bytes);
 }
 
 const AgentMessageKind = enum {
