@@ -48,7 +48,7 @@ pub fn Runtime(comptime App: type) type {
         ) FileCompletionError!usize {
             if (path_completion.queryMode(query) != .workspace_index or revision.scope_epoch != app.workspace.scope_epoch) return error.PathUnavailable;
             var recent_storage: [recent_files.max_recent_files][]const u8 = undefined;
-            const recent = app.input_runtime.picker.recentFilePaths(&recent_storage);
+            const recent = if (comptime @hasField(App, "input_runtime")) app.input_runtime.picker.recentFilePaths(&recent_storage) else &.{};
             return app.file_index.searchAtRevision(revision, query, recent, out, match_spans);
         }
 
