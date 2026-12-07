@@ -2315,3 +2315,31 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");
     try testing.expectEqualStrings("{\"kind\":\"usage\",\"error\":[98,97,100,255],\"code\":\"InvalidLocalSurfaceArgs\"}\n", bad_utf8.written());
 }
+
+test "safeUrl draws a sign-in address whole up to the sign-in limit, then cuts it with ..." {
+    // From #4646's deep review: `fx mcp login` prints the address through
+    // `safeUrl`, which must keep the limit every drawn sign-in address has.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const max = menu.max_sign_in_text_bytes;
+    try std.testing.expectEqualStrings("", try safeUrl(a, ""));
+
+    const whole = try a.alloc(u8, max);
+    @memset(whole, 'a');
+    try std.testing.expectEqualStrings(whole, try safeUrl(a, whole));
+
+    const longer = try a.alloc(u8, max + 1);
+    @memset(longer, 'a');
+    const cut = try safeUrl(a, longer);
+    try std.testing.expectEqual(max, cut.len);
+    try std.testing.expectEqualStrings(longer[0 .. max - 3], cut[0 .. max - 3]);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "..."));
+
+    // A bidi override and a control byte show as escapes, and the terminal
+    // acts on neither.
+    const hostile = try safeUrl(a, "https://example.com/\u{202e}x\x1b[2J");
+    try std.testing.expect(std.mem.find(u8, hostile, "\u{202e}") == null);
+    try std.testing.expect(std.mem.findScalar(u8, hostile, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, hostile, "\\u{202e}") != null);
+}
