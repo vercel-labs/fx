@@ -128,6 +128,10 @@ const Generation = struct {
     /// every parallel-buffer entry is complete. Search pairs this with an
     /// acquire load before reading that prefix.
     ready_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// How many leading paths are in strict bytewise order, published before
+    /// the `ready_count` that covers them. One workspace root lists all of its
+    /// paths in order, so a search finds a path by binary search.
+    sorted_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// A release store publishes the terminal outcome after all generation
     /// writes. The main thread performs an acquire load before deciding
     /// whether joining and adoption are permitted.
@@ -193,6 +197,7 @@ const Generation = struct {
         var iterator = source.iterator();
         var candidate_index: u32 = 0;
         var buffer_position: u32 = 0;
+        var sorted_count: u32 = 0;
         while (iterator.next()) |candidate| {
             if (isStopRequested(stop_requested)) return error.Canceled;
             if (candidate_index >= totals.n) break;
@@ -225,6 +230,10 @@ const Generation = struct {
             buffer_position += len;
             self.offsets[candidate_index + 1] = buffer_position;
 
+            if (sorted_count == candidate_index and (candidate_index == 0 or std.mem.order(u8, self.pathAt(candidate_index - 1), path) == .lt)) {
+                sorted_count += 1;
+                self.sorted_count.store(sorted_count, .release);
+            }
             self.ready_count.store(candidate_index + 1, .release);
             candidate_index += 1;
         }
@@ -567,7 +576,7 @@ pub const FileIndex = struct {
         out: []SearchResult,
         match_spans: []MatchSpan,
     ) SearchError!usize {
-        return self.searchAtRevision(self.readableRevision(), query, out, match_spans);
+        return self.searchAtRevision(self.readableRevision(), query, &.{}, out, match_spans);
     }
 
     pub fn readableRevision(self: *const FileIndex) ReadableRevision {
@@ -585,10 +594,15 @@ pub const FileIndex = struct {
 
     /// Main-thread-only search of the captured prefix. Results retain the same
     /// borrowing contract as searchTyped; this revision is not a generation lease.
+    /// `recent` holds index paths, newest first; only the first
+    /// `max_recent_paths` count. An empty query lists them first, then
+    /// `agent_file_paths`, then the index in order. A typed query ranks a recent
+    /// path whose name matches above every other match but an exact one.
     pub fn searchAtRevision(
         self: *const FileIndex,
         revision: ReadableRevision,
         query: []const u8,
+        recent: []const []const u8,
         out: []SearchResult,
         match_spans: []MatchSpan,
     ) SearchError!usize {
@@ -598,24 +612,16 @@ pub const FileIndex = struct {
             revision.count > generation.kinds.len) return error.InvalidIndexData;
         const total = revision.count;
         if (query.len > max_path_len) return 0;
+        const counted_recent = recent[0..@min(recent.len, max_recent_paths)];
 
-        if (query.len == 0) {
-            const result_count = @min(total, out.len);
-            for (out[0..result_count], 0..) |*result, index| {
-                result.* = .{
-                    .path = generation.pathAt(index),
-                    .kind = generation.kindAt(index),
-                    .matched_spans = match_spans[0..0],
-                };
-            }
-            return result_count;
-        }
+        if (query.len == 0) return listUnranked(generation, total, counted_recent, out, match_spans);
 
         var query_scratch: QueryScratch = undefined;
         const prepared = prepareQuery(query, &query_scratch) orelse return 0;
         var indices: [max_search_results]u32 = undefined;
         var align_scratch: AlignScratch = undefined;
-        const result_count = rankTopN(generation, total, prepared, indices[0..@min(out.len, max_search_results)], &align_scratch);
+        const ranked = rankTopN(generation, total, prepared, indices[0..@min(out.len, max_search_results)], &align_scratch);
+        const result_count = withRecentNameMatches(generation, total, prepared, counted_recent, ranked, indices[0..@min(out.len, max_search_results)], &align_scratch);
 
         var path_scratch: FoldedPathScratch = undefined;
         var matched_offsets: [max_path_len]u16 = undefined;
@@ -1177,6 +1183,11 @@ fn alphaMask(bytes: []const u8) u32 {
 
 const non_ascii_mask: u32 = @as(u32, 1) << 31;
 pub const max_search_results: usize = 64;
+/// How many recent paths a search takes into account.
+pub const max_recent_paths: usize = 8;
+/// Files at the workspace root that tell an agent how to work there. An empty
+/// query lists them right after the recent paths.
+const agent_file_paths = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 
 fn asciiToLower(b: u8) u8 {
     return if (b >= 'A' and b <= 'Z') b + 32 else b;
@@ -1330,9 +1341,15 @@ const RankedCandidate = struct {
     index: u32,
 };
 
-fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, out: []u32, align_scratch: *AlignScratch) usize {
+const TopN = struct {
+    count: usize,
+    /// The leading results that are exact matches.
+    exact_count: usize,
+};
+
+fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, out: []u32, align_scratch: *AlignScratch) TopN {
     const top_cap = @min(out.len, max_search_results);
-    if (top_cap == 0) return 0;
+    if (top_cap == 0) return .{ .count = 0, .exact_count = 0 };
 
     var ranked: [max_search_results]RankedCandidate = undefined;
     var filled: usize = 0;
@@ -1401,8 +1418,158 @@ fn rankTopN(generation: *const Generation, total: usize, query: PreparedQuery, o
     }
 
     sortRanked(generation, ranked[0..filled]);
-    for (ranked[0..filled], 0..) |candidate, result_index| out[result_index] = candidate.index;
-    return filled;
+    var exact_count: usize = 0;
+    for (ranked[0..filled], 0..) |candidate, result_index| {
+        out[result_index] = candidate.index;
+        if (candidate.score.exact_fit) exact_count += 1;
+    }
+    return .{ .count = filled, .exact_count = exact_count };
+}
+
+/// Moves each recent path whose name matches up in the ranked indices in
+/// `out`, below the exact matches, and returns the new count. Such a path
+/// enters even when it ranked below the kept results.
+fn withRecentNameMatches(
+    generation: *const Generation,
+    total: usize,
+    query: PreparedQuery,
+    recent: []const []const u8,
+    ranked: TopN,
+    out: []u32,
+    align_scratch: *AlignScratch,
+) usize {
+    if (recent.len == 0) return ranked.count;
+    var found: [max_recent_paths]?u32 = undefined;
+    findPaths(generation, total, recent, found[0..recent.len]);
+    var promoted: [max_recent_paths]RankedCandidate = undefined;
+    var promoted_count: usize = 0;
+    var scalar_scratch: FoldedPathScratch = undefined;
+    for (found[0..recent.len]) |slot| {
+        const index = slot orelse continue;
+        const score = scoreCandidate(generation, index, query, align_scratch, &scalar_scratch) orelse continue;
+        if (score.exact_fit or !score.name_fit) continue;
+        promoted[promoted_count] = .{ .score = score, .index = index };
+        promoted_count += 1;
+    }
+    if (promoted_count == 0) return ranked.count;
+    sortRanked(generation, promoted[0..promoted_count]);
+
+    var others: [max_search_results]u32 = undefined;
+    var other_count: usize = 0;
+    for (out[ranked.exact_count..ranked.count]) |index| {
+        if (containsRanked(promoted[0..promoted_count], index)) continue;
+        others[other_count] = index;
+        other_count += 1;
+    }
+    var written = ranked.exact_count;
+    for (promoted[0..promoted_count]) |candidate| {
+        if (written == out.len) return written;
+        out[written] = candidate.index;
+        written += 1;
+    }
+    const kept = @min(other_count, out.len - written);
+    @memcpy(out[written..][0..kept], others[0..kept]);
+    return written + kept;
+}
+
+fn containsRanked(candidates: []const RankedCandidate, index: u32) bool {
+    for (candidates) |candidate| {
+        if (candidate.index == index) return true;
+    }
+    return false;
+}
+
+/// Scores one path in full, as `rankTopN` does before any pruning.
+fn scoreCandidate(
+    generation: *const Generation,
+    index: u32,
+    query: PreparedQuery,
+    align_scratch: *AlignScratch,
+    scalar_scratch: *FoldedPathScratch,
+) ?MatchScore {
+    const base_start = generation.basename_starts[index] - generation.offsets[index];
+    const path = generation.pathAt(index);
+    if ((generation.char_masks[index] & non_ascii_mask) == 0) {
+        const ascii = query.ascii orelse return null;
+        return scoreAsciiMatchWith(align_scratch, path, generation.lowerPathAt(index), base_start, ascii, .{});
+    }
+    return scoreFoldedMatchWith(align_scratch, path, base_start, query.folded, scalar_scratch, .{});
+}
+
+/// The rows of an empty query: `recent`, then `agent_file_paths`, each when the
+/// index holds it, then every other path in index order.
+fn listUnranked(
+    generation: *const Generation,
+    total: usize,
+    recent: []const []const u8,
+    out: []SearchResult,
+    match_spans: []MatchSpan,
+) usize {
+    var wanted: [max_recent_paths + agent_file_paths.len][]const u8 = undefined;
+    @memcpy(wanted[0..recent.len], recent);
+    @memcpy(wanted[recent.len..][0..agent_file_paths.len], &agent_file_paths);
+    const wanted_count = recent.len + agent_file_paths.len;
+    var found: [wanted.len]?u32 = undefined;
+    findPaths(generation, total, wanted[0..wanted_count], found[0..wanted_count]);
+
+    var listed: usize = 0;
+    for (found[0..wanted_count], 0..) |slot, slot_index| {
+        const index = slot orelse continue;
+        if (listed == out.len) return listed;
+        if (std.mem.findScalar(?u32, found[0..slot_index], index) != null) continue;
+        out[listed] = unrankedResult(generation, index, match_spans);
+        listed += 1;
+    }
+    var index: u32 = 0;
+    while (index < total and listed < out.len) : (index += 1) {
+        if (std.mem.findScalar(?u32, found[0..wanted_count], index) != null) continue;
+        out[listed] = unrankedResult(generation, index, match_spans);
+        listed += 1;
+    }
+    return listed;
+}
+
+fn unrankedResult(generation: *const Generation, index: u32, match_spans: []MatchSpan) SearchResult {
+    return .{
+        .path = generation.pathAt(index),
+        .kind = generation.kindAt(index),
+        .matched_spans = match_spans[0..0],
+    };
+}
+
+/// Sets `found[i]` to the index of `paths[i]` among the first `total` paths,
+/// or null when the index does not hold it: by binary search in the sorted
+/// prefix, then by a scan of the paths after it.
+fn findPaths(generation: *const Generation, total: usize, paths: []const []const u8, found: []?u32) void {
+    const sorted_count = @min(total, generation.sorted_count.load(.acquire));
+    var missing: usize = 0;
+    for (paths, found) |path, *slot| {
+        slot.* = findSortedPath(generation, sorted_count, path);
+        if (slot.* == null) missing += 1;
+    }
+    var index: u32 = @intCast(sorted_count);
+    while (index < total and missing > 0) : (index += 1) {
+        const candidate = generation.pathAt(index);
+        for (paths, found) |path, *slot| {
+            if (slot.* != null or !std.mem.eql(u8, path, candidate)) continue;
+            slot.* = index;
+            missing -= 1;
+        }
+    }
+}
+
+fn findSortedPath(generation: *const Generation, sorted_count: usize, path: []const u8) ?u32 {
+    var low: usize = 0;
+    var high = sorted_count;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        switch (std.mem.order(u8, generation.pathAt(middle), path)) {
+            .lt => low = middle + 1,
+            .gt => high = middle,
+            .eq => return @intCast(middle),
+        }
+    }
+    return null;
 }
 
 // Best-alignment scoring with fzf's v2 path-scheme score. A placement's score
@@ -2040,6 +2207,11 @@ fn TestSearchBuffer(comptime capacity: usize) type {
 
         fn run(self: *@This(), index: *const FileIndex, query: []const u8) SearchError![]const SearchResult {
             const count = try index.searchTyped(query, &self.results, &self.spans);
+            return self.results[0..count];
+        }
+
+        fn runRecent(self: *@This(), index: *const FileIndex, query: []const u8, recent: []const []const u8) SearchError![]const SearchResult {
+            const count = try index.searchAtRevision(index.readableRevision(), query, recent, &self.results, &self.spans);
             return self.results[0..count];
         }
     };
@@ -3135,6 +3307,125 @@ test "Unicode search compares mixed basename and full-path scores" {
     try std.testing.expectEqual(@as(usize, 2), results.len);
     try std.testing.expectEqualStrings("docs/Ärger.txt", results[0].path);
     try std.testing.expectEqualStrings("Ärger/docs.txt", results[1].path);
+}
+
+fn expectSearchPaths(expected: []const []const u8, results: []const SearchResult) !void {
+    try std.testing.expectEqual(expected.len, results.len);
+    for (expected, results) |want, got| try std.testing.expectEqualStrings(want, got.path);
+}
+
+test "an empty query lists root agent files before the rest" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, ".gitignore\n2026-07-21-notes.md\nAGENTS.md\nCLAUDE.md\nREADME.md\ndocs/AGENTS.md\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(
+        &.{ "AGENTS.md", "CLAUDE.md", ".gitignore", "2026-07-21-notes.md", "README.md", "docs/AGENTS.md" },
+        try search.run(&index, ""),
+    );
+}
+
+test "an empty query lists recent paths newest first, then agent files, then the rest once each" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromCandidates(alloc, &.{
+        .{ .path = "AGENTS.md", .kind = .file },
+        .{ .path = "a.txt", .kind = .file },
+        .{ .path = "docs", .kind = .directory },
+        .{ .path = "src/main.zig", .kind = .file },
+    });
+
+    var search: TestSearchBuffer(8) = .{};
+    const results = try search.runRecent(&index, "", &.{ "src/main.zig", "gone.zig", "docs", "AGENTS.md" });
+    try expectSearchPaths(&.{ "src/main.zig", "docs", "AGENTS.md", "a.txt" }, results);
+    try std.testing.expectEqual(CandidateKind.directory, results[1].kind);
+
+    var small: TestSearchBuffer(2) = .{};
+    try expectSearchPaths(&.{ "src/main.zig", "docs" }, try small.runRecent(&index, "", &.{ "src/main.zig", "docs", "a.txt" }));
+}
+
+test "an empty query counts only the first recent paths" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+
+    var search: TestSearchBuffer(10) = .{};
+    const recent = [_][]const u8{ "9", "8", "7", "6", "5", "4", "3", "2", "1" };
+    try expectSearchPaths(
+        &.{ "9", "8", "7", "6", "5", "4", "3", "2", "0", "1" },
+        try search.runRecent(&index, "", &recent),
+    );
+}
+
+test "recent paths are found in the sorted prefix and after it" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "a\nb\nc\n/abs/x\nd\nb2\n");
+    try std.testing.expectEqual(@as(u32, 3), index.active_generation.?.sorted_count.load(.acquire));
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(
+        &.{ "d", "b", "/abs/x", "a", "c", "b2" },
+        try search.runRecent(&index, "", &.{ "d", "b", "/abs/x", "nope" }),
+    );
+}
+
+test "a typed query keeps an exact name match above a recent path" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "main.zig\nsrc/main_window.zig\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(&.{ "main.zig", "src/main_window.zig" }, try search.runRecent(&index, "main", &.{"src/main_window.zig"}));
+}
+
+test "a typed query ranks a recent name match above a better name match" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "src/mainly.zig\nlib/my_aim_index.zig\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(&.{ "src/mainly.zig", "lib/my_aim_index.zig" }, try search.run(&index, "mai"));
+    const results = try search.runRecent(&index, "mai", &.{"lib/my_aim_index.zig"});
+    try expectSearchPaths(&.{ "lib/my_aim_index.zig", "src/mainly.zig" }, results);
+    for (results) |result| try expectValidSearchSpans(result);
+    try std.testing.expect(results[0].matched_spans.len > 0);
+}
+
+test "a typed query does not move up a recent path that matches only in its folders" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "src/maintenance/x.zig\nmain_helpers.zig\n");
+
+    var search: TestSearchBuffer(8) = .{};
+    try expectSearchPaths(&.{ "main_helpers.zig", "src/maintenance/x.zig" }, try search.runRecent(&index, "main", &.{"src/maintenance/x.zig"}));
+}
+
+test "a typed query lets a recent name match in when it ranked below the kept results" {
+    const alloc = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    for (0..40) |number| try raw.print(alloc, "main{d}.zig\n", .{number});
+    try raw.appendSlice(alloc, "zz/m_a_i_n.zig\n");
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, raw.items);
+
+    var search: TestSearchBuffer(8) = .{};
+    const without = try search.run(&index, "main");
+    for (without) |result| try std.testing.expect(!std.mem.eql(u8, result.path, "zz/m_a_i_n.zig"));
+    const results = try search.runRecent(&index, "main", &.{"zz/m_a_i_n.zig"});
+    try std.testing.expectEqual(@as(usize, 8), results.len);
+    try std.testing.expectEqualStrings("zz/m_a_i_n.zig", results[0].path);
+    try expectValidSearchSpans(results[0]);
 }
 
 test "search with empty query returns files in index order" {
@@ -4294,13 +4585,13 @@ test "file picker readable revision captures one prefix and survives equal count
     first.ready_count.store(3, .release);
     var results: [4]SearchResult = undefined;
     var spans: [16]MatchSpan = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(revision, "txt", &results, &spans));
+    try std.testing.expectEqual(@as(usize, 1), try index.searchAtRevision(revision, "txt", &.{}, &results, &spans));
     try std.testing.expectEqualStrings("a.txt", results[0].path);
     try std.testing.expectEqual(@as(u64, 7), revision.scope_epoch);
     try std.testing.expectEqual(@as(usize, 3), index.readableRevision().count);
     try index.buildFromRaw(alloc, "d.txt\x00e.txt\x00f.txt\x00");
     try std.testing.expect(index.readableRevision().generation != revision.generation);
-    try std.testing.expectError(error.InvalidIndexData, index.searchAtRevision(revision, "txt", &results, &spans));
+    try std.testing.expectError(error.InvalidIndexData, index.searchAtRevision(revision, "txt", &.{}, &results, &spans));
 }
 
 test "file picker pending scope coalesces epochs through A B A and failed refresh" {

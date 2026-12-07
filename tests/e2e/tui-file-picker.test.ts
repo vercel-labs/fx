@@ -591,6 +591,64 @@ describe("@ file picker", () => {
   );
 
   tmuxTest(
+    "lists mentioned and edited files first, then root agent files, and keeps mentions across launches",
+    async () => {
+      const current = createFixture("fx-file-picker-recent-");
+      mkdirSync(join(current.workspace, "docs"), { recursive: true });
+      mkdirSync(join(current.workspace, "src"), { recursive: true });
+      for (const name of [".gitignore", "2026-07-21-notes.md", "AGENTS.md", "README.md", "docs/guide.md", "src/main.zig"]) {
+        writeFileSync(join(current.workspace, name), "x\n");
+      }
+      const active = await startMockFx(
+        current,
+        [
+          fakeGatewayToolCall("write_helper", "write_file", { path: "src/helper.zig", content: "pub fn help() void {}\n" }),
+          fakeGatewayFinalText("RECENT_TURN_DONE"),
+        ],
+        0,
+        { FX_PERMISSION_MODE: "full-access" },
+      );
+
+      // With no history, the root agent file comes first.
+      await active.sendLiteral("@");
+      await active.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "AGENTS.md|.gitignore|2026-07-21-notes.md",
+        TIMEOUT,
+      );
+      await clearComposer(active);
+
+      await active.sendText("Check @docs/guide.md and add a helper");
+      await active.waitForReplyAndTurnEnd("RECENT_TURN_DONE", TIMEOUT);
+      await active.sendLiteral("@");
+      await active.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "docs/guide.md|src/helper.zig|AGENTS.md",
+        TIMEOUT,
+      );
+      await clearComposer(active);
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      gateway?.stop();
+
+      // A new launch keeps the mention from the prompt history; the edit
+      // belonged to the earlier chat.
+      const next = await startMockFx(current, []);
+      await next.sendLiteral("@");
+      await next.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "docs/guide.md|AGENTS.md|.gitignore",
+        TIMEOUT,
+      );
+      await clearComposer(next);
+      expectCleanRuntime(current, next);
+      await next.sendText("/quit");
+      expect(await next.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
     "opens and selects a file while a turn is in flight",
     async () => {
       const current = createFixture("fx-file-picker-in-flight-");

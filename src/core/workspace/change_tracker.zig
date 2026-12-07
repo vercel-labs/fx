@@ -30,8 +30,11 @@ pub const UndoResult = union(enum) {
 
 pub const ChangeTracker = struct {
     stack: collections.List(FileOperation) = .empty,
+    /// The worker thread pushes while the main thread reads the paths for the
+    /// `@` picker, so every change to `stack` and that read hold it.
+    mutex: std.Io.Mutex = .init,
 
-    const max_stack_size: usize = 100;
+    pub const max_stack_size: usize = 100;
 
     pub fn deinit(self: *ChangeTracker, alloc: Allocator) void {
         for (self.stack.items) |op| freeOperation(alloc, op);
@@ -39,11 +42,15 @@ pub const ChangeTracker = struct {
     }
 
     pub fn clear(self: *ChangeTracker, alloc: Allocator) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
         for (self.stack.items) |op| freeOperation(alloc, op);
         self.stack.clearRetainingCapacity();
     }
 
     pub fn pushOperation(self: *ChangeTracker, alloc: Allocator, op: FileOperation) !void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
         if (self.stack.items.len >= max_stack_size) {
             freeOperation(alloc, self.stack.items[0]);
             _ = self.stack.orderedRemove(0);
@@ -51,10 +58,27 @@ pub const ChangeTracker = struct {
         try self.stack.append(alloc, op);
     }
 
-    pub fn undoLast(self: *ChangeTracker, alloc: Allocator) UndoResult {
-        if (self.stack.items.len == 0) return .empty;
+    /// Writes the absolute paths of the tracked edits to `out`, oldest first,
+    /// and keeps the tracker locked so they stay valid until `unlockPaths`.
+    pub fn lockPaths(self: *ChangeTracker, out: *[max_stack_size][]const u8) []const []const u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        for (self.stack.items, out[0..self.stack.items.len]) |op, *path| path.* = op.path;
+        return out[0..self.stack.items.len];
+    }
 
-        const op = self.stack.swapRemove(self.stack.items.len - 1);
+    pub fn unlockPaths(self: *ChangeTracker) void {
+        self.mutex.unlock(io_mod.getIo());
+    }
+
+    fn popLast(self: *ChangeTracker) ?FileOperation {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.stack.items.len == 0) return null;
+        return self.stack.swapRemove(self.stack.items.len - 1);
+    }
+
+    pub fn undoLast(self: *ChangeTracker, alloc: Allocator) UndoResult {
+        const op = self.popLast() orelse return .empty;
 
         switch (op.kind) {
             .write, .edit => {
@@ -209,6 +233,56 @@ test "file size limit setup restores SIGXFSZ on failure" {
     var actual: std.posix.Sigaction = std.mem.zeroes(std.posix.Sigaction);
     std.posix.sigaction(std.posix.SIG.XFSZ, null, &actual);
     try expectSignalHandlerEqual(expected, actual);
+}
+
+test "lockPaths lists the tracked paths oldest first" {
+    const alloc = std.testing.allocator;
+    var tracker: ChangeTracker = .{};
+    defer tracker.deinit(alloc);
+    for ([_][]const u8{ "/w/a.zig", "/w/b.zig" }) |path| {
+        try tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, path), .previous_content = null, .timestamp_ms = 1 });
+    }
+
+    var storage: [ChangeTracker.max_stack_size][]const u8 = undefined;
+    const paths = tracker.lockPaths(&storage);
+    defer tracker.unlockPaths();
+    try std.testing.expectEqual(@as(usize, 2), paths.len);
+    try std.testing.expectEqualStrings("/w/a.zig", paths[0]);
+    try std.testing.expectEqualStrings("/w/b.zig", paths[1]);
+}
+
+test "lockPaths reads whole paths while another thread pushes past the cap" {
+    const alloc = std.heap.smp_allocator;
+    var tracker: ChangeTracker = .{};
+    defer tracker.deinit(alloc);
+    const push_count = 5 * ChangeTracker.max_stack_size;
+
+    const Pusher = struct {
+        fn run(target: *ChangeTracker) !void {
+            var buffer: [32]u8 = undefined;
+            for (0..push_count) |number| {
+                const path = try std.mem.print(&buffer, "/w/file-{d}.zig", .{number});
+                try target.pushOperation(alloc, .{ .kind = .write, .path = try alloc.dupe(u8, path), .previous_content = null, .timestamp_ms = 1 });
+            }
+        }
+    };
+    const pusher = try std.Thread.spawn(.{}, Pusher.run, .{&tracker});
+    errdefer pusher.join();
+
+    var storage: [ChangeTracker.max_stack_size][]const u8 = undefined;
+    var reads: usize = 0;
+    while (reads < push_count) : (reads += 1) {
+        const paths = tracker.lockPaths(&storage);
+        defer tracker.unlockPaths();
+        try std.testing.expect(paths.len <= ChangeTracker.max_stack_size);
+        for (paths) |path| {
+            try std.testing.expect(std.mem.startsWith(u8, path, "/w/file-"));
+            try std.testing.expect(std.mem.endsWith(u8, path, ".zig"));
+        }
+    }
+    pusher.join();
+    try std.testing.expectEqual(ChangeTracker.max_stack_size, tracker.lockPaths(&storage).len);
+    tracker.unlockPaths();
 }
 
 test "undoLast returns empty on an initially empty stack" {

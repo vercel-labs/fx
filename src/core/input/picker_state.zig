@@ -1,6 +1,7 @@
 const std = @import("std");
 const file_picker_path = @import("file_picker_path.zig");
 const file_completion_state = @import("file_completion_state.zig");
+const recent_files = @import("recent_files.zig");
 const editor_state = @import("editor_state.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const types = @import("../shared/types.zig");
@@ -219,6 +220,9 @@ pub const State = struct {
     file_completion_index: usize = 0,
     file_completion_window_start: usize = 0,
     file_picker_episode_seen: bool = false,
+    /// The files the open `@` picker lists first, taken when it opened. Held
+    /// behind a pointer so this state's default value stays small.
+    recent_files: ?*recent_files.RecentFiles = null,
     file_listing_wait: FileListingWait = .{},
 
     pub fn initInto(self: *State) void {
@@ -232,6 +236,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.file_completion.deinit(alloc);
+        if (self.recent_files) |storage| alloc.destroy(storage);
         self.copy_completion_storage.deinit(alloc);
         self.copy_completion_all_labels.deinit(alloc);
         self.copy_completion_labels.deinit(alloc);
@@ -307,6 +312,20 @@ pub const State = struct {
         const trimmed = editor.input.items[leadingWhitespaceLen(editor.input.items)..];
         if (providerPickerPrefixLen(trimmed) == null) return;
         self.clearProviderPickerFlow();
+    }
+
+    /// Keeps `value` as the picker's recent files. Without memory for them the
+    /// picker lists no recent files, which only changes its order.
+    pub fn setRecentFiles(self: *State, alloc: Allocator, value: *const recent_files.RecentFiles) void {
+        const storage = self.recent_files orelse alloc.create(recent_files.RecentFiles) catch return;
+        storage.* = value.*;
+        self.recent_files = storage;
+    }
+
+    /// The picker's recent files as slices that borrow this state.
+    pub fn recentFilePaths(self: *const State, out: *[recent_files.max_recent_files][]const u8) []const []const u8 {
+        const storage = self.recent_files orelse return &.{};
+        return storage.paths(out);
     }
 
     pub fn resetFilePickerIndex(self: *State) void {
