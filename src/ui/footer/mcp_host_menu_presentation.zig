@@ -409,7 +409,7 @@ fn nameWidth(width: u16) usize {
 
 /// Where a row's status starts.
 fn statusStart(width: u16) usize {
-    return 2 + nameWidth(width) + 2;
+    return row_indent + nameWidth(width) + 2;
 }
 
 /// The width of the status column. It is 22, wide enough for most rows. A view with a longer row, such as a refused
@@ -497,7 +497,7 @@ fn statusFactRow(alloc: Allocator, status: []const u8, server_loads: bool, marke
 fn loadingTextRow(alloc: Allocator, text: []const u8, marker_phase: i16, width: u16) !Row {
     var row: Row = .empty;
     errdefer row.deinit(alloc);
-    const indent = @min(2, @as(usize, width));
+    const indent = @min(row_indent, @as(usize, width));
     try row.appendNTimes(alloc, ' ', indent);
     const room = @as(usize, width) - indent;
     const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);

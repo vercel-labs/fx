@@ -552,6 +552,8 @@ fn cloneClippedRow(alloc: Allocator, bytes: []const u8, width: u16) !std.ArrayLi
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, bytes, width);
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -1278,4 +1280,38 @@ test "resume menu escapes terminal control sequences in saved workspace basename
         display_width.visibleWidth(bad_text[0..bad_age]),
         display_width.visibleWidth(plain_text[0..plain_age]),
     );
+}
+
+test "a resume menu header cut at the row's edge leaves no style open" {
+    // From #4803's review: the header was cut inside a tab's style with no
+    // reset after it, so on a narrow row the next row drew in that style.
+    const alloc = std.testing.allocator;
+    const summaries = [_]session_store.SessionSummary{.{
+        .id = @constCast("one"),
+        .workspace_root = @constCast("/workspace/one"),
+        .title = @constCast("First session"),
+        .created_at_ms = 1,
+        .updated_at_ms = std.time.ms_per_min,
+        .conversation_language = .literal("en"),
+        .history_len = 4,
+    }};
+    for (std.enums.values(session_catalog.Scope)) |scope| {
+        const projection: SessionMenuProjection = .{
+            .active = true,
+            .load_state = .ready,
+            .summaries = &summaries,
+            .now_ms = 2 * std.time.ms_per_min,
+            .scope = scope,
+        };
+        var width: u16 = 1;
+        while (width <= 60) : (width += 1) {
+            errdefer std.debug.print("scope {t} at {d} columns\n", .{ scope, width });
+            var row = try composeSessionMenuRow(alloc, projection, 0, width, 10);
+            defer row.deinit(alloc);
+            var grid = try vt_emulator.Grid.init(alloc, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            try std.testing.expect(grid.current_style.eql(.{}));
+        }
+    }
 }
