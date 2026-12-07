@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -15,6 +15,7 @@ import {
   startFakeGateway,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
+import { spawnFx } from "./fx-spawn";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -1063,7 +1064,7 @@ function spawnAsk(root: Root, prompt: string, gateway: ReturnType<typeof startFa
     FX_SOUND: "0",
   };
   const env = fxChildEnv(overrides);
-  return nodeSpawn(FX_BIN, ["ask", "--json", "--yolo", "--no-save", prompt], {
+  return spawnFx(["ask", "--json", "--yolo", "--no-save", prompt], {
     cwd: root.workspace,
     env,
     stdio: ["ignore", "pipe", "pipe"],
