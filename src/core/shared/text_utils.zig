@@ -4580,6 +4580,16 @@ test "terminal-safe suffix cuts leave out the marks of the character they cut" {
     defer encoded.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("…/b", encoded.bytes);
     try std.testing.expectEqualStrings("b", encoded.bytes[encoded.basename_start..]);
+
+    // A cut that leaves out only marks leaves an empty end.
+    try std.testing.expectEqualStrings("", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}\u{0302}", 1));
+    // A basename that starts with a mark keeps it, and the start of the
+    // basename never passes the cut (#4651's ship gate: without the clamp
+    // the start underflows).
+    var mark_basename = try encodeTerminalSafePathTail(std.testing.allocator, "aaaa/\u{0301}b", 6);
+    defer mark_basename.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("…\u{0301}b", mark_basename.bytes);
+    try std.testing.expectEqualStrings("\u{0301}b", mark_basename.bytes[mark_basename.basename_start..]);
 }
 
 test "prefixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {

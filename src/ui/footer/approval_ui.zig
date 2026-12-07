@@ -1739,6 +1739,10 @@ fn approvalDraftWindow(
         before_width -|= leading_unit.cell_width;
         before_start += leading_unit.byte_len;
     }
+    // A mark is a unit of its own, so a cut that leaves out a character
+    // leaves out its marks too: they would join the choice's prefix drawn
+    // before the draft.
+    if (before_start > 0) before_start = display_width.zeroWidthMarksEnd(draft[0..safe_cursor], before_start);
 
     const after_width = max_width -| (before_width + cursor_width);
     const after = display_width.prefixByWidth(
@@ -2930,6 +2934,18 @@ test "approval panel keeps the amendment tail and cursor visible" {
     try std.testing.expect(std.mem.find(u8, row.items, "TAIL_MARKER") != null);
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[7m ") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 32);
+}
+
+test "an approval draft cut at its start leaves out the marks of the character it cuts" {
+    // From #4651's deep review: the window kept the accent of the character
+    // it left out, which joined the choice's prefix drawn before the draft.
+    const draft = "\u{6f22}\u{0301}x";
+    const cut = approvalDraftWindow(draft, draft.len, 2);
+    try std.testing.expectEqualStrings("x", cut.before);
+    // A mark of a kept character stays with it.
+    const kept_draft = "ae\u{0301}x";
+    const kept = approvalDraftWindow(kept_draft, kept_draft.len, 3);
+    try std.testing.expectEqualStrings("e\u{0301}x", kept.before);
 }
 
 test "approval amendment window follows the cursor by display units" {
