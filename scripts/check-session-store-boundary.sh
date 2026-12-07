@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# src/acp reaches a session's store only through its sink,
+# src/core/session/session_sink.zig: no file in src/acp imports the libfx
+# journal, and no code there names a store's file, field, or case, such as
+# the sink's journal or the snapshot store's state. So no code in src/acp
+# holds a journal, and every fact a session keeps names its barrier once
+# (RULES.md R6.6). The snapshot store's sites that predate the check sit on
+# the rule's list until sink PR 3b moves them. Zig's own parser reads the
+# imports and which text is code; scripts/check_boundaries.py holds the rule
+# and runs the check.
+
+set -euo pipefail
+
+# The repository root is the folder above this script's, found from the
+# script's own path with no command substitution, so a line break at the
+# end of a folder's name stays in it.
+case "${BASH_SOURCE[0]}" in
+  */*) scripts_dir="${BASH_SOURCE[0]%/*}" ;;
+  *) scripts_dir=. ;;
+esac
+CDPATH='' cd -- "$scripts_dir/.."
+
+exec python3 -B -m scripts.check_boundaries session-store

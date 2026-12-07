@@ -489,8 +489,10 @@ const UsageGetOperation = struct {
         var response = try req.receiveHead(&.{});
         var transfer_buffer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
-        const body = reader.allocRemaining(
+        // A refusal's body can quote the bearer, so it is read and freed wiped.
+        const body = secret.allocRemaining(
             self.alloc,
+            reader,
             .limited(usage_response_max_bytes),
         ) catch |err| switch (err) {
             error.StreamTooLong => return error.UsageResponseTooLarge,
@@ -498,7 +500,7 @@ const UsageGetOperation = struct {
             else => return err,
         };
         if (plainBodyCutOff(&response, body.len)) {
-            self.alloc.free(body);
+            secret.zeroAndFree(self.alloc, body);
             return error.HttpBodyCutOff;
         }
         return .{ .status = response.head.status, .body = body };
@@ -12114,6 +12116,46 @@ test "usage GET keeps the status of a 503 whose body is short" {
     var fetched = try result;
     defer fetched.deinit(alloc);
     try std.testing.expectEqual(std.http.Status.service_unavailable, fetched.status);
+}
+
+const usage_canary_bearer = "usage-bearer-canary-3276";
+/// Long enough that the body read grows past its first block.
+const usage_canary_filler: [3000]u8 = @splat('x');
+const usage_canary_body = "{\"error\":{\"message\":\"invalid token " ++ usage_canary_bearer ++ "\",\"detail\":\"" ++ usage_canary_filler[0..] ++ "\"}}";
+
+test "a usage refusal that quotes the bearer is read and freed wiped" {
+    // The read's growth gives back blocks by realloc, which shows in every
+    // build mode; the wipe in `deinit` shows only in ReleaseFast and ReleaseSmall.
+    const answer = std.fmt.comptimePrint("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{usage_canary_body.len}) ++ usage_canary_body;
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, answer);
+    const url = try server.url(std.testing.allocator, "/v1/usage");
+    defer std.testing.allocator.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = usage_canary_bearer };
+    const result = fetchUsageGet(scan.allocator(), usage_canary_bearer, null, .none, url, &cancel);
+    try server.finish();
+    var fetched = try result;
+    const read_whole = std.mem.eql(u8, usage_canary_body, fetched.body);
+    const status = fetched.status;
+    fetched.deinit(scan.allocator());
+    try std.testing.expectEqual(std.http.Status.unauthorized, status);
+    try std.testing.expect(read_whole);
+    try scan.expectWiped();
+}
+
+test "a cut-off usage answer that quotes the bearer is freed wiped" {
+    // Safe build modes overwrite every block `free` gives back, so the cut-off
+    // body's wipe shows only in ReleaseFast and ReleaseSmall builds.
+    const answer = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{usage_canary_body.len * 2}) ++ usage_canary_body;
+    var server = try raw_answer_testing.AnswerServer.start(std.testing.allocator, answer);
+    const url = try server.url(std.testing.allocator, "/v1/usage");
+    defer std.testing.allocator.free(url);
+    var cancel = std.atomic.Value(bool).init(false);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = usage_canary_bearer };
+    const result = fetchUsageGet(scan.allocator(), usage_canary_bearer, null, .none, url, &cancel);
+    try server.finish();
+    try std.testing.expectError(error.HttpBodyCutOff, result);
+    try scan.expectWiped();
 }
 
 test "usage GET reports a chunked answer cut before its last chunk as HttpChunkTruncated" {

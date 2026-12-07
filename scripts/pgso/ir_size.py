@@ -145,6 +145,7 @@ import argparse
 import bisect
 import ctypes as C
 import json
+import os
 import pathlib
 import re
 import sys
@@ -245,6 +246,7 @@ class _Skip(Exception):
 
 class Llvm:
     def __init__(self, library: pathlib.Path) -> None:
+        self.library = library
         self.lib = C.CDLL(str(library))
         f = self._fn
         self.ContextCreate = f("LLVMContextCreate", P)
@@ -422,7 +424,12 @@ class Llvm:
         self.DeleteFunction = f("LLVMDeleteFunction", None, P)
 
     def _fn(self, name, res, *args):
-        fn = getattr(self.lib, name)
+        # A library that is not libLLVM, or an LLVM without this function,
+        # has no such symbol; say so, not with a traceback.
+        try:
+            fn = getattr(self.lib, name)
+        except AttributeError as error:
+            raise PassError(f"{self.library} has no {name}; it is not the libLLVM this pass needs") from error
         fn.restype = res
         fn.argtypes = list(args)
         return fn
@@ -430,14 +437,14 @@ class Llvm:
     def load(self, path: pathlib.Path):
         ctx = self.ContextCreate()
         buf, msg, mod = P(), C.c_char_p(), P()
-        if self.CreateMemBuf(str(path).encode(), C.byref(buf), C.byref(msg)):
+        if self.CreateMemBuf(os.fsencode(path), C.byref(buf), C.byref(msg)):
             raise PassError(f"cannot read {path}")
         if self.ParseBC(ctx, buf, C.byref(mod)):
             raise PassError(f"cannot parse bitcode {path}")
         return ctx, mod
 
     def save(self, mod, path: pathlib.Path) -> None:
-        if self.WriteBC(mod, str(path).encode()):
+        if self.WriteBC(mod, os.fsencode(path)):
             raise PassError(f"cannot write bitcode {path}")
 
     def name(self, value) -> str:
@@ -2241,8 +2248,18 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return {"pass": "minsize-functions", "defined_functions": len(defined), "minsize_functions": len(small)}
 
 
+def _function_names(functions: pathlib.Path) -> set[str]:
+    """The function names listed in `functions`, one to a line. A file that is
+    not UTF-8 is a PassError, which main reports, not a traceback."""
+    try:
+        text = functions.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise PassError(f"{functions} is not UTF-8: {error}") from error
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
 def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    names = _function_names(functions)
     ctx, mod = llvm.load(source)
     marked = 0
     fn = llvm.FirstFunction(mod)
@@ -2258,7 +2275,7 @@ def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions
 
 
 def opt_size(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    names = _function_names(functions)
     ctx, mod = llvm.load(source)
     optsize = llvm.kind("optsize")
     marked = 0
@@ -2599,17 +2616,18 @@ def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -
 
 
 def _display_rule() -> Callable[[str], str]:
-    """The pgso rule for showing outside text, `runner.display_text`. The
-    error names outside text, such as the --libllvm path, and the pipeline
-    copies this script's stderr to the terminal as it comes. The script runs
-    by its path, so it finds the `scripts` package from its own place, and
-    only on the error path, which keeps a normal run's imports as they are."""
+    """The rule for showing outside text on one line, `zig_imports.display`.
+    The error names outside text, such as the --libllvm path, and the pipeline
+    copies this script's stderr to the terminal as it comes, so a line break
+    in it must not start a line of its own. The script runs by its path, so it
+    finds the `scripts` package from its own place, and only on the error
+    path, which keeps a normal run's imports as they are."""
     root = str(pathlib.Path(__file__).resolve().parents[2])
     if root not in sys.path:
         sys.path.insert(0, root)
-    from scripts.pgso.runner import display_text
+    from scripts.zig_imports import display
 
-    return display_text
+    return display
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2676,8 +2694,8 @@ def main(argv: list[str] | None = None) -> int:
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:
-        display_text = _display_rule()
-        sys.stderr.write(f"ir_size: {display_text(str(error))}\n")
+        display = _display_rule()
+        sys.stderr.write(f"ir_size: {display(str(error))}\n")
         return 1
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
     return 0

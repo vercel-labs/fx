@@ -1493,7 +1493,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       : options.customProvider && options.credentials
         ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
         : null;
-  const transportFetch = async (input, init = {}) => {
+  // The engine's requests carry its credential, such as AI Gateway's key in
+  // Authorization, and a 307 or 308 would send their body on. None follows a
+  // redirect: the core takes the 3xx as a refused request, and a browser's
+  // opaque redirect, status 0, as a failed one.
+  const transportFetch = async (input, sent = {}) => {
+    const init = { ...sent, redirect: "manual" };
     const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
     let endpoint = String(input?.url ?? input);
     let path = null;

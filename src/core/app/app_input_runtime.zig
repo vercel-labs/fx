@@ -2556,7 +2556,7 @@ pub fn Runtime(comptime App: type) type {
                 try app.writeDomainNotice(.{
                     .topic = "session",
                     .tone = .@"error",
-                    .body = "Unable to fork the session.",
+                    .body = config_runtime.modelNotSelectedMessage(err) orelse "Unable to fork the session.",
                 }, true);
                 app.shell.render_requests.request(.footer);
                 return true;

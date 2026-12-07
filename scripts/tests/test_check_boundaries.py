@@ -70,6 +70,8 @@ NAMED_FILES = (
     ),
     # The files whose raw thread starts the thread-start rule lists.
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
+    # The files whose snapshot store sites the session-store rule lists.
+    *dict.fromkeys(path for path, _name in check_boundaries.SESSION_STORE_SITES_BEFORE),
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -156,7 +158,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing", "turn-settings", "capability-resolver", "copy-before-free"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "session-store", "process-door", "thread-start", "tmux-door", "gateway-routing", "turn-settings", "capability-resolver", "copy-before-free"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -954,6 +956,109 @@ class GatewayRoutingTests(unittest.TestCase):
         for line in (5, 10, 12):
             self.assertNotIn(f"src/core/app/agent.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"model_capabilities.zig:", result.stderr)
+
+
+class SessionStoreTests(unittest.TestCase):
+    # The snapshot store sites the session-store rule listed when it landed
+    # (sink PR 3a). The list may only shrink, and sink PR 3b empties it.
+    SITES_AT_START = frozenset(
+        {
+            ("src/acp/prompt.zig", "handlePromptWithInputId"),
+            ("src/acp/prompt.zig", "persistAcpHistoryTurn"),
+            ("src/acp/prompt.zig", "commitContextCompaction"),
+            ("src/acp/server.zig", "ActiveSessionState"),
+            ("src/acp/server.zig", "destroyActiveSession"),
+            ("src/acp/server.zig", "storeSessionUltrafast"),
+            ("src/acp/server.zig", "storeSessionFast"),
+            ("src/acp/sessions.zig", "js_host_session_store"),
+            ("src/acp/sessions.zig", "handleNewWasmSession"),
+            ("src/acp/sessions.zig", "commitWasmSessionLocked"),
+            ("src/acp/sessions.zig", "commitWasmUltrafastPreference"),
+            ("src/acp/sessions.zig", "handleLoadWasmSession"),
+            ("src/acp/sessions.zig", "handleListWasmSessions"),
+            ("src/acp/sessions.zig", "handleRemoveWasmSession"),
+            ("src/acp/sessions.zig", "sendActiveSessionInfoUpdate"),
+        }
+    )
+
+    def test_the_listed_snapshot_sites_only_shrink(self) -> None:
+        listed = check_boundaries.SESSION_STORE_SITES_BEFORE
+        self.assertEqual(len(listed), len(set(listed)))
+        self.assertLessEqual(set(listed), self.SITES_AT_START)
+
+    def test_a_store_field_or_a_journal_reach_in_src_acp_is_found(self) -> None:
+        listed_path, listed_name = ("src/acp/server.zig", "destroyActiveSession")
+        self.assertIn((listed_path, listed_name), check_boundaries.SESSION_STORE_SITES_BEFORE)
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": (
+                    'const libfx_journal = @import("../core/session/libfx_journal.zig");\n'
+                    "fn read(session: anytype) bool {\n"
+                    "    return session.wasm_state != null;\n"
+                    "}\n"
+                    "fn reach(session: anytype) void {\n"
+                    "    _ = session.sink.journal;\n"
+                    "    const log = session.sink\n"
+                    "        .journal.log;\n"
+                    "    _ = log;\n"
+                    "}\n"
+                    "fn match(session: anytype) void {\n"
+                    "    switch (session.sink) {\n"
+                    "        .journal => |journaled| _ = journaled,\n"
+                    "        else => {},\n"
+                    "    }\n"
+                    '    _ = @field(session.sink, "journal");\n'
+                    "    session.sink = .{ .journal = .{ .log = undefined } };\n"
+                    "}\n"
+                    "// session.wasm_state and session.sink.journal in a comment\n"
+                    'const message = "libfx journal is already open";\n'
+                    "fn flush(state: anytype) void {\n"
+                    "    _ = beginOutboundRequest(state, .journal);\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    _ = session.wasm_revision;\n"
+                    "}\n"
+                    "fn alias(session: anytype) void {\n"
+                    "    const store = session.sink;\n"
+                    "    const held = store.journal;\n"
+                    "    held.log.dropOutsideWindow(undefined, undefined, undefined);\n"
+                    "}\n"
+                    "fn any(session: anytype) void {\n"
+                    "    switch (session.sink) {\n"
+                    "        inline else => |payload| _ = payload,\n"
+                    "    }\n"
+                    "}\n"
+                    "fn indirect(session: anytype) void {\n"
+                    "    const ptr = &session.sink;\n"
+                    "    _ = ptr.*.journal;\n"
+                    "    const maybe: ?@TypeOf(session.sink) = session.sink;\n"
+                    "    _ = maybe.?.journal;\n"
+                    '    const field_name = "journal";\n'
+                    "    _ = @field(session.sink, field_name);\n"
+                    "}\n"
+                ),
+                # A listed site keeps only the snapshot store's names: a
+                # journal reach there is found too.
+                listed_path: (
+                    f"fn {listed_name}(active: anytype) void {{\n"
+                    "    _ = active.wasm_state;\n"
+                    "    active.sink.journal.log.startYieldClock(null);\n"
+                    "}\n"
+                ),
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    _ = sink.journal.log;\n}\n",
+            }
+        )
+        result = repo.check("session-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
+        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33, 39, 41, 42):
+            self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
+        self.assertIn(f"{listed_path}:3: ".encode(), result.stderr)
+        # A comment, a string that only reads like a name, another .journal,
+        # a test, a listed site's snapshot field, and the sink itself are not.
+        for line in (b"new.zig:19:", b"new.zig:20:", b"new.zig:22:", b"new.zig:25:", f"{listed_path}:2:".encode(), b"session_sink.zig:"):
+            self.assertNotIn(line, result.stderr)
 
 
 class ThreadStartTests(unittest.TestCase):

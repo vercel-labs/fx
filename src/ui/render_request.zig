@@ -106,6 +106,9 @@ pub const RenderRequestState = struct {
     frame_admission_block_depth: usize = 0,
     resize_dirty: bool = false,
     resize_apply_after_ms: i64 = 0,
+    /// A light frame drew a resize and its settled reflow is owed, until
+    /// the reset that carries it is requested. Whether that reset is still
+    /// queued is `resize_runtime.settledResetQueued`, not this flag.
     pending_settled_width_reflow: bool = false,
     committed_animation_phase: i16 = -8,
     animation_next_deadline_ms: i64 = 0,

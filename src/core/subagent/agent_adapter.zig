@@ -1797,6 +1797,8 @@ const RoutedChildForTest = struct {
     store_calls: usize = 0,
     /// Why the run failed, when it did.
     failure: ?types.ModelFailureDiagnostic = null,
+    /// The error the run returned: `ProviderFailed` or `Cancelled`.
+    run_error: ?execution.ServiceError = null,
     rule_calls: usize = 0,
     rule_saw_raw_transport: bool = false,
 
@@ -1881,6 +1883,62 @@ const RoutedChildCase = struct {
     host_rule: bool = false,
     /// The Gateway key the libfx host hands fx, if any.
     host_gateway_key: ?[]const u8 = "host-gateway-key",
+    /// A test's own route rule, in place of the host's.
+    rule: ?RouteCredential = null,
+    /// When the parent's credential is due for a refresh; null when never.
+    credential_refresh_after_ms: ?i64 = null,
+};
+
+/// A refresh time long past, so the parent's credential is due now.
+const refresh_long_past_ms: i64 = 1;
+/// A refresh time in 2100, so the parent's credential is not yet due.
+const refresh_far_future_ms: i64 = 4102444800000;
+
+/// A route rule that keeps the child's copy until its refresh time and then
+/// makes a new credential, as ACP's `server.credentialFits` does. It records
+/// the copy it got.
+const RefreshingRuleForTest = struct {
+    calls: usize = 0,
+    seen_refresh_after_ms: ?i64 = null,
+
+    fn rule(self: *RefreshingRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        alloc: Allocator,
+        _: oauth_transport.Provider,
+        _: model_provider.ProviderId,
+        copy: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *RefreshingRuleForTest = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        self.seen_refresh_after_ms = copy.refresh_after_ms;
+        const refresh_after_ms = copy.refresh_after_ms orelse return null;
+        if (refresh_after_ms > io_mod.milliTimestamp()) return null;
+        return .{ .token = try alloc.dupe(u8, "refreshed-key"), .source = copy.source.? };
+    }
+};
+
+/// A route rule that fails with `err`.
+const FailingRuleForTest = struct {
+    err: RouteCredentialError,
+
+    fn rule(self: *FailingRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        _: Allocator,
+        _: oauth_transport.Provider,
+        _: model_provider.ProviderId,
+        _: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *FailingRuleForTest = @ptrCast(@alignCast(raw));
+        return self.err;
+    }
 };
 
 /// A libfx host's rule for a child's route, in the shape of ACP's
@@ -2035,7 +2093,8 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .system_prompt = "",
         .context_registry = registry,
         .context_enabled = false,
-        .route_credential = if (case.host_rule) host_rule.rule() else null,
+        .route_credential = case.rule orelse if (case.host_rule) host_rule.rule() else null,
+        .credential_refresh_after_ms = case.credential_refresh_after_ms,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("routed-message"),
@@ -2043,10 +2102,13 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .content = @constCast("hello"),
         .created_at_ms = 0,
     };
-    const outcome = run(config, &turn, message, admission, &cancel) catch |err| {
-        if (err != error.ProviderFailed) return err;
-        observed.failure = turn.failureDiagnostic();
-        return observed;
+    const outcome = run(config, &turn, message, admission, &cancel) catch |err| switch (err) {
+        error.ProviderFailed, error.Cancelled => {
+            observed.run_error = err;
+            observed.failure = turn.failureDiagnostic();
+            return observed;
+        },
+        else => return err,
     };
     try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
     observed.rule_calls = host_rule.calls;
@@ -2108,4 +2170,50 @@ test "a child whose route rule finds no credential fails as a missing credential
     });
     try std.testing.expectEqual(@as(usize, 0), gateway.requests);
     try std.testing.expectEqualStrings("model_credential_missing: parent-model", gateway.failure.?.view());
+}
+
+test "a child whose parent's credential is due for a refresh sends a new one, and keeps it before then" {
+    var due: RefreshingRuleForTest = .{};
+    const refreshed = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .rule = due.rule(),
+        .credential_refresh_after_ms = refresh_long_past_ms,
+    });
+    try std.testing.expectEqual(@as(usize, 1), due.calls);
+    try std.testing.expectEqual(@as(?i64, refresh_long_past_ms), due.seen_refresh_after_ms);
+    try std.testing.expectEqual(@as(usize, 1), refreshed.requests);
+    try std.testing.expectEqualStrings("refreshed-key", refreshed.secret());
+
+    var not_due: RefreshingRuleForTest = .{};
+    const kept = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .rule = not_due.rule(),
+        .credential_refresh_after_ms = refresh_far_future_ms,
+    });
+    try std.testing.expectEqual(@as(?i64, refresh_far_future_ms), not_due.seen_refresh_after_ms);
+    try std.testing.expectEqual(@as(usize, 1), kept.requests);
+    try std.testing.expectEqualStrings("gateway-key", kept.secret());
+}
+
+test "a cancel during a child's route credential ends the run as a cancel with no failure" {
+    var cancelled: FailingRuleForTest = .{ .err = error.Cancelled };
+    const observed = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5", .rule = cancelled.rule() });
+    try std.testing.expectEqual(@as(?execution.ServiceError, error.Cancelled), observed.run_error);
+    try std.testing.expect(observed.failure == null);
+    try std.testing.expectEqual(@as(usize, 0), observed.requests);
+}
+
+test "a child whose route credential fails names the error and sends nothing" {
+    for ([_]RouteCredentialError{ error.CredentialTemporarilyUnavailable, error.CredentialStorageUnavailable }) |err| {
+        var failing: FailingRuleForTest = .{ .err = err };
+        const observed = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5", .rule = failing.rule() });
+        try std.testing.expectEqual(@as(?execution.ServiceError, error.ProviderFailed), observed.run_error);
+        var expected_buf: [128]u8 = undefined;
+        const expected = try std.mem.print(&expected_buf, "model_credential_resolution_failed: {s}", .{@errorName(err)});
+        const failure = observed.failure orelse return error.TestExpectedFailureDiagnostic;
+        try std.testing.expectEqualStrings(expected, failure.view());
+        try std.testing.expectEqual(@as(usize, 0), observed.requests);
+    }
 }

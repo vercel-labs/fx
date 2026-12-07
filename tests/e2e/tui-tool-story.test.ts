@@ -621,6 +621,40 @@ function linksTo(tape: string, name: string): boolean {
   return new RegExp(`\\x1b\\]8;;file://[^\\x1b]*/${escaped}\\x1b\\\\`).test(readFileSync(tape).toString("latin1"));
 }
 
+// From #4613's deep review: a cut command row drew its "…" in the color of
+// the highlighted token that the cut leaves out.
+test.skipIf(!tmuxAvailable())(
+  "a cut command row draws its marker in the row's style, not the style of the token it leaves out",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(join(root.workspace, "a.zig"), "pub const a = 1;\n");
+    // At 29 columns, "└ Ran echo alpha_beta_gamma " takes 28, so the cut
+    // falls right before the quoted argument, which has a color of its own.
+    const steps: StoryStep[] = [
+      { at: 0, calls: [{ name: "read_file", input: { path: "a.zig" } }, sh("echo alpha_beta_gamma 'hello world'")] },
+      { at: 2, text: "CUT_ROW_DONE" },
+    ];
+    const gateway = startStoryGateway(steps);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: { ...storyEnv(root, gateway), NO_COLOR: undefined }, width: 29, height: 24 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("read and echo");
+    await session.waitForReplyAndTurnEnd("CUT_ROW_DONE", TIMEOUT);
+    const grid = await session.capturePaneGrid();
+    expect(grid.some((line) => line.includes("Ran echo alpha_beta_gamma …")), grid.join("\n")).toBe(true);
+    // The row is highlighted, and no sequence comes between its last drawn
+    // character and the marker.
+    const escapes = (await session.capturePaneEscapes()).split("\n");
+    const row = escapes.find((line) => line.includes("alpha_beta_gamma") && line.includes("…"));
+    expect(row, escapes.join("\n")).toBeDefined();
+    expect(row).toContain("\x1b[");
+    expect(row).toContain("alpha_beta_gamma …");
+  },
+  TIMEOUT,
+);
+
 test.skipIf(!tmuxAvailable())(
   "edits of one file named in several ways share one row, and file names link to their files, also after resume",
   async () => {

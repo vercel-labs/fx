@@ -101,12 +101,20 @@ def display_text(text: str) -> str:
     return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in text.split("\n"))
 
 
+PROGRESS_PREFIX = "[pgso] "
+
+
 def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
-    """Writes one progress line. Its message often names outside text, such
+    """Writes one progress entry. Its message often names outside text, such
     as a command's arguments, a log path under TMPDIR, or a tool's error, so
     it goes through display_text here, once for every caller. Text a caller
-    already escaped stays the same, because display() leaves a backslash."""
-    show(sys.stdout, f"[pgso] {display_text(message)}\n", give_up)
+    already escaped stays the same, because display() leaves a backslash.
+
+    A message of several lines, such as git's advice, keeps its lines, and
+    each line after the first is indented under the prefix, so a line break
+    in outside text cannot start a line that looks like a progress entry."""
+    shown = display_text(message).replace("\n", "\n" + " " * len(PROGRESS_PREFIX))
+    show(sys.stdout, f"{PROGRESS_PREFIX}{shown}\n", give_up)
 
 
 def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:

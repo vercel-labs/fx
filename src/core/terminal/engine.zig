@@ -33,6 +33,15 @@ const max_csi_intermediates: usize = 2;
 /// The longest OSC or DCS payload the engine reads; a longer one fails the
 /// feed with `error.ControlStringTooLarge`.
 pub const max_string_bytes: usize = 4096;
+
+/// Whether an OSC 8 link to `uri` with `params` fits the payload the engine
+/// reads: `8;`, the parameters, `;`, and the address. A writer links only an
+/// address that fits, so its link reaches every grid that reads its bytes,
+/// such as the transcript's, a recording's, and a frame's, and none of them
+/// drops it or fails on it.
+pub fn linkFits(params: []const u8, uri: []const u8) bool {
+    return "8;".len + params.len + ";".len + uri.len <= max_string_bytes;
+}
 const max_sync_bytes: usize = 1024 * 1024;
 const max_pool_entries: usize = 65_535;
 const hyperlink_compact_interval: usize = 256;
@@ -2375,6 +2384,9 @@ pub const Grid = struct {
             self.csi_intermediate_count > max_csi_intermediates or
             self.osc_buffer.items.len > max_string_bytes or
             self.dcs_buffer.items.len > max_string_bytes or
+            // A checkpoint keeps the string's start but not that it is
+            // dropped, so a restored grid would apply that start at its end.
+            self.string_dropped or
             self.sync_buffer.items.len > max_sync_bytes or
             self.utf8_len > self.utf8_expected or
             self.utf8_expected > self.utf8_buffer.len or
@@ -2577,7 +2589,8 @@ pub const Grid = struct {
 
     /// Produce a deep copy of the cell grid. Cursor and parser state
     /// are reset to initial values — the clone is intended as a
-    /// frame-buffer snapshot, not a resume point for the emulator.
+    /// frame-buffer snapshot, not a resume point for the emulator. It keeps
+    /// `over_limit`.
     pub fn clone(self: Grid, alloc: Allocator) !Grid {
         const cells = try alloc.alloc(Cell, self.cells.len);
         errdefer alloc.free(cells);
@@ -2622,6 +2635,9 @@ pub const Grid = struct {
             .next_hyperlink_compaction_at = self.next_hyperlink_compaction_at,
             .combining_suffix_pool = suffix_pool,
             .combining_pool_bytes = self.combining_pool_bytes,
+            // The copy reads on as its grid does, such as the transcript's
+            // shadow, whose copies take the next frames.
+            .over_limit = self.over_limit,
         };
     }
 
@@ -5710,6 +5726,56 @@ test "a grid that drops what passes its limits draws on past a long link, string
     linked.over_limit = .drop;
     try linked.feed(fits ++ "g" ++ close);
     try testing.expect(linked.cellAt(1, 1).?.style.hyperlink_id != 0);
+}
+
+test "a checkpoint refuses a grid inside a string it drops, and takes it once the string ends" {
+    const alloc = testing.allocator;
+    var grid = try Grid.init(alloc, 10, 1);
+    defer grid.deinit();
+    grid.over_limit = .drop;
+    try grid.feed("a\x1b]8;;https://example.com/" ++ text_utils.repeat("x", max_string_bytes));
+    // A restored grid would not know the string is dropped, and would open
+    // its first 4096 bytes as a link at its end.
+    try testing.expectError(error.InvalidEngineCheckpoint, grid.checkpointPayload(alloc));
+    try grid.feed("\x1b\\b");
+    const payload = try grid.checkpointPayload(alloc);
+    defer alloc.free(payload);
+    var restored = try Grid.restoreCheckpoint(alloc, payload);
+    defer restored.deinit();
+    try restored.feed("c");
+    for (1..4) |col| try testing.expectEqual(@as(u32, 0), restored.cellAt(1, @intCast(col)).?.style.hyperlink_id);
+}
+
+test "a clone reads past the limits as its grid does" {
+    const alloc = testing.allocator;
+    const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", max_string_bytes) ++ "\x1b\\";
+    var dropping = try Grid.init(alloc, 10, 1);
+    defer dropping.deinit();
+    dropping.over_limit = .drop;
+    var copy = try dropping.clone(alloc);
+    defer copy.deinit();
+    try copy.feed("a" ++ long_link ++ "b");
+    var strict = try Grid.init(alloc, 10, 1);
+    defer strict.deinit();
+    var strict_copy = try strict.clone(alloc);
+    defer strict_copy.deinit();
+    try testing.expectError(error.ControlStringTooLarge, strict_copy.feed(long_link));
+}
+
+test "linkFits says which links a grid reads whole" {
+    const alloc = testing.allocator;
+    inline for (.{ "", "id=fx-mcp-sign-in" }) |params| {
+        const room = max_string_bytes - "8;".len - params.len - ";".len;
+        const fits = text_utils.repeat("u", room);
+        const longer = fits ++ "u";
+        try testing.expect(linkFits(params, fits));
+        try testing.expect(!linkFits(params, longer));
+        var grid = try Grid.init(alloc, 4, 1);
+        defer grid.deinit();
+        try grid.feed("\x1b]8;" ++ params ++ ";" ++ fits ++ "\x1b\\a\x1b]8;;\x1b\\");
+        try testing.expect(grid.cellAt(1, 1).?.style.hyperlink_id != 0);
+        try testing.expectError(error.ControlStringTooLarge, grid.feed("\x1b]8;" ++ params ++ ";" ++ longer ++ "\x1b\\"));
+    }
 }
 
 fn checkOwnedEngineAllocationFailures(alloc: Allocator) !void {
