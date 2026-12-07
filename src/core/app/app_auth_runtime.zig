@@ -1130,7 +1130,7 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("auth", "provider picker publication dropped destination={t} reason=work_in_progress", .{action.destination});
                         if (comptime @hasField(App, "input_runtime")) {
                             if (app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null) {
-                                app.input_runtime.picker.dismissInlinePicker(.provider);
+                                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                             }
                         }
                         return;
@@ -1155,7 +1155,7 @@ pub fn Runtime(comptime App: type) type {
                         if (action.destination != .auth_picker and
                             app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null)
                         {
-                            app.input_runtime.picker.dismissInlinePicker(.provider);
+                            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                         }
                     }
                     try writeAuthNotice(app, .{
@@ -1853,10 +1853,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginCodexSignInForProviderSwitch(app: *App) !void {
+        fn beginCodexSignInForProviderSwitch(app: *App, agent: *AppAgent) !void {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openChatGptSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Codex login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .chatgpt_subscription, err);
                 return;
@@ -1866,10 +1867,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn beginGrokSignInForProviderSwitch(app: *App) !void {
+        fn beginGrokSignInForProviderSwitch(app: *App, agent: *AppAgent) !void {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGrokSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "Grok login failed err={s}", .{@errorName(err)});
                 try writeLoginError(app, .grok_subscription, err);
                 return;
@@ -2355,8 +2357,8 @@ pub fn Runtime(comptime App: type) type {
             if (task.credential == null and !hostManagesAuth(app)) {
                 if (request.allow_login) {
                     switch (target) {
-                        .codex => try beginCodexSignInForProviderSwitch(app),
-                        .grok => try beginGrokSignInForProviderSwitch(app),
+                        .codex => try beginCodexSignInForProviderSwitch(app, agent),
+                        .grok => try beginGrokSignInForProviderSwitch(app, agent),
                         .google => {
                             prepareApiKeyInputBoundary(app);
                             app.auth.openGoogleApiKeyPicker(app.alloc);
@@ -3734,20 +3736,37 @@ const TestModelCache = struct {
 
 const BusySignInAuth = struct {
     start_count: usize = 0,
+    /// Each sign-in fails to start, as when its callback port is taken.
+    fail_start: bool = false,
+
+    fn start(self: *BusySignInAuth) !bool {
+        self.start_count += 1;
+        if (self.fail_start) return error.AddressInUse;
+        return true;
+    }
 
     fn openChatGptSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
-        self.start_count += 1;
-        return true;
+        return self.start();
     }
 
     fn openGrokSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
-        self.start_count += 1;
-        return true;
+        return self.start();
     }
 
     fn openGoogleSignInPickerFromRoot(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
-        self.start_count += 1;
-        return true;
+        return self.start();
+    }
+
+    fn openChatGptSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
+    fn openGrokSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
+    }
+
+    fn openGoogleSignInPickerForProviderSwitch(self: *BusySignInAuth, _: std.mem.Allocator) !bool {
+        return self.start();
     }
 
     fn signInBrowserUrlAlloc(_: *BusySignInAuth, _: std.mem.Allocator) !?[]u8 {
@@ -3775,9 +3794,14 @@ const BusySignInApp = struct {
     shell: struct { render_requests: TestRenderRequests = .{} } = .{},
     notice_count: usize = 0,
     flush_count: usize = 0,
+    retry_cancel_count: usize = 0,
 
     fn deinit(self: *BusySignInApp) void {
         self.selected_model.deinit(self.alloc);
+    }
+
+    pub fn cancelPromptRetryAfterAuth(self: *BusySignInApp, _: anytype) void {
+        self.retry_cancel_count += 1;
     }
 
     fn writeDomainNotice(self: *BusySignInApp, _: types.SemanticNotice, _: bool) !void {
@@ -3824,6 +3848,30 @@ test "interactive subscription sign-in rejects active and queued work before OAu
             try std.testing.expectEqual(@as(usize, 0), app.flush_count);
             try std.testing.expectEqual(@as(usize, 1), app.notice_count);
         }
+    }
+}
+
+test "every sign-in that fails to start lets the prompts waiting for it go, a provider switch's too" {
+    const Start = enum { codex, grok, google, google_picker, codex_switch, grok_switch };
+    for (std.enums.values(Start)) |start| {
+        var app: BusySignInApp = .{};
+        defer app.deinit();
+        app.auth.fail_start = true;
+
+        switch (start) {
+            .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
+            .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
+            .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
+            .google_picker => try Runtime(BusySignInApp).beginGoogleSignInForProviderPicker(&app, (&app).agent()),
+            .codex_switch => try Runtime(BusySignInApp).beginCodexSignInForProviderSwitch(&app, (&app).agent()),
+            .grok_switch => try Runtime(BusySignInApp).beginGrokSignInForProviderSwitch(&app, (&app).agent()),
+        }
+
+        try std.testing.expectEqual(@as(usize, 1), app.auth.start_count);
+        // The waiting prompt and the prompts held behind it leave, with one counted notice.
+        try std.testing.expectEqual(@as(usize, 1), app.retry_cancel_count);
+        // The sign-in's own error.
+        try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     }
 }
 
@@ -4428,13 +4476,13 @@ test "provider picker preserves type-ahead cursor undo and dismissal through inv
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
         try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         _ = app.input_runtime.edit_state.setCursor(prefix.len + 2);
-        app.input_runtime.picker.dismissInlinePicker(.provider);
+        app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
 
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings(if (login) "/login codex" else "/provider codex", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(prefix.len + 2, app.input_runtime.edit_state.cursor);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expect(try app.input_runtime.undoState().undo(app.alloc));
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
     }
@@ -4453,7 +4501,7 @@ test "provider inventory completion does not reclaim a changed composer" {
 
         try std.testing.expectEqualStrings("/model other", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 8), app.input_runtime.edit_state.cursor);
-        try std.testing.expect(!app.input_runtime.picker.isInlinePickerSuppressed(.provider));
+        try std.testing.expect(!app.input_runtime.picker.isInlinePickerHidden(&app.input_runtime.edit_state));
     }
 }
 
@@ -4493,7 +4541,7 @@ test "provider picker stays dismissed when work starts during inventory refresh"
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     }
 }
@@ -4582,7 +4630,7 @@ test "login inventory failure leaves the picker closed and reports one error" {
 
     try std.testing.expect(!app.auth.picker_opened);
     try std.testing.expectEqualStrings("/login codex", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     try std.testing.expect(std.mem.find(
         u8,
