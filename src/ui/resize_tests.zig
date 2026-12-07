@@ -12426,6 +12426,9 @@ const FillStepAt = struct {
     raw_rows: usize = 0,
     /// The terminal's new width, applied before the frame as a resize is.
     resize_cols: ?u16 = null,
+    /// Esc's lines: "Cancelling…" lands as the replaceable last row, and
+    /// "Cancelled" replaces it in place.
+    cancel: enum { none, cancelling, cancelled } = .none,
     cut: ?PartialFrameSink = null,
 };
 
@@ -12475,6 +12478,11 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 try screen.grid.resize(cols, 12);
                 try h.vt.resize(cols, 12);
                 try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, 12, 4), true);
+            }
+            switch (step.cancel) {
+                .none => {},
+                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics),
+                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
             }
             cut = step.cut;
         };
@@ -12674,6 +12682,22 @@ test "a resize between a cut after the last history slice and its recovery, then
         .{ .frame = 1, .cut = .{ .file = undefined, .leave = 8 } },
         .{ .frame = 2, .cut = .{ .file = undefined, .accept = 0 } },
         .{ .frame = 3, .resize_cols = 52, .raw_rows = 1 },
+        .{ .frame = 4, .live_rows = 2 },
+    });
+}
+
+test "Esc's Cancelling row replaced in the middle of a resumed fill keeps every owed row owed" {
+    // "Cancelled" replaces the live "Cancelling…" row while history rows are
+    // still owed above the view. Only the live view changes, so the debt
+    // stays and every history row still lands once
+    // (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace).
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .cancel = .cancelled },
+    });
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cancel = .cancelling },
+        .{ .frame = 3, .cancel = .cancelled, .live_rows = 1 },
         .{ .frame = 4, .live_rows = 2 },
     });
 }
