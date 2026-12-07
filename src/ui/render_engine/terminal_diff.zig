@@ -5431,8 +5431,8 @@ fn expectGridsMatch(terminal: vt_emulator.Grid, shadow: vt_emulator.Grid) !void 
             defer got.deinit(std.testing.allocator);
             try terminal.rowTextTrimmed(row, &want);
             try shadow.rowTextTrimmed(row, &got);
-            std.debug.print("row {d}: the terminal holds \"{s}\", the shadow \"{s}\"\n", .{ row, want.items, got.items });
-            return error.TestShadowOffTerminal;
+            try std.testing.expectEqualStrings(want.items, got.items);
+            return error.TestShadowRowCellsDiffer;
         }
     }
     try std.testing.expectEqual(terminal.cursor_row, shadow.cursor_row);
