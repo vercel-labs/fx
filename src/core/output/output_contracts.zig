@@ -1842,14 +1842,150 @@ pub const ThemeListSnapshot = struct {
     }
 };
 
-/// One reason a theme does not show as it is set.
+/// One problem with a theme: why its value does not show as set, or a key
+/// or value in its file. `fx theme show` and `fx theme check` list these.
 pub const ThemeProblemSnapshot = struct {
     /// The file the problem is in, or null when there is no file.
     file: ?[]const u8 = null,
-    /// `error` when fx shows other colors instead, `warning` when it does so
-    /// by design, such as for a theme with no file for this mode.
+    /// Where in the file, as `colors.divider`; null for the whole file or
+    /// the whole value, and then `why` is a whole sentence.
+    key: ?[]const u8 = null,
+    /// `error` when fx shows other colors instead, `warning` when it
+    /// ignores a key or does without colors by design.
     level: []const u8,
+    /// Why, after `key` and `value` when there is a key.
     why: []const u8,
+    /// The reason from the parser's closed set, as `unknown_key`.
+    issue: ?[]const u8 = null,
+    /// The string the key holds, when it holds one.
+    value: ?[]const u8 = null,
+    /// The closest key fx reads, for one it does not.
+    suggestion: ?[]const u8 = null,
+
+    fn isError(self: ThemeProblemSnapshot) bool {
+        return std.mem.eql(u8, self.level, "error");
+    }
+
+    /// `colors.divider "red" is not a color: ...; did you mean ...?`, or
+    /// `why` alone when there is no key.
+    fn writeSentence(self: ThemeProblemSnapshot, w: *std.Io.Writer, arena: Allocator) !void {
+        const key = self.key orelse return writeSafeInline(w, arena, self.why, 1024);
+        try writeSafeInline(w, arena, key, 256);
+        if (self.value) |value| {
+            try w.writeAll(" \"");
+            try writeSafeInline(w, arena, value, 256);
+            try w.writeByte('"');
+        }
+        try w.writeByte(' ');
+        try writeSafeInline(w, arena, self.why, 1024);
+        if (self.suggestion) |name| try w.print("; did you mean {s}?", .{name});
+    }
+
+    fn writeJson(self: ThemeProblemSnapshot, j: *JsonOut) !void {
+        try j.obj(.{
+            .file = self.file,
+            .key = self.key,
+            .level = self.level,
+            .why = self.why,
+            .issue = self.issue,
+            .value = self.value,
+            .suggestion = self.suggestion,
+        });
+    }
+};
+
+/// One file `fx theme check` read.
+pub const ThemeFileCheckSnapshot = struct {
+    file: []const u8,
+    /// The mod that has the file, or null.
+    mod: ?[]const u8 = null,
+    /// `light` or `dark`; null when it does not load.
+    mode: ?[]const u8,
+    problems: []const ThemeProblemSnapshot = &.{},
+    /// Problems past the report's limit, counted and not listed.
+    left_out: usize = 0,
+};
+
+pub const ThemeCheckSnapshot = struct {
+    /// The name or path checked.
+    target: []const u8,
+    /// `loads`, `broken`, `missing`, `shipped`, `reserved`, or `in_two_mods`.
+    outcome: []const u8,
+    /// The last line of text output, which says the outcome.
+    summary: []const u8,
+    files: []const ThemeFileCheckSnapshot = &.{},
+    /// Problems with the name itself, in no file, such as no theme by it.
+    problems: []const ThemeProblemSnapshot = &.{},
+    errors: usize = 0,
+    warnings: usize = 0,
+
+    pub fn render(self: ThemeCheckSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeCheckSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const w = &out.writer;
+        for (self.files) |file| {
+            try writeSafeInline(w, arena, file.file, 1024);
+            if (file.mode) |mode| try w.print(", {s}", .{mode});
+            try w.writeByte('\n');
+            for (file.problems) |problem| {
+                try w.writeAll(if (problem.isError()) "  error    " else "  warning  ");
+                try problem.writeSentence(w, arena);
+                try w.writeByte('\n');
+            }
+            if (file.left_out > 0) try w.print("  and {d} more\n", .{file.left_out});
+        }
+        try writeSafeInline(w, arena, self.summary, 4096);
+        try w.writeByte('\n');
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeCheckSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{
+            .kind = strVal("theme_check"),
+            .target = self.target,
+            .outcome = self.outcome,
+            .summary = self.summary,
+            .errors = self.errors,
+            .warnings = self.warnings,
+        });
+        try j.beginArrayField("files");
+        for (self.files, 0..) |file, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try j.obj(.{ .file = file.file, .mod = file.mod, .mode = file.mode, .left_out = file.left_out });
+        }
+        try j.endArray();
+        try j.beginArrayField("problems");
+        var first = true;
+        for (self.problems) |problem| {
+            if (!first) try j.w.writeByte(',');
+            first = false;
+            try problem.writeJson(&j);
+        }
+        for (self.files) |file| {
+            for (file.problems) |problem| {
+                if (!first) try j.w.writeByte(',');
+                first = false;
+                try problem.writeJson(&j);
+            }
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
 };
 
 /// The theme a run uses, as `fx theme show` reports it.
@@ -1873,6 +2009,8 @@ pub const ThemeShowSnapshot = struct {
     /// `pin`, `colorfgbg`, or `unknown`.
     terminal_mode_from: []const u8,
     problems: []const ThemeProblemSnapshot = &.{},
+    /// Problems past the report's limit, counted and not listed.
+    left_out: usize = 0,
 
     pub fn render(self: ThemeShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -1920,10 +2058,11 @@ pub const ThemeShowSnapshot = struct {
             try w.writeAll("unknown: nothing says whether it is light or dark, so fx shows dark colors\n");
         }
         for (self.problems) |problem| {
-            try w.writeAll(if (std.mem.eql(u8, problem.level, "error")) "problem   " else "note      ");
-            try writeSafeInline(w, arena, problem.why, 1024);
+            try w.writeAll(if (problem.isError()) "problem   " else "note      ");
+            try problem.writeSentence(w, arena);
             try w.writeByte('\n');
         }
+        if (self.left_out > 0) try w.print("note      and {d} more\n", .{self.left_out});
         return try out.toOwnedSlice();
     }
 
@@ -1944,11 +2083,12 @@ pub const ThemeShowSnapshot = struct {
             .mode = self.mode,
             .terminal_mode = self.terminal_mode,
             .terminal_mode_from = self.terminal_mode_from,
+            .left_out = self.left_out,
         });
         try j.beginArrayField("problems");
         for (self.problems, 0..) |problem, i| {
             if (i > 0) try j.w.writeByte(',');
-            try j.obj(.{ .file = problem.file, .level = problem.level, .why = problem.why });
+            try problem.writeJson(&j);
         }
         try j.endArray();
         try j.endObj();

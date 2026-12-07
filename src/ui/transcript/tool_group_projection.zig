@@ -1840,8 +1840,8 @@ fn toolboxOpensSkill(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 test "a toolbox open of a skill counts as a skill in its group's header" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched toolbox signature account\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "● Searched toolbox settings\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched skills and tools for signature account\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Searched skills and tools for settings\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran MCP mcp_bloop_get_account\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 4, .bytes = "● Opened ste-english\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 5, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
@@ -1856,7 +1856,7 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("skill:\n{s}\n", .{text});
-    try std.testing.expectEqualStrings("● Searched the toolbox, used an MCP tool, opened a skill, and more", firstLineForTest(text));
+    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a skill, and more", firstLineForTest(text));
     try std.testing.expect(std.mem.find(u8, text, "├ Opened ste-english\n") != null);
 
     // An open of an MCP server or a tool still opens a tool.
@@ -1864,7 +1864,7 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     details[3].result = @constCast("{\"server\":\"linear\",\"tools\":[]}");
     const tool = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(tool);
-    try std.testing.expectEqualStrings("● Searched the toolbox, used an MCP tool, opened a tool, and more", firstLineForTest(tool));
+    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, opened a tool, and more", firstLineForTest(tool));
 }
 
 /// What a row of main's `subagent` calls says its latest call did, which
@@ -2345,7 +2345,7 @@ fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]
         .web_searches => try webSearchWorkPhrase(scratch, tally),
         .tool_opens => if (one) "opened a tool" else "opened tools",
         .skill_opens => if (one) "opened a skill" else "opened skills",
-        .toolbox_searches => "searched the toolbox",
+        .toolbox_searches => "searched skills and tools",
         .reads => if (one) "read a file" else "read files",
         .output_reads => "read more output",
         .searches => "searched",
@@ -7717,7 +7717,9 @@ fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]co
     for (verbs) |entry| if (std.mem.eql(u8, record.tool_name, entry.tool)) return entry.verb;
     if (std.mem.eql(u8, record.tool_name, "subagent")) return null;
     if (toolbox.isCall(record.tool_name)) {
-        for ([_][]const u8{ "open", "run", "search" }) |action| if (storyArgString(scratch, record, action) != null) return action;
+        // An empty search still searched, so the key alone names the verb.
+        const json = record.arguments_json orelse return "use";
+        for ([_][]const u8{ "open", "run", "search" }) |action| if (jsonField(scratch, json, action) != null) return action;
         return "use";
     }
     return "run";
@@ -11986,6 +11988,8 @@ test "a toolbox run of a built-in tool reads as a direct call of it, by the tool
         // An MCP tool's run keeps toolbox's record and reads as a direct
         // call of that tool.
         .{ .status = "● Failed mcp_fixture_echo\n", .tool_name = "toolbox", .activity_kind = .mcp, .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .outcome = .failed, .row = "● Couldn't use Fixture to echo" },
+        // A search with no words failed, but it still searched.
+        .{ .status = "● Failed skills and tools\n", .tool_name = "toolbox", .activity_kind = .read, .arguments_json = "{\"search\":\"\"}", .outcome = .failed, .row = "● Couldn't search skills and tools" },
     };
     for (cases) |case| {
         const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } };

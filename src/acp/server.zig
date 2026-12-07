@@ -12,12 +12,6 @@ const closer = @import("../core/agent/runtime/closer.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
-const runtime_profile = @import("../core/hosts/runtime_profile.zig");
-
-/// Only hosts with `durable_sessions` enabled open an fx v2 session store.
-/// Every wasm surface sets `.durable_sessions = false`, so v2 accepted-input
-/// records and notices compile out of all wasm builds under that shared rule.
-pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
 const input_watch = @import("input_watch.zig");
 const catalog_update = @import("catalog_update.zig");
@@ -1203,18 +1197,18 @@ pub fn enableSubagentHost(state: *ServerState) void {
     if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
-    const log = active.sink.childLog() orelse return;
-    enableSubagentHostV2(state, active, log);
+    const children = subagent_child_state.V2Children.forSink(state.alloc, active.sink, active.workspace_root) orelse return;
+    enableSubagentHostV2(state, active, children);
 }
 
 /// Subagents on v2 keep their state in the session's log (D22). A host that
 /// cannot start leaves them off and says why, as on v1.
-fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *session_adapter.Session) void {
+fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         return;
     };
-    children.* = subagent_child_state.V2Children.init(state.alloc, log, active.workspace_root);
+    children.* = children_value;
     state.subagent_host = subagent_tool_host.Runtime.create(
         state.alloc,
         children,
@@ -1234,10 +1228,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, log: *
     // notice of a subagent the host left out is held until the open sends
     // it after the history it replays (`prompt.sendHeldStoreNotices`).
     state.clearStoreNotices();
-    const kept = log.store.notice;
-    if (kept == null) log.store.notice = .{ .context = state, .emit = holdStoreNotice };
-    defer log.store.notice = kept;
-    state.subagent_host.?.resumeReports(log);
+    state.subagent_host.?.resumeReportsWithNotice(children, .{ .context = state, .emit = holdStoreNotice });
 }
 
 /// Keeps a store notice in `ServerState.store_notices` until the open sends
@@ -1454,16 +1445,9 @@ fn serve(
         .lifecycle_view = lifecycle_view,
     };
     defer state.deinit();
-    // The wasm host keeps its sessions in the JS host's store (D63).
-    if (comptime !host_target.is_wasm) {
-        state.sessions_v2 = (if (cfg.home_override) |home|
-            session_adapter.Store.open(alloc, home)
-        else
-            session_adapter.Store.openFromEnv(alloc)) catch |err| blk: {
-            debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
-            break :blk null;
-        };
-    }
+    // The wasm host keeps its sessions in the JS host's store (D63), and
+    // has no session log store.
+    state.sessions_v2 = session_sink.openLogStore(alloc, cfg.home_override);
 
     var reader = reader_value;
     // Frees a buffer a read ahead grew when the input ends before its lines
@@ -2236,13 +2220,11 @@ fn handleRequestCancellation(
             debug_trace.logf("acp", "event=cancel_steering_not_queued", .{});
             break :withdrawn false;
         };
-        if (comptime has_v2_session_store) {
-            if (queued.v2_input_id) |input_id| {
-                session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
-                    break :withdrawn false;
-                };
-            }
+        if (queued.v2_input_id) |input_id| {
+            session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
+                debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
+                break :withdrawn false;
+            };
         }
         if (!session.steering.withdrawRequest(state.alloc, requested)) {
             debug_trace.logf("acp", "event=cancel_steering_not_queued", .{});
@@ -2486,7 +2468,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     const enqueue_result: struct { err: ?libfx_steering.EnqueueError, accepted_id: ?u64 } = blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const accepted_id: ?u64 = if (comptime !has_v2_session_store) null else accept_blk: {
+        const accepted_id: ?u64 = accept_blk: {
             // The session log numbers the steer; a journal keeps only the
             // inputs its host names (`libfx/steer`).
             if (session.sink.keeps(.inputs)) {
@@ -2498,13 +2480,11 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             break :accept_blk null;
         };
         session.steering.enqueueRequestWithV2Id(state.alloc, text, msg.id, accepted_id) catch |err| {
-            if (comptime has_v2_session_store) {
-                if (err != error.SteeringNotActive) {
-                    if (accepted_id) |id| {
-                        session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
-                            debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
-                        };
-                    }
+            if (err != error.SteeringNotActive) {
+                if (accepted_id) |id| {
+                    session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
+                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
+                    };
                 }
             }
             break :blk .{ .err = err, .accepted_id = accepted_id };
@@ -2519,7 +2499,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
                 state,
                 alloc,
                 msg,
-                if (comptime has_v2_session_store) enqueue_result.accepted_id else null,
+                enqueue_result.accepted_id,
             );
         },
         else => return writeSteeringEnqueueError(state, alloc, msg.id, err),
@@ -3125,16 +3105,14 @@ fn startPromptWithInputId(
     v2_input_id: ?u64,
 ) !void {
     var unused_v2_input_id = v2_input_id;
-    errdefer if (comptime has_v2_session_store) {
-        if (unused_v2_input_id) |id| {
-            if (state.active_session) |*active_session| {
-                if (active_session.sink.keeps(.inputs)) {
-                    active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                    defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-                    };
-                }
+    errdefer if (unused_v2_input_id) |id| {
+        if (state.active_session) |*active_session| {
+            if (active_session.sink.keeps(.inputs)) {
+                active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
+                defer active_session.session_write_mutex.unlock(io_mod.getIo());
+                active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+                };
             }
         }
     };
@@ -3154,7 +3132,7 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
-        .v2_input_id = if (comptime has_v2_session_store) unused_v2_input_id else null,
+        .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
@@ -3263,7 +3241,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.mode,
         active.permission_mode,
         &active.usage,
-        if (comptime has_v2_session_store) active.v2_input_id else null,
+        active.v2_input_id,
         !active.accepts_steering,
     ) catch |err| .{
         .rpc_error = .{
@@ -3278,17 +3256,15 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     const finished_steering: ?libfx_steering.Finished = if (active.state.active_session) |*session| blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        if (comptime has_v2_session_store) {
-            if (session.sink.keeps(.inputs)) {
-                var chunk_buf: [32]u64 = undefined;
-                var cursor: usize = 0;
-                while (true) {
-                    const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
-                    if (ids.len == 0) break;
-                    session.sink.inputsWithdrawn(ids) catch |err| {
-                        debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
-                    };
-                }
+        if (session.sink.keeps(.inputs)) {
+            var chunk_buf: [32]u64 = undefined;
+            var cursor: usize = 0;
+            while (true) {
+                const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
+                if (ids.len == 0) break;
+                session.sink.inputsWithdrawn(ids) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
+                };
             }
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {
@@ -5091,27 +5067,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         const speeds_kept: anyerror!bool = blk: {
             state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
             defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-            if (host_target.is_wasm) {
-                const next_model = alloc.dupe(u8, value) catch
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.internal_error,
-                        .message = "Failed to update session model",
-                    });
-                const previous_model = session.model;
-                const previous_source = session.run_sources.model;
-                session.model = next_model;
-                session.run_sources.model = .flag;
-                sessions.commitWasmSession(session) catch {
-                    session.model = previous_model;
-                    session.run_sources.model = previous_source;
-                    alloc.free(next_model);
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.internal_error,
-                        .message = "Failed to persist session model",
-                    });
-                };
-                alloc.free(previous_model);
-            } else commitActiveSessionModel(
+            commitActiveSessionModel(
                 alloc,
                 session,
                 value,
@@ -5466,31 +5422,10 @@ fn commitActiveSessionProvider(
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const staged_model = try alloc.dupe(u8, model);
     errdefer alloc.free(staged_model);
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    try setStoredPreferences(alloc, session, provider, model, session.turn_settings.effort);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .provider = .{ .id = provider, .model = model } });
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
-}
-
-/// The store keeps a session's preferences as one value, so every change
-/// writes the whole set.
-fn setStoredPreferences(
-    alloc: Allocator,
-    session: *const ActiveSessionState,
-    provider: model_provider.ProviderId,
-    model: []const u8,
-    effort: types.ReasoningEffort,
-) !void {
-    var durable = try session.sink.currentPreferences(alloc);
-    defer durable.deinit(alloc);
-    try session.sink.preferencesChanged(.{
-        .provider = provider,
-        .model = @constCast(model),
-        .effort = effort,
-        .fast_mode = session.turn_settings.fast_mode,
-        .ultrafast_mode = durable.ultrafast_mode,
-    });
 }
 
 fn commitActiveSessionModel(
@@ -5500,15 +5435,12 @@ fn commitActiveSessionModel(
 ) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (session.sink.keeps(.preferences)) {
-        const staged_model = try alloc.dupe(u8, value);
-        errdefer alloc.free(staged_model);
-        try setStoredPreferences(alloc, session, session.provider, value, session.turn_settings.effort);
-        alloc.free(session.model);
-        session.model = staged_model;
-        return;
-    }
-    return error.SessionPersistenceUnavailable;
+    const staged_model = try alloc.dupe(u8, value);
+    errdefer alloc.free(staged_model);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .model = value });
+    alloc.free(session.model);
+    session.model = staged_model;
+    session.run_sources.model = .flag;
 }
 
 fn commitActiveSessionEffort(
@@ -5516,23 +5448,11 @@ fn commitActiveSessionEffort(
     session: *ActiveSessionState,
     effort: types.ReasoningEffort,
 ) !void {
-    if (host_target.is_wasm) {
-        const previous = session.turn_settings.effort;
-        const previous_source = session.run_sources.effort;
-        session.turn_settings.effort = effort;
-        session.run_sources.effort = .flag;
-        sessions.commitWasmSession(session) catch |err| {
-            session.turn_settings.effort = previous;
-            session.run_sources.effort = previous_source;
-            return err;
-        };
-        return;
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    try setStoredPreferences(alloc, session, session.provider, session.model, effort);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .effort = effort });
     session.turn_settings.effort = effort;
+    session.run_sources.effort = .flag;
 }
 
 fn parseConfigBool(value: []const u8) ?bool {
@@ -5669,26 +5589,11 @@ fn storeSessionFast(
 }
 
 fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast: bool) !void {
-    if (host_target.is_wasm) {
-        const previous = session.turn_settings.fast_mode;
-        const previous_source = session.run_sources.fast_mode;
-        session.turn_settings.fast_mode = fast;
-        session.run_sources.fast_mode = .flag;
-        sessions.commitWasmSession(session) catch |err| {
-            session.turn_settings.fast_mode = previous;
-            session.run_sources.fast_mode = previous_source;
-            return err;
-        };
-        return;
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    var preferences = try session.sink.currentPreferences(alloc);
-    defer preferences.deinit(alloc);
-    preferences.fast_mode = fast;
-    try session.sink.preferencesChanged(preferences);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .fast_mode = fast });
     session.turn_settings.fast_mode = fast;
+    session.run_sources.fast_mode = .flag;
 }
 
 /// The active session's model capabilities. The server's catalog for the
@@ -5828,22 +5733,16 @@ test "ACP effort changes send the TUI's ConfigChange fields" {
     try std.testing.expectEqualStrings("high", fields.new_value);
 }
 
-fn commitActiveSessionUltrafast(
+pub fn commitActiveSessionUltrafast(
     alloc: Allocator,
     session: *ActiveSessionState,
     ultrafast: bool,
 ) !void {
-    if (comptime host_target.is_wasm) {
-        return sessions.commitWasmUltrafastPreference(session, ultrafast);
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    var preferences = try session.sink.currentPreferences(alloc);
-    defer preferences.deinit(alloc);
-    preferences.ultrafast_mode = ultrafast;
-    try session.sink.preferencesChanged(preferences);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .ultrafast_mode = ultrafast });
     session.turn_settings.ultrafast_mode = ultrafast;
+    session.run_sources.ultrafast_mode = .flag;
 }
 
 /// Handles the older `session/set_mode`, modeled with the `mode` option in

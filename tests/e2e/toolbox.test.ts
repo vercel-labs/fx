@@ -392,6 +392,35 @@ describe("toolbox", () => {
     expect(result.stderr).not.toContain("\u0007");
   }, 40_000);
 
+  // A person never sees the toolbox: each row says what the call searches,
+  // lists, or opens, in words they know.
+  test("fx ask's progress rows name what a toolbox search, list, or open does, never the toolbox", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("search_all", "toolbox", { search: "review" }),
+      fakeGatewayToolCall("search_server", "toolbox", { search: "echo", server: "fixture" }),
+      fakeGatewayToolCall("list_server", "toolbox", { search: "", server: "fixture" }),
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo-review" }),
+      fakeGatewayToolCall("open_skill_file", "toolbox", { open: "demo-review", resource: "SKILL.md" }),
+      fakeGatewayFinalText("TOOLBOX_WORDS_DONE"),
+    ]);
+    const result = await runFx(["ask", "--auto", "--no-save", "Look around."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const rows = result.stderr.split("\n").filter((line) => line.trim().length > 0);
+    expect(rows).toEqual([
+      "Searching skills and tools for review",
+      "Searching fixture's tools for echo",
+      "Listing fixture's tools",
+      "Opening demo-review",
+      "Opening demo-review",
+    ]);
+    expect(result.stderr.toLowerCase()).not.toContain("toolbox");
+  }, 40_000);
+
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
     const root = createRoot();
     writeFileSync(

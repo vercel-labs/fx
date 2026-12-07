@@ -204,7 +204,7 @@ const TestHost = struct {
         }
 
         pub fn sink(host: *TestHost) SessionSink {
-            return if (host.log) |log| .{ .v2 = log } else .none;
+            return .ofLog(host.log);
         }
 
         pub fn turnPieceSaved(host: *TestHost) void {

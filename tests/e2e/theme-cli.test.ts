@@ -150,7 +150,7 @@ describe("fx theme show", () => {
     const word = fx(r, ["theme", "current"]);
     expect(word.status).toBe(2);
     expect(word.stdout).toBe("");
-    expect(word.stderr).toContain("usage: fx theme [list|show] [--json]");
+    expect(word.stderr).toContain("usage: fx theme [list|show|check <name|path>] [--json]");
     const flag = fx(r, ["theme", "show", "--jsno"]);
     expect(flag.status).toBe(2);
     expect(flag.stderr).toContain("unknown flag --jsno (did you mean --json?)");
@@ -160,5 +160,151 @@ describe("fx theme show", () => {
       expect(json.stderr).toBe("");
       expect(JSON.parse(json.stdout)).toMatchObject({ kind: "theme", code: "InvalidThemeArgs" });
     }
+  });
+});
+
+describe("fx theme check", () => {
+  test("names each value fx can't use and each key it ignores, with the closest slot, and fails when the theme does not load", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.themes, "xmas.json"), JSON.stringify({ type: "dark", colors: { statusLine: "#ff0000", divider: "red", hint: "#00ff00" } }));
+    const result = fx(r, ["theme", "check", "xmas", "--json"]);
+    expect(result.status).toBe(1);
+    const check = JSON.parse(result.stdout);
+    expect(check).toMatchObject({ kind: "theme_check", target: "xmas", outcome: "broken", errors: 1, warnings: 1 });
+    expect(check.files).toHaveLength(1);
+    expect(check.files[0].file).toBe("~/.fx/themes/xmas.json");
+    // The same problem shape fx theme show uses.
+    const byKey = Object.fromEntries(check.problems.map((p: { key: string }) => [p.key, p]));
+    expect(byKey["colors.statusLine"]).toMatchObject({ file: "~/.fx/themes/xmas.json", level: "warning", why: "is not a key fx reads, so fx ignores it", issue: "unknown_key", value: null, suggestion: "statusline" });
+    expect(byKey["colors.divider"]).toMatchObject({ file: "~/.fx/themes/xmas.json", level: "error", issue: "not_a_color", value: "red", suggestion: null });
+
+    const text = fx(r, ["theme", "check", "xmas"]);
+    expect(text.stdout).toContain("  warning  colors.statusLine is not a key fx reads, so fx ignores it; did you mean statusline?\n");
+    expect(text.stdout).toContain('  error    colors.divider "red" is not a color');
+    expect(text.stdout).toEndWith("xmas does not load: 1 error, 1 warning\n");
+  });
+
+  test("reads a theme's sibling for the other mode, a path, and says when there is nothing to check", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.themes, "pair-dark.json"), JSON.stringify({ type: "dark" }));
+    writeFileSync(join(r.themes, "pair-light.json"), "{ \"type\": \"light\", ");
+    const pair = fx(r, ["theme", "check", "pair-dark"]);
+    expect(pair.status).toBe(1);
+    expect(pair.stdout).toContain("~/.fx/themes/pair-dark.json, dark\n");
+    expect(pair.stdout).toContain("~/.fx/themes/pair-light.json\n  error    the file is not valid JSON\n");
+
+    const loose = join(r.workspace, "loose.json");
+    writeFileSync(loose, JSON.stringify({ type: "light", colors: { link: "#58A6FF" } }));
+    const path = fx(r, ["theme", "check", "./loose.json"]);
+    expect([path.status, path.stdout]).toEqual([0, "./loose.json, light\n./loose.json loads\n"]);
+
+    const shipped = fx(r, ["theme", "check", "geist"]);
+    expect([shipped.status, shipped.stdout]).toEqual([0, "geist is a theme fx ships, with no file to check\n"]);
+    const missing = fx(r, ["theme", "check", "nope"]);
+    expect(missing.status).toBe(1);
+    expect(missing.stdout).toStartWith("no theme is named nope · themes: off, fx, light, dark, geist");
+    const gone = fx(r, ["theme", "check", "./gone.json"]);
+    expect(gone.status).toBe(1);
+    expect(gone.stdout).toContain("  error    the file is not there\n");
+  });
+
+  test("an error past the report's limit still fails the check, and fx's own values have no file to check", () => {
+    const r = makeRoot();
+    const colors: Record<string, string> = {};
+    for (let i = 0; i < 200; i++) colors[`slot_${i}`] = "#fff";
+    colors.divider = "red";
+    writeFileSync(join(r.themes, "cap.json"), JSON.stringify({ type: "dark", colors }));
+    const cap = fx(r, ["theme", "check", "cap", "--json"]);
+    expect(cap.status).toBe(1);
+    const check = JSON.parse(cap.stdout);
+    expect(check).toMatchObject({ outcome: "broken", errors: 1, warnings: 200 });
+    expect(check.problems.some((p: { key: string; level: string }) => p.key === "colors.divider" && p.level === "error")).toBe(true);
+
+    // An exit of 1 always comes with a listed error.
+    const missing = fx(r, ["theme", "check", "nope", "--json"]);
+    expect(missing.status).toBe(1);
+    const gone = JSON.parse(missing.stdout);
+    expect(gone).toMatchObject({ outcome: "missing", errors: 1, files: [] });
+    expect(gone.problems).toEqual([{ file: null, key: null, level: "error", why: gone.summary, issue: "missing", value: null, suggestion: null }]);
+
+    // Counts are totals, as fx doctor and fx config set say them.
+    const many: Record<string, string> = {};
+    for (let i = 0; i < 300; i++) many[`slot_${i}`] = "#fff";
+    writeFileSync(join(r.themes, "many.json"), JSON.stringify({ type: "dark", colors: many }));
+    const counted = JSON.parse(fx(r, ["theme", "check", "many", "--json"]).stdout);
+    expect(counted).toMatchObject({ outcome: "loads", errors: 0, warnings: 300, summary: "many loads, with 300 warnings for keys fx ignores" });
+    expect(counted.files[0].left_out).toBe(100);
+    expect(fx(r, ["config", "set", "theme", "many"]).stderr).toContain("fx ignores 300 of its keys");
+
+    for (const value of ["fx", "off", "light", "Dark"]) {
+      const own = fx(r, ["theme", "check", value, "--json"]);
+      expect(own.status).toBe(0);
+      expect(JSON.parse(own.stdout)).toMatchObject({ outcome: "reserved", summary: `${value} is one of fx's own theme values, with no file to check` });
+    }
+  });
+
+  test("the notice for a theme fx can't read names the key, as fx theme check does", () => {
+    const r = makeRoot({ theme: "xmas" });
+    writeFileSync(join(r.themes, "xmas.json"), JSON.stringify({ type: "dark", colors: { divider: "red" } }));
+    const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
+    expect(shown.problems[0].why).toContain('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
+    const listed = JSON.parse(fx(r, ["theme", "list", "--json"]).stdout);
+    expect(listed.themes.find((t: { name: string }) => t.name === "xmas").problem).toStartWith('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
+    const doctor = fx(r, ["doctor"]);
+    expect(doctor.stdout).toContain('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
+  });
+
+  test("fx config set names the file and the key of a theme file fx can't read", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.themes, "pz-dark.json"), JSON.stringify({ type: "dark" }));
+    writeFileSync(join(r.themes, "pz-light.json"), JSON.stringify({ type: "light", colors: { divider: "red" } }));
+    const set = fx(r, ["config", "set", "theme", "pz-light"]);
+    expect(set.status).toBe(2);
+    expect(set.stderr).toContain('~/.fx/themes/pz-light.json is not a theme fx can read (colors.divider "red" is not a color');
+    // The dark one saves, with a word about its sibling.
+    const dark = fx(r, ["config", "set", "theme", "pz-dark"]);
+    expect(dark.status).toBe(0);
+    expect(dark.stderr).toBe("fx config: pz-dark is saved, but ~/.fx/themes/pz-light.json does not load, so a terminal in its mode shows fx's own colors · fx theme check pz-dark says where\n");
+  });
+
+  test("fx theme show says how many problems it left out, and a long detail stays short", () => {
+    const r = makeRoot({ theme: "w300" });
+    const many: Record<string, string> = {};
+    for (let i = 0; i < 300; i++) many[`slot_${i}`] = "#fff";
+    writeFileSync(join(r.themes, "w300.json"), JSON.stringify({ type: "dark", colors: many }));
+    const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
+    expect(shown.problems).toHaveLength(200);
+    expect(shown.left_out).toBe(100);
+    expect(fx(r, ["theme", "show"]).stdout).toEndWith("note      and 100 more\n");
+
+    writeFileSync(join(r.themes, "esc.json"), JSON.stringify({ type: "dark", colors: { divider: "\u001b".repeat(300) } }));
+    const esc = JSON.parse(fx(r, ["theme", "show", "--json"], { FX_THEME: "esc" }).stdout);
+    const why: string = esc.problems[0].why;
+    expect(why).toContain("is not a theme fx can read (colors.divider");
+    expect(why).toContain("\u2026)");
+    expect(why.length).toBeLessThan(512);
+  });
+
+  test("fx theme show lists the keys the theme that shows has and fx ignores", () => {
+    const r = makeRoot({ theme: "xmas" });
+    writeFileSync(join(r.themes, "xmas.json"), JSON.stringify({ type: "dark", colors: { statusLine: "#ff0000", hint: "#00ff00" } }));
+    const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
+    expect(shown).toMatchObject({ shown: "xmas", file: "~/.fx/themes/xmas.json" });
+    expect(shown.problems).toEqual([{ file: "~/.fx/themes/xmas.json", key: "colors.statusLine", level: "warning", why: "is not a key fx reads, so fx ignores it", issue: "unknown_key", value: null, suggestion: "statusline" }]);
+    const text = fx(r, ["theme", "show"]);
+    expect(text.stdout).toEndWith("note      colors.statusLine is not a key fx reads, so fx ignores it; did you mean statusline?\n");
+  });
+
+  test("fx config set theme and fx doctor point at the keys fx ignores", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.themes, "xmas.json"), JSON.stringify({ type: "dark", colors: { statusLine: "#ff0000", accentColor: "#ff0000" } }));
+    const set = fx(r, ["config", "set", "theme", "xmas"]);
+    expect(set.status).toBe(0);
+    expect(set.stdout).toBe("theme set to xmas in ~/.fx/settings.json.\n");
+    expect(set.stderr).toBe("fx config: xmas loads, but fx ignores 2 of its keys · fx theme check xmas names them\n");
+
+    const doctor = fx(r, ["doctor"]);
+    expect(doctor.stdout).toMatch(/^  ! themes +~\/\.fx\/themes\/xmas\.json has 2 keys fx ignores$/m);
+    expect(doctor.stdout).toContain("fix: fx theme check xmas names them");
   });
 });
