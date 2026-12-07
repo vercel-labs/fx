@@ -4176,8 +4176,6 @@ describe("MCP login", () => {
     expect(screen).not.toContain("Log out");
   }, 90_000);
 
-  // A login that drops while the shell runs: one notice in the transcript, a status line hint that
-  // stays until the login is fixed, and `/mcp`, Enter, Enter to log in again. No browser opens unasked.
   // A login that asked for more access still works for what it had, so when it drops later, that is news:
   // the transcript says so once, as for any other drop.
   test.skipIf(!tmuxAvailable())("a login that asked for more access and then drops says so once", async () => {
@@ -4226,6 +4224,8 @@ describe("MCP login", () => {
     expect(existsSync(root.openLog)).toBe(false);
   }, 120_000);
 
+  // A login that drops while the shell runs: one notice in the transcript, a status line hint that
+  // stays until the login is fixed, and `/mcp`, Enter, Enter to log in again. No browser opens unasked.
   test.skipIf(!tmuxAvailable())("a login dropped mid-session says so once, keeps its hint, and is first in /mcp", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { rejectRefresh?: boolean } = {};
