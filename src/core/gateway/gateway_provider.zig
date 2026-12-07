@@ -499,15 +499,38 @@ pub const CapabilityResolver = struct {
         lock: ?*std.Io.Mutex,
         ticket: *RefreshTicket,
     ) model_capabilities.ResolveError!void {
+        var left: LeftLoad = undefined;
+        if (try self.completeTicket(alloc, lock, ticket, &left) == .done) return;
+        defer left.deinit(alloc);
+        // Another request's cancel ended the load this request waited on, so
+        // it starts or joins a fresh load for its key, once; a fresh load that
+        // ends the same way leaves the request with the catalog as it stands.
+        var fresh = (try self.beginRefresh(alloc, lock, ticket.provider, left.input(ticket.cancel_flag), ticket.wait_ms, true)) orelse return;
+        var again: LeftLoad = undefined;
+        if (try self.completeTicket(alloc, lock, &fresh, &again) == .left) again.deinit(alloc);
+    }
+
+    /// How `completeTicket` ended: done, or it left a load that another
+    /// request's cancel ended, with its own copy of that load's key in `left`.
+    const Completion = enum { done, left };
+
+    fn completeTicket(
+        self: *CapabilityResolver,
+        alloc: Allocator,
+        lock: ?*std.Io.Mutex,
+        ticket: *RefreshTicket,
+        left: *LeftLoad,
+    ) model_capabilities.ResolveError!Completion {
         const load = ticket.load orelse {
             const result = model_catalog.fetchWithPublicFallback(ticket.provider, alloc, ticket.input.?);
             lockOptional(lock);
             defer unlockOptional(lock);
             if (ticket.generation != self.generation) {
                 discardFetchResult(alloc, result);
-                return;
+                return .done;
             }
-            return self.adopt(alloc, ticket.provider, ticket.requested, model_catalog.clockMs(), result);
+            try self.adopt(alloc, ticket.provider, ticket.requested, model_catalog.clockMs(), result);
+            return .done;
         };
         if (load.thread == null and ticket.runs_fetch) {
             load.fetch(alloc, ticket.cancel_flag orelse &load.cancel_requested);
@@ -533,6 +556,10 @@ pub const CapabilityResolver = struct {
         lockOptional(lock);
         defer unlockOptional(lock);
         load.waiters -= 1;
+        // A request whose own cancel ended the fetch it ran is cancelled too.
+        if (!cancelled and !timed_out) if (ticket.cancel_flag) |flag| {
+            if (flag.load(.seq_cst) and fetchEndedCancelled(load.result)) cancelled = true;
+        };
         if (cancelled) {
             // A provider that does not report its connection, such as a host's
             // fetch, has its request aborted along with the cancelled turn, so the
@@ -543,18 +570,35 @@ pub const CapabilityResolver = struct {
             return error.Cancelled;
         }
         if (timed_out) {
-            if (load.generation != self.generation) return;
+            if (load.generation != self.generation) return .done;
             const waited_ms = model_catalog.clockMs() - load.started_ms;
             self.abandonPendingLoad();
             debug_trace.logf("gateway", "model catalog {s} abandoned before it connected waited_ms={d}", .{ ticket.kind, waited_ms });
-            return self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, failedTransport(ticket.requested));
+            try self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, failedTransport(ticket.requested));
+            return .done;
         }
-        if (load.generation != self.generation) return;
+        // The fetch ended cancelled, but not by this request: another waiter's
+        // cancel ended it, the starter's of a load whose thread did not start or
+        // the turn that a host aborted its fetch with. Only a request that was
+        // itself cancelled ends cancelled, so this one leaves the load and loads
+        // its key again (`tests/tla/acp/AcpCatalogLoad.tla` NoInheritedCancel).
+        // A load fx left itself has its cancel requested, and is not marked.
+        if (load.cancelled_by_waiter or (!load.cancel_requested.load(.seq_cst) and fetchEndedCancelled(load.result))) {
+            load.cancelled_by_waiter = true;
+            if (self.pending_load == load) self.abandonPendingLoad();
+            debug_trace.logf("gateway", "model catalog {s} left: another request's cancel ended it", .{ticket.kind});
+            // With no memory to copy its key, the request answers from the
+            // catalog as it stands, which is not a cancellation either.
+            left.* = LeftLoad.copy(alloc, load.input) catch return .done;
+            return .left;
+        }
+        if (load.generation != self.generation) return .done;
         self.pending_load = null;
         load.next = self.abandoned_loads;
         self.abandoned_loads = load;
         const result = load.takeResult(ticket.requested);
-        return self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, result);
+        try self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, result);
+        return .done;
     }
 
     /// Gives up a ticket without waiting. The caller holds the catalog lock.
@@ -826,6 +870,9 @@ const CatalogLoad = struct {
     /// Callers waiting on this load, counted under the catalog lock. A load is
     /// not freed while one waits.
     waiters: u32 = 0,
+    /// Set under the catalog lock by the first waiter that finds the fetch
+    /// ended by another request's cancel, so every waiter leaves it.
+    cancelled_by_waiter: bool = false,
 
     /// Makes a load for `input` and starts its thread. A thread that cannot start
     /// leaves the load unstarted, with `spawn_failure` set; only a failed
@@ -901,6 +948,37 @@ const CatalogLoad = struct {
         freeCatalogAccess(alloc, self.input.access);
         alloc.free(self.input.endpoint);
         alloc.destroy(self);
+    }
+};
+
+/// Whether a fetch ended cancelled.
+fn fetchEndedCancelled(result: model_catalog.FetchResult) bool {
+    return switch (result) {
+        .failed => |failed| failed.failure.category == .cancellation,
+        else => false,
+    };
+}
+
+/// A request's own copy of the key of a load it left, so it can load that key
+/// again after the load is freed.
+const LeftLoad = struct {
+    access: credentials.CatalogAccess,
+    endpoint: []u8,
+    view: @FieldType(model_catalog.FetchInput, "view"),
+
+    fn copy(alloc: Allocator, of: model_catalog.FetchInput) Allocator.Error!LeftLoad {
+        const endpoint = try alloc.dupe(u8, of.endpoint);
+        errdefer alloc.free(endpoint);
+        return .{ .access = try dupeCatalogAccess(alloc, of.access), .endpoint = endpoint, .view = of.view };
+    }
+
+    fn input(self: *const LeftLoad, cancel_flag: ?*std.atomic.Value(bool)) model_catalog.FetchInput {
+        return .{ .access = self.access, .endpoint = self.endpoint, .cancel_flag = cancel_flag, .view = self.view };
+    }
+
+    fn deinit(self: *LeftLoad, alloc: Allocator) void {
+        freeCatalogAccess(alloc, self.access);
+        alloc.free(self.endpoint);
     }
 };
 
