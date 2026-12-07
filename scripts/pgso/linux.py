@@ -35,6 +35,7 @@ from scripts.pgso.pipeline import (
 )
 from scripts.pgso.runner import CommandResult, run_checked
 from scripts.pgso.toolchain import Toolchain, _capture, llvm_profile_runtime
+from scripts.zig_imports import display
 
 LIBLLVM_NAME = "libLLVM.so"
 # Record Zig's own link of the control, which the other links reuse.
@@ -182,7 +183,15 @@ def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise PgsoError(f"missing or invalid control link record: {path}") from error
     for item, digest in inputs.items():
-        if not pathlib.Path(item).is_file() or sha256_file(pathlib.Path(item)) != digest:
+        input_path = pathlib.Path(item)
+        try:
+            # Before Python 3.14, is_file() raises PermissionError for a file
+            # in a folder without search permission, and the hash read can
+            # fail too: an error that names the input, not a traceback.
+            changed = not input_path.is_file() or sha256_file(input_path) != digest
+        except OSError as error:
+            raise PgsoError(f"could not read control link input: {display(str(item))}: {error.strerror or error}") from error
+        if changed:
             raise PgsoError(f"control link input changed: {item}")
     return argv, zig_object
 

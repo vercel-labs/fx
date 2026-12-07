@@ -37,6 +37,7 @@ from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
+from scripts.zig_imports import display
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.runner import cancellation_guard, emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
@@ -713,10 +714,15 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
 
 def fresh_output(path: pathlib.Path) -> AddonPaths:
     path = path.resolve()
-    if path.exists() and (not path.is_dir() or any(path.iterdir())):
-        raise PgsoError(f"output directory is not empty: {path}")
-    paths = AddonPaths(path)
-    paths.logs.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.exists() and (not path.is_dir() or any(path.iterdir())):
+            raise PgsoError(f"output directory is not empty: {path}")
+        paths = AddonPaths(path)
+        paths.logs.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        # As __main__.ensure_fresh_output: a folder that cannot be listed or
+        # made is an error that names it, not only the command's net.
+        raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return paths
 
 

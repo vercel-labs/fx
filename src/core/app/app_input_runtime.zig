@@ -2094,23 +2094,6 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     }
                     if (byte >= 32 and byte != 127) {
-                        const insertion_start = if (app.input_runtime.edit_state.selectionRange()) |selection|
-                            selection.start
-                        else
-                            app.input_runtime.edit_state.cursor;
-                        if (byte == '$' and !file_picker_path.contains_position(app.input_runtime.edit_state.input.items, insertion_start) and !usageMenuActive(app) and !paste_rt.composerBorrowedAsQuery(app)) {
-                            if ((try insertComposerSliceBounded(app, agent, &.{byte}, max_input_len)) == .limit_exceeded) {
-                                try input_limit_feedback.report(App, app, .composer, 1);
-                                return;
-                            }
-                            app.input_runtime.picker.resetInlinePickerEpisode();
-                            if (comptime @hasField(App, "skills")) {
-                                app.skills.openMenuWithQuery(.dollar, .{ .start = insertion_start, .end = insertion_start + 1 }, "");
-                            }
-                            app.input_runtime.picker.resetFilePickerIndex();
-                            app.shell.render_requests.request(.footer);
-                            return;
-                        }
                         const result = try insertComposerSliceBounded(
                             app,
                             agent,
@@ -3251,7 +3234,7 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
             app.input_runtime.textReplacementState().commit(app.alloc, &prepared_input);
-            app.input_runtime.picker.dismissInlinePicker(.slash);
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
             app.shell.render_requests.request(.footer);
         }
 
@@ -3637,6 +3620,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn syncSkillsMenu(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
+            if (openSkillMentionFromText(app)) return;
             if (!app.skills.menu.active) return;
             if (!app.skills.menu.origin.isMention()) {
                 app.skills.setMenuQuery(
@@ -3646,6 +3630,25 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             app.skills.syncMentionMenu(app.alloc, app.input_runtime.edit_state.input.items);
+        }
+
+        /// A `$` word at the end of the text shows the skill list, as an `@`
+        /// path shows the file list: after any edit that leaves one there,
+        /// and not while Esc hid it or a menu searches with the composer. An
+        /// open list moves to a new `$` word. Returns whether it opened one.
+        fn openSkillMentionFromText(app: *App) bool {
+            const editor = &app.input_runtime.edit_state;
+            const query = app.input_runtime.picker.activeInlineSkillQuery(editor) orelse return false;
+            if (app.skills.menu.active) {
+                if (!app.skills.menu.origin.isMention()) return false;
+                const target = app.skills.menu.target orelse return false;
+                if (target.start == query.dollar_offset) return false;
+            }
+            if (app.input_runtime.picker.inlinePickerTriggerKind(editor) != .skill) return false;
+            if (paste_rt.composerBorrowedAsQuery(app)) return false;
+            app.skills.openMenuWithQuery(.dollar, .{ .start = query.dollar_offset, .end = query.token_start }, "");
+            app.skills.syncMentionMenu(app.alloc, editor.input.items);
+            return true;
         }
 
         fn syncModelMenu(app: *App) void {
@@ -4057,7 +4060,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "skills")) return false;
             if (!app.skills.menuVisible() or !app.skills.menu.origin.isMention()) return false;
             app.skills.closeMenu();
-            app.input_runtime.picker.dismissInlinePicker(.skill);
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .skill);
             return true;
         }
 
@@ -5243,7 +5246,7 @@ test "app_input_runtime slash completion movement works while stream is active" 
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
     try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
 
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
     try std.testing.expect(!try Runtime(FakeApprovalCancelApp).routeSlashCompletionMove(&app, (&app).agent(), 1));
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.slash_completion_index);
 }
@@ -5610,12 +5613,12 @@ test "app_input_runtime Tab leaves a dismissed slash query unchanged" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "/he");
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "app_input_runtime workspace add handoff dismisses argument completion" {
@@ -5631,7 +5634,7 @@ test "app_input_runtime workspace add handoff dismisses argument completion" {
         "/workspace add ",
         app.input_runtime.edit_state.input.items,
     );
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "help menu whole replacement preserves the prior draft when staging fails" {
@@ -5798,7 +5801,7 @@ test "app_input_runtime Escape dismisses visible slash completions without armin
 
     try std.testing.expectEqualStrings("/", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(cursor_before, app.input_runtime.edit_state.cursor);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
@@ -5807,7 +5810,7 @@ test "app_input_runtime Escape dismisses visible slash completions without armin
 
     try std.testing.expectEqualStrings("/", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(cursor_before, app.input_runtime.edit_state.cursor);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(
         @as(?i64, 2),
         app.input_runtime.gestures.escapeClearArmedAt(),
@@ -5824,7 +5827,7 @@ test "app_input_runtime Escape leaves unmatched slash input with the composer" {
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
 
     try std.testing.expectEqualStrings("/hezzzzz", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(?i64, 1), app.input_runtime.gestures.escapeClearArmedAt());
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
@@ -5841,11 +5844,11 @@ test "app_input_runtime Escape dismisses slash matches with wrapped input" {
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 11);
 
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 }
 
-test "app_input_runtime Escape dismisses model and file pickers through one contract" {
+test "app_input_runtime Escape hides model and file pickers until the next edit, through one contract" {
     const alloc = std.testing.allocator;
     const cases = [_]struct {
         input: []const u8,
@@ -5865,11 +5868,13 @@ test "app_input_runtime Escape dismisses model and file pickers through one cont
 
         try std.testing.expectEqualStrings(case.input, app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(cursor_before, app.input_runtime.edit_state.cursor);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(case.kind));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 
+        // The next edit shows the list again.
         try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(case.kind));
+        try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
+        try std.testing.expectEqual(case.kind, app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state).?);
     }
 }
 
@@ -5890,7 +5895,7 @@ test "app_input_runtime Escape dismisses an idle inline skill completion" {
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
 
     try std.testing.expectEqualStrings("explain $man", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).visibleInlineSkillCompletion(&app, (&app).agent()) == null);
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 }
@@ -5906,7 +5911,7 @@ test "app_input_runtime Escape dismisses an idle inline slash completion" {
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
 
     try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(completion_rt.visibleInlineSlashCompletion(&app, (&app).agent()) == null);
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 }
@@ -5999,14 +6004,14 @@ test "app_input_runtime active operation Escape keeps precedence over inline ski
     try std.testing.expect(!app.agent().worker.cancel_requested);
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 2);
 
     try std.testing.expect(app.agent().worker.cancel_requested);
     try std.testing.expect(!app.agent().stream.active);
     try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "app_input_runtime composer editing dismisses auth picker before inserting" {
@@ -6815,7 +6820,7 @@ test "app_input_runtime command skills query tracks bracketed paste" {
     try std.testing.expectEqualStrings("managed", app.skills.selectedMenuSkill().?.name);
 }
 
-test "app_input_runtime dollar opens skills menu and Escape preserves raw text" {
+test "app_input_runtime dollar opens skills menu, Escape preserves raw text, and the next edit shows it again" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -6842,15 +6847,17 @@ test "app_input_runtime dollar opens skills menu and Escape preserves raw text" 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 102);
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("$s", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 
+    // The next edit of the word shows its list again.
     try Runtime(RoutingFakeApp).handleByte(&app, 'c', RoutingFakeApp.input_byte_limit, 103);
-    try std.testing.expect(!app.skills.menu.active);
-    try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).visibleInlineSkillCompletion(&app, (&app).agent()) == null);
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
+    try std.testing.expectEqualStrings("sc", app.skills.menu.query());
 
     try Runtime(RoutingFakeApp).handleByte(&app, '$', RoutingFakeApp.input_byte_limit, 104);
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.skill));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(usize, "$sc".len), app.skills.menu.target.?.start);
 }
 
@@ -7344,7 +7351,7 @@ test "app_input_runtime stream Escape dismisses the visible slash picker before 
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), true, 1);
 
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expect(!app.agent().worker.cancel_requested);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -8314,7 +8321,7 @@ test "app_input_runtime Enter submits a dismissed slash skill query as text" {
     defer app.deinit();
     app.skills.items = @constCast(&skills);
     try app.input_runtime.textReplacementState().replace(alloc, "/custom");
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
@@ -12678,7 +12685,7 @@ test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out 
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
     // Esc dismissed the picker. A subagent's picker keeps the draft set aside
     // until the next tick settles its target.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     try std.testing.expect(!input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
 
     try std.testing.expect(Runtime(RoutingFakeApp).effortCycleShortcutBlocked(&app, app.agent()));
@@ -17741,6 +17748,10 @@ const FakeSubmitApp = struct {
         return self.on_subagent_screen;
     }
 
+    pub fn subagentOnScreen(self: *const FakeSubmitApp) bool {
+        return self.on_subagent_screen;
+    }
+
     pub fn openSubagentTurnWork(self: *FakeSubmitApp) void {
         self.opened_turn_works += 1;
     }
@@ -18536,6 +18547,39 @@ test "app_input_runtime a credential command after images or in a paste keeps wa
     }
 }
 
+test "app_input_runtime a session command after an image is refused on a subagent's screen, and the image stays in the composer" {
+    const alloc = std.testing.allocator;
+    const refused = "/clear works on main's screen. Press \u{2193} and pick main to go back.";
+
+    // Typed alone, the command does not run there, and the composer clears.
+    var plain = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer plain.deinit();
+    try plain.input_runtime.edit_state.input.appendSlice(alloc, "/clear");
+    plain.input_runtime.edit_state.cursor = "/clear".len;
+    try Runtime(FakeSubmitApp).submit(&plain, 100);
+    try std.testing.expect(plain.last_command == null);
+    try std.testing.expectEqualStrings(refused, plain.notice_body.items);
+    try std.testing.expectEqualStrings("", plain.input_runtime.edit_state.input.items);
+
+    // After an image, it does not run either. The command leaves the composer, and the image before it stays
+    // there with its placeholder, as it does when a command after an image runs.
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const input = "[Image #1] /clear";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings(refused, app.notice_body.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+}
+
 test "app_input_runtime a prompt sent with the full transcript open while another waits is held, not sent ahead of it" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
@@ -18647,7 +18691,7 @@ test "app_input_runtime submit preserves a dismissed slash query" {
 
     try app.input_runtime.edit_state.input.appendSlice(alloc, "/he");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
-    app.input_runtime.picker.dismissInlinePicker(.slash);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .slash);
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
