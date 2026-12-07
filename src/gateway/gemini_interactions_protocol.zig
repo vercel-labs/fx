@@ -2023,8 +2023,12 @@ test "gemini interactions allocation failures release every partial reply" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, test_consume_allocations, .{});
 }
 
+/// The most bytes of an input that `fuzzConsumeStream` reads. A saved input past it
+/// reads as empty.
+const gemini_interactions_stream_buffer_bytes = 8192;
+
 fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
-    var input_buf: [8192]u8 = undefined;
+    var input_buf: [gemini_interactions_stream_buffer_bytes]u8 = undefined;
     const len = smith.slice(&input_buf);
     const bytes = input_buf[0..len];
     var read_buf: [64]u8 = undefined;
@@ -2072,6 +2076,6 @@ test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes clea
     try std.testing.fuzz({}, fuzzConsumeStream, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_interactions_stream.*) });
 }
 
-test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gemini_interactions_stream);
+test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_interactions_stream, gemini_interactions_stream_buffer_bytes);
 }
