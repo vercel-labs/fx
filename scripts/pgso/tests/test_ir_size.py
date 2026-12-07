@@ -3095,6 +3095,7 @@ class IrSizeJsonOutputTests(unittest.TestCase):
         self.assertEqual(summary, json.loads(shown))
 
 
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
 class CompressColdRodataTests(LlvmCase):
     INFLATE_RO_STUB = (
         "define void @__pgso_inflate_once_ro("
