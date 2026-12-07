@@ -320,6 +320,26 @@ pub fn startCall(updates: *TurnUpdates, host: Host, arena: Allocator, call: Tool
     return id;
 }
 
+/// Whether a call that the loop refused before it ran already has its card's one final update. A
+/// call named like a provider search is finished from the terminal lifecycle event, under the id it
+/// streamed with, before the loop records the refusal.
+pub fn refusalAlreadyFinal(updates: *TurnUpdates, call: ToolCall) bool {
+    if (updates.finalUpdateSent(call.id)) return true;
+    const provisional_id = call.provisional_id orelse return false;
+    return updates.finalUpdateSent(provisional_id);
+}
+
+/// The final update of a call that the loop refused before it ran, such as one that failed its
+/// validation: the card `id` fails with the refusal's text, as the loop records it
+/// (`record_tool_call_rejected`). fx acp and the TUI both send it here.
+pub fn sendRefusal(updates: *TurnUpdates, id: []const u8, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) !void {
+    try updates.sendToolCallErrorWithCommandResult(
+        id,
+        turn_updates.toolUpdateContentText(.{ .status = .failure, .model_output = model_output, .display_output = display_output }),
+        command_result_json,
+    );
+}
+
 /// The stop reason the prompt's answer takes from a turn's end, given
 /// `current`, the answer's reason so far in the same prompt: an interrupted
 /// turn keeps it (`tests/tla/acp/AcpStopReasons.tla`).

@@ -76,7 +76,16 @@
 # AcpJoin-early-answer rows plant a live update before the answer: early-resume breaks
 # AnswerFirst alone (its -others config holds), early-answer also breaks LoadSeesAll,
 # since a load's notice must be followed by its answer. AcpJoin-witness-listed shows
-# that the window is reached.
+# that the window is reached. Those rows keep Outbox FALSE: the join as fx acp writes it
+# today, its replay and answer written in the audience hold, which AcpJoin-held-replay
+# shows breaks NoWriteUnderHold. MCAcpJoin has Outbox TRUE, the outbox join that replaces
+# it: a hold only appends to memory, a member is listed as pending before its replay,
+# and each connection's drain writes its FIFO with no lock held (NoWriteUnderHold,
+# EachFrameOnceInOrder, OutboxBounded). Planted: write-under-hold (also breaks
+# EachFrameOnceInOrder, so its -others leaves that out), listed-after-replay, and
+# outbox-no-cap, each with an -others config. Each joiner gets the copy and the live
+# updates in its own connection's version (Listing, OwnVersion); planted
+# joiner-shared-filter gives every joiner one connection's version, with an -others config.
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
@@ -190,6 +199,7 @@
 #   bun ../drivers/acp/leader/check-spec.ts
 #   bun ../drivers/acp/leader/driver.ts   # the real fx acp against AcpLeader
 #   bun ../drivers/acp/tui_leader/check-spec.ts   # AcpTuiLeader: the design, today, planted bugs, witnesses
+#   bun ../drivers/acp/tui_leader/publish.ts   # the real TUI: each published change in a later session/load answer
 #   bun ../drivers/acp/tui_client/driver.ts   # the real TUI and fx acp, the same turn messages; accepted by --model rules, rejected by --model today (X150)
 #   bun ../drivers/acp/takeover/check-spec.ts   # AcpTakeover: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/takeover/driver.ts   # the real fx acp through the takeover plans, against AcpTakeoverTrace
@@ -209,7 +219,8 @@
 #   bun ../drivers/acp/shared_session/driver.ts   # the real fx acp with the clients of one session, against AcpSharedSessionTrace
 #   bun ../drivers/acp/compaction_audience/driver.ts   # the real fx acp with the clients of one compaction, against AcpCompactionAudienceTrace; --model rules (the default) fails on today's code until the fix lands, --model today is fx acp before it, --self-check plants faults
 #
-# With --ci it also runs every ../drivers/acp/*/driver.ts against
+# With --ci it also runs every ../drivers/acp/*/driver.ts, and the TUI leader's
+# join.ts and publish.ts, against
 # zig-out/bin/fx, as CI does; the planted bugs stay local, since they measure
 # the checks, not the code. Name configs to check only those.
 #
@@ -382,6 +393,18 @@ MCAcpTuiLeader AcpTuiLeader-joiner-dup LoadSeesAll
 MCAcpTuiLeader AcpTuiLeader-joiner-dup-others -
 MCAcpTuiLeader AcpTuiLeader-copy-outside-lock LoadSeesAll
 MCAcpTuiLeader AcpTuiLeader-copy-outside-lock-others -
+MCAcpTuiLeader AcpTuiLeader-release-before-commit CopyHoldsUntilCommit
+MCAcpTuiLeader AcpTuiLeader-release-before-commit-others -
+MCAcpTuiLeader AcpTuiLeader-release-outside-hold CommitAndReleaseTogether
+MCAcpTuiLeader AcpTuiLeader-release-outside-hold-others -
+MCAcpTuiLeader AcpTuiLeader-delivery-skips-copy DropIsNoted
+MCAcpTuiLeader AcpTuiLeader-delivery-skips-copy-others -
+MCAcpTuiLeader AcpTuiLeader-copy-one-kind OwnKind
+MCAcpTuiLeader AcpTuiLeader-copy-one-kind-others -
+MCAcpTuiLeader AcpTuiLeader-prompt-not-in-copy LoadSeesAll
+MCAcpTuiLeader AcpTuiLeader-prompt-not-in-copy-others -
+MCAcpTuiLeader AcpTuiLeader-command-not-held HeldWhileRunning
+MCAcpTuiLeader AcpTuiLeader-command-not-held-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
@@ -460,6 +483,15 @@ MCAcpJoin AcpJoin-early-answer-resume AnswerFirst
 MCAcpJoin AcpJoin-early-answer-resume-others -
 MCAcpJoin AcpJoin-early-answer-notice LoadSeesAll
 MCAcpJoin AcpJoin-witness-listed WitnessListed
+MCAcpJoin AcpJoin-held-replay NoWriteUnderHold
+MCAcpJoin AcpJoin-write-under-hold NoWriteUnderHold
+MCAcpJoin AcpJoin-write-under-hold-others -
+MCAcpJoin AcpJoin-listed-after-replay EachFrameOnceInOrder
+MCAcpJoin AcpJoin-listed-after-replay-others -
+MCAcpJoin AcpJoin-outbox-no-cap OutboxBounded
+MCAcpJoin AcpJoin-outbox-no-cap-others -
+MCAcpJoin AcpJoin-joiner-shared-filter OwnVersion
+MCAcpJoin AcpJoin-joiner-shared-filter-others -
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
 MCAcpSessionReaders AcpSessionReaders-mutant-free-at-conn-end NoProviderListReadAfterFree
@@ -556,11 +588,24 @@ configs() {
     config_lines | awk 'NF && $1 !~ /^#/'
 }
 
+# The --ci drivers: each driver.ts in ../drivers/acp/, by its folder's name, and the TUI
+# leader's join.ts and publish.ts, by their path without .ts, so a joiner of a TUI-led
+# session is checked on every ACP change too (R-later-carry (b)).
 drivers() {
     for driver in ../drivers/acp/*/driver.ts; do
         name=${driver#../drivers/acp/}
         echo "${name%/driver.ts}"
     done
+    echo tui_leader/join
+    echo tui_leader/publish
+}
+
+# The file a driver name runs: <name>/driver.ts, or <name>.ts for a name with a folder.
+driver_path() {
+    case "$1" in
+    */*) echo "../drivers/acp/$1.ts" ;;
+    *) echo "../drivers/acp/$1/driver.ts" ;;
+    esac
 }
 
 # Prints "<shard> config <spec> <config> <expect> [flags]" for each config and
@@ -651,9 +696,10 @@ printf '%s\n' "$selected" | awk '$1 == "config" { $1 = ""; sub(/^ /, ""); print 
 
 if [ "$ci" = true ]; then
     for name in $(printf '%s\n' "$selected" | awk '$1 == "driver" { print $2 }'); do
-        echo "driver $name/driver.ts"
-        if ! bun "../drivers/acp/$name/driver.ts"; then
-            echo "FAIL  $name/driver.ts"
+        driver=$(driver_path "$name")
+        echo "driver ${driver#../drivers/acp/}"
+        if ! bun "$driver"; then
+            echo "FAIL  ${driver#../drivers/acp/}"
             status=1
         fi
     done

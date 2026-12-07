@@ -4,7 +4,8 @@
 // check-spec.ts (TLC, every config). This driver checks one run of the real binary.
 //
 // The plan, in order: the first turn takes the session lock; a JSON-RPC test client
-// connects to the leader socket and gets refusals; a second `fx -c` and a second `fx acp`
+// connects to the leader socket: `initialize` is answered, and a request the TUI does not
+// serve gets -32601 (S14a-3); a second `fx -c` and a second `fx acp`
 // load of that session are refused while the TUI leads; `/quit` ends cleanly; a second
 // turn, then `kill -9`; `fx acp` on the same home takes over the dead leader's folder.
 //
@@ -46,6 +47,8 @@ const LEADER_FOLDER_PREFIX = "fx-leader-";
 const SECOND_FX_MESSAGE = "another fx process may be using this session";
 const INIT = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
 const NOTIFICATION = JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "none" } });
+// A request the TUI's socket does not serve until S14b.
+const UNSERVED = JSON.stringify({ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: "/", mcpServers: [] } });
 
 type Verdict = { rule: string; ok: boolean; detail: string };
 const verdicts: Verdict[] = [];
@@ -228,12 +231,14 @@ async function main(): Promise<void> {
     // 2. A JSON-RPC test client on the socket the record names.
     const sessionId = held ? basename(dirname(held.path)) : "";
     seen.push({ op: "read", who: "reader", found: record ? "record" : "none" });
-    const probe = record ? await talk(record.socket, [INIT, NOTIFICATION], 99, 1_500) : { connected: false, replies: [] as string[] };
+    const probe = record ? await talk(record.socket, [INIT, NOTIFICATION, UNSERVED], 99, 1_500) : { connected: false, replies: [] as string[] };
     if (probe.connected && record) seen.push({ op: "connect", who: "reader", found: "-" });
     check("Connect", probe.connected, record ? (probe.connected ? "socket accepts a connection" : "socket refuses the connection") : "no socket named by the lock");
     const parsed = probe.replies.map((line) => JSON.parse(line));
-    const refused = parsed.length === 1 && parsed[0].id === 1 && parsed[0].error?.code === -32601 && parsed[0].result === undefined;
-    check("Refusal", refused, `replies ${JSON.stringify(parsed)} (expected one -32601 for id 1, none for the notification)`);
+    const answered = parsed.find((m) => m.id === 1)?.result?._meta?.["sh.fx/leader"] !== undefined;
+    const unserved = parsed.find((m) => m.id === 3)?.error?.code === -32601;
+    const refused = parsed.length === 2 && answered && unserved;
+    check("Refusal", refused, `replies ${JSON.stringify(parsed)} (expected the initialize answer, one -32601 for id 3, none for the notification)`);
 
     // 3. A second fx in the same workspace, and a second fx acp loading the session: both
     // are refused while this TUI leads, with today's messages.

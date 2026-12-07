@@ -408,6 +408,12 @@ pub const Member = struct {
     /// Set on the opener of a session until its answer is written, so its list of clients
     /// goes out after the answer. Under `audience_mutex`.
     list_held: bool = false,
+    /// Set when a list went out while `list_held` kept it from this member, so the member gets
+    /// the current list once the hold ends. Under `audience_mutex`.
+    list_missed: bool = false,
+    /// Set while its join replays: the session's frames for it wait here until its answer is
+    /// written (`session_join.PendingFrames`). Under `audience_mutex`.
+    pending: ?session_join.PendingFrames = null,
     /// The connection default credential, copied when the client joined. A turn that changes it
     /// changes this copy, never the connection's.
     gateway_source_preference: ?types.CredentialSource = null,
@@ -456,6 +462,7 @@ pub const Member = struct {
     /// Frees the record and what it holds. `drop` calls it with the last holder, and a record that
     /// was never listed is freed here directly.
     pub fn destroy(self: *Member) void {
+        if (self.pending) |*frames| frames.deinit();
         self.host_tools.deinit();
         if (self.host.cfg.allowsNativeTools()) self.terminal_client.deinit();
         if (self.client_info) |*info| info.deinit();
@@ -1434,11 +1441,15 @@ pub const Audience = struct {
         write_failed: anyerror,
         /// The member's writer has stopped writing: its client closed.
         client_gone,
+        /// Its pending frames, or its connection's queue, passed `RunningCopy.outbox_limit_bytes`.
+        outbox_full,
     };
 
-    /// Writes one notification to `member`, with the params that `need` picks for it. A follower
-    /// whose write fails, or whose writer has stopped (its client closed), is dropped from the
-    /// audience: it loses this update, and the turn goes on. When the main client's write fails,
+    /// Writes one notification to `member`, with the params that `need` picks for it, without
+    /// waiting on a leader-socket client (`session_join.offerNotificationToMember`); fx acp's own
+    /// standard output keeps blocking writes. A follower past its limit, whose write fails, or
+    /// whose writer has stopped (its client closed), is dropped from the audience: it loses this
+    /// update, and the turn goes on. When the main client's write fails,
     /// the main client leaves, the oldest remaining member becomes the main, and the update is
     /// sent to it with the params that `need` picks for it. With no member left, the error
     /// reaches the turn.
@@ -1452,12 +1463,12 @@ pub const Audience = struct {
         without: ?[]const u8,
     ) !void {
         const params = if (memberTakes(member, need)) with else (without orelse return);
-        member.writer.writeNotification(alloc, method, params) catch |err| {
+        session_join.offerNotificationToMember(&member.pending, member.writer, alloc, method, params) catch |err| {
             if (member == mainLocked(self.session).?) {
                 if (removeMemberLocked(self.session, member.connection_id)) return self.writeNotification(mainLocked(self.session).?, alloc, method, need, with, without);
                 return err;
             }
-            self.dropMember(member, method, .{ .write_failed = err });
+            self.dropMember(member, method, dropReasonFor(err));
             return;
         };
         // A writer that has stopped after a broken pipe returns no error for a notification,
@@ -1509,13 +1520,9 @@ pub const Audience = struct {
         self.session.turn.running_copy.setProgress(mainLocked(self.session).?.alloc, params);
     }
 
-    /// Whether `member`'s writer has stopped writing. `writeFrame` sets
-    /// `dropping` under the writer's own lock, so it is read under that lock too.
+    /// Whether `member`'s writer has stopped writing: its client closed, or its queue was cut.
     fn memberStopped(member: *Member) bool {
-        const io = io_mod.getIo();
-        member.writer.mutex.lockUncancelable(io);
-        defer member.writer.mutex.unlock(io);
-        return member.writer.dropping;
+        return member.writer.stopped();
     }
 
     /// Whether every member's writer has stopped, the main's included: each client closed its
@@ -1535,6 +1542,8 @@ pub const Audience = struct {
     /// `next` has already passed `member`, so the cursor moves back one place
     /// when the removed entry sat before it.
     fn dropMember(self: *Audience, member: *Member, method: []const u8, reason: DropReason) void {
+        // Traced first: the removal frees the record that says what it held.
+        if (reason == .outbox_full) session_join.traceOutboxFull(self.session.session_id, member.connection_id, member.pending, member.writer);
         for (self.session.members.items, 0..) |listed, index| {
             if (listed != member) continue;
             if (index < self.next_member) self.next_member -= 1;
@@ -1554,7 +1563,40 @@ pub const Audience = struct {
                 "event=follower_dropped session={s} method={s} reason=client_gone",
                 .{ self.session.session_id, method },
             ),
+            .outbox_full => {},
         }
+    }
+
+    fn dropReasonFor(err: anyerror) DropReason {
+        if (err == error.OutboxFull) return .outbox_full;
+        return .{ .write_failed = err };
+    }
+
+    /// Makes a pending member live after its join's answer: its pending frames move into its
+    /// connection's queue. False when it is no longer listed, or was dropped because the queue
+    /// refused a frame or its client is gone. The caller holds `audience_mutex`.
+    pub fn goLive(self: *Audience, connection_id: ConnectionId) bool {
+        const member = findMemberLocked(self.session, connection_id) orelse return false;
+        session_join.movePendingToQueue(&member.pending, member.writer) catch |err| {
+            self.dropMember(member, "session/load", dropReasonFor(err));
+            return false;
+        };
+        // Its first list went out before its answer; a list that changed since then goes out now.
+        member.list_held = false;
+        if (member.list_missed) {
+            member.list_missed = false;
+            self.session.list_dirty = true;
+        }
+        return true;
+    }
+
+    /// The list a joiner that lists `sh.fx/sessionClients` gets after its replay and before its
+    /// answer, built in the join's first hold, where it is listed as pending with its list held.
+    /// The caller frees the bytes with `alloc`.
+    pub fn captureJoinerList(self: *Audience, member: *Member, alloc: Allocator) !?[]u8 {
+        if (!member.extensions.contains(.session_clients)) return null;
+        member.list_missed = false;
+        return try buildClientsUpdate(self.session, alloc);
     }
 
     /// Sends the list of clients when a membership change is pending, then releases the audience.
@@ -1667,7 +1709,11 @@ pub fn flushClientsListLocked(session: *ActiveSessionState) void {
         defer alloc.free(params);
         audience.next_member = 0;
         while (audience.next()) |member| {
-            if (!member.extensions.contains(.session_clients) or member.list_held) continue;
+            if (!member.extensions.contains(.session_clients)) continue;
+            if (member.list_held) {
+                member.list_missed = true;
+                continue;
+            }
             sendClientsUpdate(&audience, member, alloc, params);
         }
     }
@@ -1679,13 +1725,13 @@ pub fn flushClientsListLocked(session: *ActiveSessionState) void {
 fn sendClientsUpdate(audience: *Audience, member: *Member, alloc: Allocator, params: []const u8) void {
     const method = sh_fx.method.session_clients_update;
     const is_main = member == audience.session.members.items[0];
-    member.writer.writeNotification(alloc, method, params) catch |err| {
+    session_join.offerNotificationToMember(&member.pending, member.writer, alloc, method, params) catch |err| {
         if (is_main) {
             _ = removeMemberLocked(audience.session, member.connection_id);
             audience.next_member -= 1;
             debug_trace.logf("acp", "event=clients_update_main_dropped session={s} err={s}", .{ audience.session.session_id, @errorName(err) });
         } else {
-            audience.dropMember(member, method, .{ .write_failed = err });
+            audience.dropMember(member, method, Audience.dropReasonFor(err));
         }
         return;
     };
@@ -3655,14 +3701,14 @@ pub fn writePermissionQuestion(
     while (audience.next()) |member| {
         const target = questionTarget(session, question.id, member.connection_id) orelse continue;
         const params = if (target.may_always) sender_params else other_params;
-        member.writer.writeRequest(alloc, .{ .integer = @intCast(target.request.id) }, "session/request_permission", params) catch |err| {
+        session_join.offerRequestToMember(&member.pending, member.writer, alloc, .{ .integer = @intCast(target.request.id) }, "session/request_permission", params) catch |err| {
             debug_trace.logf("acp", "event=permission_question_write_failed session={s} err={s}", .{ session.session_id, @errorName(err) });
             if (member == mainLocked(session).?) {
                 _ = removeMemberLocked(session, member.connection_id);
                 // The main sits first in the list, so the cursor moves back over its removal.
                 audience.next_member -= 1;
             } else {
-                audience.dropMember(member, "session/request_permission", .{ .write_failed = err });
+                audience.dropMember(member, "session/request_permission", Audience.dropReasonFor(err));
             }
             continue;
         };
@@ -3702,20 +3748,33 @@ fn hasQuestionEntry(session: *ActiveSessionState, question_id: u64, owner: Conne
     return questionTarget(session, question_id, owner) != null;
 }
 
-/// Gives a client that joins while a question waits its own copy of that question. The caller holds
-/// `audience_mutex` and lists the client after this call; the audience lock keeps the question from changing
-/// until then. A join calls this after the replay and before the load answer.
-pub fn offerOpenPermissionQuestion(session: *ActiveSessionState, joiner: *Member, alloc: Allocator) !void {
+/// Claims a copy of the waiting question for a client that joins, in the join's first hold of
+/// `audience_mutex`, which also lists the client as pending: a question that opens after the hold
+/// reaches it through its pending frames, and this one is written before its answer
+/// (`writeClaimedPermissionQuestion`). The params are copied into `alloc`, since the question can
+/// end once the hold does.
+pub fn claimOpenPermissionQuestion(session: *ActiveSessionState, joiner: *Member, alloc: Allocator) !?session_join.ClaimedQuestion {
     const io = io_mod.getIo();
     session.turn.outbound.mutex.lockUncancelable(io);
     const open = session.turn.outbound.open_question;
     session.turn.outbound.mutex.unlock(io);
-    const copy = open orelse return;
+    const copy = open orelse return null;
     const sender = promptSender(session);
     const question: PermissionQuestion = .{ .id = copy.id };
-    const request = (try putQuestionRequest(session, joiner, question, sender)) orelse return;
+    const request = (try putQuestionRequest(session, joiner, question, sender)) orelse return null;
     const params = if (joiner.connection_id == sender) copy.sender_params else copy.other_params;
-    joiner.writer.writeRequest(alloc, .{ .integer = @intCast(request.id) }, "session/request_permission", params) catch |err| {
+    const owned = alloc.dupe(u8, params) catch |err| {
+        forgetRequest(session, request);
+        return err;
+    };
+    return .{ .request_id = request.id, .params = owned };
+}
+
+/// Writes the question `claimOpenPermissionQuestion` claimed to the joiner, before its answer and
+/// with no audience lock held. A failed write gives up the claim.
+pub fn writeClaimedPermissionQuestion(session: *ActiveSessionState, joiner: *Member, alloc: Allocator, question: session_join.ClaimedQuestion) !void {
+    const request: OutboundRequest = .{ .connection = joiner.connection_id, .id = question.request_id };
+    joiner.writer.writeRequest(alloc, .{ .integer = @intCast(question.request_id) }, "session/request_permission", question.params) catch |err| {
         forgetRequest(session, request);
         return err;
     };
@@ -5931,6 +5990,64 @@ test "ACP initialize gives a client id only to a client that lists sh.fx/session
     try std.testing.expectEqual(@as(?u64, connection.clientNumber(id)), answerClientId(.initMany(&.{.session_clients}), id));
 }
 
+test "ACP initialize answers fixed bytes with a leader and without one" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        alloc: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    const OneSession = struct {
+        fn copyIds(_: ?*anyopaque, ids_alloc: Allocator) error{OutOfMemory}![][]u8 {
+            const ids = try ids_alloc.alloc([]u8, 1);
+            ids[0] = try ids_alloc.dupe(u8, "s1");
+            return ids;
+        }
+    };
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+
+    var without: Capture = .{ .alloc = alloc };
+    defer without.buf.deinit(alloc);
+    var plain = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&without, Capture.write),
+    };
+    defer plain.deinit();
+    try writeInitializeAnswer(&plain, alloc, .{ .integer = 1 });
+    const golden_without =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[]}}
+        \\
+    ;
+    const expected_without = try std.mem.replaceOwned(u8, alloc, golden_without, "@VERSION@", build_options.app_version);
+    defer alloc.free(expected_without);
+    try std.testing.expectEqualStrings(expected_without, without.buf.items);
+
+    var with: Capture = .{ .alloc = alloc };
+    defer with.buf.deinit(alloc);
+    var led = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&with, Capture.write),
+        .leader_info = .{ .pid = 4242, .sessions = .{ .context = null, .copy_ids = OneSession.copyIds } },
+    };
+    defer led.deinit();
+    try writeInitializeAnswer(&led, alloc, .{ .integer = 1 });
+    const golden_with =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
+        \\
+    ;
+    const expected_with = try std.mem.replaceOwned(u8, alloc, golden_with, "@VERSION@", build_options.app_version);
+    defer alloc.free(expected_with);
+    try std.testing.expectEqualStrings(expected_with, with.buf.items);
+}
+
 test "ACP initialize keeps the clientInfo the client sent, and keeps nothing when it sent none" {
     const alloc = std.testing.allocator;
     var sent = try parseInitializeRequest(
@@ -6825,16 +6942,13 @@ fn writeInitializeAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Req
     // Only a socket connection has leader info, and a socket exists only where `follow_supported` holds.
     if (comptime follow_supported) {
         if (state.leader_info) |info| {
-            const ids = info.sessions.copy_ids(info.sessions.context, arena.allocator()) catch {
+            capabilities.leader = (try leader_start.leaderMeta(arena.allocator(), info)) orelse {
                 debug_trace.logf("acp", "event=leader_sessions_unlisted", .{});
                 return state.writer.writeError(alloc, id, .{
                     .code = ErrorCode.internal_error,
                     .message = "Could not list the sessions this process leads",
                 });
             };
-            const view = try arena.allocator().alloc([]const u8, ids.len);
-            for (ids, view) |listed, *slot| slot.* = listed;
-            capabilities.leader = .{ .pid = info.pid, .sessions = view };
         }
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -6855,20 +6969,22 @@ fn answerClientId(extensions: sh_fx.Set, id: connection.ConnectionId) ?u64 {
 /// so the two always agree. It reads `cfg`, and the client's listed extensions
 /// for the client id, which `handleInitialize` sets before the answer.
 fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
-    return .{
+    return acp_types.answerCapabilities(.{
         .image_prompts = !host_target.is_wasm,
+        .prompt_object = true,
+        .mcp_object = true,
         .mcp_servers = state.host.cfg.allowsAcpMcp(),
-        .extensions = agentExtensions(state.host.cfg.minimalKernel()),
-        .session_delete = host_target.is_wasm,
-        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
-        .session_status = !host_target.is_wasm,
-        .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
         // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
-        .client_id = answerClientId(state.extensions, state.connection_id),
-    };
+        .session_object = true,
+        .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
+        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
+        .session_delete = host_target.is_wasm,
+        .session_status = !host_target.is_wasm,
+        .extensions = agentExtensions(state.host.cfg.minimalKernel()),
+    }, null, answerClientId(state.extensions, state.connection_id));
 }
 
 /// The extensions fx lists at `initialize`. `fx acp` steers through
@@ -7394,10 +7510,21 @@ pub fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// Begins a close (AcpSessionReaders BeginClose), under the line lock. From here
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
+///
+/// In the same hold it ends each joiner that is still in its walk, as a slow-client cut
+/// does: a client that reads slowly could keep that walk, and the use it holds, going for
+/// as long as it likes, and the close waits for the use. The walk's next write fails, so the
+/// join unlists itself and lets go (sessions.zig test "a close ends a joiner that is still in
+/// its walk, and waits no longer than the cut bound"). No join is listed after this hold.
 fn markCloseDecided(session: *ActiveSessionState) void {
     var audience = lockAudience(session);
     defer audience.unlock();
     session.close_decided = true;
+    for (session.members.items) |member| {
+        if (member.pending == null) continue;
+        debug_trace.logf("acp", "event=follower_dropped session={s} connection={d} reason=session_closing", .{ session.session_id, connection.clientNumber(member.connection_id) });
+        member.writer.cut("session_closing");
+    }
 }
 
 /// Whether the session's close was decided, so a join is refused. Takes `audience_mutex`.
@@ -9853,11 +9980,13 @@ test "a joiner gets its own request for the open question, with its own id" {
     const question = beginPermissionQuestion(session) orelse return error.TestExpectedEqual;
     try writePermissionQuestion(session, question, alloc, "{}", "{}");
     try joinMemberForTest(session, &joiner);
-    {
+    const claimed = claimed: {
         var audience = lockAudience(session);
         defer audience.unlock();
-        try offerOpenPermissionQuestion(session, session.members.items[1], alloc);
-    }
+        break :claimed (try claimOpenPermissionQuestion(session, session.members.items[1], alloc)) orelse return error.TestExpectedEqual;
+    };
+    defer alloc.free(claimed.params);
+    try writeClaimedPermissionQuestion(session, session.members.items[1], alloc, claimed);
 
     try std.testing.expectEqual(@as(usize, 1), joiner_frames.count);
     const entry = session.turn.outbound.pending.get(.{ .connection = 2, .id = 1 }) orelse return error.TestExpectedEqual;

@@ -2750,6 +2750,25 @@ async function compactionOnLeaderAndFollower(
 }
 
 /// Connects a follower to a session's leader socket and loads the session there.
+/// A model reply streamed as `parts` text deltas of `partBytes` each, a few ms apart, so fx
+/// sends the turn as many updates.
+function streamedTextParts(parts: number, partBytes: number): Response {
+  const encoder = new TextEncoder();
+  const part = "x".repeat(partBytes);
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for (let index = 0; index < parts; index++) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: part })}\n\n`));
+        await Bun.sleep(2);
+      }
+      const finish = { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } };
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify(finish)}\n\ndata: [DONE]\n\n`));
+      controller.close();
+    },
+  });
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
 async function followSession(
   socket: string,
   sessionId: string,
@@ -22884,7 +22903,9 @@ describe("acp: model-independent", () => {
         const record = JSON.parse(sessionLock(root.home, sessionId));
 
         // The client sends many requests and stops reading. Their answers fill the socket, so
-        // one answer's write runs past the leader's one-second limit and that line is cut.
+        // one answer's write runs past the leader's one-second limit and that line is cut. Bun
+        // keeps reading a paused socket while its own writes are still pending, so after the
+        // initialize the flood is made of the shortest requests that get an answer.
         const requests = 6000;
         let received = "";
         stalled = createConnection({ path: record.socket });
@@ -22894,8 +22915,9 @@ describe("acp: model-independent", () => {
           received += chunk;
         });
         stalled.on("connect", () => {
-          for (let id = 1; id <= requests; id++) {
-            stalled!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+          stalled!.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+          for (let id = 2; id <= requests; id++) {
+            stalled!.write(`{"jsonrpc":"2.0","id":${id},"method":"x"}\n`);
           }
           stalled!.pause();
         });
@@ -23045,7 +23067,7 @@ describe("acp: model-independent", () => {
       ]);
       const tracePath = join(root.root, "trace.log");
       let owner: AcpClient | undefined;
-      let follower: LeaderSocketClient | undefined;
+      let follower: ReturnType<typeof createConnection> | undefined;
       try {
         owner = await AcpClient.create({
           cwd: root.workspace,
@@ -23056,40 +23078,58 @@ describe("acp: model-independent", () => {
         sendPrompt(owner, 10, "RUNNING_PROMPT");
         await waitForCondition("the held model reply", () => gateway.requests.length === 2, TIMEOUT);
 
-        // The follower queues a prompt behind the running turn. A refused prompt is answered after
-        // it, so once that answer arrives the queued prompt is in the session's line.
-        follower = await followSession(socket, sessionId, root);
-        follower.start("session/prompt", {
-          sessionId,
-          prompt: [{ type: "text", text: "CUT_QUEUED_PROMPT" }],
-          _meta: { "sh.fx/delivery": "queue" },
+        // The follower joins, queues a prompt behind the running turn (request 3), and sends 6000
+        // requests for an unknown method, then stops reading before any answer arrives. The leader
+        // reads its lines in order, so the queued prompt is in the session's line before them.
+        // Their answers fill the socket until one frame's write runs past the drain's per-frame
+        // limit and is cut. Bun keeps reading a paused socket while its own writes are still
+        // pending, so the flood is made of the shortest requests that get an answer.
+        let followerEnded = false;
+        follower = createConnection({ path: socket });
+        follower.on("error", () => {});
+        follower.setEncoding("utf8");
+        follower.on("data", () => {});
+        follower.on("end", () => {
+          followerEnded = true;
         });
-        await expectRefusedWhileRunning(follower, sessionId);
-
-        // Then the follower stops reading and sends refused prompts, whose answers fill its socket
-        // until one answer's write runs past the leader's limit and is cut.
-        follower.pauseReads();
-        for (let i = 0; i < 6000; i++) {
-          follower.start("session/prompt", { sessionId, prompt: [{ type: "text", text: "FLOOD" }] });
-        }
+        follower.on("close", () => {
+          followerEnded = true;
+        });
+        follower.on("connect", () => {
+          const send = (id: number, method: string, params: object) =>
+            follower!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+          send(1, "initialize", { protocolVersion: 1, clientCapabilities: fxClientCapabilities });
+          send(2, "session/load", { sessionId, cwd: root.workspace, mcpServers: [] });
+          send(3, "session/prompt", {
+            sessionId,
+            prompt: [{ type: "text", text: "CUT_QUEUED_PROMPT" }],
+            _meta: { "sh.fx/delivery": "queue" },
+          });
+          for (let id = 4; id < 4 + 6000; id++) {
+            follower!.write(`{"jsonrpc":"2.0","id":${id},"method":"x"}\n`);
+          }
+          follower!.pause();
+        });
         await waitForCondition(
           "the leader's frame-cut trace line",
           () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=leader_frame_cut"),
           TIMEOUT,
         );
-        // The follower reads its buffered answers. The leader withdraws the follower's waiting input
-        // as the member leaves, which the trace records before the turn is released.
-        follower.resumeReads();
+        // The leader withdraws the follower's waiting input as the member leaves, which the trace
+        // records before the turn is released.
         await waitForCondition(
           "the cut follower's queued prompt withdrawn",
           () => readFileSync(tracePath, "utf8").includes("request=3 reason=follower_left"),
           TIMEOUT,
         );
+        // The cut is the drain's per-frame time cut, not the byte cap.
+        expect(readFileSync(tracePath, "utf8")).not.toContain("reason=outbox_full");
 
         // The owner's session stays open and its leader still answers.
         expect(await leaderAnswers(socket)).toBe(true);
         heldReply.resolve(finalText("RUNNING_DONE"));
-        await waitForCondition("the cut follower's end of stream", () => follower!.reachedEnd, TIMEOUT);
+        follower.resume();
+        await waitForCondition("the cut follower's end of stream", () => followerEnded, TIMEOUT);
         expect((await readResponse(owner, 10)).result.stopReason).toBe("end_turn");
         sendPrompt(owner, 11, "AFTER_CUT_PROMPT");
         const after = await readResponse(owner, 11);
@@ -23103,6 +23143,69 @@ describe("acp: model-independent", () => {
         expect(readFileSync(tracePath, "utf8")).toMatch(/event=waiting_input_dropped session=\S+ request=3 reason=follower_left/);
 
         // Once the owner leaves, fx acp exits.
+        owner.endStdin();
+        expect(await owner.waitForExit(TIMEOUT)).toBe(0);
+      } finally {
+        follower?.destroy();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a follower that stops reading is dropped once 4 MiB waits for it, and the owner on standard input gets the whole turn",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-outbox-full-");
+      const parts = 96;
+      const partBytes = 64 * 1024;
+      const gateway = startFakeGateway([
+        finalText("TURN_ONE"),
+        () => streamedTextParts(parts, partBytes),
+        finalText("AFTER_DROP_DONE"),
+      ]);
+      const tracePath = join(root.root, "trace.log");
+      let owner: AcpClient | undefined;
+      let follower: LeaderSocketClient | undefined;
+      try {
+        owner = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...leaderEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp" },
+        });
+        const { sessionId } = await publishLedSession(owner, "TURN_ONE_PROMPT");
+        const socket = (JSON.parse(sessionLock(root.home, sessionId)) as { socket: string }).socket;
+        follower = await followSession(socket, sessionId, root);
+
+        // The follower stops reading. The turn's 6 MiB of updates pass the 4 MiB that fx keeps
+        // for it, so fx drops it; the owner reads standard input and fx waits for it.
+        follower.pauseReads();
+        const before = parsedLines(owner).length;
+        sendPrompt(owner, 10, "BIG_PROMPT");
+        expect((await readResponse(owner, 10)).result.stopReason).toBe("end_turn");
+        const ownerText = parsedLines(owner)
+          .slice(before)
+          .filter((line) => line.method === "session/update" && line.params?.sessionId === sessionId)
+          .filter((line) => line.params.update?.sessionUpdate === "agent_message_chunk")
+          .map((line) => line.params.update.content?.text ?? "")
+          .join("");
+        expect(ownerText.length).toBe(parts * partBytes);
+
+        await waitForCondition(
+          "the follower's outbox-full trace line",
+          () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("reason=outbox_full"),
+          TIMEOUT,
+        );
+        expect(readFileSync(tracePath, "utf8")).toMatch(
+          new RegExp(`event=follower_dropped session=${sessionId} connection=\\d+ reason=outbox_full bytes=\\d+ dropped_bytes=\\d+`),
+        );
+        // The dropped follower's connection ends; the leader and the owner's session go on.
+        follower.resumeReads();
+        await waitForCondition("the dropped follower's end of stream", () => follower!.reachedEnd, TIMEOUT);
+        expect(await leaderAnswers(socket)).toBe(true);
+        sendPrompt(owner, 11, "AFTER_DROP_PROMPT");
+        expect((await readResponse(owner, 11)).result.stopReason).toBe("end_turn");
         owner.endStdin();
         expect(await owner.waitForExit(TIMEOUT)).toBe(0);
       } finally {

@@ -28,17 +28,13 @@ const writeUltrafastConfigOption = session_info.writeUltrafastConfigOption;
 const writeEffortConfigOption = session_info.writeEffortConfigOption;
 const history_replay = @import("../protocol/libfx/history_replay.zig");
 const ReplayIds = history_replay.ReplayIds;
-const ReplayToolCall = history_replay.ReplayToolCall;
-const ReplayFrame = history_replay.ReplayFrame;
-const sendUserHistoryChunk = history_replay.sendUserHistoryChunk;
-const sendUserImageChunk = history_replay.sendUserImageChunk;
-const sendReplayFrames = history_replay.sendReplayFrames;
 const sendCompactionHistory = history_replay.sendCompactionHistory;
 const sendAgentHistoryChunk = history_replay.sendAgentHistoryChunk;
 const sendAgentHistoryChunkChecked = history_replay.sendAgentHistoryChunkChecked;
 const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../libfx/mcp/mcp.zig").tool_call_identities;
+const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
 const session_codec = @import("../libfx/session/session.zig").session_codec;
@@ -887,9 +883,12 @@ pub fn handleResumeSession(state: *server.ServerState, alloc: Allocator, msg: *j
 /// instead of opening the store again. Returns false when no other connection
 /// has it, so the request takes the normal path.
 ///
-/// The answer is built under `shared.mutex`, which keeps the session alive. The
-/// join writes it after the replay and before it lists the connection, so a
-/// follower's answer always comes before its first live update (`joinSession`).
+/// The join holds a use of the session (`SharedSessions.retain`), which keeps it alive, and
+/// no lock that the whole process shares, so a join that waits for its client delays no
+/// other session. A close takes the session out of the table and then waits for the use;
+/// a join whose session's close was decided is refused. The join writes the answer after
+/// the replay and before the connection goes live, so a follower's answer always comes
+/// before its first live update (`joinSession`).
 /// The request's `systemPrompt` applies as it does on a load of an open session, from the
 /// next turn. Its hooks are traced and not applied: a follower only watches the session.
 fn followSharedSession(
@@ -904,13 +903,13 @@ fn followSharedSession(
     // A follow exists only where `server.follow_supported` holds.
     if (comptime !server.follow_supported) return false;
     const shared = &state.host.shared;
-    shared.mutex.lockUncancelable(io_mod.getIo());
-    defer shared.mutex.unlock(io_mod.getIo());
-    const session = shared.findLocked(session_id) orelse {
+    // `tests/tla/acp/AcpSessionReaders.tla` BeginRequest: a follower's request retains the session.
+    const session = shared.retain(session_id) orelse {
         // The owner closed it, so this connection's older follow of it has ended.
         server.forgetFollowing(state, session_id);
         return false;
     };
+    defer shared.release(session);
     const main_record = server.holdMain(session);
     defer main_record.drop();
     if (main_record.connection_id == state.connection_id) return false;
@@ -972,14 +971,6 @@ fn joinViewFor(join_context: *JoinContext) session_join.View {
     };
 }
 
-fn joinLockWrite(ctx: *anyopaque) void {
-    joinContextOf(ctx).session.session_write_mutex.lockUncancelable(io_mod.getIo());
-}
-
-fn joinUnlockWrite(ctx: *anyopaque) void {
-    joinContextOf(ctx).session.session_write_mutex.unlock(io_mod.getIo());
-}
-
 fn joinLockAudience(ctx: *anyopaque) void {
     joinContextOf(ctx).session.audience_mutex.lockUncancelable(io_mod.getIo());
 }
@@ -1010,8 +1001,35 @@ fn joinDestroyJoiner(_: *anyopaque, joiner: session_join.Joiner) void {
     joinerMember(joiner).destroy();
 }
 
-fn joinListJoiner(ctx: *anyopaque, joiner: session_join.Joiner) bool {
-    return server.listMemberLocked(joinContextOf(ctx).session, joinerMember(joiner));
+fn joinListPending(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+    const member = joinerMember(joiner);
+    member.pending = .{ .alloc = member.alloc };
+    // Its first list is written before its answer (`joinCaptureClientsList`), not by a flush.
+    member.list_held = true;
+    return server.listMemberLocked(joinContextOf(ctx).session, member);
+}
+
+fn joinCaptureClientsList(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!?[]u8 {
+    var audience: server.Audience = .{ .session = joinContextOf(ctx).session };
+    return audience.captureJoinerList(joinerMember(joiner), alloc);
+}
+
+/// fx acp's commit saves a turn and frees its copy in one hold of `audience_mutex` (`prompt.zig`
+/// persistAcpHistoryTurn), so the count read in this hold falls between saved turns. A session
+/// with no log counts its turns in memory.
+fn joinRecordPosition(ctx: *anyopaque) u64 {
+    const session = joinContextOf(ctx).session;
+    if (session.v2) |v2| return v2.recordCount();
+    return session.session_rt.agent.history.items.len;
+}
+
+fn joinCaptureState(ctx: *anyopaque) sh_fx.SessionState {
+    return joinContextOf(ctx).session.reported_state;
+}
+
+fn joinGoLive(ctx: *anyopaque, joiner: session_join.Joiner) bool {
+    var audience: server.Audience = .{ .session = joinContextOf(ctx).session };
+    return audience.goLive(joiner.connection_id);
 }
 
 fn joinUnlistJoiner(ctx: *anyopaque, connection_id: server.ConnectionId) void {
@@ -1027,22 +1045,32 @@ fn joinDropOpenPermission(ctx: *anyopaque, connection_id: server.ConnectionId) v
     server.dropOpenPermissionCopies(joinContextOf(ctx).session, connection_id);
 }
 
-fn joinOfferOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
-    try server.offerOpenPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc);
+fn joinClaimOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!?session_join.ClaimedQuestion {
+    return server.claimOpenPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc);
 }
 
-fn joinWriteState(ctx: *anyopaque, writer: *frame_writer.Writer, extensions: sh_fx.Set, alloc: Allocator) anyerror!void {
-    try server.writeStateToOpenerLocked(joinContextOf(ctx).session, writer, extensions, alloc);
+fn joinWriteOpenPermission(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator, question: session_join.ClaimedQuestion) anyerror!void {
+    try server.writeClaimedPermissionQuestion(joinContextOf(ctx).session, joinerMember(joiner), alloc, question);
 }
 
 fn joinFlushClientsList(ctx: *anyopaque) void {
     server.flushClientsListLocked(joinContextOf(ctx).session);
 }
 
-fn joinSendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
+/// A saved log is read up to `position` with no lock held. A session with no log keeps its turns in
+/// memory, which its turn changes under `session_write_mutex`, so that walk holds it.
+fn joinSendSavedHistory(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator, position: u64) anyerror!void {
+    const session = joinContextOf(ctx).session;
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    try sendActiveHistoryUpdates(joinerMember(joiner), joinContextOf(ctx).session, alloc, &sources);
+    const in_memory = session.v2 == null;
+    if (in_memory) session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer if (in_memory) session.session_write_mutex.unlock(io_mod.getIo());
+    var replay_host = FxReplayHost.forSession(joinerMember(joiner), session, alloc, &sources);
+    replay_host.saved = session.v2;
+    replay_host.position = position;
+    replay_host.turns = session.session_rt.agent.history.items;
+    try history_replay.sendSavedHistory(replay_host.view(joinerMember(joiner), session.session_id), alloc);
 }
 
 fn joinSendSessionInfo(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allocator) anyerror!void {
@@ -1050,20 +1078,22 @@ fn joinSendSessionInfo(ctx: *anyopaque, joiner: session_join.Joiner, alloc: Allo
 }
 
 const join_ops: session_join.View.Ops = .{
-    .lock_write = joinLockWrite,
-    .unlock_write = joinUnlockWrite,
     .lock_audience = joinLockAudience,
     .unlock_audience = joinUnlockAudience,
     .close_decided = joinCloseDecided,
     .reserve_member = joinReserveMember,
     .make_joiner = joinMakeJoiner,
     .destroy_joiner = joinDestroyJoiner,
-    .list_joiner = joinListJoiner,
+    .list_pending = joinListPending,
     .unlist_joiner = joinUnlistJoiner,
-    .add_membership = joinAddMembership,
+    .record_position = joinRecordPosition,
+    .capture_state = joinCaptureState,
+    .claim_open_permission = joinClaimOpenPermission,
+    .write_open_permission = joinWriteOpenPermission,
     .drop_open_permission = joinDropOpenPermission,
-    .offer_open_permission = joinOfferOpenPermission,
-    .write_state = joinWriteState,
+    .go_live = joinGoLive,
+    .capture_clients_list = joinCaptureClientsList,
+    .add_membership = joinAddMembership,
     .flush_clients_list = joinFlushClientsList,
     .send_saved_history = joinSendSavedHistory,
     .send_session_info = joinSendSessionInfo,
@@ -2193,37 +2223,124 @@ fn replayClient(member: *const server.Member) history_replay.ReplayClient {
     };
 }
 
+/// fx acp's facts for a history replay (`history_replay.ReplayView`): the session's saved log or
+/// its in-memory turns, its MCP catalog and recorded identities, and the saved-output sources of
+/// this replay. The protocol side plans, masks, and writes every frame.
+const FxReplayHost = struct {
+    /// Owns the entries `sources` records.
+    alloc: Allocator,
+    workspace_root: []const u8,
+    sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
+    mcp: ?*mcp_host.Host = null,
+    identities: ?*tool_call_identities.Record = null,
+    /// Held while an identity is read: the session's turn may record one meanwhile.
+    identities_mutex: ?*std.Io.Mutex = null,
+    saved: ?*session_adapter.Session = null,
+    turns: []const types.HistoryTurn = &.{},
+    /// A join's recorded position: the log's record count, or the count of turns in memory. Null
+    /// reads every turn.
+    position: ?u64 = null,
+
+    fn forSession(
+        member: *const server.Member,
+        session: *server.ActiveSessionState,
+        alloc: Allocator,
+        sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
+    ) FxReplayHost {
+        return .{
+            .alloc = alloc,
+            .workspace_root = session.workspace_root,
+            .sources = sources,
+            .mcp = sessionHost(member, session),
+            .identities = &session.tool_identities,
+            .identities_mutex = &session.tool_identities_mutex,
+        };
+    }
+
+    fn view(self: *FxReplayHost, member: *const server.Member, session_id: []const u8) history_replay.ReplayView {
+        return self.viewFor(member_tools.activeToolRegistry(member), replayClient(member), session_id);
+    }
+
+    fn viewFor(self: *FxReplayHost, registry: tool_dispatch.Registry, client: history_replay.ReplayClient, session_id: []const u8) history_replay.ReplayView {
+        return .{ .context = self, .ops = &fx_replay_ops, .session_id = session_id, .registry = registry, .client = client };
+    }
+
+    fn of(ctx: *anyopaque) *FxReplayHost {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn visitHistory(ctx: *anyopaque, alloc: Allocator, walk: *history_replay.HistoryWalk) anyerror!void {
+        const self = of(ctx);
+        // Every saved turn, not only those in memory, up to a join's recorded position.
+        if (self.saved) |v2| {
+            if (self.position) |position| return v2.visitHistoryUpTo(alloc, position, walk);
+            return v2.visitHistory(alloc, walk);
+        }
+        const count = if (self.position) |position| @min(position, self.turns.len) else self.turns.len;
+        for (self.turns[0..count], 0..) |turn, index| try walk.appendNumbered(turn, index + 1);
+    }
+
+    fn displayTarget(ctx: *anyopaque, arena: Allocator, registry: tool_dispatch.Registry, call: types.ToolCall) anyerror!?[]const u8 {
+        return runtime_tool_presentation.readToolResultDisplayTarget(arena, registry, call, of(ctx).sources);
+    }
+
+    fn recordSource(ctx: *anyopaque, registry: tool_dispatch.Registry, call: types.ToolCall, result: types.PersistedToolResult) Allocator.Error!void {
+        const self = of(ctx);
+        return self.sources.record(self.alloc, registry, self.workspace_root, call, result);
+    }
+
+    fn mcpIdentity(ctx: *anyopaque, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
+        const self = of(ctx);
+        if (self.identities_mutex) |mutex| mutex.lockUncancelable(io_mod.getIo());
+        defer if (self.identities_mutex) |mutex| mutex.unlock(io_mod.getIo());
+        if (self.mcp) |h| {
+            if (try h.catalog.toolIdentity(arena, name)) |identity| return identity;
+        }
+        if (self.identities) |record| return record.lookup(arena, name);
+        return null;
+    }
+
+    fn loadImage(_: *anyopaque, alloc: Allocator, attachment: types.ImageAttachment) anyerror!history_replay.ReplayImage {
+        const snapshot = try image_attachments.loadVerifiedSnapshot(alloc, attachment, .{});
+        return .{ .media_type = snapshot.media_type, .bytes = snapshot.bytes };
+    }
+};
+
+const fx_replay_ops: history_replay.ReplayView.Ops = .{
+    .visit_history = FxReplayHost.visitHistory,
+    .display_target = FxReplayHost.displayTarget,
+    .record_source = FxReplayHost.recordSource,
+    .mcp_identity = FxReplayHost.mcpIdentity,
+    .load_image = FxReplayHost.loadImage,
+};
+
+/// fx acp's replay of the saved log `v2` to `client`, from the log alone: no MCP host and no
+/// recorded identities. The TUI leader's drift golden (`src/core/app/tui_leader_connection.zig`)
+/// replays the same log with the TUI's facts and compares the bytes.
+pub fn replaySavedLog(
+    alloc: Allocator,
+    v2: *session_adapter.Session,
+    session_id: []const u8,
+    workspace_root: []const u8,
+    registry: tool_dispatch.Registry,
+    client: history_replay.ReplayClient,
+) !void {
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    var replay_host: FxReplayHost = .{ .alloc = alloc, .workspace_root = workspace_root, .sources = &sources, .saved = v2 };
+    return history_replay.sendSavedHistory(replay_host.viewFor(registry, client, session_id), alloc);
+}
+
 fn sendActiveHistoryUpdates(
     state: *server.Member,
     active: *server.ActiveSessionState,
     alloc: Allocator,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 ) !void {
-    // Every saved turn, not only those in memory.
-    if (active.v2) |v2| {
-        const Visitor = struct {
-            state: *server.Member,
-            session: *server.ActiveSessionState,
-            alloc: Allocator,
-            sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
-
-            pub fn appendNumbered(self: *@This(), turn: types.HistoryTurn, number: ?u64) !void {
-                if (number == null) debug_trace.logf("acp", "history replay turn has no log number; its messages get random ids", .{});
-                try sendHistoryTurnAsUpdates(self.state, self.session, self.alloc, self.sources, turn, number);
-            }
-
-            /// A saved session's log keeps each compaction in its place
-            /// among the turns, as a summary `appendNumbered` never sees.
-            pub fn compaction(self: *@This(), number: usize) !void {
-                try sendCompactionHistory(replayClient(self.state), self.alloc, self.session.session_id, number);
-            }
-        };
-        var visitor = Visitor{ .state = state, .session = active, .alloc = alloc, .sources = sources };
-        return v2.visitHistory(alloc, &visitor);
-    }
-    for (active.session_rt.agent.history.items, 0..) |turn, index| {
-        try sendHistoryTurnAsUpdates(state, active, alloc, sources, turn, index + 1);
-    }
+    var replay_host = FxReplayHost.forSession(state, active, alloc, sources);
+    replay_host.saved = active.v2;
+    replay_host.turns = active.session_rt.agent.history.items;
+    return history_replay.sendSavedHistory(replay_host.view(state, active.session_id), alloc);
 }
 
 fn sendHistoryTurnAsUpdates(
@@ -2234,280 +2351,14 @@ fn sendHistoryTurnAsUpdates(
     turn: types.HistoryTurn,
     number: ?u64,
 ) !void {
-    var ids: ReplayIds = .{ .turn = number };
-    const session_id = session.session_id;
-    switch (turn) {
-        .assistant => |assistant| try sendUserHistoryTurn(state, alloc, session_id, &ids, assistant.user),
-        .interrupted => |interrupted| try sendUserHistoryTurn(state, alloc, session_id, &ids, interrupted.user),
-        .compacted_summary => |summary| return sendCompactionHistory(replayClient(state), alloc, session_id, summary.compaction_count),
-    }
-
-    switch (turn) {
-        .assistant => |assistant| {
-            try sendExecutionHistory(state, session, alloc, sources, &ids, assistant.execution);
-            try sendAgentHistoryChunk(replayClient(state), alloc, session_id, &ids, assistant.assistant);
-        },
-        .interrupted => |i| {
-            try sendExecutionHistory(state, session, alloc, sources, &ids, i.execution);
-            if (i.assistant) |assistant| {
-                if (assistant.len > 0) try sendAgentHistoryChunk(replayClient(state), alloc, session_id, &ids, assistant);
-            }
-            try sendAgentHistoryChunk(
-                replayClient(state),
-                alloc,
-                session_id,
-                &ids,
-                session_runtime.interruptedTurnNotice(i).body,
-            );
-        },
-        .compacted_summary => {},
-    }
-}
-
-fn sendUserHistoryTurn(
-    state: *server.Member,
-    alloc: Allocator,
-    session_id: []const u8,
-    ids: *ReplayIds,
-    user: types.UserTurn,
-) !void {
-    // A turn the terminal app sent to resume an interrupted request replays
-    // as the line it showed, not as fx's note to the model.
-    if (std.mem.eql(u8, user.text, session_runtime.resumed_request_prompt)) {
-        return sendAgentHistoryChunk(replayClient(state), alloc, session_id, ids, session_runtime.resumed_request_notice.body);
-    }
-    // A turn a subagent's report or message started is not the user's
-    // words, so it never replays as theirs; the agent's reply still does.
-    if (user.author != .user) {
-        debug_trace.logf("acp", "history replay skipped non-user prompt author={s} bytes={d}", .{ @tagName(user.author), user.text.len });
-        return;
-    }
-    const stable_message_id = ids.take();
-    if (user.text.len > 0) {
-        try sendUserHistoryChunk(replayClient(state), alloc, session_id, stable_message_id, user.text);
-    }
-    for (user.images) |attachment| {
-        var snapshot = image_attachments.loadVerifiedSnapshot(alloc, attachment, .{}) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            debug_trace.logf(
-                "acp",
-                "image history replay omitted id={d} err={s}",
-                .{ attachment.id, @errorName(err) },
-            );
-            var unavailable: [96]u8 = undefined;
-            const notice = try std.mem.print(
-                &unavailable,
-                "Image #{d} unavailable",
-                .{attachment.id},
-            );
-            try sendUserHistoryChunk(replayClient(state), alloc, session_id, stable_message_id, notice);
-            continue;
-        };
-        defer snapshot.deinit(alloc);
-        try sendUserImageChunk(replayClient(state), alloc, session_id, stable_message_id, snapshot.media_type, snapshot.bytes);
-    }
-}
-
-fn sendExecutionHistory(
-    state: *server.Member,
-    session: *server.ActiveSessionState,
-    alloc: Allocator,
-    sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
-    ids: *ReplayIds,
-    execution: types.ExecutionMemory,
-) !void {
-    if (execution.isEmpty()) return;
-    const session_id = session.session_id;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
-    const frames = frames: {
-        // The session's turn may record an identity while this reads them.
-        session.tool_identities_mutex.lockUncancelable(io_mod.getIo());
-        defer session.tool_identities_mutex.unlock(io_mod.getIo());
-        break :frames try planExecutionReplay(
-            arena_state.allocator(),
-            member_tools.activeToolRegistry(state),
-            sessionHost(state, session),
-            &session.tool_identities,
-            .{
-                .alloc = alloc,
-                .workspace_root = session.workspace_root,
-                .sources = sources,
-            },
-            execution,
-        );
-    };
-    try sendReplayFrames(replayClient(state), alloc, session_id, ids, frames);
-}
-
-fn replayStatus(result: ?types.PersistedToolResult) acp_types.ToolCallStatus {
-    const r = result orelse return .pending;
-    return switch (r.status) {
-        .success => .completed,
-        .failure => .failed,
-    };
-}
-
-fn findToolResultIndex(results: []const types.PersistedToolResult, call_id: []const u8) ?usize {
-    for (results, 0..) |result, i| {
-        if (std.mem.eql(u8, result.tool_call_id, call_id)) return i;
-    }
-    return null;
-}
-
-/// Calls whose saved output later replayed reads name, kept across the turns
-/// of one replay.
-const ReplaySources = struct {
-    alloc: Allocator,
-    workspace_root: []const u8,
-    sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
-};
-
-fn planToolCallFrame(
-    arena: Allocator,
-    registry: tool_dispatch.Registry,
-    session_host: ?*mcp_host.Host,
-    identities: ?*tool_call_identities.Record,
-    replay_sources: ReplaySources,
-    replayed_call: types.ToolCall,
-    result: ?types.PersistedToolResult,
-) !ReplayToolCall {
-    var call = replayed_call;
-    call.resolved_display_target = try runtime_tool_presentation.readToolResultDisplayTarget(
-        arena,
-        registry,
-        call,
-        replay_sources.sources,
-    );
-    if (result) |saved| try replay_sources.sources.record(
-        replay_sources.alloc,
-        registry,
-        replay_sources.workspace_root,
-        call,
-        saved,
-    );
-    // A toolbox run replays as the tool it ran, as it was shown live.
-    const shown = try tool_call_presentation.shownCall(arena, call);
-    const name = tool_call_presentation.acpToolName(shown.name);
-    // MCP identity comes from the live catalog, or from the identity recorded
-    // when the session made the call; it is never guessed from the exposed
-    // name.
-    const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
-            if (identities) |record| try record.lookup(arena, shown.name) else null
-    else
-        null;
-    const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
-    const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
-    // Parsed with the arena and returned in the frame; no deinit, the caller's
-    // arena frees it in bulk.
-    const parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
-        std.json.Value,
-        arena,
-        masked_arguments,
-        .{},
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
-    };
-    return .{
-        .id = call.id,
-        .name = name,
-        .title = presentation.title,
-        .meta = presentation.meta,
-        .kind = tool_call_presentation.mapToolKind(name),
-        .status = replayStatus(result),
-        .raw_input = if (parsed) |p| p.value else null,
-        // Result content follows the same unmasked tool-update content
-        // contract as the live path; only arguments are masked for display
-        // (redactToolArgumentsJson).
-        .content_text = if (result) |r| blk: {
-            const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
-            break :blk if (content.len > 0)
-                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
-                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
-            else
-                null;
-        } else null,
-    };
+    var replay_host = FxReplayHost.forSession(state, session, alloc, sources);
+    return history_replay.sendHistoryTurn(replay_host.view(state, session.session_id), alloc, turn, number);
 }
 
 fn sessionHost(member: *const server.Member, session: *const server.ActiveSessionState) ?*mcp_host.Host {
     if (comptime host_target.is_wasm) return null;
     if (!member.host.cfg.allowsAcpMcp()) return null;
     return session.mcp_host;
-}
-
-/// Maps a persisted execution memory onto the same session/update frame
-/// sequence the live prompt path emits: interleaved assistant text plus one
-/// tool_call announcement (and final tool_call_update) per tool call, with
-/// absorbed steering replayed where the turn took it in.
-/// The returned frames borrow from `execution` and `arena`; the caller owns
-/// the slice and must free it with the arena.
-fn planExecutionReplay(
-    arena: Allocator,
-    registry: tool_dispatch.Registry,
-    session_host: ?*mcp_host.Host,
-    identities: ?*tool_call_identities.Record,
-    replay_sources: ReplaySources,
-    execution: types.ExecutionMemory,
-) ![]ReplayFrame {
-    var frames: std.ArrayList(ReplayFrame) = .empty;
-    var steering_index = try appendSteeringReplay(arena, &frames, execution.steering, 0, 0);
-    for (execution.tool_steps, 0..) |step, step_index| {
-        if (step.assistant) |assistant| {
-            if (assistant.len > 0) try frames.append(arena, .{ .assistant_text = assistant });
-        }
-        const matched = try arena.alloc(bool, step.tool_results.len);
-        @memset(matched, false);
-        for (step.tool_calls) |call| {
-            const result: ?types.PersistedToolResult = if (findToolResultIndex(step.tool_results, call.id)) |i| blk: {
-                matched[i] = true;
-                break :blk step.tool_results[i];
-            } else null;
-            try frames.append(arena, .{ .tool_call = try planToolCallFrame(arena, registry, session_host, identities, replay_sources, call, result) });
-        }
-        // Results without a surviving call record (e.g. trimmed history) still
-        // replay as completed frames so the transcript stays faithful.
-        for (step.tool_results, 0..) |result, i| {
-            if (matched[i]) continue;
-            const call: types.ToolCall = .{
-                .id = result.tool_call_id,
-                .name = result.tool_name,
-                .arguments_json = "{}",
-            };
-            try frames.append(arena, .{ .tool_call = try planToolCallFrame(arena, registry, session_host, identities, replay_sources, call, result) });
-        }
-        steering_index = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, step_index + 1);
-    }
-    // Entries past the last step still replay, in order, rather than vanish.
-    _ = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, null);
-    // `execution.context_notes`, `execution.runtime_context`, the toolbox
-    // records and `execution.turn_effort` never replay: they are fx's context
-    // for the model, not messages of the conversation (D93, D94, D103, D106).
-    return frames.toOwnedSlice(arena);
-}
-
-/// Appends the steering entries recorded after `completed_steps` tool steps
-/// (every remaining entry when null), each preceded by the assistant text the
-/// turn had streamed before absorbing it. Returns the next unreplayed index.
-fn appendSteeringReplay(
-    arena: Allocator,
-    frames: *std.ArrayList(ReplayFrame),
-    steering: []const types.PersistedSteering,
-    start: usize,
-    completed_steps: ?usize,
-) !usize {
-    var index = start;
-    while (index < steering.len) : (index += 1) {
-        const entry = steering[index];
-        if (completed_steps) |count| if (entry.after_tool_step_count != count) break;
-        if (entry.assistant_prefix) |prefix| {
-            if (prefix.len > 0) try frames.append(arena, .{ .assistant_text = prefix });
-        }
-        if (entry.text.len > 0) try frames.append(arena, .{ .steering_text = entry.text });
-    }
-    return index;
 }
 
 fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 {
@@ -3278,12 +3129,10 @@ test "execution replay plan interleaves assistant text and orphan results" {
 
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(arena);
-    const frames = try planExecutionReplay(
+    var replay_host: FxReplayHost = .{ .alloc = arena, .workspace_root = "/workspace", .sources = &sources };
+    const frames = try history_replay.planExecutionReplay(
         arena,
-        @import("../builtins/tools.zig").registry,
-        null,
-        null,
-        .{ .alloc = arena, .workspace_root = "/workspace", .sources = &sources },
+        testPlanView(&replay_host),
         .{ .tool_steps = steps[0..] },
     );
     try std.testing.expectEqual(@as(usize, 3), frames.len);
@@ -3295,6 +3144,12 @@ test "execution replay plan interleaves assistant text and orphan results" {
     try std.testing.expectEqualStrings("call_orphaned", frames[2].tool_call.id);
     try std.testing.expectEqual(acp_types.ToolCallStatus.failed, frames[2].tool_call.status);
     try std.testing.expect(frames[2].tool_call.raw_input != null);
+}
+
+/// A replay view for tests that only plan frames: planning reads the host and the registry, never
+/// the client or the session id.
+fn testPlanView(replay_host: *FxReplayHost) history_replay.ReplayView {
+    return replay_host.viewFor(builtin_tools.registry, undefined, "");
 }
 
 /// A session to replay history for in tests that open none.
@@ -3362,9 +3217,8 @@ test "execution replay titles reads with the call whose saved output they read" 
 
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    const registry = @import("../builtins/tools.zig").registry;
-    const replay_sources: ReplaySources = .{ .alloc = alloc, .workspace_root = "/workspace", .sources = &sources };
-    const frames = try planExecutionReplay(arena, registry, null, null, replay_sources, .{ .tool_steps = steps[0..] });
+    var replay_host: FxReplayHost = .{ .alloc = alloc, .workspace_root = "/workspace", .sources = &sources };
+    const frames = try history_replay.planExecutionReplay(arena, testPlanView(&replay_host), .{ .tool_steps = steps[0..] });
     try std.testing.expectEqual(@as(usize, 2), frames.len);
     try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", frames[1].tool_call.title);
 
@@ -3373,7 +3227,7 @@ test "execution replay titles reads with the call whose saved output they read" 
         .{ .id = "later", .name = "read_tool_result", .arguments_json = "{\"request\":{\"handle\":\"" ++ replay ++ "\"}}" },
     };
     var later_steps = [_]types.ToolExecutionStep{.{ .tool_calls = later_calls[0..] }};
-    const later = try planExecutionReplay(arena, registry, null, null, replay_sources, .{ .tool_steps = later_steps[0..] });
+    const later = try history_replay.planExecutionReplay(arena, testPlanView(&replay_host), .{ .tool_steps = later_steps[0..] });
     try std.testing.expectEqualStrings("Reading more output from zig build test", later[0].tool_call.title);
 }
 
@@ -4694,7 +4548,12 @@ fn joinTestState(alloc: Allocator, proc: *server.Host, frames: *JoinFrames, root
 
 /// Opens the owner's session `session_joined`, with no history and no turn.
 fn openJoinSession(owner: *server.ServerState) !*server.ActiveSessionState {
-    const session_id = try owner.alloc.dupe(u8, "session_joined");
+    return openJoinSessionNamed(owner, "session_joined");
+}
+
+/// Opens the owner's session `id`, with no history and no turn.
+fn openJoinSessionNamed(owner: *server.ServerState, id: []const u8) !*server.ActiveSessionState {
+    const session_id = try owner.alloc.dupe(u8, id);
     const model = try owner.alloc.dupe(u8, "test/model");
     return server.openSession(owner, .{
         .session_id = session_id,
@@ -4965,6 +4824,173 @@ fn joinTestStateOn(alloc: Allocator, proc: *server.Host, writer: frame_writer.Wr
         .writer = writer,
         .launch = .{ .root = try alloc.dupe(u8, root) },
     };
+}
+
+/// A joiner's writer that holds its first frame until the test releases it, as a client that stops
+/// reading holds a join's write once its connection's queue is full.
+const ParkedJoinWriter = struct {
+    gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{},
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        _ = frame;
+        const self: *ParkedJoinWriter = @ptrCast(@alignCast(raw.?));
+        self.gate.parkFirst();
+    }
+};
+
+/// How long the test waits for a request on another session while a join is held.
+const other_session_wait_ms: u64 = 5_000;
+
+// A join whose write waits for its client holds no lock the whole process shares, so a follower's
+// request on another session of the same fx acp goes on while it waits.
+test "a joiner whose write waits on one session does not hold up a follower's request on another session" {
+    if (comptime !server.follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    _ = try openJoinSessionNamed(&owner, "session_slow");
+    _ = try openJoinSessionNamed(&owner, "session_other");
+
+    var other_frames = JoinFrames{ .alloc = alloc };
+    defer other_frames.deinit();
+    var other = try joinTestState(alloc, &test_host, &other_frames, "/tmp/elsewhere");
+    other.connection_id = 3;
+    other.initialized = true;
+    defer other.deinit();
+    var load_other = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/load", .params_raw = "{\"sessionId\":\"session_other\",\"mcpServers\":[]}" };
+    try handleLoadSession(&other, alloc, &load_other);
+
+    var parked: ParkedJoinWriter = .{};
+    var slow = try joinTestStateOn(alloc, &test_host, frame_writer.Writer.initCallback(&parked, ParkedJoinWriter.write), "/tmp/elsewhere");
+    slow.connection_id = 2;
+    defer slow.deinit();
+    const SlowJoin = struct {
+        fn run(state: *server.ServerState) void {
+            var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/load", .params_raw = "{\"sessionId\":\"session_slow\",\"mcpServers\":[]}" };
+            // The join ends after the release; the test checks only what ran while it waited.
+            handleLoadSession(state, std.testing.allocator, &msg) catch {};
+        }
+    };
+    const slow_join = try std.Thread.spawn(.{}, SlowJoin.run, .{&slow});
+    parked.gate.awaitReached();
+
+    // A follower's cancel request takes the session from the process's table as its prompt does
+    // (`SharedSessions.retain`), and asks no model.
+    var answered = std.atomic.Value(bool).init(false);
+    const OtherRequest = struct {
+        fn run(state: *server.ServerState, done: *std.atomic.Value(bool)) void {
+            var msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/cancel", .params_raw = "{\"sessionId\":\"session_other\"}" };
+            // A failed answer leaves it out of the frames, which the test reports.
+            server.dispatch(state, std.testing.allocator, &msg) catch {};
+            done.store(true, .release);
+        }
+    };
+    const request = try std.Thread.spawn(.{}, OtherRequest.run, .{ &other, &answered });
+    var waited: u64 = 0;
+    while (!answered.load(.acquire) and waited < other_session_wait_ms) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
+    const answered_while_held = answered.load(.acquire);
+    parked.gate.release();
+    request.join();
+    slow_join.join();
+    if (!answered_while_held) return error.RequestWaitedForTheOtherSessionsJoin;
+    try std.testing.expect(std.mem.find(u8, other_frames.bytes.items, "\"id\":2,\"result\":null") != null);
+}
+
+/// A drain sink that holds each frame until the test releases it, as a client that reads too
+/// slowly holds a joiner's queue full.
+const HeldSink = struct {
+    gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{},
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        _ = frame;
+        const self: *HeldSink = @ptrCast(@alignCast(raw.?));
+        self.gate.park();
+    }
+
+    fn end(_: ?*anyopaque) void {}
+
+    fn sink(self: *HeldSink) frame_writer.Outbox.Sink {
+        return .{ .context = self, .write = write, .end = end };
+    }
+};
+
+/// How long a close may wait for a joiner that is still in its walk. The close cuts that
+/// joiner's stream in its first hold, so the walk's next write fails at once, and a write that
+/// waits for room in its queue is woken; a write already on the wire ends within the leader's
+/// per-frame cut (`max_write_wait_ms` in leader.zig, 1000 ms).
+const close_join_wait_bound_ms: u64 = 1_000;
+
+// A client that reads slowly keeps a join's walk going for as long as it likes. The owner's
+// close must not wait for it: it ends that joiner as a cut does, and goes on.
+test "a close ends a joiner that is still in its walk, and waits no longer than the cut bound" {
+    if (comptime !server.follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSessionNamed(&owner, "session_closing_walk");
+    // Three saved turns: the walk writes more frames than the joiner's queue takes.
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+    try commitJoinTestTurn(alloc, session, "question two", "answer two");
+    try commitJoinTestTurn(alloc, session, "question three", "answer three");
+
+    var held: HeldSink = .{};
+    var outbox = frame_writer.Outbox.init(alloc, 1);
+    defer outbox.deinit();
+    const drain = try std.Thread.spawn(.{}, frame_writer.Outbox.drain, .{ &outbox, held.sink() });
+    var joiner = try joinTestStateOn(alloc, &test_host, frame_writer.Writer.initQueued(&outbox), "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    const Join = struct {
+        fn run(state: *server.ServerState) void {
+            var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/load", .params_raw = "{\"sessionId\":\"session_closing_walk\",\"mcpServers\":[]}" };
+            // A cut walk fails here; the test checks the close, not this join's result.
+            handleLoadSession(state, std.testing.allocator, &msg) catch {};
+        }
+    };
+    const join_thread = try std.Thread.spawn(.{}, Join.run, .{&joiner});
+    // The drain holds the first frame, and the walk waits for room for a later one.
+    held.gate.awaitReached();
+    var waited: u64 = 0;
+    while (waited < close_join_wait_bound_ms) : (waited += 1) {
+        outbox.mutex.lockUncancelable(io_mod.getIo());
+        const queued = outbox.bytes > 0;
+        outbox.mutex.unlock(io_mod.getIo());
+        if (queued) break;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+
+    var closed = std.atomic.Value(bool).init(false);
+    const Close = struct {
+        fn run(state: *server.ServerState, open: *server.ActiveSessionState, done: *std.atomic.Value(bool)) void {
+            server.closeSession(state, open);
+            done.store(true, .release);
+        }
+    };
+    const started = io_mod.milliTimestamp();
+    const close_thread = try std.Thread.spawn(.{}, Close.run, .{ &owner, session, &closed });
+    waited = 0;
+    while (!closed.load(.acquire) and waited < close_join_wait_bound_ms) : (waited += 1) io_mod.sleep(std.time.ns_per_ms);
+    const closed_in_bound = closed.load(.acquire);
+    const close_ms = io_mod.milliTimestamp() - started;
+    held.gate.release();
+    close_thread.join();
+    join_thread.join();
+    joiner.deinit();
+    outbox.stop(0);
+    drain.join();
+    if (!closed_in_bound) {
+        std.debug.print("the close waited {d} ms for the joiner's walk\n", .{close_ms});
+        return error.CloseWaitedForTheJoinersWalk;
+    }
 }
 
 /// The number of times `needle` occurs in `bytes`.
@@ -5658,6 +5684,168 @@ test "eb03: formatPendingInputsNotice formats singular and plural notices with p
         "2 prompts you sent before fx stopped were not delivered:\n\nfirst steer\n\nsecond steer",
         multiple,
     );
+}
+
+test "a session/load replays a failed shell call with its saved display output, as these bytes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.host.cfg.allow_acp_mcp = false;
+    state.host.cfg.home_override = home_path;
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    const session = server.firstSession(&state).?;
+    const v2 = session.v2.?;
+    var calls = [_]types.ToolCall{.{ .id = "call_fail", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = try arena.dupe(u8, "call_fail"),
+        .tool_name = try arena.dupe(u8, "shell"),
+        .status = .failure,
+        .output = try arena.dupe(u8, "exit_code=1\n<stderr>\nraw failure\n</stderr>\n"),
+        .display_output = try arena.dupe(u8, "shown failure"),
+        .output_bytes = 41,
+        .stored_output_bytes = 41,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = try arena.dupe(u8, "Run the check.") },
+        .assistant = try arena.dupe(u8, "It failed."),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    try v2.prepareTurn(&turn);
+    try v2.commitTurn(turn, types.ConversationLanguage.default());
+    const sid = try arena.dupe(u8, session.session_id);
+    server.closeSession(&state, session);
+
+    var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
+    defer load_capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = load_capture };
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{sid}),
+    };
+    try handleLoadSession(&state, arena, &load_msg);
+    try load_capture.sync(io_mod.getIo());
+    var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-load.jsonl", .{});
+    defer read_back.close(io_mod.getIo());
+    const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
+    defer alloc.free(out);
+    // The saved turn's frames, before the session info (its clock is not fixed).
+    const info_line = std.mem.find(u8, out, "\"sessionUpdate\":\"session_info_update\"") orelse return error.MissingSessionInfo;
+    const replay = out[0 .. (std.mem.findScalarLast(u8, out[0..info_line], '\n') orelse return error.MissingSessionInfo) + 1];
+    const normalized = try std.mem.replaceOwned(u8, alloc, replay, sid, "<sid>");
+    defer alloc.free(normalized);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"Run the check."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_fail","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"false"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_fail","status":"failed","content":[{"type":"content","content":{"type":"text","text":"shown failure"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"It failed."}}}}
+        \\
+    , normalized);
+}
+
+test "a session/load replays a saved subagent call with its report, as these bytes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.host.cfg.allow_acp_mcp = false;
+    state.host.cfg.home_override = home_path;
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    const session = server.firstSession(&state).?;
+    const v2 = session.v2.?;
+    var calls = [_]types.ToolCall{.{
+        .id = "call_child",
+        .name = "subagent",
+        .arguments_json = "{\"request\":{\"action\":\"message\",\"agent\":\"inspector\",\"message\":\"Inspect the workspace.\"}}",
+    }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = try arena.dupe(u8, "call_child"),
+        .tool_name = try arena.dupe(u8, "subagent"),
+        .status = .success,
+        .output = try arena.dupe(u8, "child inspection complete"),
+        .output_bytes = 25,
+        .stored_output_bytes = 25,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = try arena.dupe(u8, "Delegate workspace inspection.") },
+        .assistant = try arena.dupe(u8, "The inspector reports back."),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    try v2.prepareTurn(&turn);
+    try v2.commitTurn(turn, types.ConversationLanguage.default());
+    const sid = try arena.dupe(u8, session.session_id);
+    server.closeSession(&state, session);
+
+    var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
+    defer load_capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = load_capture };
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{sid}),
+    };
+    try handleLoadSession(&state, arena, &load_msg);
+    try load_capture.sync(io_mod.getIo());
+    var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-load.jsonl", .{});
+    defer read_back.close(io_mod.getIo());
+    const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
+    defer alloc.free(out);
+    const info_line = std.mem.find(u8, out, "\"sessionUpdate\":\"session_info_update\"") orelse return error.MissingSessionInfo;
+    const replay = out[0 .. (std.mem.findScalarLast(u8, out[0..info_line], '\n') orelse return error.MissingSessionInfo) + 1];
+    const normalized = try std.mem.replaceOwned(u8, alloc, replay, sid, "<sid>");
+    defer alloc.free(normalized);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"Delegate workspace inspection."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_child","name":"subagent","title":"inspector · Inspect the workspace.","kind":"other","status":"pending","rawInput":{"request":{"action":"message","agent":"inspector","message":"Inspect the workspace."}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_child","status":"completed","content":[{"type":"content","content":{"type":"text","text":"child inspection complete"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"The inspector reports back."}}}}
+        \\
+    , normalized);
 }
 
 test "eb03: ACP session/load and session/resume report pending accepted inputs once without altering history" {
@@ -6483,11 +6671,6 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
 
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(std.testing.allocator);
-    const replay_sources: ReplaySources = .{
-        .alloc = std.testing.allocator,
-        .workspace_root = "/tmp/workspace",
-        .sources = &sources,
-    };
     const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
     var recorded_server = "recorded_server".*;
     var recorded_tool = "recorded_tool".*;
@@ -6499,6 +6682,19 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         .tool = recorded_tool[0..],
         .title = recorded_title[0..],
     });
+    var live_host: FxReplayHost = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+        .mcp = &mcp,
+        .identities = &identities,
+    };
+    var recorded_host: FxReplayHost = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+        .identities = &identities,
+    };
 
     // Each allocation in turn fails, once. An out-of-memory error that the
     // replay swallows shows up as a success after the induced failure.
@@ -6507,7 +6703,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
         defer backing.deinit();
         var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
-        if (planToolCallFrame(once.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null)) |_| {
+        if (history_replay.planToolCallFrame(once.allocator(), testPlanView(&live_host), call, null)) |_| {
             if (once.induced) {
                 const swallowed: anyerror = error.SwallowedOutOfMemory;
                 try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
@@ -6525,7 +6721,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
         defer backing.deinit();
         var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
-        if (planToolCallFrame(once.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null)) |_| {
+        if (history_replay.planToolCallFrame(once.allocator(), testPlanView(&recorded_host), call, null)) |_| {
             if (once.induced) {
                 const swallowed: anyerror = error.SwallowedOutOfMemory;
                 try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
@@ -6563,21 +6759,110 @@ test "FXC-2586: session replay uses the live MCP identity over the recorded one,
 
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(std.testing.allocator);
-    const replay_sources: ReplaySources = .{
+    var live_host: FxReplayHost = .{
         .alloc = std.testing.allocator,
         .workspace_root = "/tmp/workspace",
         .sources = &sources,
+        .mcp = &mcp,
+        .identities = &identities,
+    };
+    var recorded_host: FxReplayHost = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+        .identities = &identities,
     };
     const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    const live = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null);
+    const live = try history_replay.planToolCallFrame(arena_state.allocator(), testPlanView(&live_host), call, null);
     try std.testing.expectEqualStrings("echo", live.title);
     try std.testing.expectEqualStrings("fake", live.meta.mcp.?.server);
 
-    const recorded = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null);
+    const recorded = try history_replay.planToolCallFrame(arena_state.allocator(), testPlanView(&recorded_host), call, null);
     try std.testing.expectEqualStrings("Recorded title", recorded.title);
+}
+
+/// A host adapter that gives its facts unmasked, as a careless host would: the replay must still
+/// mask every text it encodes from them.
+const PlantedUnmaskedReplayHost = struct {
+    const planted_secret = "plantedsecret0123456789";
+    const target = "MY_API_KEY=" ++ planted_secret;
+
+    turn: types.HistoryTurn,
+
+    fn of(ctx: *anyopaque) *PlantedUnmaskedReplayHost {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn visitHistory(ctx: *anyopaque, _: Allocator, walk: *history_replay.HistoryWalk) anyerror!void {
+        try walk.appendNumbered(of(ctx).turn, 1);
+    }
+
+    fn displayTarget(_: *anyopaque, arena: Allocator, registry: tool_dispatch.Registry, call: types.ToolCall) anyerror!?[]const u8 {
+        const spec = registry.lookup(call.name) orelse return null;
+        if (spec.executor_kind != .read_tool_result) return null;
+        return try arena.dupe(u8, target);
+    }
+
+    fn recordSource(_: *anyopaque, _: tool_dispatch.Registry, _: types.ToolCall, _: types.PersistedToolResult) Allocator.Error!void {}
+
+    fn mcpIdentity(_: *anyopaque, arena: Allocator, _: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
+        return .{
+            .server = try arena.dupe(u8, "fake"),
+            .tool = try arena.dupe(u8, "echo"),
+            .title = try arena.dupe(u8, "Echo " ++ target),
+        };
+    }
+
+    fn loadImage(_: *anyopaque, _: Allocator, _: types.ImageAttachment) anyerror!history_replay.ReplayImage {
+        return error.ImageUnavailable;
+    }
+
+    const ops: history_replay.ReplayView.Ops = .{
+        .visit_history = visitHistory,
+        .display_target = displayTarget,
+        .record_source = recordSource,
+        .mcp_identity = mcpIdentity,
+        .load_image = loadImage,
+    };
+};
+
+fn appendCapturedFrame(context: ?*anyopaque, bytes: []const u8) anyerror!void {
+    const out: *std.Io.Writer.Allocating = @ptrCast(@alignCast(context.?));
+    try out.writer.writeAll(bytes);
+}
+
+test "a host adapter that gives unmasked facts still replays them masked" {
+    const alloc = std.testing.allocator;
+    var calls = [_]types.ToolCall{
+        .{ .id = "read", .name = "read_tool_result", .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-0123.bin\"}}" },
+        .{ .id = "mcp", .name = "mcp_fake_echo", .arguments_json = "{\"text\":\"MY_API_KEY=" ++ PlantedUnmaskedReplayHost.planted_secret ++ "\"}" },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = calls[0..] }};
+    var planted: PlantedUnmaskedReplayHost = .{ .turn = .{ .assistant = .{
+        .user = .{ .text = @constCast("read it") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = steps[0..] },
+    } } };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var writer = frame_writer.Writer.initCallback(&out, appendCapturedFrame);
+    const view: history_replay.ReplayView = .{
+        .context = &planted,
+        .ops = &PlantedUnmaskedReplayHost.ops,
+        .session_id = "session-1",
+        .registry = builtin_tools.registry,
+        .client = .{ .writer = &writer, .extensions = sh_fx.Set.initMany(&.{.tool_call}), .client_compaction = true, .steer_input = true },
+    };
+    try history_replay.sendSavedHistory(view, alloc);
+
+    const bytes = out.written();
+    try std.testing.expect(std.mem.find(u8, bytes, "\"toolCallId\":\"read\"") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"toolCallId\":\"mcp\"") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "MY_API_KEY=[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, PlantedUnmaskedReplayHost.planted_secret) == null);
 }
 
 test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {

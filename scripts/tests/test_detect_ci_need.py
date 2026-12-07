@@ -80,6 +80,7 @@ class DetectCiNeedTests(unittest.TestCase):
         managed_execution: bool = False,
         acp: bool = False,
         turns: bool = False,
+        tui_leader: bool = False,
         **env: str,
     ) -> str:
         code, outputs, text = self.detect(**env)
@@ -93,6 +94,7 @@ class DetectCiNeedTests(unittest.TestCase):
                 "managed_execution": str(managed_execution).lower(),
                 "acp": str(acp).lower(),
                 "turns": str(turns).lower(),
+                "tui_leader": str(tui_leader).lower(),
             },
             outputs,
             text,
@@ -110,6 +112,7 @@ class DetectCiNeedTests(unittest.TestCase):
         managed_execution: bool = False,
         acp: bool = False,
         turns: bool = False,
+        tui_leader: bool = False,
     ) -> None:
         for path in paths:
             with self.subTest(path=path):
@@ -123,6 +126,7 @@ class DetectCiNeedTests(unittest.TestCase):
                     managed_execution=managed_execution,
                     acp=acp,
                     turns=turns,
+                    tui_leader=tui_leader,
                 )
                 self.assertIn(path, text)
                 self.base = self.git("rev-parse", "HEAD")
@@ -281,7 +285,8 @@ class DetectCiNeedTests(unittest.TestCase):
         self.write("src/builtins/commands.zig", "pub fn list() void {}\n")
         self.commit("head")
 
-        self.assert_needs(libfx=False, mcp=False)
+        # src/main.zig publishes the TUI's settings to its leader socket each UI tick.
+        self.assert_needs(libfx=False, mcp=False, tui_leader=True)
 
     def test_the_eval_helpers_need_each_check_that_loads_them(self) -> None:
         self.commit_each(
@@ -292,6 +297,7 @@ class DetectCiNeedTests(unittest.TestCase):
             subagent=True,
             managed_execution=True,
             acp=True,
+            tui_leader=True,
         )
 
     def test_the_fake_gateway_needs_each_check_that_loads_it(self) -> None:
@@ -303,6 +309,7 @@ class DetectCiNeedTests(unittest.TestCase):
             subagent=True,
             managed_execution=True,
             acp=True,
+            tui_leader=True,
         )
 
     def test_the_saved_session_helpers_need_the_subagent_and_transcript_window_checks(self) -> None:
@@ -408,6 +415,24 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/acp/libfx_steering.zig",
         ), libfx=True, mcp=False, acp=True, turns=True)
 
+    def test_tui_leader_socket_code_needs_the_acp_check(self) -> None:
+        self.commit_each((
+            "src/core/app/tui_leader_connection.zig",
+            "src/core/app/tui_served_session.zig",
+            "src/core/app/app_session_leader_runtime.zig",
+        ), libfx=False, mcp=False, acp=True, tui_leader=True)
+
+    def test_tui_publish_points_need_the_tui_leader_check(self) -> None:
+        self.commit_each(("src/core/app/app_session_runtime.zig",), libfx=False, mcp=False, subagent=True, tui_leader=True)
+        self.commit_each(("src/main.zig",), libfx=False, mcp=False, tui_leader=True)
+
+    def test_tui_leader_drivers_need_the_acp_and_tui_leader_checks(self) -> None:
+        self.commit_each((
+            "tests/tla/drivers/acp/tui_leader/join.ts",
+            "tests/tla/drivers/acp/tui_leader/publish.ts",
+            "tests/tla/drivers/acp/tui_leader/socket.ts",
+        ), libfx=False, mcp=False, acp=True, tui_leader=True)
+
     def test_protocol_code_needs_the_libfx_and_acp_checks(self) -> None:
         self.commit_each((
             "src/protocol/acp/types.zig",
@@ -451,6 +476,7 @@ class DetectCiNeedTests(unittest.TestCase):
             managed_execution=True,
             acp=True,
             turns=True,
+            tui_leader=True,
         )
         self.commit_each(
             ("tests/tla/drivers/graph.mjs",),
@@ -467,7 +493,7 @@ class DetectCiNeedTests(unittest.TestCase):
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
-        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True, turns=True)
+        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True, turns=True, tui_leader=True)
 
     def test_mcp_driver_folders_do_not_need_the_libfx_check(self) -> None:
         self.write("tests/tla/drivers/mcp/scenarios/u01-wire.mjs", "export {};\n")
@@ -499,6 +525,7 @@ class DetectCiNeedTests(unittest.TestCase):
             managed_execution=True,
             acp=True,
             turns=True,
+            tui_leader=True,
             CI_NEED_REQUESTED="push to main",
         )
         self.assertIn("push to main", text)

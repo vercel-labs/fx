@@ -3930,23 +3930,9 @@ fn recordToolCallRejected(
     command_result_json: ?[]const u8,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    // A card gets one final update. A call named like a provider search is
-    // finished from the terminal lifecycle event, under the id it streamed
-    // with, before this hook runs.
-    if (ctx.updates.finalUpdateSent(call.id)) return;
-    if (call.provisional_id) |provisional_id| {
-        if (ctx.updates.finalUpdateSent(provisional_id)) return;
-    }
+    if (turn_messages.refusalAlreadyFinal(&ctx.updates, call)) return;
     const acp_id = try pendingToolCallId(ctx, arena, call);
-    ctx.updates.sendToolCallErrorWithCommandResult(
-        acp_id,
-        toolUpdateContentText(.{
-            .status = .failure,
-            .model_output = model_output,
-            .display_output = display_output,
-        }),
-        command_result_json,
-    ) catch {};
+    turn_messages.sendRefusal(&ctx.updates, acp_id, model_output, display_output, command_result_json) catch {};
 }
 
 fn recordToolCallFailed(

@@ -39,19 +39,37 @@ const catalog_state = @import("../../libfx/lib.zig").catalog_state;
 const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const fx_messages = @import("../../protocol/libfx/fx_messages.zig");
 const tui_reply_reader = @import("tui_reply_reader.zig");
+const tui_served_session = @import("tui_served_session.zig");
+const frame_writer = @import("../../protocol/libfx/writer.zig");
+const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+const acp_types = @import("../../protocol/acp/types.zig");
+const image_attachments = @import("../images/image_attachments.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
+const ServedSession = tui_served_session.ServedSession;
+
+/// The session id in the messages of a turn whose session has no saved log. Such a session is not
+/// served on the leader socket, so its messages reach only the TUI's own shadow.
+const unsaved_session_id = "tui";
 
 /// What only the TUI knows for a turn's messages: its tool registry and the
 /// MCP tool a call runs, for a call's card, its history, for the next
-/// compaction's number, and where the reply the messages carry is drawn.
+/// compaction's number, where the reply the messages carry is drawn, and the
+/// session its leader socket serves to joiners.
 pub const Reads = struct {
     context: *anyopaque,
     tool_registry: *const fn (context: *anyopaque) tool_dispatch.Registry,
     mcp_tool: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8) ?types.McpToolName,
     history: *const fn (context: *anyopaque) []const types.HistoryTurn,
     draw: tui_reply_reader.Draw,
+    /// The leader socket's served session, which lives until the TUI's turns have ended, or null
+    /// when the TUI has no leader socket.
+    served: ?*ServedSession,
+    /// The id of the session the turn runs in, lent for the call, or null when it has no saved log.
+    session_id: *const fn (context: *anyopaque) ?[]const u8,
+    /// Whether the TUI's managed executions still run the command of `call_id`'s call.
+    command_running: *const fn (context: *anyopaque, call_id: []const u8) bool,
 };
 
 /// How the turn ended, kept from its end until its finished prompt brings the summary.
@@ -78,6 +96,15 @@ const State = struct {
     reader: tui_reply_reader.Reader = .{},
     /// The last turn's end, until its finished prompt.
     turn_end: ?TurnEnd = null,
+    /// The running turn's session id, owned, made with its messages: the served session that its
+    /// messages also go to, and the id in them. Null for a session with no saved log.
+    session_id: ?[]u8 = null,
+    /// Where the running turn's messages go besides the shadow: the leader socket's served session.
+    served: ?*ServedSession = null,
+    /// The served session's entry while a sender holds the sink: its audience lock is held, so a
+    /// message, its copy, and the questions about its joiners see one audience (G5). Guarded by
+    /// `write_mutex`.
+    held: ?*ServedSession.Entry = null,
 };
 
 /// The one state, made with the process, so the TUI's reply always has its
@@ -116,7 +143,7 @@ const sink_vtable: turn_sink.Sink.VTable = .{
     .hold = sinkHold,
     .release = sinkRelease,
     .deliver = sinkDeliver,
-    .write_each = sinkDeliver,
+    .write_each = sinkWriteEach,
     .deliver_user_chunk = sinkDeliverUserChunk,
     .keep_progress = sinkKeepProgress,
     .any_lists = sinkAnyLists,
@@ -128,12 +155,20 @@ fn stateOf(context: *anyopaque) *State {
     return @ptrCast(@alignCast(context));
 }
 
+/// Holds the shadow, then the served session's audience lock, so the sender's questions and its
+/// messages see one audience of joiners. Both hold only memory (s14a3 part 4).
 fn sinkHold(context: *anyopaque) void {
-    stateOf(context).write_mutex.lockUncancelable(io_mod.getIo());
+    const self = stateOf(context);
+    self.write_mutex.lockUncancelable(io_mod.getIo());
+    const served = self.served orelse return;
+    self.held = served.holdSession(self.session_id orelse return);
 }
 
 fn sinkRelease(context: *anyopaque) void {
-    stateOf(context).write_mutex.unlock(io_mod.getIo());
+    const self = stateOf(context);
+    if (self.held) |entry| self.served.?.releaseSession(entry);
+    self.held = null;
+    self.write_mutex.unlock(io_mod.getIo());
 }
 
 /// The `sh.fx` extensions the shadow's client lists: each one that changes
@@ -183,9 +218,23 @@ fn takes(need: turn_sink.Need) bool {
     };
 }
 
-/// One message, in the version the shadow's client takes. The caller holds the sink.
+/// One message: each joiner of the served session gets the version it takes, the running copy
+/// keeps both for a later joiner, and the shadow takes its own. The caller holds the sink.
 fn sinkDeliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
     const self = stateOf(context);
+    if (self.held) |entry| self.served.?.deliverLocked(entry, alloc, method, need, with, without);
+    try deliverToShadow(self, alloc, method, need, with, without);
+}
+
+/// One message as `sinkDeliver` sends it, which the running copy does not keep.
+fn sinkWriteEach(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
+    const self = stateOf(context);
+    if (self.held) |entry| entry.joiners.writeEachLocked(alloc, entry.id, method, need, with, without);
+    try deliverToShadow(self, alloc, method, need, with, without);
+}
+
+/// One message, in the version the shadow's client takes.
+fn deliverToShadow(self: *State, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) !void {
     const params = if (takes(need)) with else without orelse return;
     if (self.reads) |reads| self.reader.message(alloc, reads.draw, method, params);
     const file = self.file orelse return;
@@ -194,23 +243,41 @@ fn sinkDeliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: 
     try file.writeStreamingAll(io_mod.getIo(), line);
 }
 
-/// The TUI's own prompts and steers are its own: no other client gets them from it here.
-fn sinkDeliverUserChunk(_: *anyopaque, _: Allocator, _: []const u8, _: turn_sink.UserChunk) anyerror!usize {
-    return 0;
+/// A user chunk of the TUI's turn goes to the served session's joiners and its running copy. The
+/// shadow does not take it: the TUI shows its own prompt itself. Returns how many versions it built.
+fn sinkDeliverUserChunk(context: *anyopaque, alloc: Allocator, _: []const u8, chunk: turn_sink.UserChunk) anyerror!usize {
+    const self = stateOf(context);
+    const entry = self.held orelse return 0;
+    return self.served.?.deliverUserChunkLocked(entry, alloc, chunk);
 }
 
-fn sinkKeepProgress(_: *anyopaque, _: []const u8) void {}
-
-fn sinkAnyLists(_: *anyopaque, extension: sh_fx.Extension) bool {
-    return listed_extensions.contains(extension);
+fn sinkKeepProgress(context: *anyopaque, params: []const u8) void {
+    const self = stateOf(context);
+    if (self.held) |entry| self.served.?.keepProgressLocked(entry, params);
 }
 
-fn sinkLacks(_: *anyopaque, need: turn_sink.Need) bool {
-    return !takes(need);
+/// Whether the shadow or a joiner lists `extension`, as fx acp asks its owner and its members.
+fn sinkAnyLists(context: *anyopaque, extension: sh_fx.Extension) bool {
+    if (listed_extensions.contains(extension)) return true;
+    const entry = stateOf(context).held orelse return false;
+    return entry.joiners.anyListsLocked(extension);
 }
 
-fn sinkReachedNobody(_: *anyopaque) bool {
-    return false;
+/// Whether the shadow or a joiner does not take `need`'s `with` version.
+fn sinkLacks(context: *anyopaque, need: turn_sink.Need) bool {
+    if (!takes(need)) return true;
+    const entry = stateOf(context).held orelse return false;
+    return entry.joiners.someLacksLocked(need);
+}
+
+/// Whether the message just sent reached no client: there is no shadow and no joiner is listed.
+/// While the TUI's turn runs, its shadow draws the reply, so a joiner that left never makes the
+/// turn's messages count as lost.
+fn sinkReachedNobody(context: *anyopaque) bool {
+    const self = stateOf(context);
+    if (self.reads != null) return false;
+    const entry = self.held orelse return true;
+    return entry.joiners.members.items.len == 0;
 }
 
 /// The running turn's messages, made at its first hook. `reads` is kept for the turn.
@@ -220,9 +287,17 @@ fn turnOf(self: *State, reads: ?Reads) ?*turn_updates.TurnUpdates {
     if (reads) |value| self.reads = value;
     if (self.updates) |updates| return updates;
     const updates = std.heap.c_allocator.create(turn_updates.TurnUpdates) catch return null;
+    if (reads) |value| {
+        self.served = value.served;
+        if (value.session_id(value.context)) |id| self.session_id = std.heap.c_allocator.dupe(u8, id) catch {
+            std.heap.c_allocator.destroy(updates);
+            return null;
+        };
+    }
+    beginServedTurn(self);
     updates.* = .{
         .alloc = std.heap.c_allocator,
-        .session_id = "tui",
+        .session_id = self.session_id orelse unsaved_session_id,
         .sink = .{ .context = self, .vtable = &sink_vtable },
         .command_running = commandRunning,
     };
@@ -230,9 +305,12 @@ fn turnOf(self: *State, reads: ?Reads) ?*turn_updates.TurnUpdates {
     return updates;
 }
 
-/// The TUI's commands keep no held output for the shadow.
-fn commandRunning(_: *turn_updates.TurnUpdates, _: []const u8) bool {
-    return false;
+/// Whether `call_id`'s command still runs, from the TUI's managed executions, as fx acp asks its
+/// own (`src/acp/prompt.zig` commandRunning): a running command's held bytes wait for its next
+/// chunk, so no client gets a character cut (`tests/tla/acp/AcpTuiLeader.tla` HeldWhileRunning).
+fn commandRunning(updates: *turn_updates.TurnUpdates, call_id: []const u8) bool {
+    const reads = stateOf(updates.sink.context).reads orelse return false;
+    return reads.command_running(reads.context, call_id);
 }
 
 const host_vtable: turn_messages.Host.VTable = .{
@@ -335,6 +413,44 @@ fn traced(what: []const u8, err: anyerror) void {
     debug_trace.logf("tui_messages", "event=message_dropped hook={s} err={s}", .{ what, @errorName(err) });
 }
 
+/// The person's prompt that starts the turn, for the served session's joiners: its text, then each
+/// image, under one message id, as fx acp's `announcePromptTurn` sends a prompt to its other clients
+/// and keeps it in the running copy. It comes before the turn's first update.
+pub fn announcePrompt(reads: Reads, text: []const u8, images: []const types.ImageAttachment) void {
+    const self = active() orelse return;
+    const updates = turnOf(self, reads) orelse return;
+    _ = announcePromptTo(updates, text, images) catch |err| traced("prompt", err);
+}
+
+/// `announcePrompt` for `updates`. Returns how many versions of its chunks it built. An image whose
+/// file cannot be read is announced as a notice in its place, as fx acp does.
+fn announcePromptTo(updates: *turn_updates.TurnUpdates, text: []const u8, images: []const types.ImageAttachment) !usize {
+    if (text.len == 0 and images.len == 0) return 0;
+    var message_id_storage: acp_types.MessageIdBuffer = undefined;
+    const message_id = fx_messages.generateMessageId(&message_id_storage);
+    const alloc = updates.alloc;
+    const audience = updates.sink.hold();
+    defer audience.release();
+    var built: usize = 0;
+    if (text.len > 0) built += try audience.deliverUserChunk(alloc, updates.session_id, .{ .sender = null, .message_id = message_id, .content = .{ .text = text } });
+    for (images) |attachment| {
+        var snapshot = image_attachments.loadVerifiedSnapshot(alloc, attachment, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            debug_trace.logf("tui_messages", "prompt image unavailable id={d} err={s}", .{ attachment.id, @errorName(err) });
+            var unavailable: [96]u8 = undefined;
+            const notice = try std.mem.print(&unavailable, "Image #{d} unavailable", .{attachment.id});
+            built += try audience.deliverUserChunk(alloc, updates.session_id, .{ .sender = null, .message_id = message_id, .content = .{ .text = notice } });
+            continue;
+        };
+        defer snapshot.deinit(alloc);
+        built += try audience.deliverUserChunk(alloc, updates.session_id, .{ .sender = null, .message_id = message_id, .content = .{ .image = .{
+            .media_type = snapshot.media_type,
+            .bytes = snapshot.bytes,
+        } } });
+    }
+    return built;
+}
+
 /// The loop's event (`turn_messages.emit`).
 pub fn emit(reads: Reads, event: agent_runtime.TurnEvent) void {
     const self = active() orelse return;
@@ -387,6 +503,23 @@ pub fn failCall(tool_name: []const u8, id: ?[]const u8, failure: anyerror) void 
     defer arena_state.deinit();
     const err_text = tool_result_errors.formatToolExecutionErrorJson(arena_state.allocator(), tool_name, failure) catch |err| return traced("fail_call", err);
     updates.sendToolCallError(id orelse return, err_text) catch |err| traced("fail_call", err);
+}
+
+/// A call that the loop refused before it ran, such as one that failed its validation: its card's
+/// failed update with the refusal's text, at once, as fx acp's `record_tool_call_rejected` hook
+/// sends it (X188).
+pub fn rejectCall(reads: Reads, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) void {
+    const self = active() orelse return;
+    const updates = turnOf(self, reads) orelse return;
+    rejectCallTo(updates, hostOf(self), call, model_output, display_output, command_result_json) catch |err| traced("reject_call", err);
+}
+
+fn rejectCallTo(updates: *turn_updates.TurnUpdates, host: turn_messages.Host, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) !void {
+    if (turn_messages.refusalAlreadyFinal(updates, call)) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const id = try turn_messages.announcedCallId(updates, host, arena_state.allocator(), call);
+    try turn_messages.sendRefusal(updates, id, model_output, display_output, command_result_json);
 }
 
 /// A file edit's committed diff (`turn_messages.keepCommittedDiff`).
@@ -465,12 +598,244 @@ pub fn endTurn(outcome: types.TurnPresentationOutcome, disposition: ?types.Provi
     turn_messages.endTurn(updates, outcome, cancel_requested);
     updates.deinit();
     std.heap.c_allocator.destroy(updates);
+    endServedTurn(self);
+}
+
+/// A new turn's start: whatever an earlier turn left in the served session's running copy is
+/// freed, as a turn's start empties it (`tests/tla/acp/AcpJoin.tla` Start). The save frees the copy
+/// in its commit's hold (G4); a turn whose save failed, or that saved nothing, leaves its updates
+/// there, and a joiner of the next turn must not get them.
+fn beginServedTurn(self: *State) void {
+    const served = self.served orelse return;
+    const entry = served.holdSession(self.session_id orelse return) orelse return;
+    defer served.releaseSession(entry);
+    served.releaseCopyLocked(entry);
+}
+
+/// Forgets the ended turn's session id and served session.
+fn endServedTurn(self: *State) void {
+    if (self.session_id) |id| std.heap.c_allocator.free(id);
+    self.session_id = null;
+    self.served = null;
 }
 
 test "a unit test build makes no messages, and every hook does nothing" {
     try std.testing.expect(!enabled());
     endTurn(.completed, null, false);
     commandOutput(null, .stdout, "x");
+}
+
+/// A served session, one listed joiner that lists no extension and keeps what it is sent, and a
+/// shadow state whose turn sends to both, as the TUI's turn does.
+const TestTurn = struct {
+    served: *ServedSession,
+    /// Only compared by the served session, never used: the test closes no session.
+    handle: session_adapter.Session = undefined,
+    joiner_bytes: std.ArrayList(u8) = .empty,
+    joiner_writer: frame_writer.Writer = undefined,
+    state: State = .{},
+    updates: turn_updates.TurnUpdates = undefined,
+    /// What the test's managed executions say about every call's command.
+    command_runs: bool = false,
+
+    const session_id = "s-test";
+
+    fn init(self: *TestTurn) !void {
+        const alloc = std.testing.allocator;
+        self.* = .{ .served = try ServedSession.create(alloc) };
+        errdefer self.served.destroy();
+        try self.served.publishSession(&self.handle, session_id, "/w");
+        self.joiner_writer = .initCallback(self, writeJoiner);
+        const member = try alloc.create(tui_served_session.Member);
+        member.* = .{ .connection_id = connection.newConnectionId(), .writer = &self.joiner_writer, .extensions = .empty, .client_notices = false, .client_compaction = false };
+        const entry = self.served.current.?;
+        entry.audience.lockUncancelable(io_mod.getIo());
+        defer entry.audience.unlock(io_mod.getIo());
+        entry.joiners.members.ensureUnusedCapacity(alloc, 1) catch |err| {
+            member.destroy(alloc);
+            return err;
+        };
+        _ = entry.joiners.listLocked(member);
+        self.state = .{ .reads = testReads(self), .served = self.served, .session_id = try alloc.dupe(u8, session_id) };
+        self.updates = .{ .alloc = alloc, .session_id = session_id, .sink = .{ .context = &self.state, .vtable = &sink_vtable }, .command_running = commandRunning };
+    }
+
+    fn deinit(self: *TestTurn) void {
+        const alloc = std.testing.allocator;
+        self.updates.deinit();
+        alloc.free(self.state.session_id.?);
+        _ = self.served.retireSession(&self.handle);
+        self.served.destroy();
+        self.joiner_bytes.deinit(alloc);
+    }
+
+    fn writeJoiner(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *TestTurn = @ptrCast(@alignCast(raw.?));
+        try self.joiner_bytes.appendSlice(std.testing.allocator, frame);
+    }
+
+    fn testReads(self: *TestTurn) Reads {
+        return .{
+            .context = self,
+            .tool_registry = noTools,
+            .mcp_tool = noMcpTool,
+            .history = noHistory,
+            .draw = .{ .ctx = self, .text = drawNothing, .semantic = null },
+            .served = self.served,
+            .session_id = sessionIdOf,
+            .command_running = commandRuns,
+        };
+    }
+
+    fn commandRuns(context: *anyopaque, _: []const u8) bool {
+        const self: *TestTurn = @ptrCast(@alignCast(context));
+        return self.command_runs;
+    }
+
+    fn noTools(_: *anyopaque) tool_dispatch.Registry {
+        return .{ .tools = &.{} };
+    }
+
+    fn noMcpTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) ?types.McpToolName {
+        return null;
+    }
+
+    fn noHistory(_: *anyopaque) []const types.HistoryTurn {
+        return &.{};
+    }
+
+    fn drawNothing(_: *anyopaque, _: []const u8) anyerror!void {}
+
+    fn sessionIdOf(_: *anyopaque) ?[]const u8 {
+        return session_id;
+    }
+
+    /// The running copy's entries of the served session.
+    fn copyEntries(self: *TestTurn) []const session_join.RunningCopy.Entry {
+        return self.served.current.?.running_copy.entries.items;
+    }
+};
+
+test "a turn with a tool call stores both versions of its card in the served copy, and the joiner gets its own with the session's id" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    _ = try turn_messages.startCall(&turn.updates, hostOf(&turn.state), arena_state.allocator(), .{ .id = "call_1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" });
+    if (!connection.follow_supported) return;
+    var card: ?session_join.RunningCopy.Entry = null;
+    for (turn.copyEntries()) |entry| switch (entry.need) {
+        .extension => |extension| if (extension == .tool_call) {
+            card = entry;
+        },
+        else => {},
+    };
+    const kept = card orelse return error.TestCardNotKept;
+    try std.testing.expect(std.mem.find(u8, kept.with, "sh.fx/toolCall") != null);
+    try std.testing.expect(std.mem.find(u8, kept.without.?, "sh.fx/toolCall") == null);
+    // The joiner lists no extension: it gets the card without the extension, under the real id.
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"tool_call\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "sh.fx/toolCall") == null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"s-test\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"tui\"") == null);
+}
+
+test "the TUI's prompt reaches a listed joiner once and stays first in the served copy, and the joiner is counted" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    const built = try announcePromptTo(&turn.updates, "Find the bug.", &.{});
+    if (!connection.follow_supported) return;
+    try std.testing.expectEqual(@as(usize, 1), built);
+    const entries = turn.copyEntries();
+    try std.testing.expect(entries.len == 1);
+    try std.testing.expectEqualStrings("Find the bug.", entries[0].chunk.?.content.text);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"user_message_chunk\"") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "Find the bug.") != null);
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\"sessionId\":\"s-test\"") != null);
+}
+
+test "a running command's held bytes wait for its next chunk, so a listed joiner gets the character whole" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    turn.command_runs = true;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    _ = try turn_messages.startCall(&turn.updates, hostOf(&turn.state), arena_state.allocator(), .{ .id = "call_1", .name = "shell", .arguments_json = "{\"command\":\"printf\"}" });
+    // The command's first chunk ends inside "\u{e9}"; its card gets its final update while the
+    // command still runs (a yield); its next chunk completes the character.
+    try turn.updates.sendCommandOutput("call_1", .stdout, "a\xc3");
+    try turn.updates.finishCommandOutput("call_1");
+    try turn.updates.sendCommandOutput("call_1", .stdout, "\xa9b");
+    if (!connection.follow_supported) return;
+    try std.testing.expect(std.mem.find(u8, turn.joiner_bytes.items, "\u{e9}b") != null);
+}
+
+test "the TUI's turn reaches nobody only with no shadow and no joiner" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    const sink: turn_sink.Sink = .{ .context = &turn.state, .vtable = &sink_vtable };
+    {
+        const held = sink.hold();
+        defer held.release();
+        try std.testing.expect(!held.reachedNobody());
+    }
+    // No shadow: the listed joiner still takes the turn's messages.
+    turn.state.reads = null;
+    {
+        const held = sink.hold();
+        defer held.release();
+        try std.testing.expect(!held.reachedNobody());
+    }
+    const entry = turn.served.current.?;
+    {
+        entry.audience.lockUncancelable(io_mod.getIo());
+        defer entry.audience.unlock(io_mod.getIo());
+        entry.joiners.closeLocked(std.testing.allocator, entry.id);
+    }
+    const held = sink.hold();
+    defer held.release();
+    try std.testing.expect(held.reachedNobody());
+}
+
+test "a joiner of the turn after a failed save gets nothing of the earlier turn" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    _ = try announcePromptTo(&turn.updates, "First turn.", &.{});
+    // The first turn's save fails: its commit hold ends without a commit, so the copy keeps it.
+    turn.served.holdForCommit(&turn.handle).finish(false);
+    if (connection.follow_supported) try std.testing.expect(turn.copyEntries().len == 1);
+    // The next turn's messages are made, as `turnOf` makes them, and it sends its prompt.
+    turn.updates.deinit();
+    beginServedTurn(&turn.state);
+    turn.updates = .{ .alloc = std.testing.allocator, .session_id = TestTurn.session_id, .sink = .{ .context = &turn.state, .vtable = &sink_vtable }, .command_running = commandRunning };
+    _ = try announcePromptTo(&turn.updates, "Second turn.", &.{});
+    if (!connection.follow_supported) return;
+    const entries = turn.copyEntries();
+    try std.testing.expect(entries.len == 1);
+    try std.testing.expectEqualStrings("Second turn.", entries[0].chunk.?.content.text);
+}
+
+test "a call that the loop refused gets its failed update with the refusal's text at once" {
+    var turn: TestTurn = undefined;
+    try turn.init();
+    defer turn.deinit();
+    const call: ToolCall = .{ .id = "call_bad_1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" };
+    try rejectCallTo(&turn.updates, hostOf(&turn.state), call, "{\"error\":{\"code\":\"invalid_shell_request\"}}", null, null);
+    if (!connection.follow_supported) return;
+    const bytes = turn.joiner_bytes.items;
+    const card = std.mem.find(u8, bytes, "\"tool_call\"") orelse return error.TestNoCard;
+    const failed = std.mem.find(u8, bytes, "\"status\":\"failed\"") orelse return error.TestNoFailedUpdate;
+    try std.testing.expect(card < failed);
+    try std.testing.expect(std.mem.find(u8, bytes, "invalid_shell_request") != null);
+    // One final update: a second refusal of the same call sends nothing.
+    const before = bytes.len;
+    try rejectCallTo(&turn.updates, hostOf(&turn.state), call, "again", null, null);
+    try std.testing.expectEqual(before, turn.joiner_bytes.items.len);
 }
 
 test "takes gives the answers of the rule it had before it called memberTakes, for every Need" {
