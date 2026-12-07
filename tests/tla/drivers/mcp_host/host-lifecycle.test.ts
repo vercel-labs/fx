@@ -5,7 +5,7 @@
 // against HostLifecycle.tla through HostLifecycleTrace.tla.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { artifacts, binary } from "../lib/context";
+import { artifacts, binary, targetHelpers } from "../lib/context";
 import { BUN, FIXTURE, fixture, fxEnv, merge, runFx, save, serverEvents, stdioServer, waitFor, writeProfile, writeProject, type Fixture } from "./driver";
 import { serverRecords, Shell } from "./shell";
 import { checkTrace } from "./trace";
@@ -150,8 +150,9 @@ test("a removed server added back runs one process at a time: the new one starts
   } finally { await shell.stop(); }
 }, 150_000);
 
-test("a change fx mcp makes outside the session waits for the next check: a removed server runs until /mcp, and added back starts there (trace ACCEPTED)", async () => {
-  const shell = new Shell(setup("hl-outside", ["a", "s"], []));
+test("a change fx mcp makes outside the session waits for the next check: a removed server runs until /mcp, and added back is asked at the next prompt and starts once the person keeps it (trace ACCEPTED)", async () => {
+  const { fakeGatewayFinalText } = await targetHelpers();
+  const shell = new Shell(setup("hl-outside", ["a", "s"], []), [fakeGatewayFinalText("OUTSIDE_TURN_DONE")]);
   const outside = async (change: string, args: string[]) => {
     // Recorded first: the file changes before anything the fixture logs.
     shell.records.push({ event: "edit", data: { server: "s", change }, at: Date.now() });
@@ -171,6 +172,12 @@ test("a change fx mcp makes outside the session waits for the next check: a remo
     await outside("ok", ["add", ...Object.entries(env).flatMap(([k, v]) => ["--env", `${k}=${v}`]), "s", "--", BUN, FIXTURE]);
     await Bun.sleep(1_500);
     expect(started(shell.f, "s").length).toBe(1);
+    // Added back, it gives more access: fx keeps the profile as the person accepted it and asks at the next prompt's
+    // start; the person keeps it, and the turn runs.
+    await shell.type("next prompt");
+    await shell.tui.waitForText("~/.fx/mcp.json changed outside this session", 15_000);
+    await shell.tui.sendLiteralText("1");
+    await shell.tui.waitForText("OUTSIDE_TURN_DONE", 20_000);
     await shell.type("/mcp list");
     await waitFor("a second s listed", () => started(shell.f, "s").length === 2 && listed(shell.f, "s").length === 2, 20_000);
     expect(await shell.status({ k: "none" })).toEqual({ k: "none", who: "", why: "", r: 0, e: 0 });

@@ -59,6 +59,20 @@ const DIRECTED: Plan[] = [
   // fx status reports the next session's mode, which an open session may not share.
   { name: "d7-status", profile: "unset",
     ops: [S, set("full-access"), S, other("ask"), S, P, N, S, legacy("auto"), F, S] },
+  // A saved mode added where none was saved widens unless it is ask, so the
+  // guard asks about unset to auto and puts the file back.
+  { name: "d8-unset-to-auto", profile: "unset",
+    ops: [P, other("auto"), R, P, other("auto"), N, P, S] },
+  // A change the process never checked makes its exit unclean: the next
+  // start holds a widening and accepts a narrowing.
+  { name: "d9-held-across-restart", profile: "ask",
+    ops: [P, other("full-access"), R, P, S, other("auto"), F, P, set("auto"), P, other("ask"), R, P, other("full-access"), N, P] },
+  { name: "d11-held-at-new-then-fresh", profile: "ask",
+    ops: [P, other("full-access"), N, F, P, other("auto"), P, F, P] },
+  // An outside narrowing caps the open session at once; the person's own
+  // choice lifts the cap.
+  { name: "d10-choice-lifts-cap", profile: "full-access",
+    ops: [P, other("ask"), P, set("full-access"), P, other("auto"), P, legacy("full-access"), P, N, P] },
 ];
 
 function mulberry32(seed: number) {
@@ -217,7 +231,8 @@ function syntheticTrace(): Observation[] {
     { op: "resume", arg: "none", ok: true, hasView: true, view: session("full-access"), enforce: "none", stored: "full-access" },
     { op: "other", arg: "ask", ok: true, ...quiet, enforce: "none", stored: "ask" },
     { op: "status", arg: "none", ok: true, hasView: true, view: config("ask"), enforce: "none", stored: "ask" },
-    { op: "prompt", arg: "none", ok: true, ...quiet, enforce: "direct/ran", stored: "ask" },
+    // The prompt's check accepts the outside narrowing and caps the open session.
+    { op: "prompt", arg: "none", ok: true, ...quiet, enforce: "asked/no-run", stored: "ask" },
     { op: "new", arg: "none", ok: true, hasView: true, view: session("ask"), enforce: "none", stored: "ask" },
     { op: "prompt", arg: "none", ok: true, ...quiet, enforce: "asked/no-run", stored: "ask" },
   ];

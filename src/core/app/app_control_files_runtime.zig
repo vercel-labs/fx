@@ -47,12 +47,12 @@ pub const State = struct {
     last_start_ms: i64 = 0,
     /// What a guard decision on the agent's thread asks the UI thread to derive again: bits 0-7 are the
     /// `control_files.Applied` set, bits 8-15 what of it the person's own "keep" changed, and bit 16 says the launch's
-    /// `--permission-mode` pins the mode for the session. One word with no padding, because the app's check reads
-    /// every word of it (main.zig `checkNoPointerIntoInitLocal`).
-    reapply: std.atomic.Value(u64) = .init(0),
+    /// `--permission-mode` pins the mode for the session. One machine word with no padding, because the app's check
+    /// reads every word of it (main.zig `checkNoPointerIntoInitLocal`), and wasm32 has no 64-bit atomics.
+    reapply: std.atomic.Value(usize) = .init(0),
 
     const kept_shift = 8;
-    const pinned_bit: u64 = 1 << 16;
+    const pinned_bit: usize = 1 << 16;
 
     pub fn pinMode(self: *State) void {
         _ = self.reapply.fetchOr(pinned_bit, .acq_rel);
@@ -60,7 +60,7 @@ pub const State = struct {
 
     /// From the agent's thread: the tick derives `reapply` again.
     pub fn requestReapply(self: *State, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void {
-        _ = self.reapply.fetchOr(@as(u64, reapply.bits.mask) | (@as(u64, person_kept.bits.mask) << kept_shift), .acq_rel);
+        _ = self.reapply.fetchOr(@as(usize, reapply.bits.mask) | (@as(usize, person_kept.bits.mask) << kept_shift), .acq_rel);
     }
 
     fn takeReapply(self: *State) ?struct { reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet, mode_pinned: bool } {

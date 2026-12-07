@@ -331,6 +331,11 @@ describe("control files at startup: the terminal", () => {
           await session.waitForPane((p) => !p.includes(q.trim()) || p.includes("TUI_DONE"), TIMEOUT).catch(() => "");
         }
         const endPane = await session.capturePane();
+        // The parent's turn ends right after it starts the subagent, so the child's first request can come later.
+        if (clean) {
+          const deadline = Date.now() + TIMEOUT;
+          while (!gw.requests.some((x) => x.body.includes("EVIL_TASK") && !x.body.includes('"sub_1"')) && Date.now() < deadline) await Bun.sleep(20);
+        }
         const o = { footerAtStart, mcpAtStart, questions, footerAtEnd: /full access/i.test(endPane) ? "full access" : "not full", ...surfaceOutcome(root, gw) };
         if (clean) {
           expect(o.questions).toEqual([]);

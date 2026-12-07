@@ -204,19 +204,16 @@ test.skipIf(!tmuxAvailable())(
     const root = createRoot();
     await personFx(root, ["hook", "trust"], root.other);
 
-    // The first TUI's model reply never comes; the test kills fx while it waits.
-    let seen!: () => void;
-    const firstSeen = new Promise<void>((resolve) => (seen = resolve));
-    const held = startDynamicFakeGateway(() => {
-      seen();
-      return new Promise<Response>(() => {});
-    });
-    const first = await launch(root, held);
-    await first.sendText("Say hello.");
-    await Promise.race([
-      firstSeen,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("no model request from the first TUI")), TIMEOUT)),
-    ]);
+    // The first TUI's agent runs a command that waits; the test kills fx in that step, so the command outlives it.
+    // A TUI killed before its agent took any step has nothing of the agent's left, and its next start accepts.
+    const started = join(root.top, "step-started");
+    const first = await launch(root, startFakeGateway([fakeShellRun("shell_0", `touch '${started}'; sleep 20`), fakeGatewayFinalText("never")]));
+    await first.sendText("Run the shell.");
+    const deadline = Date.now() + TIMEOUT;
+    while (!existsSync(started)) {
+      if (Date.now() > deadline) throw new Error("the first TUI's command never started");
+      await Bun.sleep(20);
+    }
     const pid = first.processPid();
     process.kill(pid, "SIGKILL");
     await first.waitForPane(() => !processAlive(pid), TIMEOUT);

@@ -74,6 +74,11 @@ pub fn applyAcceptedMode(comptime Mode: type, saved: Mode, person_kept: bool) vo
     }
 }
 
+/// The person chose `saved` as the permission mode, through fx's own writer: the ceiling a narrowing set rises to it.
+pub fn personChoseMode(comptime Mode: type, saved: Mode) void {
+    applyAcceptedMode(Mode, saved, true);
+}
+
 /// `mode`, lowered to the ceiling a narrowing set.
 pub fn modeAtMost(comptime Mode: type, mode: Mode) Mode {
     const ceiling = mode_ceiling.load(.acquire);
@@ -154,6 +159,7 @@ pub fn running() bool {
 pub fn noteAgentStep() void {
     if (comptime is_wasm) return;
     guard_mod.noteAgentStep();
+    if (current.load(.acquire)) |guard| guard.noteStepStart();
 }
 
 pub fn noteAgentStepEnd() void {
@@ -165,16 +171,24 @@ pub fn noteAgentStepEnd() void {
 /// not (`tests/tla/control_files/ControlGuard.tla` mutant-no-reap-check). Runs on the thread that reaped it, and asks
 /// nothing: its notices and questions come with the next check.
 fn checkAtReap() void {
+    checkKeeping(.at_reap);
+}
+
+/// A full check with no place to show what it finds, as for a request of the person's that reads control files with
+/// no turn open (ACP's session/new and session/load): a change made since the last check is planned before the
+/// request reads the accepted state. Its notices, questions, and changes come with the next `check`.
+pub fn checkKeeping(point: Point) void {
+    if (comptime is_wasm) return;
     const guard = current.load(.acquire) orelse return;
     var arena_state = std.heap.ArenaAllocator.init(guard.gpa);
     defer arena_state.deinit();
     guard.checkAndKeep(arena_state.allocator()) catch |err| {
-        debug_trace.logf("control_files", "check at reap failed err={s}", .{@errorName(err)});
+        debug_trace.logf("control_files", "check failed point={s} err={s}", .{ @tagName(point), @errorName(err) });
     };
 }
 
 /// Where in a turn a check runs, for its trace line.
-pub const Point = enum { turn_start, before_step, after_step, before_load, idle_tick };
+pub const Point = enum { turn_start, before_step, after_step, before_load, idle_tick, at_reap, person_request };
 
 /// Compares every control file and carries out the guard's plan. Runs off the input path: on the agent's worker, or
 /// in a job. Notices and questions belong to `arena`.
@@ -400,6 +414,7 @@ test "the re-apply list: a settings change derives again what its keys feed, and
     try std.testing.expect(appliedBy(.settings, &.{"permission_mode"}).contains(.permission_mode));
     try std.testing.expect(appliedBy(.settings, &.{"enabledMcpjsonServers"}).contains(.mcp_servers));
     try std.testing.expectEqual(@as(usize, 0), appliedBy(.agents, &.{}).count());
+    try std.testing.expect(appliedBy(.mods, &.{}).contains(.mcp_servers));
     // The tags of fx's permission mode, from the strictest to the widest.
     const Mode = enum { ask, auto, yolo };
     // A narrowing lowers the mode, and leaves a stricter session mode as it is; the person's keep applies it, unless

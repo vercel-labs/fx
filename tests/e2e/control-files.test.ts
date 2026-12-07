@@ -699,7 +699,11 @@ describe("control files: between runs", () => {
     const root = createRoot();
     await seedTrust(root);
 
-    const first = await ask(root, startFakeGateway([fakeGatewayFinalText("first")]), "Say hello.");
+    // A run whose agent takes a step keeps the record from that step on; its clean exit removes its marker.
+    const first = await ask(root, startFakeGateway([
+      fakeShellRun("shell_0", "echo first"),
+      fakeGatewayFinalText("first"),
+    ]), "Run the shell.");
     expect(first.result.code, first.result.stderr).toBe(0);
     const state = join(root.fxDir, "control-files");
     expect(existsSync(join(state, "accepted.json"))).toBe(true);
@@ -720,20 +724,22 @@ describe("control files: between runs", () => {
     const root = createRoot();
     await seedTrust(root);
 
-    // The first run waits on its model reply forever; the test kills it there, mid-turn.
-    const held = heldFirstReply(() => fakeGatewayFinalText("never"), []);
+    // The first run's agent runs a command that waits; the test kills fx in that step, so the command outlives it.
+    // A run killed before its agent took any step has nothing of the agent's left, and its next start accepts.
+    const started = join(root.top, "step-started");
+    const gateway = startFakeGateway([fakeShellRun("shell_0", `touch '${started}'; sleep 20`), fakeGatewayFinalText("never")]);
     const env = Object.fromEntries(
-      Object.entries(fxChildEnv(gatewayEnv(root, held.gateway))).filter(([, value]) => value !== undefined),
+      Object.entries(fxChildEnv(gatewayEnv(root, gateway))).filter(([, value]) => value !== undefined),
     ) as Record<string, string>;
-    const child = nodeSpawn(FX_BIN, ["ask", "--json", "--auto", "Say hello."], { cwd: root.workspace, env, stdio: "ignore" });
+    const child = nodeSpawn(FX_BIN, ["ask", "--json", "--auto", "Run the shell."], { cwd: root.workspace, env, stdio: "ignore" });
     children.push(child);
     const exited = childExited(child);
     try {
-      await withTimeout(held.firstSeen, "the first model request");
+      await waitForFile(started);
       child.kill("SIGKILL");
       await withTimeout(exited, "fx ask to die");
     } finally {
-      held.gateway.stop();
+      gateway.stop();
     }
 
     await personFx(root, ["hook", "trust"]);

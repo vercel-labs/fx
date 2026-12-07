@@ -111,9 +111,10 @@ pub fn appliedBy(item: Item, changed_keys: []const []const u8) AppliedSet {
             for (changed_keys) |key| set.setUnion(appliedBySettingsKey(key));
             break :blk set;
         },
-        .mcp => .initOne(.mcp_servers),
+        // A mod's servers run in MCP, so a kept or held mods change derives the servers again.
+        .mcp, .mods => .initOne(.mcp_servers),
         .hooks_trust, .hooks, .claude_settings => .initOne(.hooks),
-        .sandbox, .agents, .mods => .empty,
+        .sandbox, .agents => .empty,
     };
 }
 

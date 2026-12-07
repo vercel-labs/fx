@@ -219,14 +219,21 @@ describe("TUI custom connection errors", () => {
       await tui.waitForComposer(15000);
       await tui.sendText("first turn");
       await tui.sendKeys("Enter");
-      await tui.waitForText("local reply", 15000);
+      await tui.waitForReplyAndTurnEnd("local reply", 15000);
+      // The person changes the connection between turns. It changes where requests go, so fx keeps settings.json as
+      // accepted and asks at the next turn's start. The person keeps it; that turn already runs on the connection it
+      // started with, and the turn after it finds the change.
       f.settings.providers.local.protocol = "anthropic-messages";
       f.save();
       await tui.sendText("second turn");
-      await tui.sendKeys("Enter");
+      await tui.waitForText("~/.fx/settings.json changed outside this session: providers. Keep it?", 15000);
+      await tui.sendLiteralText("1");
+      await tui.waitForPane((pane) => pane.split("local reply").length === 3, 15000);
+      expect(f.requests).toHaveLength(2);
+      await tui.sendText("third turn");
       const screen = await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved", 15000);
       expect(screen).not.toContain("press enter to retry");
-      expect(f.requests).toHaveLength(1);
+      expect(f.requests).toHaveLength(2);
     } finally {
       await tui?.kill();
       f.close();

@@ -4153,8 +4153,11 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     defer request.deinit(alloc);
 
     // The guard's first look comes before the startup state reads the settings, the mode, MCP, hooks or profiles.
-    // A second `initialize` finds it running.
-    if (comptime !host_target.is_wasm) control_files.start(std.heap.c_allocator, .acp, control_file_writers.writers(), state.cfg.home_override);
+    // A second `initialize` finds it running. libfx's kernel reads no control file: its host passes the providers,
+    // the mode, and the MCP servers, and hooks, mods, profiles, and skills are built out, so it runs no guard.
+    if (comptime !host_target.is_wasm) {
+        if (!state.cfg.minimalKernel()) control_files.start(std.heap.c_allocator, .acp, control_file_writers.writers(), state.cfg.home_override);
+    }
 
     var startup = loadConfiguredStartupState(state, alloc) catch |err| {
         // The same words fx ask and the terminal say for an FX_* value startup refuses.
@@ -6140,6 +6143,13 @@ fn saveSessionPermissionMode(state: *ServerState, alloc: Allocator, mode: types.
             .failure => |failure| debug_trace.logf("acp", "permission_mode_save_failed mode={s} err={s}", .{ label, @errorName(failure.err) }),
         }
     }
+}
+
+/// A session request of the client's reads control files with no turn open to show what a check finds: a check runs
+/// first, so a change made since the last one is planned before the request reads the accepted state. What it finds
+/// comes with the session's next turn.
+pub fn checkControlFilesForRequest() void {
+    if (comptime !host_target.is_wasm) control_files.checkKeeping(.person_request);
 }
 
 /// The mode a session starts in and the permission mode it enforces.

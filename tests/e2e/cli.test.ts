@@ -11772,7 +11772,17 @@ describe("cli: ask success", () => {
         }
         expect(gateway.requests).toHaveLength(toolLoop ? 2 : 1);
         expect(gateway.classifierRequests).toHaveLength(0);
-        expect(existsSync(join(home, ".fx"))).toBe(false);
+        if (toolLoop) {
+          // A run that takes an agent step keeps the guard's record and its run marker from that step on, so a change
+          // an escaped writer makes after a crash is never taken at the next start. That is all it keeps: no session,
+          // no settings. A clean exit removes the marker.
+          const kept = snapshotTree(home).map((entry) => entry.split("|")[0]!).filter((path) => path !== "");
+          expect(kept.filter((path) => path !== ".fx" && path !== ".fx/control-files" && !path.startsWith(".fx/control-files/"))).toEqual([]);
+          expect(kept).toContain(".fx/control-files/accepted.json");
+          expect(readdirSync(join(home, ".fx", "control-files", "runs"))).toEqual([]);
+        } else {
+          expect(existsSync(join(home, ".fx"))).toBe(false);
+        }
       } finally {
         gateway.stop();
         rmSync(root, { recursive: true, force: true });

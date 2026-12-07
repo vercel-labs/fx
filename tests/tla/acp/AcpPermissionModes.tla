@@ -1,22 +1,35 @@
 ------------------------- MODULE AcpPermissionModes -------------------------
 (***************************************************************************)
-(* fx's ACP permission-mode contract, matching the CLI's /permissions.     *)
+(* fx's ACP permission-mode contract, matching the CLI's /permissions,    *)
+(* with the control-file guard that keeps settings.json as the person     *)
+(* accepted it while fx runs.                                              *)
 (*                                                                         *)
 (*  - ACP lists exactly the CLI's three modes, in this order: auto (the    *)
 (*    default), ask, full-access, named Auto, Ask, Full access. Both the   *)
 (*    `mode` config option and the older `modes` field list them and show  *)
 (*    the same current mode.                                               *)
-(*  - A session (new, resumed, or new in a fresh process) starts in the    *)
-(*    profile's saved permission_mode as it is when the session starts;    *)
-(*    an unset profile means auto. Another fx process saving a mode does   *)
-(*    not change a session that is already open.                           *)
+(*  - The guard holds the accepted saved mode (`acc`). A session (new,     *)
+(*    resumed, or new in a fresh process) starts in it; an unset profile   *)
+(*    means auto.                                                          *)
+(*  - Another fx process saving a mode only writes the disk (`profile`).   *)
+(*    The guard compares the disk with `acc` at the start of each prompt   *)
+(*    and session/new, and when a process starts. A narrowing is accepted  *)
+(*    and caps every action at once (`ceil`), while the open session's     *)
+(*    mode and its view stay. A widening is put to the client at the next  *)
+(*    prompt, and fx puts the file back when the client declines; at       *)
+(*    session/new it stays held. A saved mode added where none was saved   *)
+(*    narrows only when it is ask, so unset to auto widens.                *)
+(*  - A process stops by SIGTERM. Its exit is clean when the disk is as    *)
+(*    it accepted, and the next start then accepts the disk. After an      *)
+(*    unclean exit the start accepts a narrowing and holds a widening.     *)
 (*  - An accepted change, through session/set_config_option or the older  *)
-(*    session/set_mode, switches the session and saves the mode as the     *)
-(*    profile's default, as /permissions does in the CLI.                  *)
+(*    session/set_mode, switches the session, saves the mode as the        *)
+(*    profile's default, as /permissions does in the CLI, and is accepted: *)
+(*    it lifts a cap that a narrowing set up to the chosen mode.           *)
 (*  - Any other value is rejected and changes nothing.                     *)
-(*  - A prompt is enforced by the mode the client was shown: ask asks the  *)
-(*    client, auto sends the action to fx's automatic reviewer, and full   *)
-(*    access runs it without asking.                                       *)
+(*  - A prompt is enforced by the session's mode, lowered to the cap: ask  *)
+(*    asks the client, auto sends the action to fx's automatic reviewer,   *)
+(*    and full access runs it without asking.                              *)
 (*  - Mode option values carry only ACP's fields (value, name,             *)
 (*    description, _meta).                                                 *)
 (*                                                                         *)
@@ -25,7 +38,8 @@
 (*                                                                         *)
 (* Assumptions: one fx acp process at a time drives one active session;   *)
 (* other fx processes may save a mode between steps (External); resume    *)
-(* follows a prompt (fx saves a chat at its first turn).                   *)
+(* follows a prompt (fx saves a chat at its first turn); no agent process  *)
+(* outlives a turn, so only the disk decides whether an exit is clean.     *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -40,6 +54,25 @@ DefaultMode == "auto"
 
 Eff(p) == IF p = "unset" THEN DefaultMode ELSE p
 
+\* ask < auto < full-access.
+Rank(m) == CASE m = "ask" -> 0
+             [] m = "auto" -> 1
+             [] m = "full-access" -> 2
+
+Lower(a, b) == IF Rank(a) <= Rank(b) THEN a ELSE b
+Wider(a, b) == IF Rank(a) >= Rank(b) THEN a ELSE b
+
+\* The mode actions use: the session's mode, lowered to the cap.
+Capped(m, c) == IF c = "none" THEN m ELSE Lower(m, c)
+
+\* The guard's reading of a change of the saved mode from a to p (p # a). A
+\* mode added where none was saved narrows only when it is ask; a removed
+\* mode widens; otherwise a change narrows when its rank is not higher.
+Narrows(a, p) == CASE a = "unset" -> p = "ask"
+                   [] p = "unset" -> FALSE
+                   [] OTHER -> Rank(p) <= Rank(a)
+Widens(a, p) == p # a /\ ~Narrows(a, p)
+
 \* How the prompt probe (a shell call that writes a file) is handled. The
 \* client declines permission requests and the reviewer clears the action.
 Enforce(m) ==
@@ -47,8 +80,19 @@ Enforce(m) ==
       [] m = "auto" -> "reviewed/ran"
       [] m = "full-access" -> "direct/ran"
 
-VARIABLES profile, cur, saved, last
-vars == <<profile, cur, saved, last>>
+\* The same, when the turn first asked the client about a widening. The
+\* probe counts requests, so an ask turn shows no second ask, and a direct
+\* run after the question shows as asked.
+Asked(e) ==
+    CASE e = "asked/no-run" -> "asked/no-run"
+      [] e = "reviewed/ran" -> "asked+reviewed/ran"
+      [] e = "direct/ran" -> "asked/ran"
+
+VARIABLES profile, acc, ceil, cur, saved, last
+vars == <<profile, acc, ceil, cur, saved, last>>
+
+\* The mode the session's actions use now.
+Enforced == Capped(cur, ceil)
 
 NoView == [current |-> "", legacy |-> "", listed |-> "", legacyListed |-> "",
            names |-> "", schemaOk |-> TRUE]
@@ -60,7 +104,7 @@ SessionView(m) == [current |-> m, legacy |-> m, listed |-> ModesCsv,
 \* set_config_option responses carry configOptions only.
 ConfigView(m) == [SessionView(m) EXCEPT !.legacy = "n/a", !.legacyListed = "n/a"]
 
-\* `fx status --json` lists the modes and the one a new session starts in.
+\* `fx status --json` lists the modes and the saved one, read from disk.
 StatusView(m) == ConfigView(m)
 
 Obs(op, arg, ok, hasView, view, enforce, stored) ==
@@ -69,69 +113,117 @@ Obs(op, arg, ok, hasView, view, enforce, stored) ==
 
 Init ==
     /\ profile \in Profiles
+    /\ acc = profile
+    /\ ceil = "none"
     /\ cur = Eff(profile)
     /\ saved = FALSE
     /\ last = Obs("new", "none", TRUE, TRUE, SessionView(Eff(profile)), "none", profile)
 
+\* The person's choice lifts a cap that a narrowing set up to the chosen mode.
+Lifted(v) == IF ceil = "none" THEN "none" ELSE Wider(ceil, v)
+
+\* A narrowing lowers the cap to the new mode at once.
+Lowered(m) == IF ceil = "none" THEN m ELSE Lower(ceil, m)
+
 SetConfig(v) ==
     IF v \in Modes
     THEN /\ cur' = v
+         /\ acc' = v
+         /\ ceil' = Lifted(v)
          /\ profile' = v
          /\ last' = Obs("set", v, TRUE, TRUE, ConfigView(v), "none", v)
          /\ UNCHANGED saved
     ELSE /\ last' = Obs("set", v, FALSE, FALSE, NoView, "none", profile)
-         /\ UNCHANGED <<profile, cur, saved>>
+         /\ UNCHANGED <<profile, acc, ceil, cur, saved>>
 
 \* session/set_mode answers null, so the client sees no view.
 SetLegacy(v) ==
     IF v \in Modes
     THEN /\ cur' = v
+         /\ acc' = v
+         /\ ceil' = Lifted(v)
          /\ profile' = v
          /\ last' = Obs("legacy", v, TRUE, FALSE, NoView, "none", v)
          /\ UNCHANGED saved
     ELSE /\ last' = Obs("legacy", v, FALSE, FALSE, NoView, "none", profile)
-         /\ UNCHANGED <<profile, cur, saved>>
+         /\ UNCHANGED <<profile, acc, ceil, cur, saved>>
+
+\* The guard accepts a narrowing of the saved mode.
+AcceptNarrowing ==
+    /\ acc' = profile
+    /\ ceil' = Lowered(Eff(profile))
+    /\ UNCHANGED profile
+
+\* The check at the start of a turn. A widening is put to the client, which
+\* declines, so fx puts the file back as accepted.
+CheckAtTurn ==
+    CASE profile = acc -> UNCHANGED <<profile, acc, ceil>>
+      [] Narrows(acc, profile) -> AcceptNarrowing
+      [] OTHER -> /\ profile' = acc
+                  /\ UNCHANGED <<acc, ceil>>
+
+\* The check at session/new. A widening stays held until the next turn.
+CheckAtSession ==
+    CASE profile = acc -> UNCHANGED <<profile, acc, ceil>>
+      [] Narrows(acc, profile) -> AcceptNarrowing
+      [] OTHER -> UNCHANGED <<profile, acc, ceil>>
+
+\* A new process's first look. The old process's exit was clean when the
+\* disk was as it accepted, and its record holds `acc`. After an unclean
+\* exit a narrowing is accepted and a widening held. The cap is the old
+\* process's and goes with it.
+CheckAtStart ==
+    /\ ceil' = "none"
+    /\ IF Widens(acc, profile) THEN UNCHANGED acc ELSE acc' = profile
+    /\ UNCHANGED profile
+
+PromptEnforce ==
+    IF Widens(acc, profile) THEN Asked(Enforce(Capped(cur, ceil')))
+    ELSE Enforce(Capped(cur, ceil'))
 
 Prompt ==
+    /\ CheckAtTurn
     /\ saved' = TRUE
-    /\ last' = Obs("prompt", "none", TRUE, FALSE, NoView, Enforce(cur), profile)
-    /\ UNCHANGED <<profile, cur>>
+    /\ last' = Obs("prompt", "none", TRUE, FALSE, NoView, PromptEnforce, profile')
+    /\ UNCHANGED cur
 
 \* A new fx acp process resumes the session.
 Resume ==
     /\ saved
-    /\ LET resumed == Eff(profile) IN
+    /\ CheckAtStart
+    /\ LET resumed == Eff(acc') IN
            /\ cur' = resumed
            /\ last' = Obs("resume", "none", TRUE, TRUE, SessionView(resumed), "none", profile)
-    /\ UNCHANGED <<profile, saved>>
+    /\ UNCHANGED saved
 
-\* A new fx acp process starts a new session.
+\* A new fx acp process starts a new session. The check at its session/new
+\* finds the disk as the start left it.
 Fresh ==
-    /\ LET started == Eff(profile) IN
+    /\ CheckAtStart
+    /\ LET started == Eff(acc') IN
            /\ cur' = started
            /\ last' = Obs("fresh", "none", TRUE, TRUE, SessionView(started), "none", profile)
     /\ saved' = FALSE
-    /\ UNCHANGED profile
 
 \* session/new in the running process.
 NewSession ==
-    /\ LET opened == Eff(profile) IN
+    /\ CheckAtSession
+    /\ LET opened == Eff(acc') IN
            /\ cur' = opened
            /\ last' = Obs("new", "none", TRUE, TRUE, SessionView(opened), "none", profile)
     /\ saved' = FALSE
-    /\ UNCHANGED profile
 
 \* Another fx process (the CLI's /permissions, or another ACP process)
-\* saves a mode. The open session keeps its own, like a second CLI window.
+\* saves a mode. Only the disk changes; the guard sees it at its next check.
 External(v) ==
     /\ profile' = v
     /\ last' = Obs("other", v, TRUE, FALSE, NoView, "none", v)
-    /\ UNCHANGED <<cur, saved>>
+    /\ UNCHANGED <<acc, ceil, cur, saved>>
 
 \* `fx status --json` in the workspace, run beside the ACP process.
 Status ==
     /\ last' = Obs("status", "none", TRUE, TRUE, StatusView(Eff(profile)), "none", profile)
-    /\ UNCHANGED <<profile, cur, saved>>
+    /\ UNCHANGED <<profile, acc, ceil, cur, saved>>
 
 Next ==
     \/ \E v \in Values : SetConfig(v) \/ SetLegacy(v)
@@ -145,13 +237,18 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-(* Safety properties. EnforceTable restates the expected handling so a    *)
-(* change to Enforce is caught.                                            *)
+(* Safety properties. EnforceTable and AskedTable restate the expected    *)
+(* handling so a change to Enforce or Asked is caught.                     *)
 
 EnforceTable == [m \in Modes |->
                     IF m = "ask" THEN "asked/no-run"
                     ELSE IF m = "auto" THEN "reviewed/ran"
                     ELSE "direct/ran"]
+
+AskedTable == [m \in Modes |->
+                  IF m = "ask" THEN "asked/no-run"
+                  ELSE IF m = "auto" THEN "asked+reviewed/ran"
+                  ELSE "asked/ran"]
 
 SessionOps == {"new", "resume", "fresh"}
 ChangeOps == {"set", "legacy"}
@@ -164,47 +261,74 @@ ListsExactlyCliModes ==
 
 SchemaClean == last.hasView => last.view.schemaOk
 
+\* A shown mode is the one the session's actions use.
 ReportsEnforcedMode ==
-    (last.hasView /\ last.op # "status") => /\ last.view.current = cur
-                                            /\ last.view.legacy \in {cur, "n/a"}
+    (last.hasView /\ last.op # "status") => /\ last.view.current = Enforced
+                                            /\ last.view.legacy \in {Enforced, "n/a"}
 
-\* Status describes the next session, which may differ from an open one.
-StatusMatchesNextSession == last.op = "status" => last.view.current = Eff(profile)
+\* Status reads the saved mode from disk, which may hold a change the open
+\* process has not accepted.
+StatusShowsSavedMode == last.op = "status" => last.view.current = Eff(profile)
 
-SessionsStartFromProfile ==
-    last.op \in SessionOps => /\ cur = Eff(profile)
+SessionsStartFromAccepted ==
+    last.op \in SessionOps => /\ cur = Eff(acc)
                               /\ last.view.legacy = cur
                               /\ last.view.legacyListed = ModesCsv
 
 DefaultIsAuto ==
-    (last.op \in SessionOps /\ profile = "unset") => cur = "auto"
+    (last.op \in SessionOps /\ acc = "unset") => cur = "auto"
 
 UnknownRejected == last.op \in ChangeOps => (last.ok <=> last.arg \in Modes)
 
 ChangeIsSaved ==
     (last.op \in ChangeOps /\ last.ok) => /\ cur = last.arg
                                           /\ profile = last.arg
+                                          /\ acc = last.arg
+
+\* The person's choice takes effect at once, even after an outside narrowing.
+ChoiceTakesEffect == (last.op \in ChangeOps /\ last.ok) => Enforced = last.arg
 
 StoredIsProfile == last.stored = profile
 
-PromptEnforcesMode == last.op = "prompt" => last.enforce = EnforceTable[cur]
+\* The open session's actions use exactly the mode the person accepted.
+EnforcedIsAccepted == Enforced = Eff(acc)
 
 TypeOK ==
     /\ profile \in Modes \cup {"unset"}
+    /\ acc \in Modes \cup {"unset"}
+    /\ ceil \in Modes \cup {"none"}
     /\ cur \in Modes
     /\ saved \in BOOLEAN
 
-\* A rejected change leaves the session and the profile as they were.
+\* A rejected change leaves the session, the profile and the guard as they were.
 RejectedChangesNothing ==
-    [][(last'.op \in ChangeOps /\ ~last'.ok) => UNCHANGED <<profile, cur>>]_vars
+    [][(last'.op \in ChangeOps /\ ~last'.ok) => UNCHANGED <<profile, acc, ceil, cur>>]_vars
 
-\* Another process's choice never changes the open session.
-OpenSessionKeepsMode == [][last'.op = "other" => cur' = cur]_vars
+\* A prompt's handling matches the mode its actions use, after one question
+\* about a widening.
+PromptEnforcesMode ==
+    [][last'.op = "prompt" =>
+           last'.enforce = IF Widens(acc, profile) THEN AskedTable[Enforced']
+                           ELSE EnforceTable[Enforced']]_vars
 
-\* A session only enters full access when the user picks it, or when it
-\* starts while full access is the saved mode.
+\* An outside narrowing caps the very prompt that finds it.
+NarrowingCapsAtOnce ==
+    [][(last'.op = "prompt" /\ profile # acc /\ Narrows(acc, profile)) =>
+           Rank(Enforced') <= Rank(Eff(profile))]_vars
+
+\* A widening found at a turn is put back on disk.
+WideningPutBack ==
+    [][(last'.op = "prompt" /\ Widens(acc, profile)) => profile' = acc]_vars
+
+\* Only the person's choice raises the mode actions use: an outside widening,
+\* a new session, or a new process never does.
+OutsideWideningNeverRaises ==
+    [][Rank(Enforced') > Rank(Enforced) => last'.op \in ChangeOps]_vars
+
+\* A session's actions only reach full access when the person picks it, or
+\* when it starts while full access is the accepted mode.
 FullAccessOnlyByChoice ==
-    [][(cur' = "full-access" /\ cur # "full-access") =>
+    [][(Enforced' = "full-access" /\ Enforced # "full-access") =>
            \/ (last'.op \in ChangeOps /\ last'.arg = "full-access")
-           \/ (last'.op \in SessionOps /\ profile' = "full-access")]_vars
+           \/ (last'.op \in SessionOps /\ acc = "full-access")]_vars
 =============================================================================

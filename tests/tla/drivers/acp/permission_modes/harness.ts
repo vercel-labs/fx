@@ -247,7 +247,7 @@ export class Fixture {
       FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
       FX_TEST_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
       FX_TEST_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-      ...(this.traceLog ? { FX_TRACE_LOG: this.traceLog, FX_TRACE_SCOPES: "acp,permission,host_config" } : {}),
+      ...(this.traceLog ? { FX_TRACE_LOG: this.traceLog, FX_TRACE_SCOPES: "acp,permission,host_config,control_files" } : {}),
     }))) {
       if (value === undefined || STRIPPED_ENV.includes(key)) continue;
       env[key] = value;

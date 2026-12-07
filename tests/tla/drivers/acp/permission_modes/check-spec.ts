@@ -41,17 +41,17 @@ const MUTANTS: Mutant[] = [
   },
   {
     id: "resume-ignores-profile",
-    note: "a resumed session starts in the default mode",
-    from: `LET resumed == Eff(profile) IN`,
+    note: "a resumed session starts in the default mode instead of the accepted one",
+    from: `LET resumed == Eff(acc') IN`,
     to: `LET resumed == DefaultMode IN`,
-    expect: "SessionsStartFromProfile",
+    expect: "SessionsStartFromAccepted",
   },
   {
     id: "fresh-ignores-profile",
     note: "a new process starts sessions in the default mode",
-    from: `LET started == Eff(profile) IN`,
+    from: `LET started == Eff(acc') IN`,
     to: `LET started == DefaultMode IN`,
-    expect: "SessionsStartFromProfile",
+    expect: "SessionsStartFromAccepted",
   },
   {
     id: "default-ask",
@@ -84,37 +84,37 @@ const MUTANTS: Mutant[] = [
   {
     id: "stored-misread",
     note: "the profile's saved mode differs from what the session uses",
-    from: `Enforce(cur), profile)`,
-    to: `Enforce(cur), "unset")`,
+    from: `PromptEnforce, profile')`,
+    to: `PromptEnforce, "unset")`,
     expect: "StoredIsProfile",
   },
   {
     id: "implicit-full-access",
     note: "a prompt leaves the session in full access without the user choosing it",
-    from: `/\\ UNCHANGED <<profile, cur>>`,
-    to: `/\\ cur' = "full-access"\n    /\\ UNCHANGED profile`,
+    from: `/\\ UNCHANGED cur`,
+    to: `/\\ cur' = "full-access"`,
     expect: "FullAccessOnlyByChoice",
   },
   {
     id: "status-shows-open-session",
-    note: "fx status reports the open session's mode instead of the next session's",
+    note: "fx status reports the open session's mode instead of the saved one",
     from: `StatusView(Eff(profile))`,
     to: `StatusView(cur)`,
-    expect: "StatusMatchesNextSession",
+    expect: "StatusShowsSavedMode",
   },
   {
     id: "new-session-stale",
-    note: "session/new keeps the process's mode instead of reading the saved one (the spare-process bug)",
-    from: `LET opened == Eff(profile) IN`,
+    note: "session/new keeps the process's mode instead of reading the accepted one (the spare-process bug)",
+    from: `LET opened == Eff(acc') IN`,
     to: `LET opened == cur IN`,
-    expect: "SessionsStartFromProfile",
+    expect: "SessionsStartFromAccepted",
   },
   {
     id: "other-process-leaks",
-    note: "another process saving a mode switches the open session",
-    from: `/\\ UNCHANGED <<cur, saved>>`,
-    to: `/\\ cur' = v\n    /\\ UNCHANGED saved`,
-    expect: "OpenSessionKeepsMode",
+    note: "another process saving a mode switches the open session at once (the guard is bypassed)",
+    from: `/\\ UNCHANGED <<acc, ceil, cur, saved>>`,
+    to: `/\\ acc' = v\n    /\\ cur' = v\n    /\\ UNCHANGED <<ceil, saved>>`,
+    expect: "OutsideWideningNeverRaises",
   },
   {
     id: "full-access-reviewed",
@@ -126,14 +126,59 @@ const MUTANTS: Mutant[] = [
   {
     id: "rejection-changes-mode",
     note: "a rejected change still switches the session",
-    from: `ELSE /\\ last' = Obs("set", v, FALSE, FALSE, NoView, "none", profile)\n         /\\ UNCHANGED <<profile, cur, saved>>`,
-    to: `ELSE /\\ last' = Obs("set", v, FALSE, FALSE, NoView, "none", profile)\n         /\\ cur' = "ask"\n         /\\ UNCHANGED <<profile, saved>>`,
+    from: `ELSE /\\ last' = Obs("set", v, FALSE, FALSE, NoView, "none", profile)\n         /\\ UNCHANGED <<profile, acc, ceil, cur, saved>>`,
+    to: `ELSE /\\ last' = Obs("set", v, FALSE, FALSE, NoView, "none", profile)\n         /\\ cur' = "ask"\n         /\\ UNCHANGED <<profile, acc, ceil, saved>>`,
     expect: "RejectedChangesNothing",
+  },
+  {
+    id: "narrowing-not-capped",
+    note: "an outside narrowing is accepted but does not cap the open session",
+    from: `/\\ ceil' = Lowered(Eff(profile))`,
+    to: `/\\ ceil' = ceil`,
+    expect: "NarrowingCapsAtOnce",
+  },
+  {
+    id: "choice-keeps-cap",
+    note: "the person's choice after an outside narrowing does not lift the cap (fx before fix a)",
+    from: `Lifted(v) == IF ceil = "none" THEN "none" ELSE Wider(ceil, v)`,
+    to: `Lifted(v) == ceil`,
+    expect: "ChoiceTakesEffect",
+  },
+  {
+    id: "widening-accepted-at-turn",
+    note: "the turn's check accepts an outside widening instead of putting it back",
+    from: `[] OTHER -> /\\ profile' = acc\n                  /\\ UNCHANGED <<acc, ceil>>`,
+    to: `[] OTHER -> /\\ acc' = profile\n                  /\\ UNCHANGED <<profile, ceil>>`,
+    expect: "OutsideWideningNeverRaises",
+  },
+  {
+    id: "widening-not-put-back",
+    note: "the client declines a widening but the file keeps it",
+    from: `[] OTHER -> /\\ profile' = acc\n`,
+    to: `[] OTHER -> /\\ profile' = profile\n`,
+    expect: "WideningPutBack",
+  },
+  {
+    id: "widening-not-asked",
+    note: "a turn that finds a widening does not ask the client about it",
+    from: `IF Widens(acc, profile) THEN Asked(Enforce(Capped(cur, ceil')))`,
+    to: `IF FALSE THEN Asked(Enforce(Capped(cur, ceil')))`,
+    expect: "PromptEnforcesMode",
+  },
+  {
+    id: "widening-accepted-at-start",
+    note: "a new process accepts a widening held at an unclean exit",
+    from: `IF Widens(acc, profile) THEN UNCHANGED acc ELSE acc' = profile`,
+    to: `acc' = profile`,
+    expect: "OutsideWideningNeverRaises",
   },
 ];
 
 const SPEC_FILES = ["AcpPermissionModes.tla", "MCAcpPermissionModes.tla", "MCAcpPermissionModes.cfg"];
-const ACTION_PROPERTIES = new Set(["RejectedChangesNothing", "OpenSessionKeepsMode", "FullAccessOnlyByChoice"]);
+const ACTION_PROPERTIES = new Set([
+  "RejectedChangesNothing", "PromptEnforcesMode", "NarrowingCapsAtOnce", "WideningPutBack",
+  "OutsideWideningNeverRaises", "FullAccessOnlyByChoice",
+]);
 
 /// Checks a mutant against its target property alone, so a kill shows that
 /// property catches the mistake regardless of which one TLC checks first.

@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -1497,6 +1497,25 @@ async function openTui(f: Fixture): Promise<TmuxSession> {
   return TmuxSession.create({ cwd: f.workspace, env: f.env, width: 120, height: 40 });
 }
 
+/** The guard's question about a change to the mod links that another process made while no turn ran (`src/core/control_files/guard.zig`). */
+const MODS_QUESTION = "~/.fx/mods changed outside this session. Keep it?";
+/** The guard's notice for a change to the mod links that only turns mods off: used at once, never asked. */
+const MODS_NARROWED = "~/.fx/mods changed outside this session. It only takes access away, so fx uses it now.";
+
+/**
+ * A control-file change that another process made while no turn ran is the person's, so the next turn start asks
+ * about it. Waits for `question` or the turn's `reply`, so a missing question fails at once and says what it saw,
+ * checks that each mod in `held` was held until the answer, and keeps the change.
+ */
+async function keepOutsideChange(session: TmuxSession, question: string, reply: string, held: string[] = []): Promise<void> {
+  const pane = await waitForPane(session, p => p.includes(question) || p.includes(reply));
+  expect(pane).toContain(question);
+  expect(pane).toContain("1. Keep");
+  expect(pane).toContain("2. Put back");
+  for (const name of held) expect(pane).toContain(`fx did not load the mod ${name} yet: its files changed outside this session.`);
+  await session.sendLiteralText("1");
+}
+
 /** Polls the pane until `check` holds or the deadline passes; returns the last pane. */
 async function waitForPane(session: TmuxSession, check: (pane: string) => boolean, timeoutMs = TIMEOUT_MS): Promise<string> {
   const deadline = Date.now() + timeoutMs;
@@ -1636,18 +1655,23 @@ describe("mods change a running fx", () => {
       const folder = makeModFolder(f, "live", { name: "live", version: "1.0.0", description: "Live" }, { "skills/live-check/SKILL.md": skillMd("live-check", "Live check") });
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
 
-      // The turn's submit asks for a skill refresh; the list follows the new catalog.
+      // The add came from another process between turns, so the turn start asks about it and holds the mod until
+      // the person keeps it. The turn's submit asks for a skill refresh; the list follows the new catalog.
       await session.sendText("first");
-      await session.waitForText("live reply 1", TIMEOUT_MS);
-      await session.waitForComposer(TIMEOUT_MS);
+      await keepOutsideChange(session, MODS_QUESTION, "live reply 1", ["live"]);
+      await session.waitForReplyAndTurnEnd("live reply 1", TIMEOUT_MS);
       await session.sendText("/skills list");
       expect(await waitForPane(session, p => p.includes("live-check"))).toContain("mod live");
       await closeMenu(session);
 
+      // Turning a mod off only takes access away: the next turn uses it at once, without a question.
       expect((await fxMod(f, ["off", "live"])).code).toBe(0);
       await session.sendText("second");
-      await session.waitForText("live reply 2", TIMEOUT_MS);
-      await session.waitForComposer(TIMEOUT_MS);
+      await session.waitForReplyAndTurnEnd("live reply 2", TIMEOUT_MS);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain(MODS_NARROWED);
+      // At most the first turn's question, kept in the transcript: the turn off is never asked.
+      expect(scrollback.split(MODS_QUESTION).length).toBeLessThanOrEqual(2);
       await session.sendText("/skills list");
       // "Workspace" is a filter label of the menu, so the menu has drawn before the list is checked.
       const pane = await waitForPane(session, p => p.includes("Workspace"));
@@ -1686,9 +1710,10 @@ describe("mods change a running fx", () => {
       // The running TUI still pins v1, so the store keeps both version folders.
       expect(storeVersions(f, "pin-check")).toHaveLength(2);
 
+      // The update came from another process between turns: the next turn start holds the mod and asks about it.
       await session.sendText("second");
-      await session.waitForText("pin reply 2", TIMEOUT_MS);
-      await session.waitForComposer(TIMEOUT_MS);
+      await keepOutsideChange(session, MODS_QUESTION, "pin reply 2", ["pin-check"]);
+      await session.waitForReplyAndTurnEnd("pin reply 2", TIMEOUT_MS);
       await session.sendText("/skills list");
       const shown = await waitForPane(session, p => p.includes("pin-v2"));
       expect(shown).toContain("pin-v2");
@@ -1733,13 +1758,21 @@ describe("mods change a running fx", () => {
 
       session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
       await session.waitForComposer(TIMEOUT_MS);
-      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
       for (const mod of mods) symlinkSync(mod.target, mod.link);
 
+      // The links came back from another process between turns, so the next turn start holds the mods and asks.
+      // That turn's refresh ran while they were held and pinned none; keeping them lets the next refresh pin them.
+      await session.sendText("keep the mods");
+      await keepOutsideChange(session, MODS_QUESTION, "locked reply 1", mods.map((_, i) => `locked-${i + 1}`));
+      await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
+
+      // Only this prompt's trace lines count.
+      const traceStart = readFileSync(tracePath, "utf8").length;
       const first = f.requests.length;
       await session.sendText("first under locked pins");
-      await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
-      const trace = readFileSync(tracePath, "utf8");
+      await session.waitForReplyAndTurnEnd("locked reply 2", TIMEOUT_MS);
+      const trace = readFileSync(tracePath, "utf8").slice(traceStart);
       const at = (event: string) => Number(trace.split("\n").find(line => line.includes(`event=${event} turn_id=`))?.split(" ")[0]);
       const waited = at("pending_prompt_queued") - at("pending_prompt_adopted");
       expect(waited).toBeGreaterThanOrEqual(5000);
@@ -1754,7 +1787,7 @@ describe("mods change a running fx", () => {
       await closeMenu(session);
       const second = f.requests.length;
       await session.sendText("second after the locks");
-      await session.waitForReplyAndTurnEnd("locked reply 2", TIMEOUT_MS);
+      await session.waitForReplyAndTurnEnd("locked reply 3", TIMEOUT_MS);
       expect(sentSince(f, second)).toContain("late-skill");
     } finally {
       locks?.release();
@@ -2230,7 +2263,7 @@ describe("mod MCP servers", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("updating a mod from another process restarts its server on the next prompt and collects the old version", async () => {
+  test.skipIf(!tmuxAvailable())("updating a mod from another process is asked at the next prompt, and once kept its server restarts for the prompt after and the old version is collected", async () => {
     let phase = 0;
     const f = fixture(body => {
       const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -2242,7 +2275,9 @@ describe("mod MCP servers", () => {
         const lastTool = messages.findLast((m: any) => m.role === "tool")?.content ?? "";
         return completion(body.model, `GOT1:${lastTool}`);
       }
-      if (toolCount === 2) return toolCompletion(body.model, "toolbox", { run: "mcp_modsrv_echo", arguments: { text: "go2" } }, "call_2");
+      // The turn that asks about the update only answers; the next one calls the server.
+      if (JSON.stringify(messages.findLast((m: any) => m.role === "user")?.content ?? "").includes("second turn")) return completion(body.model, "KEPT_TURN_DONE");
+      if (messages.at(-1)?.role !== "tool") return toolCompletion(body.model, "toolbox", { run: "mcp_modsrv_echo", arguments: { text: "go2" } }, "call_2");
       const lastTool = messages.findLast((m: any) => m.role === "tool")?.content ?? "";
       return completion(body.model, `GOT2:${lastTool}`);
     });
@@ -2267,9 +2302,9 @@ describe("mod MCP servers", () => {
       session = await openTui(f);
       await session.waitForComposer(TIMEOUT_MS);
       await session.sendText("first turn");
-      await session.waitForText("V1_MOD_SERVER", TIMEOUT_MS);
+      await session.waitForReplyAndTurnEnd("V1_MOD_SERVER", TIMEOUT_MS);
 
-      // Update mod alpha to v2 from outside the TUI.
+      // Update mod alpha to v2 from outside the TUI, after the turn ended: the person's change, asked at the next turn.
       writeFile(folder, "bin/server.mjs", modServerFile("V2_MOD_SERVER"));
       writeFile(folder, "mod.json", JSON.stringify({
         name: "alpha",
@@ -2280,8 +2315,13 @@ describe("mod MCP servers", () => {
       const v2Dir = realpathSync(join(modsDir(f), "alpha"));
       expect(v2Dir).not.toBe(v1Dir);
 
-      // Next prompt reloads the host, calls the v2 server, and collects v1 after v1's server exits.
+      // The next prompt asks about the update and the person keeps it: the terminal derives its MCP servers again on
+      // its next tick, so that turn runs on what it started with. The prompt after it calls the v2 server, and v1 is
+      // collected after v1's server exits.
       await session.sendText("second turn");
+      await keepOutsideChange(session, MODS_QUESTION, "KEPT_TURN_DONE", ["alpha"]);
+      await session.waitForReplyAndTurnEnd("KEPT_TURN_DONE", TIMEOUT_MS);
+      await session.sendText("third turn");
       await session.waitForText("V2_MOD_SERVER", TIMEOUT_MS);
 
       await waitForCondition(() => !existsSync(v1Dir), 10_000, 100);
@@ -2935,6 +2975,8 @@ describe("mod connections in fx models and fx provider", () => {
 
   test.skipIf(!tmuxAvailable())("/provider to a connection whose base_url changed on disk after startup names the change and keeps the provider", async () => {
     const f = fixture(() => completion("local-model", "unused"));
+    // The gateway answers the turn that keeps the change.
+    const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_TURN_DONE")]);
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
@@ -2942,10 +2984,27 @@ describe("mod connections in fx models and fx provider", () => {
       f.settings.provider = "gateway";
       f.save();
 
-      session = await openTui(f);
+      session = await TmuxSession.create({
+        cwd: f.workspace,
+        env: {
+          ...f.env,
+          AI_GATEWAY_API_KEY: "gateway-test-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+        width: 120,
+        height: 40,
+      });
       await session.waitForComposer(TIMEOUT_MS);
+      // The person moves the connection in settings.json between turns. `providers` is a guarded key, so fx keeps
+      // the connection it started with until the next turn start asks, and the person keeps the change.
       f.settings.providers.local.base_url = `${f.settings.providers.local.base_url}/moved`;
       f.save();
+      await session.sendText("hello before the switch");
+      await keepOutsideChange(session, "~/.fx/settings.json changed outside this session: providers. Keep it?", "GATEWAY_TURN_DONE");
+      await session.waitForReplyAndTurnEnd("GATEWAY_TURN_DONE", TIMEOUT_MS);
 
       await session.sendLiteral("/provider ");
       const list = await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
@@ -2965,6 +3024,7 @@ describe("mod connections in fx models and fx provider", () => {
       expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).provider).toBe("gateway");
     } finally {
       if (session) await session.kill();
+      gateway.stop();
       f.close();
     }
   }, 60000);

@@ -677,6 +677,11 @@ pub const Store = struct {
 
             const application = try applyMutationToRoot(arena, &root, mutation);
             if (!application.changed) {
+                // The file already has the mode or the full-access acknowledgment the person chose, as after another
+                // fx wrote the same value: the person's choice still affirms it, so the guard takes it as theirs.
+                if (mutation == .user and (mutation.user.permission_mode != null or mutation.user.yolo_acknowledged != null)) {
+                    control_files.accept(.settings, .{ .file = existing });
+                }
                 debug_trace.logf(
                     "config",
                     "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=unchanged error=none",

@@ -1334,7 +1334,10 @@ test.skipIf(!tmuxAvailable())(
     expect(existsSync(hookRan)).toBe(false);
     expect(existsSync(childMarker)).toBe(true);
 
-    // Second run, a new session after the hook is trusted: the child's call is refused.
+    // Second run, a new session after the person quit fx and trusted the hook: the child's call is refused. A
+    // change made after a clean exit is accepted at the next start, so the second run asks nothing about it.
+    await first.session.sendText("/quit");
+    expect(await first.session.waitForSessionEnd(TIMEOUT)).toBe(true);
     await first.session.kill();
     first.gateway.stop();
     shell = null;
@@ -1344,6 +1347,7 @@ test.skipIf(!tmuxAvailable())(
     await second.session.sendText(typed);
     await second.session.waitForText("TUI_PARENT_DONE", TEST_TIMEOUT);
     await second.session.waitForComposer(TIMEOUT);
+    expect(await second.session.captureFullScrollback()).not.toContain("changed outside this session");
     expect(existsSync(hookRan)).toBe(true);
     expect(existsSync(childMarker)).toBe(false);
     expect(second.gateway.requests.some((request) => request.body.includes("no shell in tui children"))).toBe(true);

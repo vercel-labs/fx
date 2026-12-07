@@ -208,6 +208,12 @@ async function withHost(
     reuse?: { home: string; workspace: string };
     // Settings beside `sandbox`, written to the profile before fx starts.
     settings?: Record<string, unknown>;
+    // Agent profiles saved under `~/.fx/agents` before fx starts. fx keeps its
+    // control files as the person accepted them while it runs, so a profile
+    // saved after the start is asked about before any loader reads it.
+    profiles?: Record<string, object>;
+    // Writes other control files, such as mcp.json, before fx starts.
+    before?: (home: string) => void;
   },
   run: (host: Host) => Promise<void>,
 ): Promise<string[]> {
@@ -216,6 +222,8 @@ async function withHost(
   const workspace = options.reuse?.workspace ?? realpathSync(mkdtempSync(join(tmpdir(), "fx-host-instances-")));
   mkdirSync(join(home, ".fx"), { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", ...options.settings }));
+  for (const [name, profile] of Object.entries(options.profiles ?? {})) writeProfile(home, name, profile);
+  options.before?.(home);
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
@@ -1102,9 +1110,18 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "/launch lists the profiles it can start, and Enter on one launches it",
     async () => {
       await withHost(answerByLetter, {}, async ({ home, session }) => {
-        // Saved after fx started: the list reads the profiles when it opens.
+        // Saved after fx started. fx keeps its control files as the person
+        // accepted them while it runs, so the check at the next turn's start
+        // asks whether to keep the new profiles; once kept, the list reads
+        // them when it opens.
         writeProfile(home, "reviewer", { description: "Reviews code for bugs", model: "anthropic/claude-opus-4-7", effort: "high", tools: ["*"] });
         writeProfile(home, "installer", { description: "Installs skills", tools: ["install_skill"] });
+        await session.sendText("HOST_A after saving the profiles");
+        const asked = await waitShows(session, "the question about the saved profiles", (pane) => pane.includes("~/.fx/agents changed outside this session. Keep it?"));
+        expect(asked).toMatch(/1\.?\s+Keep/);
+        await session.sendKeys("1");
+        await session.waitForReplyAndTurnEnd("HOST_ANSWER_A", 30_000);
+        await session.waitForComposer(15_000);
         await session.sendLiteral("/launch ");
         // Each row shows the model and effort the instance would start with, as the agent list does, not its
         // description. FX_MODEL wins over the profile's model, as it does at launch; the effort stays the profile's.
@@ -1320,8 +1337,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     "a subagent's always approval of a command is kept: it is not asked again, nor is its sibling or main",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(grantRuns(new Set(), true), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "grant.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 SUB[alpha] RUN[${command}]`);
@@ -1357,8 +1373,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "a subagent's always approval of a file change is kept: it is not asked again, nor is its sibling or main",
     async () => {
-await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Writes files", tools: ["write_file"], permission_mode: "ask" });
+await withHost(grantRuns(new Set(), true), { profiles: { runner: { description: "Writes files", tools: ["write_file"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 SUB[alpha] FILE[grant-a]");
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", "GRANT_TASK_1 FILE[grant-a]");
@@ -1391,13 +1406,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "a subagent's always approval of an MCP tool is kept: it is not asked again, nor is its sibling or main",
     async () => {
-      const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
       const finished = new Set<string>();
-      await withHost(grantRuns(finished, true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
-        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-          mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-        }));
-        writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
+      await withHost(grantRuns(finished, true), { before: useMcpFixture, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 SUB[alpha] MCP[]");
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", "GRANT_TASK_1 MCP[]");
@@ -1425,10 +1435,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a nested subagent's always approval is kept: its parent subagent and main are not asked again",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        // `boss` may start subagents; `inner` runs the command.
-        writeProfile(home, "lead", { description: "Starts a subagent and runs a command", tools: ["shell", "subagent"], permission_mode: "ask" });
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      // `boss` may start subagents; `inner` runs the command.
+      await withHost(grantRuns(new Set(), true), { profiles: { lead: { description: "Starts a subagent and runs a command", tools: ["shell", "subagent"], permission_mode: "ask" }, runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "grant.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LEAD[boss] RUN[${command}]`);
@@ -1469,8 +1477,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a subagent's always approval stays in its instance: another instance's subagent still asks",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set(), true), { instances: 2, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(grantRuns(new Set(), true), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, instances: 2, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "grant.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 SUB[alpha] RUN[${command}]`);
@@ -1504,8 +1511,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a subagent's one-time approval is not kept: its next run, and main's, ask again",
     async () => {
       const command = "echo RAN >> grant.log";
-      await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(grantRuns(new Set(), true), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "grant.log");
         const asking = (pane: string, who: string) => pane.includes(who) && pane.includes(COMMAND_APPROVAL_PROMPT);
         await session.waitForComposer(15_000);
@@ -1540,8 +1546,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const command = "echo RAN >> same.log";
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${command}]`);
@@ -1567,8 +1572,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const other = "echo OTHER >> other.log";
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "auto" } }, async ({ home, workspace, session, classifierRequests }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "auto" } }, async ({ home, workspace, session, classifierRequests }) => {
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${granted}] THEN[${other}]`);
@@ -1601,8 +1605,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const command = "echo RAN >> same.log";
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${command}]`)
@@ -1660,8 +1663,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Writes files", tools: ["write_file"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { profiles: { runner: { description: "Writes files", tools: ["write_file"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] FILE[same-a]");
         // The child's turn is the person's; its first request waits until
@@ -1682,15 +1684,10 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "a subagent's always approval of an MCP tool reaches main's running turn: main calls it later in that turn with no prompt",
     async () => {
-      const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
       const finished = new Set<string>();
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
-        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
-          mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
-        }));
-        writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { before: useMcpFixture, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, session }) => {
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCP[]");
         // The child's turn is the person's; its first request waits until
@@ -1713,8 +1710,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const finished = new Set<string>();
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        useMcpFixture(home);
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { before: useMcpFixture, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         // Main's commands do not wait: the call is made as soon as they start.
         writeFileSync(join(workspace, "go"), "");
         await session.waitForComposer(15_000);
@@ -1743,8 +1739,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        useMcpFixture(home);
+      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { before: useMcpFixture, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 BEFORE[alpha] MCPCALL[]");
         // The child's turn is the person's; its first request waits until
@@ -1779,8 +1774,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const finished = new Set<string>();
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        useMcpFixture(home);
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { before: useMcpFixture, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
@@ -1818,8 +1812,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
       // In auto the reviewer clears the command, and the rule makes each call
       // of the tool need a person.
-      await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } } }, async ({ home, workspace, session }) => {
-        useMcpCallFixture(home);
+      await withHost(subagentCalls(command, hold, seen), { before: useMcpCallFixture, settings: { permission: { mcp_fixture_echo: "ask" } } }, async ({ home, workspace, session }) => {
         await session.waitForComposer(15_000);
         await session.sendText("SUBCALL_1 start alpha");
         await waitShows(session, "main's message to alpha", (pane) => sentRow("alpha").test(pane));
@@ -1855,8 +1848,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const hold = held();
       const seen = { childDone: false, reported: false };
-      await withHost(subagentCalls(mcpCallStep(1), hold, seen), {}, async ({ home, workspace, session, classifierRequests }) => {
-        useMcpCallFixture(home);
+      await withHost(subagentCalls(mcpCallStep(1), hold, seen), { before: useMcpCallFixture }, async ({ home, workspace, session, classifierRequests }) => {
         await session.waitForComposer(15_000);
         await session.sendText("SUBCALL_1 start alpha");
         await waitUntil("the call", () => exitOf(workspace, 1) !== "", 45_000, session);
@@ -1879,8 +1871,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const command = "echo RAN >> same.log";
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished), gates), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(finished), gates), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         // Main starts alpha, whose first request is held, and asks for its own command.
@@ -1904,8 +1895,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const command = "echo RAN >> same.log";
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         // Alpha asks first; beta is running, with its first request held.
@@ -1930,9 +1920,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const command = "echo RAN >> same.log";
       const backOnMain = held();
-      await withHost(sameTurn(grantRuns(new Set(), true), { boss: backOnMain, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
-        writeProfile(home, "lead", { description: "Runs a command and starts a subagent", tools: ["shell", "subagent"], permission_mode: "ask" });
-        writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+      await withHost(sameTurn(grantRuns(new Set(), true), { boss: backOnMain, typed: true }), { profiles: { lead: { description: "Runs a command and starts a subagent", tools: ["shell", "subagent"], permission_mode: "ask" }, runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 BOSS[boss] RUN[${command}]`);
@@ -1958,8 +1946,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const gates = { later: held() };
       const child = held();
       try {
-        await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask", FX_TRACE_LOG: trace } }, async ({ home, workspace, session }) => {
-          writeProfile(home, "runner", { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" });
+        await withHost(sameTurn(grantRuns(new Set(), true), { later: gates.later, child, childTask: "1", typed: true }), { profiles: { runner: { description: "Runs one thing", tools: ["shell"], permission_mode: "ask" } }, env: { FX_PERMISSION_MODE: "ask", FX_TRACE_LOG: trace } }, async ({ home, workspace, session }) => {
           const log = join(workspace, "same.log");
           await session.waitForComposer(15_000);
           await session.sendText(`GRANT_1 TYPED RUN[${command}]`);
@@ -2551,10 +2538,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           return call("builder_sub", "subagent", { request: { action: "message", agent: "builder", profile: "builder", message: "TREE_BUILDER_TASK" } });
         }
         return answerByLetter(body);
-      }, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home: testHome, session }) => {
+      }, { profiles: { noshell: { description: "Everything but the shell", tools: ["*", "!shell"] }, builder: { description: "Builds things with every tool", tools: ["*"] } }, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home: testHome, session }) => {
         home = testHome;
-        writeProfile(home, "noshell", { description: "Everything but the shell", tools: ["*", "!shell"] });
-        writeProfile(home, "builder", { description: "Builds things with every tool", tools: ["*"] });
         await session.sendText("/launch noshell");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
@@ -2605,8 +2590,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           return call("finder_sub", "subagent", { request: { action: "message", agent: "finder", profile: "finder", message: "TREE_FINDER_TASK" } });
         }
         return answerByLetter(body);
-      }, { args: "--tool-placement glob_files=toolbox", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
-        writeProfile(home, "finder", { description: "Finds files", tools: ["glob_files"] });
+      }, { profiles: { finder: { description: "Finds files", tools: ["glob_files"] } }, args: "--tool-placement glob_files=toolbox", env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, session }) => {
         await session.sendText("TREE_USER_FINDER start a finder");
         await session.waitForText("TREE_FINDER_FINAL", 45_000);
         const deadline = Date.now() + 15_000;
@@ -2648,8 +2632,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           return call("rule_a_write", "write_file", { path: "rule-a.txt", content: "RULE_A\n" });
         }
         return answerByLetter(body);
-      }, { instances: 2 }, async ({ home, workspace, session }) => {
-        writeProfile(home, "writer", { description: "Writes one file", tools: ["read_file", "write_file"], permission_mode: "ask" });
+      }, { profiles: { writer: { description: "Writes one file", tools: ["read_file", "write_file"], permission_mode: "ask" } }, instances: 2 }, async ({ home, workspace, session }) => {
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         // Main's conversation gets its own marker, so each request can be
         // classified by whose conversation it belongs to.
@@ -2699,8 +2682,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           return call("lend_sub", "subagent", { request: { action: "message", agent: "writer", profile: "writer", message: "TREE_READY" } });
         }
         return answerByLetter(body);
-      }, { instances: 2 }, async ({ home, workspace, session }) => {
-        writeProfile(home, "writer", { description: "Writes one file", tools: ["read_file", "write_file"], permission_mode: "ask" });
+      }, { profiles: { writer: { description: "Writes one file", tools: ["read_file", "write_file"], permission_mode: "ask" } }, instances: 2 }, async ({ home, workspace, session }) => {
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -2882,8 +2864,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       for (const [fxModel, expected] of [[undefined, "profile/model"], ["openai/gpt-5", "openai/gpt-5"]] as const) {
         const requests: Array<{ body: string; headers: Headers }> = [];
-        await withHost(echoMarker, { env: { FX_MODEL: fxModel }, models: PREFERENCE_MODELS, requests }, async ({ home, session }) => {
-          writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "high" });
+        await withHost(echoMarker, { profiles: { chooser: { description: "Chooses a model", model: "profile/model", effort: "high" } }, env: { FX_MODEL: fxModel }, models: PREFERENCE_MODELS, requests }, async ({ home, session }) => {
           await session.sendText("/launch chooser");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);

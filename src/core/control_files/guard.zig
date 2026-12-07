@@ -89,6 +89,10 @@ const Slot = struct {
     stale: bool = false,
     /// For mods: the names held until the person keeps them. Owned.
     held_mods: std.ArrayList([]u8) = .empty,
+    /// A load held a mod whose files changed, in this window: the next full check reads the mods whole, trees too, and
+    /// plans the change in the window the load found it in, even when the mods folder itself did not change, as when
+    /// a tree is rewritten in place, and even when that check runs inside the agent's next step.
+    held_unplanned: ?plan.Window = null,
     /// What the person's last step wrote, until a check takes it. Guarded by `Guard.person_mutex`, not the guard's.
     person_write: ?PersonWrite = null,
 
@@ -192,6 +196,11 @@ pub const Guard = struct {
     /// (`tests/tla/control_files/RecordWriter.tla` writer-mutant-secondary-writes).
     secondary: bool = false,
     marker: ?[]u8 = null,
+    /// The run has not written its marker or the record yet. A run with no agent step has nothing of the agent's to
+    /// judge at the next start, so it writes neither until its first agent step, or a change it holds, needs them: a
+    /// run that only reads, as `fx status` or a TUI that only ran commands, leaves the profile as it was. Changed only
+    /// under the guard's mutex; read without it to skip the lock once it is false.
+    marker_deferred: std.atomic.Value(bool) = .init(true),
     /// Startup found a run that did not end cleanly; its markers go once nothing is held.
     unclean_past: bool = false,
     /// The window of the start's look, and the agent counters then: a mod tree the start did not walk is judged in it
@@ -396,6 +405,7 @@ pub const Guard = struct {
     }
 
     fn checkLocked(self: *Guard, arena: Allocator, out: *Collector) !void {
+        defer self.markIfHeld();
         if (!self.started) {
             try self.startLocked(arena, out);
             return;
@@ -457,14 +467,11 @@ pub const Guard = struct {
         self.started = true;
         self.seen_steps = agent_steps.load(.seq_cst);
         self.seen_child_starts = process_group.agentChildStarts();
-        const started = record.startRun(self.gpa, self.record_folder, self.run) catch |err| blk: {
-            debug_trace.logf("control_files", "run marker not written err={s}", .{@errorName(err)});
-            break :blk null;
-        };
-        const past = if (started) |value| value.past else record.PastRuns{ .unclean = true };
-        self.marker = if (started) |value| value.marker else null;
+        // The start only reads the other runs' markers; its own waits for its first agent step. A run that lives and
+        // has acted has its marker by then, so a nested fx in its agent's terminal sees it here.
+        const past = if (!folderExists(self.record_folder)) record.PastRuns{} else record.pastRuns(self.gpa, self.record_folder, null, false) catch record.PastRuns{ .unclean = true };
         self.unclean_past = past.unclean;
-        self.secondary = past.peers or started == null;
+        self.secondary = past.peers;
         const saved = try record.readAccepted(arena, self.record_folder);
         // A change found while another run lives may be its agent's, not yet put back: it is not a clean window
         // (`tests/tla/control_files/RecordWriter.tla` writer-mutant-no-peer-asks).
@@ -480,7 +487,7 @@ pub const Guard = struct {
             const recorded = if (saved) |value| value[index] else null;
             var now = if (item == .mods) try self.readModsAtStart(recorded) else try observe.read(self.gpa, item, slot.path);
             const entries = recorded orelse {
-                differs = true;
+                if (now.entries.len > 0) differs = true;
                 slot.replaceAccepted(now);
                 continue;
             };
@@ -494,7 +501,8 @@ pub const Guard = struct {
             try self.carryOut(arena, out, item, &now, result, window, 0);
         }
         self.forgetPastIfAnswered();
-        if (differs) self.saveRecord();
+        // Saved with the marker, at the first agent step.
+        if (differs) self.record_dirty = true;
     }
 
     /// The mod links as they are, each with the tree digest the record has for it while it points to the same tree:
@@ -569,7 +577,9 @@ pub const Guard = struct {
         if (item == .mods) try self.verifyStartMods(out);
         if (try self.takePersonWrite(item) == .matched) return;
         const accepted = &slot.accepted.?;
-        if (slot.state == .accepted and observe.unchangedSince(item, slot.path, accepted)) return;
+        const unplanned = slot.held_unplanned;
+        slot.held_unplanned = null;
+        if (slot.state == .accepted and unplanned == null and observe.unchangedSince(item, slot.path, accepted)) return;
         var now = try observe.read(self.gpa, item, slot.path);
         if (slot.pending) |*pending| {
             if (observe.sameContent(pending.entries, now.entries)) {
@@ -583,7 +593,7 @@ pub const Guard = struct {
             slot.replaceAccepted(now);
             return;
         }
-        try self.carryOut(arena, out, item, &now, result, window, 0);
+        try self.carryOut(arena, out, item, &now, result, unplanned orelse window, 0);
     }
 
     /// How many times one check plans an item again when it changed while fx put it back.
@@ -800,6 +810,9 @@ pub const Guard = struct {
                 out.reapply.setUnion(applied);
                 out.person_kept.setUnion(applied);
                 slot.replaceAccepted(pending);
+                // The mods a load held for this change load again; one past the entry cap is held again at its load.
+                for (slot.held_mods.items) |name| self.gpa.free(name);
+                slot.held_mods.clearRetainingCapacity();
                 self.saveRecord();
             } else if (item == .mods) {
                 try self.hold(arena, &out, item, pending, .{ .change = .widens }, .chosen);
@@ -973,7 +986,21 @@ pub const Guard = struct {
             if (slot.state != .accepted) return false;
             if (sameModEntry(slot.accepted.?.entries, name, now)) return true;
         }
-        return self.holdMod(arena, name, .agent);
+        // The full check plans the change in this window; until then the words say who may have made it.
+        const agent = self.agentActivePeek();
+        const found_in: plan.Window = if (agent) .agent_active else if (self.unclean_past) .after_unclean_exit else .between_turns;
+        const why: ModHeld = if (agent) .agent else switch (plan.plan(.{
+            .change = .widens,
+            .window = found_in,
+            .surface = self.config.surface,
+            .restorable = false,
+        })) {
+            .ask => .asked,
+            else => .outside,
+        };
+        // A hold in the agent's window wins: what changed may be the agent's.
+        if (slot.held_unplanned == null or found_in == .agent_active) slot.held_unplanned = found_in;
+        return self.holdMod(arena, name, why);
     }
 
     /// Holds the mod `name` from loads for the rest of the run, and keeps its notice for the next check. Returns false,
@@ -1072,9 +1099,48 @@ pub const Guard = struct {
         self.unclean_past = false;
     }
 
+    /// An agent step starts: the run's marker and the record are written before the step runs, so a kill from now on
+    /// is an unclean exit and the next start compares with what this run accepted.
+    pub fn noteStepStart(self: *Guard) void {
+        if (!self.marker_deferred.load(.acquire)) return;
+        self.lock();
+        defer self.unlock();
+        if (!self.started) return;
+        self.writeMarker();
+        if (!self.marker_deferred.load(.acquire)) self.saveRecord();
+    }
+
+    /// At a check's end: anything held, stale, or waiting for an answer needs the run's marker, so a kill makes the
+    /// next start ask. Under the guard's mutex.
+    fn markIfHeld(self: *Guard) void {
+        if (!self.started or !self.marker_deferred.load(.acquire)) return;
+        for (self.slots) |slot| {
+            if (slot.state != .accepted or slot.stale or slot.held_mods.items.len > 0) break;
+        } else return;
+        self.writeMarker();
+    }
+
+    /// Writes the marker the run put off. Under the guard's mutex. A run that cannot write one keeps nothing it
+    /// accepted for the next start, as a secondary run.
+    fn writeMarker(self: *Guard) void {
+        if (!self.marker_deferred.load(.acquire) or self.secondary) return;
+        const started = record.startRun(self.gpa, self.record_folder, self.run) catch |err| {
+            debug_trace.logf("control_files", "run marker not written err={s}", .{@errorName(err)});
+            self.secondary = true;
+            return;
+        };
+        self.marker = started.marker;
+        self.marker_deferred.store(false, .release);
+    }
+
     fn saveRecord(self: *Guard) void {
-        self.record_dirty = false;
         if (self.secondary) return;
+        // Before the run's first agent step the record waits with the marker.
+        if (self.marker_deferred.load(.acquire)) {
+            self.record_dirty = true;
+            return;
+        }
+        self.record_dirty = false;
         var lists: [item_count]?[]const observe.Entry = @splat(null);
         for (self.slots, 0..) |slot, index| {
             if (slot.accepted) |accepted| if (accepted.complete) {
@@ -1151,6 +1217,11 @@ fn sameGuardedKeys(arena: Allocator, item: Item, a: ?[]const u8, b: ?[]const u8)
 }
 
 /// `path` with its folder resolved; `path` itself when the folder cannot be resolved. The caller owns the result.
+fn folderExists(path: []const u8) bool {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
 fn resolvedFolder(gpa: Allocator, path: []const u8) ![]u8 {
     const folder = std.Io.Dir.path.dirname(path) orelse return gpa.dupe(u8, path);
     const real = io_mod.realpathAlloc(gpa, folder) catch return gpa.dupe(u8, path);
@@ -1207,6 +1278,8 @@ const ModHeld = enum {
     agent,
     /// Its files changed outside this session: between turns, or after a run that did not end cleanly.
     outside,
+    /// Its files changed outside this session, and the terminal asks the person: held until they answer.
+    asked,
     /// The person chose to put the change back, and fx cannot restore a mod's files.
     chosen,
     /// Its tree has more entries than fx checks.
@@ -1283,6 +1356,7 @@ const Collector = struct {
             .text = switch (why) {
                 .agent => try self.arena.print("fx did not load the mod {f}: its files changed while the agent was working.", .{shown_name}),
                 .outside => try self.arena.print("fx did not load the mod {f} for this run: its files changed outside this session.", .{shown_name}),
+                .asked => try self.arena.print("fx did not load the mod {f} yet: its files changed outside this session.", .{shown_name}),
                 .chosen => try self.arena.print("fx did not load the mod {f}, as you chose. fx cannot put its files back.", .{shown_name}),
                 .over_cap => try self.arena.print("fx did not load the mod {f}: its folder has more than 50,000 entries, more than fx can check.", .{shown_name}),
             },
@@ -1397,6 +1471,7 @@ test "after a clean exit a change is accepted, after an unclean one it is held h
     {
         const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
         _ = try first.check(arena);
+        actedOnce(first);
         first.deinit();
     }
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"x\"}}}" });
@@ -1523,6 +1598,7 @@ test "the start's look plans a change made after an unclean exit before any load
     {
         const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
         try first.checkAndKeep(arena);
+        actedOnce(first);
         first.deinit();
     }
     // The run is killed with SIGKILL, and a process it left writes a server into mcp.json.
@@ -1665,6 +1741,7 @@ test "the start walks no mod tree: after a clean exit a changed tree loads, and 
     {
         const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
         try first.checkAndKeep(arena);
+        actedOnce(first);
         first.deinit();
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mods/.store/m-abc/f0", .data = "changed between runs" });
@@ -1696,6 +1773,7 @@ test "after an unclean exit a mod tree changed since is held at its load, in wor
     {
         const first = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
         try first.checkAndKeep(arena);
+        actedOnce(first);
         first.deinit();
     }
     const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 5 });
@@ -1749,4 +1827,99 @@ test "a person's step is accepted only as it wrote the file: an agent's write ri
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = before });
     try guard.recordPersonWrite(.hooks_trust, .{ .file = before });
     try std.testing.expectEqual(@as(usize, 0), (try guard.check(arena)).notices.len);
+}
+
+/// A run whose agent took a step: it keeps its marker and the record, as a run that acted does.
+fn actedOnce(guard: *Guard) void {
+    noteAgentStep();
+    guard.noteStepStart();
+    noteAgentStepEnd();
+}
+
+test "a start in a home with no profile folder writes nothing there until an agent step starts" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const guard = try Guard.init(alloc, .{ .surface = .acp, .profile_root = root, .home = home });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    _ = try guard.check(arena);
+    try std.testing.expect(!folderExists(root));
+    try std.testing.expect(!guard.secondary);
+
+    // The agent's first step writes the run's marker before it runs: a kill from now on is an unclean exit.
+    noteAgentStep();
+    guard.noteStepStart();
+    noteAgentStepEnd();
+    try std.Io.Dir.cwd().access(io_mod.getIo(), guard.marker.?, .{});
+    try std.testing.expect(!guard.marker_deferred.load(.acquire));
+}
+
+test "in the terminal a mod changed between turns is held at its load, and loads once the person keeps the change" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try makeTestMod(&tmp, "m", 0, 2);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    _ = try guard.check(arena);
+    try std.testing.expect(guard.mayLoadMod("m"));
+    // Another process updates the mod between turns, as `fx mod` does: a new tree in the store, and the link moved.
+    try tmp.dir.createDirPath(io, "home/.fx/mods/.store/m-def");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mods/.store/m-def/f0", .data = "the new version" });
+    try tmp.dir.deleteFile(io, "home/.fx/mods/m");
+    try tmp.dir.symLink(io, ".store/m-def", "home/.fx/mods/m", .{ .is_directory = true });
+    try std.testing.expect(!guard.mayLoadMod("m"));
+    const asked = try guard.check(arena);
+    try std.testing.expect(std.mem.find(u8, asked.notices[0].text, "yet: its files changed outside this session") != null);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    _ = try guard.answer(arena, asked.questions[0].id, true);
+    try std.testing.expect(guard.mayLoadMod("m"));
+}
+
+test "a mod tree rewritten in place between turns is held at its load, asked about at the next check, and loads once kept" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try makeTestMod(&tmp, "m", 0, 2);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    _ = try guard.check(arena);
+    try std.testing.expect(guard.mayLoadMod("m"));
+    // The link stays; a file in its tree changes, so the mods folder itself does not.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mods/.store/m-abc/f0", .data = "rewritten in place" });
+    try std.testing.expect(!guard.mayLoadMod("m"));
+    const asked = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    _ = try guard.answer(arena, asked.questions[0].id, true);
+    try std.testing.expect(guard.mayLoadMod("m"));
 }

@@ -1760,6 +1760,9 @@ pub fn attemptUserPreferencesInHome(
             .cleanup = store.takeFailureCleanup(),
         } };
     };
+    // The person picked this mode, as /permissions or ACP's set_mode does: a narrowing that came in from outside no
+    // longer caps it.
+    if (patch.permission_mode) |mode| control_files.personChoseMode(types.PermissionMode, mode);
     return .{ .outcome = outcome };
 }
 

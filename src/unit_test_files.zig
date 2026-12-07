@@ -98,9 +98,9 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
+    _ = @import("core/app/app_control_files_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
-    _ = @import("core/app/app_control_files_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
     _ = @import("core/app/app_host_config_runtime.zig");
@@ -215,6 +215,16 @@ test {
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/continuation/continuation.zig");
+    _ = @import("core/control_files/compare.zig");
+    _ = @import("core/control_files/control_files.zig");
+    _ = @import("core/control_files/guard.zig");
+    _ = @import("core/control_files/items.zig");
+    _ = @import("core/control_files/keys.zig");
+    _ = @import("core/control_files/narrows.zig");
+    _ = @import("core/control_files/plan.zig");
+    _ = @import("core/control_files/put_back.zig");
+    _ = @import("core/control_files/record.zig");
+    _ = @import("core/control_files/run_id.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");
@@ -254,7 +264,6 @@ test {
     _ = @import("core/hooks/definitions.zig");
     _ = @import("core/hooks/prompt.zig");
     _ = @import("core/hooks/runtime.zig");
-    _ = @import("core/control_files/control_files.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/hooks_host/exit_signals.zig");
     _ = @import("core/hooks_host/folder_trust.zig");
