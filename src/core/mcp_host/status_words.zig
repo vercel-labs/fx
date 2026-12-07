@@ -124,24 +124,18 @@ pub fn toolCount(s: Status) ?usize {
     };
 }
 
-/// The status line's words for a server that waits on the person: its row words, but `refused the saved login`
-/// for a login the server refused, which says what the person must fix. Null when it waits on no one.
+/// The status line's words for a server that waits on the person: its row words, the reason a login is needed
+/// included. Null when it waits on no one.
 pub fn attention(s: Status) ?Attention {
-    const word = wordOf(s);
-    if (!word.needsPerson()) return null;
-    if (word == .needs_login and s.reason.kind == .login_refused) return .{ .refused_login = {} };
-    return .{ .row = s };
+    if (!wordOf(s).needsPerson()) return null;
+    return .{ .status = s };
 }
 
-pub const Attention = union(enum) {
-    row: Status,
-    refused_login,
+pub const Attention = struct {
+    status: Status,
 
     pub fn format(a: Attention, w: *Writer) Writer.Error!void {
-        switch (a) {
-            .row => |s| try writeWords(w, s, .whole),
-            .refused_login => try w.writeAll("refused the saved login"),
-        }
+        try writeWords(w, a.status, .whole);
     }
 };
 
@@ -175,6 +169,7 @@ fn writeWords(w: *Writer, s: Status, form: Form) Writer.Error!void {
         .ready => try writeReadyFacts(w, s),
         .idle => try writeIdleFacts(w, s, form),
         .missing_env, .invalid_env => if (s.missing) |name| try w.print(" ${s}", .{name}) else try w.writeAll(" a variable"),
+        .needs_login => if (login_words.rowWords(s.reason.kind)) |why| try w.print("{s}{s}", .{ separator, why }),
         else => {},
     }
 }
@@ -306,6 +301,10 @@ test "each status has one row, one JSON status, a login only when idle with one 
         // A login the server refused is not a saved one, whatever the flag says.
         .{ .s = with(http, .{ .needs_login = true, .signed_in = true, .tools = 2, .tools_known = true }), .row = "needs login", .token = "needs_login" },
         .{ .s = with(http, .{ .state = .ready, .needs_login = true, .tools = 1 }), .row = "needs login", .token = "needs_login" },
+        // Why it needs one, in a few words; the JSON status stays one token.
+        .{ .s = with(http, .{ .needs_login = true, .reason = login_words.Reason{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 } }), .row = "needs login · renewal refused", .token = "needs_login" },
+        .{ .s = with(http, .{ .needs_login = true, .reason = login_words.Reason{ .kind = .login_refused, .code = "invalid_token" } }), .row = "needs login · login refused", .token = "needs_login" },
+        .{ .s = with(http, .{ .state = .ready, .needs_login = true, .reason = login_words.Reason{ .kind = .more_scopes } }), .row = "needs login · more access needed", .token = "needs_login" },
         // Config holds these back: their words win over a login.
         .{ .s = with(stdio, .{ .state = .disabled }), .row = "disabled", .token = "disabled" },
         .{ .s = with(stdio, .{ .state = .waiting_for_approval }), .row = "waiting for approval", .token = "waiting_for_approval" },
@@ -384,15 +383,16 @@ test "a row too wide for its column says the same facts in fewer words, the shor
     }
 }
 
-test "the status line says the row words of a server that waits on the person, and the refused saved login" {
+test "the status line says the row words of a server that waits on the person, with why it needs a login" {
     const cases = [_]struct { s: Status, want: ?[]const u8 }{
         .{ .s = with(stdio, .{ .state = .waiting_for_approval }), .want = "waiting for approval" },
         .{ .s = with(stdio, .{ .state = .failed }), .want = "failed" },
         .{ .s = with(http, .{ .state = .missing_env, .missing = "TOKEN" }), .want = "needs $TOKEN" },
         .{ .s = with(http, .{ .state = .invalid_env, .missing = "TOKEN" }), .want = "can't use $TOKEN" },
         .{ .s = with(http, .{ .needs_login = true }), .want = "needs login" },
-        .{ .s = with(http, .{ .needs_login = true, .reason = login_words.Reason{ .kind = .refresh_refused, .code = "invalid_grant" } }), .want = "needs login" },
-        .{ .s = with(http, .{ .needs_login = true, .reason = login_words.Reason{ .kind = .login_refused, .code = "invalid_token" } }), .want = "refused the saved login" },
+        .{ .s = with(http, .{ .needs_login = true, .reason = login_words.Reason{ .kind = .refresh_refused, .code = "invalid_grant" } }), .want = "needs login · renewal refused" },
+        .{ .s = with(http, .{ .needs_login = true, .reason = login_words.Reason{ .kind = .login_refused, .code = "invalid_token" } }), .want = "needs login · login refused" },
+        .{ .s = with(http, .{ .needs_login = true, .reason = login_words.Reason{ .kind = .more_scopes } }), .want = "needs login · more access needed" },
         .{ .s = with(stdio, .{ .state = .ready, .tools = 1 }), .want = null },
         .{ .s = with(stdio, .{ .tools = 1, .tools_known = true }), .want = null },
         .{ .s = with(http, .{ .signed_in = true }), .want = null },
@@ -409,12 +409,12 @@ test "the status line says the row words of a server that waits on the person, a
     }
 }
 
-test "the status line's words for a server are its row words, but for a refused saved login" {
+test "the status line's words for a server are its row words" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    for (std.enums.values(runtime.State)) |state| for ([_]bool{ false, true }) |needs_login| {
-        const s = with(http, .{ .state = state, .needs_login = needs_login, .missing = "TOKEN" });
+    for (std.enums.values(runtime.State)) |state| for ([_]bool{ false, true }) |needs_login| for (std.enums.values(login_words.Reason.Kind)) |kind| {
+        const s = with(http, .{ .state = state, .needs_login = needs_login, .missing = "TOKEN", .reason = login_words.Reason{ .kind = kind } });
         const words = attention(s) orelse continue;
         try testing.expectEqualStrings(try row(a, s), try a.print("{f}", .{words}));
     };
