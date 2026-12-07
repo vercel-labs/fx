@@ -974,7 +974,15 @@ fn reflowDiffRow(
                 try out.appendNTimes(alloc, ' ', prefix.width - 4);
                 try out.appendSlice(alloc, "\x1b[0m");
                 try out.appendSlice(alloc, sgr_transitions.items);
-                if (link) |opener| try out.appendSlice(alloc, opener);
+                // The link opens again only when the run before this
+                // character leaves it as it is; a run that closes it or
+                // opens another writes that itself, so the row holds no
+                // link with no text.
+                if (link) |opener| {
+                    var after_run: ?[]const u8 = opener;
+                    if (sequences_start) |start| updateNoticeHyperlinkState(line[start..index], &after_run);
+                    if (after_run != null and after_run.?.ptr == opener.ptr) try out.appendSlice(alloc, opener);
+                }
                 col = prefix.width + 1;
             }
             col += cell_width;
@@ -5829,6 +5837,21 @@ test "compact diff blocks reflow styled rows inside their gutters" {
     try std.testing.expectEqualStrings(source, entries.items[0].raw_bytes.bytes);
 }
 
+/// Checks that each time a row of `rendered` opens the link `opener`, the
+/// link holds text before it closes or the row ends.
+fn expectEachOpenedLinkHoldsText(rendered: []const u8, opener: []const u8) !void {
+    var rows = std.mem.splitScalar(u8, rendered, '\n');
+    while (rows.next()) |row| {
+        var at: usize = 0;
+        while (std.mem.findPos(u8, row, at, opener)) |open| {
+            const inside_start = open + opener.len;
+            const inside_end = std.mem.findPos(u8, row, inside_start, link_close) orelse row.len;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row[inside_start..inside_end]) > 0);
+            at = inside_start;
+        }
+    }
+}
+
 test "a wrapped diff row draws its gutter plain and takes the text's style and link back after it" {
     // From #4663's deep review: the continuation replayed every style before
     // the gutter, so a background of the text filled the bar and the indent,
@@ -5848,6 +5871,10 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
         // An opener and then a reset before the character that wraps: the
         // reset goes with the opener, so the link opens on the next row only.
         .{ .row = gutter ++ text_utils.repeat("b", 16) ++ opener ++ "\x1b[0m" ++ text_utils.repeat("c", 10) ++ link_close, .linked = 10, .own_opener_reset = true },
+        // From #4778's ship gate: a style that opens and then the link's
+        // close before the character that wraps go to the next row
+        // together, so that row does not open the link only to close it.
+        .{ .row = gutter ++ opener ++ "abcdefghijklmnop\x1b[1m" ++ link_close ++ "QRSTUVWXYZ", .linked = 16, .own_opener_reset = true },
     };
     for (cases) |case| {
         const reflowed = try reflowDiffBlock(alloc, case.row, 24);
@@ -5880,12 +5907,15 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
         // No row holds a link with no text.
         try std.testing.expect(std.mem.find(u8, reflowed, opener ++ link_close) == null);
         if (!case.own_opener_reset) try std.testing.expect(std.mem.find(u8, reflowed, opener ++ "\x1b[0m") == null);
-        // No row opens the link with no text after it.
-        var rows = std.mem.splitScalar(u8, reflowed, '\n');
-        while (rows.next()) |row| {
-            const last = std.mem.findLast(u8, row, opener) orelse continue;
-            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row[last + opener.len ..]) > 0);
-        }
+        try expectEachOpenedLinkHoldsText(reflowed, opener);
+    }
+    // From #4778's ship gate: the style-then-close order at every width it
+    // showed at.
+    for ([_]u16{ 10, 12, 16, 24 }) |cols| {
+        const reflowed = try reflowDiffBlock(alloc, cases[cases.len - 1].row, cols);
+        defer alloc.free(reflowed);
+        errdefer std.debug.print("cols {d}: {s}\n", .{ cols, reflowed });
+        try expectEachOpenedLinkHoldsText(reflowed, opener);
     }
     // A zero-width mark after the sequences marks the character before them,
     // so they stay on its row.
