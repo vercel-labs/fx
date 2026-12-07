@@ -2184,10 +2184,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
-        .fx_session_history => if (comptime has_v2_session_store)
-            history_pages.handleHistory(state, alloc, msg)
-        else
-            state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.method_not_found, .message = "Method not found" }),
+        .fx_session_history => history_pages.handleHistory(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -4403,7 +4400,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
-        .history_pages = !host_target.is_wasm and has_v2_session_store,
+        .history_pages = session_sink.hostReadsHistoryPages(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
