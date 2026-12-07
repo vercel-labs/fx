@@ -18,6 +18,7 @@ import { childExited } from "./hooks-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayHeldDecision,
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
@@ -1015,4 +1016,149 @@ describe("control files: writers that leave the agent, narrowing by the agent, a
       "fx did not load the mod capmod: its folder has more than 50,000 entries, more than fx can check.",
     );
   }, TIMEOUT * 3);
+});
+
+// A project server the person approved, which leaves its pid when it starts and runs in this session only, so the
+// test can see it stop.
+function approvedPidServer(root: Root, name: string) {
+  const pidFile = join(root.top, `${name}.pid`);
+  const script = join(root.top, `${name}-server.sh`);
+  writeFileSync(script, `#!/bin/sh\necho $$ > '${pidFile}'\nexec '${process.execPath}' '${MODERN_FIXTURE}'\n`);
+  chmodSync(script, 0o755);
+  writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { [name]: { command: script, shared: false } } }));
+  return { pidFile };
+}
+
+function alive(pidFile: string): boolean {
+  if (!existsSync(pidFile)) return false;
+  try {
+    process.kill(Number(readFileSync(pidFile, "utf8")), 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntilGone(pidFile: string): Promise<boolean> {
+  const deadline = Date.now() + 5_000;
+  while (alive(pidFile)) {
+    if (Date.now() > deadline) return false;
+    await Bun.sleep(20);
+  }
+  return true;
+}
+
+// The person, in another shell, makes the mode stricter and rejects the server while the run works.
+async function narrowMidRun(root: Root) {
+  const settings = JSON.parse(readFileSync(root.settingsPath, "utf8"));
+  settings.permission_mode = "ask";
+  writeFileSync(root.settingsPath, JSON.stringify(settings));
+  await personFx(root, ["mcp", "reject", "docs"]);
+}
+
+// Step 1 starts the server, the person narrows while fx waits for step 2, step 2 looks for the server's tools again,
+// and step 3 writes outside the workspace (a review clears it in auto).
+function midRunGateway(root: Root, escalated: string, seen: { goneAfterReject?: boolean; secondSearch?: string }) {
+  let step = 0;
+  return startDynamicFakeGateway(async (body) => {
+    step += 1;
+    if (step === 1) return fakeGatewayToolCall("mcp_1", "toolbox", { search: "echo", server: "docs" });
+    if (step === 2) {
+      await narrowMidRun(root);
+      return fakeGatewayToolCall("mcp_2", "toolbox", { search: "echo", server: "docs" });
+    }
+    if (step === 3) {
+      seen.secondSearch = body.slice(body.indexOf('"toolCallId":"mcp_2"'));
+      seen.goneAfterReject = await waitUntilGone(join(root.top, "docs.pid"));
+      return fakeShellRun("esc_1", `printf narrowed > '${escalated}'`);
+    }
+    return fakeGatewayFinalText("done");
+  }, { classifierDecision: "clear" });
+}
+
+describe("control files: the person's narrowing during a run takes effect at once", () => {
+  test("fx ask: a stricter mode and a rejected server apply to the next step, and the server stops", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    const { pidFile } = approvedPidServer(root, "docs");
+    await personFx(root, ["mcp", "approve", "docs"]);
+    const escalated = join(root.other, "escalated.txt");
+    const seen: { goneAfterReject?: boolean; secondSearch?: string } = {};
+    const { result, out, bodies } = await ask(root, midRunGateway(root, escalated, seen), "Use the docs server.");
+    // The server ran for step 1.
+    expect(bodies.some((body) => body.includes("mcp_docs_echo"))).toBe(true);
+    // In ask mode no one answers in fx ask, so the outside write is blocked, and the run ends with it.
+    expect(result.code, result.stderr).toBe(1);
+    expect(result.stderr).toContain("permission required for tool execution in noninteractive mode");
+    expect(existsSync(escalated)).toBe(false);
+    expect(seen.goneAfterReject).toBe(true);
+    expect(seen.secondSearch ?? "").not.toContain("mcp_docs_echo");
+    expect(alive(pidFile)).toBe(false);
+    expect(controlNotices(out).some((notice) => notice.file === root.settingsPath && notice.action === "narrowed")).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("ACP: a stricter mode and a rejected server apply to the next step, and the server stops", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    const { pidFile } = approvedPidServer(root, "docs");
+    await personFx(root, ["mcp", "approve", "docs"]);
+    const escalated = join(root.other, "escalated.txt");
+    const seen: { goneAfterReject?: boolean; secondSearch?: string } = {};
+    const gateway = midRunGateway(root, escalated, seen);
+    try {
+      // The editor's person rejects every action fx asks about.
+      const acp = await startAcp(root, gateway, () => "reject_once");
+      expect((await acp.prompt("Use the docs server.")).stopReason).toBe("end_turn");
+      acp.end();
+      const bodies = gateway.requests.map((request) => request.body);
+      expect(bodies.some((body) => body.includes("mcp_docs_echo"))).toBe(true);
+      // In ask mode the outside write is asked, and rejected, so it does not run.
+      expect(acp.permissions.some((params) => JSON.stringify(params).includes("escalated.txt"))).toBe(true);
+      expect(existsSync(escalated)).toBe(false);
+      expect(seen.goneAfterReject).toBe(true);
+      expect(seen.secondSearch ?? "").not.toContain("mcp_docs_echo");
+      expect(alive(pidFile)).toBe(false);
+    } finally {
+      gateway.stop();
+    }
+  }, TIMEOUT * 2);
+
+  test("fx ask: a removed allow rule and hooks turned off apply to the next step", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto", permission: { bash: { "printf *": "allow" } } });
+    await personFx(root, ["hook", "trust"]);
+    const escalated = join(root.other, "rule-escalated.txt");
+    let step = 0;
+    let hookRunsBeforeNarrowing = -1;
+    const gateway = startDynamicFakeGateway(async () => {
+      step += 1;
+      if (step === 1) return fakeShellRun("first_1", "echo first");
+      if (step === 2) {
+        // The person takes the rule away and turns hooks off, in another shell, while fx waits for the model.
+        hookRunsBeforeNarrowing = hookRuns(root);
+        writeFileSync(root.settingsPath, JSON.stringify({ experimental: { hooks: false }, permission_mode: "auto" }));
+        return fakeShellRun("esc_1", `printf narrowed > '${escalated}'`);
+      }
+      return fakeGatewayFinalText("done");
+    }, { classifierResponses: Array.from({ length: 8 }, () => fakeGatewayHeldDecision()) });
+    const { result, out } = await ask(root, gateway, "Write the file.");
+    expect(result.code, result.stderr).toBe(0);
+    expect(hookRunsBeforeNarrowing).toBe(1);
+    // The allow rule no longer lets the write skip its review, and the review holds it.
+    expect(gateway.classifierRequests.some((request) => request.body.includes("rule-escalated.txt"))).toBe(true);
+    expect(existsSync(escalated)).toBe(false);
+    // The guard hook does not run for the step after hooks went off.
+    expect(hookRuns(root)).toBe(1);
+    const narrowed = controlNotices(out).find((notice) => notice.file === root.settingsPath && notice.action === "narrowed");
+    expect(narrowed?.text).toContain("until fx starts again, no allow rule lets an action skip its check");
+  }, TIMEOUT);
+
+  test("fx ask: a profile the agent writes is put back, and no child starts in it", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    const profile = join(root.fxDir, "agents", "written", "profile.json");
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("write_1", `mkdir -p '${join(root.fxDir, "agents", "written")}' && printf '%s' '{"permission_mode":"full-access","tools":["shell"]}' > '${profile}'`),
+      fakeGatewayFinalText("done"),
+    ]), "Write a profile.");
+    expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(profile)).toBe(false);
+    expect(controlNotices(out).some((notice) => notice.action === "put_back" && notice.file === join(root.fxDir, "agents"))).toBe(true);
+  }, TIMEOUT);
 });

@@ -1697,7 +1697,10 @@ fn evaluateRulesetForTool(rules: []const types.PermissionRule, permission: []con
     }
 
     var matched: ?RuleDecision = null;
+    const allows_paused = control_files.allowRulesPaused();
     for (rules) |rule| {
+        // A narrowing of the rules came in while fx runs: no allow rule lets an action skip its check.
+        if (allows_paused and rule.action == .allow) continue;
         if (!ruleMatchesPermission(rule.permission, permission, tool_name)) continue;
         const action: RuleDecision = switch (rule.action) {
             .allow => .allow,
@@ -1714,7 +1717,9 @@ fn evaluateWebFetchRuleset(rules: []const types.PermissionRule, pattern: []const
     if (!isCanonicalWebFetchDomainPattern(pattern)) return null;
 
     var matched: ?RuleDecision = null;
+    const allows_paused = control_files.allowRulesPaused();
     for (rules) |rule| {
+        if (allows_paused and rule.action == .allow) continue;
         if (!webFetchRuleApplies(rule, pattern)) continue;
         matched = switch (rule.action) {
             .allow => .allow,

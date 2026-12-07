@@ -453,6 +453,7 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
     const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
+    if (session_host) |h| try h.rememberAcpRequest(msg.params_raw orelse "{}", false, workspace_root);
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
@@ -836,6 +837,7 @@ fn handleRestoreSession(
     const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
+    if (session_host) |h| try h.rememberAcpRequest(msg.params_raw orelse "{}", kind == .reconnect, workspace_root);
 
     if (state.active_session) |*active| {
         // Loading the active session into another workspace releases it and
@@ -996,6 +998,25 @@ fn handleRestoreSession(
 /// profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}` is expanded, a
 /// name a terminal can't print is skipped, and the host keeps a note for each skip (`builtin_mcp.composeHostConfigs`).
 /// Request entries win name collisions, and profile entries win over project entries.
+/// A control-file re-apply in a prompt: the session's servers are built again from its own request and the state the
+/// guard accepts now, and `session_host` takes them in place, so a server the person rejected or removed stops and its tools go
+/// (`control_files.Applied.mcp_servers`). The prompt holds `session_host`, so it outlives the call.
+pub fn reloadForControlFiles(state: *server.ServerState, alloc: Allocator, session_host: *mcp_host.Host) void {
+    const request = session_host.acp_request orelse return;
+    var configs = (if (request.resumed) mcp_servers.parseResume(alloc, request.params) else mcp_servers.parse(alloc, request.params)) catch |err| {
+        debug_trace.logf("control_files", "ACP MCP request not read again err={s}", .{@errorName(err)});
+        return;
+    };
+    defer configs.deinit(alloc);
+    appendMcpConfigs(state, alloc, request.params, request.workspace_root, &configs) catch |err| {
+        debug_trace.logf("control_files", "ACP MCP config not loaded again err={s}", .{@errorName(err)});
+        return;
+    };
+    mcp_servers.reloadHost(alloc, session_host, &configs) catch |err| {
+        debug_trace.logf("control_files", "ACP MCP host not reloaded err={s}", .{@errorName(err)});
+    };
+}
+
 fn appendMcpConfigs(
     state: *server.ServerState,
     alloc: Allocator,

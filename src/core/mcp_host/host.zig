@@ -92,6 +92,32 @@ pub const Host = struct {
     /// uses still running, and whether it was replaced. The owner guards both.
     leases: usize = 0,
     retired: bool = false,
+    /// The ACP request that named this host's servers, so a control-file re-apply can build them again from the state
+    /// the guard accepts (`src/acp/sessions.zig` `reloadForControlFiles`). Owned by `gpa`; null for other hosts.
+    acp_request: ?AcpRequest = null,
+
+    pub const AcpRequest = struct {
+        params: []u8,
+        /// `session/load` with `resume`, whose servers parse another way.
+        resumed: bool,
+        workspace_root: []u8,
+    };
+
+    /// Keeps a copy of the ACP request that named this host's servers.
+    pub fn rememberAcpRequest(h: *Host, params: []const u8, resumed: bool, workspace_root: []const u8) Allocator.Error!void {
+        const params_copy = try h.gpa.dupe(u8, params);
+        errdefer h.gpa.free(params_copy);
+        const root_copy = try h.gpa.dupe(u8, workspace_root);
+        h.forgetAcpRequest();
+        h.acp_request = .{ .params = params_copy, .resumed = resumed, .workspace_root = root_copy };
+    }
+
+    fn forgetAcpRequest(h: *Host) void {
+        const request = h.acp_request orelse return;
+        h.gpa.free(request.params);
+        h.gpa.free(request.workspace_root);
+        h.acp_request = null;
+    }
 
     /// Starts the runtime with `configs`; no server starts until something
     /// needs it. `gpa` must be thread-safe.
@@ -110,6 +136,7 @@ pub const Host = struct {
         h.notes_mutex = .init;
         h.leases = 0;
         h.retired = false;
+        h.acp_request = null;
         try h.runtime.start(gpa, io, configs, inherited, options);
         errdefer h.runtime.deinit();
         try h.catalog.init(gpa, io, &h.runtime, builtins);
@@ -121,6 +148,7 @@ pub const Host = struct {
     pub fn destroy(h: *Host) void {
         const gpa = h.gpa;
         freeNotes(gpa, h.notes);
+        h.forgetAcpRequest();
         h.catalog.deinit();
         const was_retired = h.runtime.teardown();
         const hold: ?*DestroyHold = if (builtin.is_test) if (destroy_hold) |d| if (d.host == h) d else null else null else null;

@@ -39,6 +39,7 @@ const server = @import("server.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const sessions = @import("sessions.zig");
+const startup_state = @import("../core/config/startup_state.zig");
 const client_instructions = @import("client_instructions.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
@@ -3602,6 +3603,8 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
         .ask_control_file = askControlFile,
+        .load_reapplied_settings = loadReappliedSettings,
+        .reapply_control_files = reapplyControlFiles,
         .push_context_notice = pushContextNotice,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
@@ -4130,6 +4133,26 @@ fn subagentCardAgent(call_id: []const u8) ?[]const u8 {
 
 /// Asks the editor's person through `session/request_permission`: allowing keeps a control file's change, rejecting
 /// puts it back. Before `initialize` no one can answer, so the guard keeps holding the change.
+fn loadReappliedSettings(raw_ctx: *anyopaque) ?agent_runtime.ReappliedSettings {
+    if (comptime host_target.is_wasm) return null;
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const now = startup_state.loadReappliedSettings(std.heap.c_allocator, ctx.state.cfg.home_override, ctx.state.workspace_root) catch |err| {
+        debug_trace.logf("control_files", "settings not read again err={s}: the session keeps what it applied", .{@errorName(err)});
+        return null;
+    };
+    return .{ .permission_mode = now.permission_mode, .experimental_hooks = now.experimental_hooks };
+}
+
+/// The session's MCP host takes the config the guard accepts now, in place. The mode, the rules and the hooks are
+/// applied by the agent loop (`control_files.Applied`).
+fn reapplyControlFiles(raw_ctx: *anyopaque, reapply: control_files.AppliedSet, _: control_files.AppliedSet) void {
+    if (comptime host_target.is_wasm) return;
+    if (!reapply.contains(.mcp_servers)) return;
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const session_host = ctx.mcpHost() orelse return;
+    sessions.reloadForControlFiles(ctx.state, std.heap.c_allocator, session_host);
+}
+
 fn askControlFile(raw_ctx: *anyopaque, alloc: Allocator, question: control_files.Question) !bool {
     if (comptime host_target.is_wasm) return error.NoPersonAnswers;
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));

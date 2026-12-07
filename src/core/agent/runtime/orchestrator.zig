@@ -56,6 +56,7 @@ const runtime_config = @import("config.zig");
 const cache_warming = @import("cache_warming.zig");
 const runtime_finalization = @import("finalization.zig");
 const runtime_deps = @import("deps.zig");
+const ReappliedSettings = runtime_deps.ReappliedSettings;
 const credential_renewal = @import("credential_renewal.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
 const control_files = @import("../../control_files/control_files.zig");
@@ -3415,7 +3416,8 @@ fn permissionModeForAction(
     root_live: ?types.PermissionMode,
     child_live: ?types.PermissionMode,
 ) types.PermissionMode {
-    return child_live orelse root_live orelse captured;
+    // A narrowing of the accepted mode while fx runs holds for every agent's next action (`control_files.modeAtMost`).
+    return control_files.modeAtMost(types.PermissionMode, child_live orelse root_live orelse captured);
 }
 
 fn snapshotRootPermissionMode(deps: *const AgentRuntimeDeps) ?types.PermissionMode {
@@ -10257,15 +10259,26 @@ fn guardControlFiles(deps: *const AgentRuntimeDeps, point: control_files.Point, 
         const answered = control_files.answer(arena, question.id, keep);
         showControlFiles(deps, answered);
         reapply.setUnion(control_files.reapplyOf(answered));
-        if (keep) person_kept.setUnion(control_files.appliedBy(question.item));
+        person_kept.setUnion(answered.person_kept);
     }
     if (reapply.count() == 0) return;
-    debug_trace.logf("control_files", "reapply permission_mode={} mcp_servers={} hooks={}", .{
+    debug_trace.logf("control_files", "reapply permission_mode={} permission_rules={} mcp_servers={} hooks={}", .{
         reapply.contains(.permission_mode),
+        reapply.contains(.permission_rules),
         reapply.contains(.mcp_servers),
         reapply.contains(.hooks),
     });
+    // The settings as accepted now, read once for the mode and the hooks switch.
+    const settings: ?ReappliedSettings = if (reapply.contains(.permission_mode) or reapply.contains(.hooks))
+        if (deps.load_reapplied_settings) |load| load(deps.ctx) else null
+    else
+        null;
+    if (settings) |now| {
+        if (reapply.contains(.permission_mode)) control_files.applyAcceptedMode(types.PermissionMode, now.permission_mode, person_kept.contains(.permission_mode));
+        if (reapply.contains(.hooks) and !now.experimental_hooks) if (user_hooks) |runtime| runtime.turnOff();
+    }
     if (reapply.contains(.hooks)) if (user_hooks) |runtime| runtime.reload();
+    // The permission rules need nothing here: a narrowing paused the allow rules in the guard (`control_files.allowRulesPaused`).
     if (deps.reapply_control_files) |host| host(deps.ctx, reapply, person_kept);
 }
 

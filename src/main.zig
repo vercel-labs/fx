@@ -2477,15 +2477,17 @@ const App = struct {
             self.requestMcpHostReload();
             self.applyMcpHostReload(self.screenAgent());
         }
-        if (reapply.contains(.permission_mode) and !mode_pinned) {
-            const saved = startup_state.loadSavedPermissionMode(self.alloc, null, self.workspace_root) catch |err| {
+        if (reapply.contains(.permission_mode)) {
+            // The agent loop already holds every action to a narrowing (`control_files.modeAtMost`); the footer and the
+            // session's own mode follow here.
+            const saved = startup_state.loadReappliedSettings(self.alloc, null, self.workspace_root) catch |err| {
                 debug_trace.logf("control_files", "mode not derived again err={s}: the session keeps its mode", .{@errorName(err)});
                 return;
             };
             const agent = &self.main_agent;
             const current = app_permission_runtime.Runtime(App).viewOf(self, agent).mode;
-            const mode = control_files.reappliedMode(types.PermissionMode, current, saved, person_kept.contains(.permission_mode));
-            debug_trace.logf("control_files", "mode derived again current={s} saved={s} applied={s}", .{ @tagName(current), @tagName(saved), @tagName(mode) });
+            const mode = control_files.reappliedMode(types.PermissionMode, current, saved.permission_mode, person_kept.contains(.permission_mode), mode_pinned);
+            debug_trace.logf("control_files", "mode derived again current={s} saved={s} applied={s}", .{ @tagName(current), @tagName(saved.permission_mode), @tagName(mode) });
             if (mode != current) app_permission_runtime.Runtime(App).setMode(self, agent, mode);
         }
         RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);

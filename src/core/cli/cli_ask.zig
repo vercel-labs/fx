@@ -2950,6 +2950,8 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_system_notice = pushSystemNotice,
         .push_hook_notice = pushHookNotice,
         .push_control_file_notice = pushControlFileNotice,
+        .load_reapplied_settings = loadReappliedSettings,
+        .reapply_control_files = reapplyControlFiles,
         .push_context_notice = pushContextNotice,
         .push_session_notice = pushSessionNotice,
         .push_route_recovery_status = pushRouteRecoveryStatus,
@@ -4588,6 +4590,39 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
     });
     // fx's text output has no warning prefix, so both tones print `[notice]`.
     try writeNoticeLine(ctx, text);
+}
+
+fn loadReappliedSettings(raw_ctx: *anyopaque) ?agent_runtime.ReappliedSettings {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const now = startup_state.loadReappliedSettings(std.heap.c_allocator, null, ctx.workspace_root) catch |err| {
+        debug_trace.logf("control_files", "settings not read again err={s}: the run keeps what it applied", .{@errorName(err)});
+        return null;
+    };
+    return .{ .permission_mode = now.permission_mode, .experimental_hooks = now.experimental_hooks };
+}
+
+/// The MCP config the guard accepts now goes into the run's host in place, so a server no longer allowed stops and its
+/// tools go. The mode, the rules and the hooks are applied by the agent loop (`control_files.Applied`).
+fn reapplyControlFiles(raw_ctx: *anyopaque, reapply: control_files.AppliedSet, _: control_files.AppliedSet) void {
+    if (comptime host_target.is_wasm) return;
+    if (!reapply.contains(.mcp_servers)) return;
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const run_host = ctx.mcp_host orelse return;
+    const load = ctx.deps.load_mcp_host orelse return;
+    const alloc = std.heap.c_allocator;
+    const loaded = load(alloc, ctx.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities, .reuse = run_host }) catch |err| blk: {
+        debug_trace.logf("control_files", "MCP config not loaded again err={s}: every server stops", .{@errorName(err)});
+        break :blk null;
+    };
+    if (loaded == run_host) return;
+    // No server is left, or the host could not take the config in place: the run's servers stop, and none starts
+    // from a config the guard no longer accepts. The run keeps its one host, which its tools are wired to.
+    if (loaded) |other| other.destroy();
+    var inherited = io_mod.cloneEnvironMap(alloc) catch return;
+    defer inherited.deinit();
+    run_host.reload(&.{}, &inherited, &.{}) catch |err| {
+        debug_trace.logf("control_files", "MCP servers not stopped err={s}", .{@errorName(err)});
+    };
 }
 
 fn pushControlFileNotice(raw_ctx: *anyopaque, notice: control_files.Notice) !void {

@@ -20,7 +20,7 @@ pub fn classifyKeys(arena: std.mem.Allocator, old: []const keys.Entry, new: []co
     }
     for (old) |entry| {
         if (keys.find(new, entry.workspace, entry.key) != null) continue;
-        if (!keyRemovedNarrows(entry.key, entry.value)) return .widens;
+        if (!try keyRemovedNarrows(arena, entry.key, entry.value)) return .widens;
     }
     return .narrows;
 }
@@ -31,8 +31,11 @@ fn keyAddedNarrows(key: []const u8, value: []const u8) bool {
     return std.mem.eql(u8, key, "disabledMcpjsonServers");
 }
 
-fn keyRemovedNarrows(key: []const u8, value: []const u8) bool {
+fn keyRemovedNarrows(arena: std.mem.Allocator, key: []const u8, value: []const u8) std.mem.Allocator.Error!bool {
     if (std.mem.eql(u8, key, "enableAllProjectMcpServers") or std.mem.eql(u8, key, "yolo_acknowledged")) return !std.mem.eql(u8, value, "false");
+    // No rules left: only allow rules may go. No flags left: each turns off.
+    if (std.mem.eql(u8, key, "permission")) return rulesOnlyTighten(parse(arena, value) orelse return false, .{ .object = .empty });
+    if (std.mem.eql(u8, key, "experimental")) return (parse(arena, value) orelse return false) == .object;
     return std.mem.eql(u8, key, "enabledMcpjsonServers") or
         std.mem.eql(u8, key, "additional_directories") or
         std.mem.eql(u8, key, "skill_symlink_authorities");
@@ -271,4 +274,15 @@ test "an MCP file that only loses servers narrows; a hooks file change always wi
     try testing.expectEqual(plan.Change.widens, try classifyWhole(arena, .hooks, "{}", "{\"hooks\":{}}"));
     try testing.expectEqual(plan.Change.widens, try classifyWhole(arena, .hooks, "{}", null));
     try testing.expectEqual(plan.Change.none, try classifyWhole(arena, .sandbox, "{}", "{}"));
+}
+
+test "removing the rules or the flags narrows only when no deny or ask rule goes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const allows = try entriesOf(arena, "{\"permission\":{\"bash\":{\"printf *\":\"allow\"}},\"experimental\":{\"hooks\":true}}");
+    const denies = try entriesOf(arena, "{\"permission\":{\"bash\":{\"rm *\":\"deny\"}}}");
+    const none = try entriesOf(arena, "{}");
+    try std.testing.expectEqual(plan.Change.narrows, try classifyKeys(arena, allows, none));
+    try std.testing.expectEqual(plan.Change.widens, try classifyKeys(arena, denies, none));
 }

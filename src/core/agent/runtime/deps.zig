@@ -243,6 +243,12 @@ pub const CurrentSelection = struct {
     model: []u8,
 };
 
+/// See `AgentRuntimeDeps.load_reapplied_settings`.
+pub const ReappliedSettings = struct {
+    permission_mode: PermissionMode,
+    experimental_hooks: bool,
+};
+
 pub const AgentRuntimeDeps = struct {
     /// The steps of `start_workspace_capture`.
     pub const WorkspaceCaptureStep = enum { begin, capture, settle };
@@ -441,6 +447,10 @@ pub const AgentRuntimeDeps = struct {
     /// again from the accepted state and stops what that state no longer allows. `person_kept` holds what the person's
     /// own "keep" changed. Runs on the agent's thread. Null: the host keeps what it applied until its next start.
     reapply_control_files: ?*const fn (ctx: *anyopaque, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void = null,
+    /// The settings the guard accepts now, as the host reads them for its workspace, without environment overrides:
+    /// the mode a narrowing lowers every action to, and whether hooks stay on. Null when they cannot be read: the
+    /// session keeps what it applied.
+    load_reapplied_settings: ?*const fn (ctx: *anyopaque) ?ReappliedSettings = null,
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has

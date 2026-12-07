@@ -47,10 +47,31 @@ pub const Question = struct {
 pub const Outcome = struct {
     notices: []const Notice = &.{},
     questions: []const Question = &.{},
-    /// The items whose accepted state changed, or whose file fx wrote back, since the last check: what fx applied from
-    /// them is derived again (`control_files.reapplyOf`).
-    changed: std.EnumSet(Item) = .empty,
+    /// What fx applied from a file whose accepted state changed, or which fx wrote back or held, since the last check:
+    /// the surface derives it again (`items.Applied`).
+    reapply: items.AppliedSet = .empty,
+    /// What of `reapply` the person's own "keep" changed.
+    person_kept: items.AppliedSet = .empty,
 };
+
+/// A narrowing of the configured permission rules was taken while fx runs. fx cannot swap the rules a running session
+/// copied into its checks, so until fx starts again no configured allow rule lets an action through: the narrower
+/// rules apply at once, and so do all the others' asks and reviews (`RULES.md` R4.3).
+var allow_rules_paused = std.atomic.Value(bool).init(false);
+
+pub fn allowRulesPaused() bool {
+    return allow_rules_paused.load(.acquire);
+}
+
+/// At the guard's stop: the next run reads the accepted rules at its start.
+pub fn resumeAllowRules() void {
+    allow_rules_paused.store(false, .release);
+}
+
+fn noteNarrowingTaken(item: Item, changed_keys: []const []const u8) void {
+    if (!items.appliedBy(item, changed_keys).contains(.permission_rules)) return;
+    if (!allow_rules_paused.swap(true, .acq_rel)) debug_trace.logf("control_files", "allow rules paused: the permission rules narrowed outside this session", .{});
+}
 
 const State = enum { accepted, held, asking };
 
@@ -191,7 +212,7 @@ pub const Guard = struct {
     kept_notices: std.heap.ArenaAllocator,
     kept: std.ArrayList(Notice) = .empty,
     /// The items those checks changed, for the next `check` to report.
-    kept_changed: std.EnumSet(Item) = .empty,
+    kept_reapply: items.AppliedSet = .empty,
 
     pub fn init(gpa: Allocator, config: Config) !*Guard {
         const self = try gpa.create(Guard);
@@ -263,10 +284,10 @@ pub const Guard = struct {
     pub fn check(self: *Guard, arena: Allocator) !Outcome {
         self.lock();
         defer self.unlock();
-        var out: Collector = .{ .arena = arena, .changed = self.kept_changed };
+        var out: Collector = .{ .arena = arena, .reapply = self.kept_reapply };
         for (self.kept.items) |notice| try out.notices.append(arena, try copyNotice(arena, notice));
         self.kept = .empty;
-        self.kept_changed = .empty;
+        self.kept_reapply = .empty;
         _ = self.kept_notices.reset(.free_all);
         try self.checkLocked(arena, &out);
         return out.outcome();
@@ -278,7 +299,7 @@ pub const Guard = struct {
         const kept_arena = self.kept_notices.allocator();
         for (out.notices.items) |notice| try self.kept.append(kept_arena, try copyNotice(kept_arena, notice));
         for (out.questions.items) |question| self.slots[@backingInt(question.item)].question_id = 0;
-        self.kept_changed.setUnion(out.changed);
+        self.kept_reapply.setUnion(out.reapply);
     }
 
     /// The check a loader runs right before it reads a control file. Loaders run on any thread, the UI's too, so it
@@ -329,6 +350,7 @@ pub const Guard = struct {
             slot.replaceAccepted(now);
             self.record_dirty = true;
             if (result.change == .narrows) {
+                noteNarrowingTaken(item, result.changed_keys);
                 var out: Collector = .{ .arena = arena };
                 try out.add(self, .narrowed, item, result.changed_keys, null);
                 try self.keepFound(&out);
@@ -587,7 +609,10 @@ pub const Guard = struct {
                 slot.replaceAccepted(now.*);
                 if (result.change == .narrows and window == .between_turns) try out.add(self, .narrowed, item, result.changed_keys, null);
                 // A change taken at the start comes before anything is applied; one taken later replaces what is.
-                if (window == .between_turns or window == .agent_active) out.changed.insert(item);
+                if (window == .between_turns or window == .agent_active) {
+                    out.reapply.setUnion(items.appliedBy(item, result.changed_keys));
+                    if (result.change == .narrows) noteNarrowingTaken(item, result.changed_keys);
+                }
                 self.saveRecord();
             },
             .put_back => {
@@ -770,8 +795,11 @@ pub const Guard = struct {
             slot.pending = null;
             slot.state = .accepted;
             if (keep) {
+                const kept = try compare.change(arena, item, slot.accepted.?.entries, pending.entries);
+                const applied = items.appliedBy(item, kept.changed_keys);
+                out.reapply.setUnion(applied);
+                out.person_kept.setUnion(applied);
                 slot.replaceAccepted(pending);
-                out.changed.insert(item);
                 self.saveRecord();
             } else if (item == .mods) {
                 try self.hold(arena, &out, item, pending, .{ .change = .widens }, .chosen);
@@ -1195,10 +1223,11 @@ const Collector = struct {
     arena: Allocator,
     notices: std.ArrayList(Notice) = .empty,
     questions: std.ArrayList(Question) = .empty,
-    changed: std.EnumSet(Item) = .empty,
+    reapply: items.AppliedSet = .empty,
+    person_kept: items.AppliedSet = .empty,
 
     fn outcome(self: *Collector) Outcome {
-        return .{ .notices = self.notices.items, .questions = self.questions.items, .changed = self.changed };
+        return .{ .notices = self.notices.items, .questions = self.questions.items, .reapply = self.reapply, .person_kept = self.person_kept };
     }
 
     fn subject(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) ![]const u8 {
@@ -1213,7 +1242,11 @@ const Collector = struct {
         const text = switch (action) {
             .put_back => try self.arena.print("fx put back {s}: it changed while the agent was working. The changed copy is in {f}. If you made this change in another window, make it again after this turn.", .{ subject_text, text_utils.terminalSafe(try guard.shown(self.arena, held_copy.?)) }),
             .ignored => try self.arena.print("fx ignored a change to {s} for this run: fx did not see you make it. Run fx in a terminal to keep it.", .{subject_text}),
-            .narrowed => try self.arena.print("{s} changed outside this session. It only takes access away, so fx uses it now.", .{file}),
+            .narrowed => if (items.appliedBy(item, changed_keys).contains(.permission_rules))
+                // The rules a running session copied cannot be swapped: every allow rule waits for fx's next start.
+                try self.arena.print("{s} changed outside this session. It only takes access away, so fx uses it now: until fx starts again, no allow rule lets an action skip its check.", .{file})
+            else
+                try self.arena.print("{s} changed outside this session. It only takes access away, so fx uses it now.", .{file}),
             .held => unreachable,
         };
         try self.append(guard, action, item, changed_keys, held_copy, text);
@@ -1230,7 +1263,7 @@ const Collector = struct {
 
     fn append(self: *Collector, guard: *Guard, action: NoticeAction, item: Item, changed_keys: []const []const u8, held_copy: ?[]const u8, text: []const u8) !void {
         // A file written back, held, or narrowed changes what loaders get from it.
-        self.changed.insert(item);
+        self.reapply.setUnion(items.appliedBy(item, changed_keys));
         try self.notices.append(self.arena, .{
             .action = action,
             .item = item,

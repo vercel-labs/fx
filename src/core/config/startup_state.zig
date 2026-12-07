@@ -956,6 +956,23 @@ fn resolveStartupFastMode(
 
 const loadPermissionMode = config_runtime.resolvePermissionMode;
 
+/// What a control-file re-apply reads (`control_files.Applied`): the mode and the hooks switch the settings files hold
+/// now, as the guard accepts them, without `FX_PERMISSION_MODE`, so a person's narrowing of the files lowers a
+/// session that an override started too. `home_dir` defaults to `HOME`.
+pub fn loadReappliedSettings(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !struct { permission_mode: PermissionMode, experimental_hooks: bool } {
+    var paths = if (home_dir) |home|
+        try config_runtime.discoverPathsFromHome(alloc, home, workspace_root)
+    else
+        try config_runtime.discoverPaths(alloc, workspace_root);
+    defer paths.deinit(alloc);
+    var settings = try config_runtime.loadMergedSettingsFromPaths(alloc, paths);
+    defer settings.deinit(alloc);
+    return .{
+        .permission_mode = settings.permission_mode orelse default_permission_mode,
+        .experimental_hooks = settings.experimental_hooks orelse false,
+    };
+}
+
 /// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
 /// Long-running hosts read it when a session starts, so a mode saved by
 /// another fx process since startup applies. `home_dir` defaults to `HOME`.

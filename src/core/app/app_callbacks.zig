@@ -8,6 +8,8 @@ const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const startup_state = @import("../config/startup_state.zig");
+const host_target = @import("../hosts/target.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -458,6 +460,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_control_file_notice = agentPushControlFileNotice,
                 .ask_control_file = agentAskControlFile,
                 .reapply_control_files = if (comptime @hasField(App, "control_files_idle")) agentReapplyControlFiles else null,
+                .load_reapplied_settings = if (comptime @hasField(App, "control_files_idle")) agentLoadReappliedSettings else null,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
@@ -1516,6 +1519,16 @@ pub fn Bindings(comptime App: type) type {
             );
             defer response.deinit();
             return !response.decision.isDenied();
+        }
+
+        fn agentLoadReappliedSettings(ctx: *anyopaque) ?agent_runtime.ReappliedSettings {
+            if (comptime host_target.is_wasm) return null;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const now = startup_state.loadReappliedSettings(std.heap.c_allocator, null, appOf(agent).workspace_root) catch |err| {
+                debug_trace.logf("control_files", "settings not read again err={s}: the session keeps what it applied", .{@errorName(err)});
+                return null;
+            };
+            return .{ .permission_mode = now.permission_mode, .experimental_hooks = now.experimental_hooks };
         }
 
         /// The UI thread's tick derives it again (app_control_files_runtime.zig): the mode and the MCP servers belong to it.

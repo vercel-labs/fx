@@ -87,6 +87,47 @@ pub fn hasWorkspaceScope(item: Item) bool {
     return item == .settings;
 }
 
+/// What fx applies from the control files and keeps while it runs: the one list of what a guard decision makes fx
+/// derive again (`RULES.md` R1.8). Each surface re-derives what it applies, from the accepted state.
+pub const Applied = enum {
+    /// The session's permission mode (`permission_mode`, `yolo_acknowledged`).
+    permission_mode,
+    /// The configured permission rules (`permission`).
+    permission_rules,
+    /// The MCP servers fx started; one whose config is no longer accepted is stopped.
+    mcp_servers,
+    /// The hooks, their trust, and `experimental.hooks`.
+    hooks,
+};
+pub const AppliedSet = std.EnumSet(Applied);
+
+/// What fx derives again when `item`'s accepted state changes in `changed_keys` (the guarded keys of a settings file;
+/// empty for a whole file). Profiles and mods are read at each load, and the sandbox rules once at the start, from the
+/// accepted state, so nothing of them waits here.
+pub fn appliedBy(item: Item, changed_keys: []const []const u8) AppliedSet {
+    return switch (item) {
+        .settings => blk: {
+            var set: AppliedSet = .empty;
+            for (changed_keys) |key| set.setUnion(appliedBySettingsKey(key));
+            break :blk set;
+        },
+        .mcp => .initOne(.mcp_servers),
+        .hooks_trust, .hooks, .claude_settings => .initOne(.hooks),
+        .sandbox, .agents, .mods => .empty,
+    };
+}
+
+fn appliedBySettingsKey(key: []const u8) AppliedSet {
+    const eql = std.mem.eql;
+    if (eql(u8, key, "permission_mode") or eql(u8, key, "yolo_acknowledged")) return .initOne(.permission_mode);
+    if (eql(u8, key, "permission")) return .initOne(.permission_rules);
+    if (eql(u8, key, "enableAllProjectMcpServers") or eql(u8, key, "enabledMcpjsonServers") or eql(u8, key, "disabledMcpjsonServers")) return .initOne(.mcp_servers);
+    if (eql(u8, key, "hooks")) return .initOne(.hooks);
+    // `experimental` turns hooks and mods (whose servers MCP runs) on and off.
+    if (eql(u8, key, "experimental")) return .initMany(&.{ .hooks, .mcp_servers });
+    return .empty;
+}
+
 /// The files of one agent profile that fx reads (`profiles.zig`).
 pub const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 
@@ -125,6 +166,15 @@ pub fn displayPath(alloc: std.mem.Allocator, item: Item, fx_home_set: bool) ![]u
         try out.appendSlice(alloc, part);
     }
     return out.toOwnedSlice(alloc);
+}
+
+test "a settings change derives again only what its keys feed" {
+    try std.testing.expect(appliedBy(.settings, &.{"theme"}).count() == 0);
+    try std.testing.expect(appliedBy(.settings, &.{"permission_mode"}).contains(.permission_mode));
+    try std.testing.expect(!appliedBy(.settings, &.{"permission_mode"}).contains(.mcp_servers));
+    try std.testing.expect(appliedBy(.settings, &.{ "permission", "disabledMcpjsonServers" }).contains(.permission_rules));
+    try std.testing.expect(appliedBy(.settings, &.{"experimental"}).contains(.hooks));
+    try std.testing.expect(appliedBy(.mcp, &.{}).contains(.mcp_servers));
 }
 
 test "every item has a path under its base and a display path" {

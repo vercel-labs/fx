@@ -100,6 +100,9 @@ const session_end_exit_budget_ms: i64 = 1500;
 pub const Runtime = struct {
     alloc: std.mem.Allocator,
     enabled: bool,
+    /// 1 once `experimental.hooks` was turned off outside this session while fx runs: no hook runs from then on. A
+    /// word, so it leaves no padding byte in the app (main.zig `checkNoPointerIntoInitLocal`).
+    off: std.atomic.Value(usize) = .init(0),
     home: ?[]u8,
     workspace_root: []u8,
     builtins: []const hooks.Builtin,
@@ -183,7 +186,7 @@ pub const Runtime = struct {
     /// watched file changed. Otherwise it only stats files. It never fails: an
     /// allocation failure keeps the old snapshot and writes a trace line.
     pub fn refresh(self: *Runtime) void {
-        if (!self.enabled) return;
+        if (!self.on()) return;
         const io = io_mod.getIo();
 
         var dirty = false;
@@ -265,12 +268,23 @@ pub const Runtime = struct {
     /// Reads the hook files again even when their stamps did not move: the control-file guard put a file back, took a
     /// narrowing, or the person kept a change that a load held, so the snapshot may hold a state no longer in force.
     pub fn reload(self: *Runtime) void {
-        if (!self.enabled) return;
+        if (!self.on()) return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         self.dirty = true;
         self.mutex.unlock(io);
         self.refresh();
+    }
+
+    /// Whether hooks run: on at the start, and not turned off since.
+    fn on(self: *const Runtime) bool {
+        return self.enabled and self.off.load(.acquire) == 0;
+    }
+
+    /// `experimental.hooks` was turned off outside this session: no hook runs from the next event on, as if fx had
+    /// started with it off. The control-file guard's re-apply calls it.
+    pub fn turnOff(self: *Runtime) void {
+        if (self.off.swap(1, .acq_rel) == 0 and self.enabled) debug_trace.logf("hooks", "hooks turned off: experimental.hooks changed outside this session", .{});
     }
 
     /// Points the runtime at another workspace; the next refresh reloads.
@@ -287,7 +301,7 @@ pub const Runtime = struct {
 
     /// Whether any builtin or runnable hook listens for this event.
     pub fn wants(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8, trust_required: bool) bool {
-        if (!self.enabled) return builtinWants(self.builtins, name);
+        if (!self.on()) return builtinWants(self.builtins, name);
 
         const shared = self.acquire() orelse return builtinWants(self.builtins, name);
         defer self.release(shared);
@@ -306,7 +320,7 @@ pub const Runtime = struct {
     /// wait for its answer; a changed hook answers `changed`, which can deny. Builtins are left out,
     /// since they never wait. Reuses the matching in `Engine.countMatching`, as `countWaiting` does.
     pub fn hasTrustedMatch(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8) std.mem.Allocator.Error!bool {
-        if (!self.enabled) return false;
+        if (!self.on()) return false;
         const shared = self.acquire() orelse return false;
         defer self.release(shared);
         const trusted = try shared.snapshot.runnable(self.alloc, true);
@@ -317,7 +331,7 @@ pub const Runtime = struct {
     /// How many hooks that fit this event wait for trust: they match, and a run that needs trust skips
     /// them. Zero when hooks are off or nothing is loaded.
     pub fn countWaiting(self: *Runtime, name: hooks.EventName, match_value: ?[]const u8) std.mem.Allocator.Error!usize {
-        const shared = if (self.enabled) self.acquire() else null;
+        const shared = if (self.on()) self.acquire() else null;
         defer if (shared) |value| self.release(value);
         const value = shared orelse return 0;
 
@@ -354,7 +368,7 @@ pub const Runtime = struct {
         host: hooks.Host,
     ) std.mem.Allocator.Error!?hooks.Outcome {
         close_latch.holdWhileClosing("hook");
-        const shared = if (self.enabled) self.acquire() else null;
+        const shared = if (self.on()) self.acquire() else null;
         defer if (shared) |value| self.release(value);
 
         var runnable: []*const hooks.config.Hook = &.{};
@@ -606,7 +620,7 @@ pub const Runtime = struct {
     /// The hook files whose hooks wait for trust or changed since the person approved them, for the notices. Empty when
     /// hooks are off, nothing is loaded, or the trust file was refused (a problem says so). Runs no hook.
     pub fn heldHooks(self: *Runtime, arena: std.mem.Allocator) std.mem.Allocator.Error!Held {
-        if (!self.enabled) return .{};
+        if (!self.on()) return .{};
         const shared = self.acquire() orelse return .{};
         defer self.release(shared);
         const snapshot = &shared.snapshot;
@@ -648,7 +662,7 @@ pub const Runtime = struct {
     }
 
     pub fn summary(self: *Runtime) Summary {
-        if (!self.enabled) return .{};
+        if (!self.on()) return .{};
         const shared = self.acquire() orelse return .{};
         defer self.release(shared);
         return .{
@@ -751,7 +765,7 @@ pub const Runtime = struct {
         defer freeSession(self.alloc, entry);
         // Subagent sessions end with SubagentStop, not SessionEnd.
         if (entry.info.surface == .subagent) return;
-        if (!self.enabled) return;
+        if (!self.on()) return;
         const project = project_dir catch |err| {
             debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ entry.info.session_id, @errorName(err) });
             return;

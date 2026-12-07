@@ -36,43 +36,56 @@ pub const guarded_settings_keys = items.guarded_settings_keys;
 /// The tool name of a control-file question, as the permission prompt shows it.
 pub const question_tool_name = "control_file";
 
-/// What fx applies from the control files and keeps while it runs: the one list of what a guard decision makes fx
-/// derive again (`RULES.md` R1.8). Each surface re-derives what it applies, from the accepted state.
-pub const Applied = enum {
-    /// The session's permission mode (`settings.json` `permission_mode`).
-    permission_mode,
-    /// The MCP servers fx started; one whose config is no longer accepted is stopped.
-    mcp_servers,
-    /// The hooks and their trust.
-    hooks,
-};
-pub const AppliedSet = std.EnumSet(Applied);
-
-/// What fx derives again when `item`'s accepted state changes. Profiles and mods are read at each load, and the
-/// sandbox rules once at the start, from the accepted state, so nothing of them waits here.
-pub fn appliedBy(item: Item) AppliedSet {
-    return switch (item) {
-        .settings => .initMany(&.{ .permission_mode, .mcp_servers, .hooks }),
-        .mcp => .initOne(.mcp_servers),
-        .hooks_trust, .hooks, .claude_settings => .initOne(.hooks),
-        .sandbox, .agents, .mods => .empty,
-    };
-}
+pub const Applied = items.Applied;
+pub const AppliedSet = items.AppliedSet;
+pub const appliedBy = items.appliedBy;
 
 /// What a check's outcome makes fx derive again.
 pub fn reapplyOf(outcome: Outcome) AppliedSet {
-    var set: AppliedSet = .empty;
-    var changed = outcome.changed.iterator();
-    while (changed.next()) |item| set.setUnion(appliedBy(item));
-    return set;
+    return outcome.reapply;
 }
 
-/// The permission mode to apply after the accepted mode changed to `saved`. The person's "keep" applies it as it is;
-/// any other change only takes access away, so a stricter mode the person chose for this session stays. `Mode`'s
-/// tags go from the strictest to the widest, as `types.PermissionMode`'s do.
-pub fn reappliedMode(comptime Mode: type, applied: Mode, saved: Mode, person_kept: bool) Mode {
-    if (person_kept) return saved;
+/// The permission mode to apply after the accepted mode changed to `saved`. The person's "keep" applies it as it is,
+/// unless the launch pinned the mode; any other change only takes access away, so a stricter mode the person chose for
+/// this session stays. `Mode`'s tags go from the strictest to the widest, as `types.PermissionMode`'s do.
+pub fn reappliedMode(comptime Mode: type, applied: Mode, saved: Mode, person_kept: bool, pinned: bool) Mode {
+    if (person_kept and !pinned) return saved;
     return if (@backingInt(saved) < @backingInt(applied)) saved else applied;
+}
+
+/// The widest permission mode any action may use from now on, as a tag number of the mode type; `no_ceiling` until a
+/// narrowing of the accepted mode comes in while fx runs. Every surface's actions pass `modeAtMost`, so the narrowing
+/// holds for the next tool call and permission check on every agent, whatever mode a job captured.
+var mode_ceiling = std.atomic.Value(u8).init(no_ceiling);
+const no_ceiling: u8 = std.math.maxInt(u8);
+
+/// The accepted permission mode is now `saved`: a narrowing lowers the ceiling to it at once; the person's "keep"
+/// lifts a ceiling a narrowing set up to it.
+pub fn applyAcceptedMode(comptime Mode: type, saved: Mode, person_kept: bool) void {
+    const rank: u8 = @intCast(@backingInt(saved));
+    var ceiling = mode_ceiling.load(.acquire);
+    while (true) {
+        const next: u8 = if (person_kept) (if (ceiling == no_ceiling) no_ceiling else @max(ceiling, rank)) else @min(ceiling, rank);
+        if (next == ceiling) return;
+        ceiling = mode_ceiling.cmpxchgWeak(ceiling, next, .acq_rel, .acquire) orelse {
+            debug_trace.logf("control_files", "mode ceiling now={s}", .{@tagName(saved)});
+            return;
+        };
+    }
+}
+
+/// `mode`, lowered to the ceiling a narrowing set.
+pub fn modeAtMost(comptime Mode: type, mode: Mode) Mode {
+    const ceiling = mode_ceiling.load(.acquire);
+    if (ceiling == no_ceiling or @backingInt(mode) <= ceiling) return mode;
+    return @fromBackingInt(@intCast(ceiling));
+}
+
+/// Whether configured allow rules are paused: a narrowing of the permission rules came in while fx runs, and the rules
+/// a running session copied cannot be swapped, so no allow rule lets an action skip its check until fx starts again.
+pub fn allowRulesPaused() bool {
+    if (comptime is_wasm) return false;
+    return guard_mod.allowRulesPaused();
 }
 
 /// libfx starts no process and has no profile folder of the terminal's, so every call is a no-op there.
@@ -125,6 +138,8 @@ pub fn startLookingForTest(gpa: std.mem.Allocator, home: []const u8) void {
 pub fn stop() void {
     if (comptime is_wasm) return;
     process_group.setAgentChildrenGone(null);
+    mode_ceiling.store(no_ceiling, .release);
+    guard_mod.resumeAllowRules();
     const guard = current.swap(null, .acq_rel) orelse return;
     guard.deinit();
 }
@@ -369,19 +384,27 @@ test "control files are classified under the profile and home folders, and other
     try std.testing.expectEqual(PathClass.free, try classifyPath(alloc, beside));
 }
 
-test "the re-apply list: a settings change derives the mode, the servers and the hooks again, a narrowing never widens" {
-    try std.testing.expect(appliedBy(.settings).contains(.permission_mode));
-    try std.testing.expect(appliedBy(.settings).contains(.mcp_servers));
-    try std.testing.expectEqual(@as(usize, 0), appliedBy(.agents).count());
-    var outcome: Outcome = .{};
-    outcome.changed.insert(.mcp);
-    outcome.changed.insert(.hooks_trust);
-    const set = reapplyOf(outcome);
-    try std.testing.expect(set.contains(.mcp_servers) and set.contains(.hooks) and !set.contains(.permission_mode));
+test "the re-apply list: a settings change derives again what its keys feed, and a narrowing never widens" {
+    try std.testing.expect(appliedBy(.settings, &.{"permission_mode"}).contains(.permission_mode));
+    try std.testing.expect(appliedBy(.settings, &.{"enabledMcpjsonServers"}).contains(.mcp_servers));
+    try std.testing.expectEqual(@as(usize, 0), appliedBy(.agents, &.{}).count());
     // The tags of fx's permission mode, from the strictest to the widest.
     const Mode = enum { ask, auto, yolo };
-    // A narrowing lowers the mode, and leaves a stricter session mode as it is; the person's keep applies it.
-    try std.testing.expectEqual(Mode.auto, reappliedMode(Mode, .yolo, .auto, false));
-    try std.testing.expectEqual(Mode.ask, reappliedMode(Mode, .ask, .yolo, false));
-    try std.testing.expectEqual(Mode.yolo, reappliedMode(Mode, .auto, .yolo, true));
+    // A narrowing lowers the mode, and leaves a stricter session mode as it is; the person's keep applies it, unless
+    // the launch pinned the mode.
+    try std.testing.expectEqual(Mode.auto, reappliedMode(Mode, .yolo, .auto, false, false));
+    try std.testing.expectEqual(Mode.ask, reappliedMode(Mode, .ask, .yolo, false, false));
+    try std.testing.expectEqual(Mode.yolo, reappliedMode(Mode, .auto, .yolo, true, false));
+    try std.testing.expectEqual(Mode.auto, reappliedMode(Mode, .auto, .yolo, true, true));
+    try std.testing.expectEqual(Mode.ask, reappliedMode(Mode, .yolo, .ask, false, true));
+    // The ceiling: a narrowing caps every mode at once, a keep lifts it to the kept mode.
+    defer mode_ceiling.store(no_ceiling, .release);
+    try std.testing.expectEqual(Mode.yolo, modeAtMost(Mode, .yolo));
+    applyAcceptedMode(Mode, .ask, false);
+    try std.testing.expectEqual(Mode.ask, modeAtMost(Mode, .yolo));
+    try std.testing.expectEqual(Mode.ask, modeAtMost(Mode, .ask));
+    applyAcceptedMode(Mode, .auto, true);
+    try std.testing.expectEqual(Mode.auto, modeAtMost(Mode, .yolo));
+    applyAcceptedMode(Mode, .yolo, false);
+    try std.testing.expectEqual(Mode.auto, modeAtMost(Mode, .yolo));
 }
