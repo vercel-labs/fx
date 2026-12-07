@@ -2733,7 +2733,11 @@ not drop the cached prompt):
   AskHoldsNothing, NoRestartOverWork). A restart, not a move of the live
   app, because the app's folder is app-wide state that every instance
   shares, and only a launch reads a folder's settings, instructions,
-  skills, hooks, and MCP servers.
+  skills, hooks, and MCP servers. The restart keeps this launch's own
+  flags, such as `--ask`, `--model`, or `--add-dir` (made absolute), but not
+  `--instances`, and names the permission mode in use last, so a restart
+  never trades a stricter mode for a saved or inherited full access
+  (`FolderRelaunch.restartArgs`).
 
   **Why:** a resume from another folder ran the conversation against the
   wrong tree, with that folder's instructions, skills, permission

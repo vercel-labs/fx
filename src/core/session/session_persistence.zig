@@ -1194,6 +1194,9 @@ pub const FolderRelaunch = struct {
     folder_len: usize = 0,
     session_id_buf: [max_session_id_bytes]u8 = undefined,
     session_id_len: usize = 0,
+    /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
+    /// the allocator given to `deinit`.
+    args: [][]u8 = &.{},
 
     pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
         var relaunch: FolderRelaunch = .{};
@@ -1203,6 +1206,44 @@ pub const FolderRelaunch = struct {
         @memcpy(relaunch.session_id_buf[0..session_id_text.len], session_id_text);
         relaunch.session_id_len = session_id_text.len;
         return relaunch;
+    }
+
+    pub fn deinit(self: *FolderRelaunch, alloc: Allocator) void {
+        for (self.args) |arg| alloc.free(arg);
+        if (self.args.len > 0) alloc.free(self.args);
+        self.args = &.{};
+    }
+
+    /// The restarted fx's flags: this launch's own (`launch_args`, such as
+    /// `--ask` or `--model=x`), then the permission mode the person works in
+    /// now, which wins. A restart then never trades a stricter mode, from a
+    /// flag or from this session, for a saved or inherited one. Caller owns
+    /// the words.
+    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8, mode: types.PermissionMode) ![][]u8 {
+        const words = try alloc.alloc([]u8, launch_args.len + 1);
+        var filled: usize = 0;
+        errdefer {
+            for (words[0..filled]) |word| alloc.free(word);
+            alloc.free(words);
+        }
+        for (launch_args) |arg| {
+            words[filled] = try alloc.dupe(u8, arg);
+            filled += 1;
+        }
+        words[filled] = try std.mem.concat(alloc, u8, &.{ "--permission-mode=", mode.label() });
+        filled += 1;
+        return words;
+    }
+
+    /// `exe`, the flags, then `--resume <id>`. Borrows every word; caller
+    /// frees the slice.
+    pub fn argv(self: *const FolderRelaunch, alloc: Allocator, exe: []const u8) ![]const []const u8 {
+        const words = try alloc.alloc([]const u8, self.args.len + 3);
+        words[0] = exe;
+        for (self.args, 1..) |arg, index| words[index] = arg;
+        words[self.args.len + 1] = "--resume";
+        words[self.args.len + 2] = self.sessionId();
+        return words;
     }
 
     pub fn folder(self: *const FolderRelaunch) []const u8 {
@@ -1230,6 +1271,28 @@ test "the folder restart waits for no work: it is refused while another instance
     try std.testing.expectEqualStrings("abc123", relaunch.sessionId());
     const long: [std.Io.Dir.max_path_bytes + 1]u8 = @splat('a');
     try std.testing.expectError(error.NameTooLong, FolderRelaunch.init(&long, "abc123"));
+}
+
+test "the folder restart starts fx with the launch's flags and the permission mode in use now, which wins (D112)" {
+    const alloc = std.testing.allocator;
+    var relaunch = try FolderRelaunch.init("/a/b", "abc123");
+    defer relaunch.deinit(alloc);
+    relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{ "--full-access", "--model=x", "--effort=low" }, .ask);
+    const argv = try relaunch.argv(alloc, "/bin/fx");
+    defer alloc.free(argv);
+    const expected = [_][]const u8{ "/bin/fx", "--full-access", "--model=x", "--effort=low", "--permission-mode=ask", "--resume", "abc123" };
+    try std.testing.expectEqual(expected.len, argv.len);
+    for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    // A launch with no flags still names the mode, so a saved full access
+    // never replaces the ask the person works in.
+    var bare = try FolderRelaunch.init("/a/b", "abc123");
+    defer bare.deinit(alloc);
+    bare.args = try FolderRelaunch.restartArgs(alloc, &.{}, .auto);
+    const bare_argv = try bare.argv(alloc, "/bin/fx");
+    defer alloc.free(bare_argv);
+    try std.testing.expectEqual(@as(usize, 4), bare_argv.len);
+    try std.testing.expectEqualStrings("--permission-mode=auto", bare_argv[1]);
 }
 
 pub const TitleGenerationLoad = struct {

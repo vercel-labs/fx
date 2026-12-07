@@ -427,12 +427,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
-    const folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
+    var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeSessionFolderRelaunch"))
         app.takeSessionFolderRelaunch()
     else
         null;
+    defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
     const relaunches = relaunch_request != null or folder_relaunch != null;
     // A quit the user chose removes the terminal's resume record. A relaunch
     // keeps it, since the process and its pid continue. A hang-up or a signal
@@ -588,11 +589,12 @@ fn replaceProcessDefault(
     return std.process.replace(zio, options);
 }
 
-/// Starts fx again as `fx --resume <id>` in the session's folder, which the
-/// picker's folder question chose (D112). The launch then reads that folder's
-/// settings, instructions, skills, hooks, and MCP servers, as any launch
-/// there does. Returns only when the start failed, after it says how to
-/// resume by hand.
+/// Starts fx again as `fx <launch flags> --resume <id>` in the session's
+/// folder, which the picker's folder question chose (D112). The launch then
+/// reads that folder's settings, instructions, skills, hooks, and MCP
+/// servers, as any launch there does, but keeps this launch's flags and the
+/// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
+/// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -600,14 +602,15 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     // `std.process.replace` keeps the process folder on Linux whatever its
     // `cwd` says, so the folder changes here.
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
-    const argv = [_][]const u8{ exe_buf[0..exe_len], "--resume", relaunch.sessionId() };
+    const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    defer alloc.free(argv);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
         null;
     defer if (relaunch_environ) |*environ| environ.deinit();
     const err = deps.replace_process(deps.replace_ctx, zio, .{
-        .argv = &argv,
+        .argv = argv,
         .environ_map = if (relaunch_environ) |*environ| environ else null,
     });
     writeFolderRelaunchFailure(deps, err, relaunch);
