@@ -14,7 +14,7 @@ const testing_fifo = @import("../shared/testing_fifo.zig");
 const control_files = @import("../control_files/control_files.zig");
 
 const trust_file_name = "hooks-trust.json";
-const max_file_bytes = 1024 * 1024;
+pub const max_file_bytes = 1024 * 1024;
 /// The most entries each list in the trust file may hold.
 pub const max_entries = 4096;
 /// How many random temp names `save` tries before it gives up.
@@ -361,17 +361,32 @@ pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
     const io = io_mod.getIo();
     var file = opened.file;
     defer file.close(io);
-    const stat = opened.stat;
-
-    if (stat.permissions.toMode() & group_or_other_write != 0) {
-        debug_trace.logf("hooks", "refused to read {s}: group or others can write it", .{file_path});
-        return error.TrustFileUnsafe;
-    }
-    if (stat.size > max_file_bytes) return error.TrustFileInvalid;
+    try refuseUnsafe(file_path, opened.stat);
 
     const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch return error.TrustFileUnreadable;
     defer alloc.free(bytes);
     return parse(alloc, bytes);
+}
+
+/// The checks `load` makes on the trust file, without its read: for a loader that takes the bytes the person
+/// accepted, so a file that is not a regular file, or that the group or others can write, stops every hook there too,
+/// right before a hook runs. A missing file passes.
+pub fn checkFile(file_path: []const u8) LoadError!void {
+    const opened = openRegular(file_path) catch |err| {
+        const refusal = openRefusal(file_path, err) orelse return;
+        return refusal;
+    };
+    var file = opened.file;
+    defer file.close(io_mod.getIo());
+    try refuseUnsafe(file_path, opened.stat);
+}
+
+fn refuseUnsafe(file_path: []const u8, stat: std.Io.File.Stat) LoadError!void {
+    if (io_mod.othersCanWrite(stat.permissions)) {
+        debug_trace.logf("hooks", "refused to read {s}: group or others can write it", .{file_path});
+        return error.TrustFileUnsafe;
+    }
+    if (stat.size > max_file_bytes) return error.TrustFileInvalid;
 }
 
 /// Reads the bytes of a trust file into a store. Bytes that are not a trust file fx wrote are TrustFileInvalid.

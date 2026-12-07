@@ -466,6 +466,8 @@ pub const FileTargetResolutionFailure = enum {
     filesystem_unavailable,
     /// The hooks trust file: it changes only through `fx hook trust`, so no file tool writes it.
     hooks_trust_file,
+    /// The control-file guard's own state, which only fx writes.
+    control_files_state,
 };
 
 pub const Kind = enum {

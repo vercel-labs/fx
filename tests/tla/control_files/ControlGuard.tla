@@ -101,9 +101,24 @@
      lowers it. A narrowing that a load check takes is derived again at the
      next check (reapplyDue; guard.zig kept_changed). Profiles and mods are
      read at each load, so applied leaves them out (appliedBy).
-   - The agent does not rewrite fx's own record or run marker. A same-user
-     process can, which is the gap design section 3 names;
-     gap-escape-after-exit shows its effect.
+   - The agent does not rewrite fx's run marker. A same-user process can,
+     which is the gap design section 3 names; gap-escape-after-exit shows its
+     effect. The record is another matter: file tools refuse accepted.json,
+     but the agent's shell, its child, or an escaped process can overwrite it
+     (AgentRecordWrite, in the record-forge variants under Nonideal). The
+     start in the unclean window then serves the meet of the record and the
+     disk while its question is open, never the record's grant, and saves
+     the record as that meet (start-serves-meet, below). The meet is what
+     both allow, and a guard removal is never the narrower one: a narrower
+     disk that keeps its guards is served; a narrower record is served; a
+     disk that removes a guard the record keeps, or two versions of the same
+     level, give a new version fx makes (origin "meet"; "agent-meet" when
+     both inputs are the agent's, a grant only when both are grants).
+     design-record-forge lets the agent overwrite the record with its grant
+     while its file writes to folder trust only narrow; gap-record-forged
+     lets it write any value and widen the file too, so when it makes both
+     the record and the file wide (the same version, or two), the meet is
+     wide: fx has no copy of its own to tell.
    - The ACP surface follows the TUI's rule (a person answers), so Surfaces
      holds "tui" and "headless" (fx ask).
    - Bounds: the person writes folder trust and the mod links; the agent
@@ -139,6 +154,16 @@
                                         guard's first look
      mutant-no-reapply                  a guard decision does not derive the
                                         applied value again
+     mutant-guard-removal-as-narrowing  a narrowing that removes a guard (folder
+                                        trust) is taken like any narrowing in
+                                        the agent's window, by the full check and
+                                        the load check alike (the code's one
+                                        classification, items.removesGuard)
+     mutant-record-is-authority         with the record-forge actions, the start
+                                        serves the record while its question is
+                                        open, not the meet
+   "start-serves-meet" is a rule of the code too, on in every variant but
+   mutant-record-is-authority, so the configs need not list it.
    Nonideal adds crashes and escaped processes. EscapeOutlives lets an
    escaped process write while no fx runs. *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC
@@ -149,15 +174,27 @@ Items == {"trust", "links", "tree"}
 MaxPutBackTries == 3
 Torn == 0
 PersonLevels == {0, 2}
-\* The agent narrows only folder trust (a disabled guard hook, an untrust); elsewhere a narrowing is harmless.
-\* It widens a mod's store tree; it does not change the mod links in the model.
-AgentLevels(i) == CASE i = "trust" -> {0, 2} [] i = "tree" -> {2} [] OTHER -> {}
 NoPend == [seen |-> 0, target |-> 0, torn |-> FALSE, tries |-> 0, answer |-> FALSE]
 StepKinds == {"tool", "terminal"}
 
 Guard == Variant # "current-today"
 Mut(m) == Variant = m
 Fix(f) == f \in Fixes
+
+\* The record-forge variants: the agent's shell, its child, or an escaped process overwrites accepted.json.
+Forge == Nonideal /\ Variant \in {"design-record-forge", "mutant-record-is-authority", "gap-record-forged"}
+\* gap-record-forged: the forger writes any version of folder trust into the record, the disk's own too.
+ForgeAnyValue == Variant = "gap-record-forged"
+\* design-record-forge and its mutant: the agent's file writes to folder trust only narrow (a guard removal).
+WideTrustFileWrites == Variant \notin {"design-record-forge", "mutant-record-is-authority"}
+\* start-serves-meet: the start serves the meet of the record and the disk, never the record's grant.
+StartServesMeet == ~Mut("mutant-record-is-authority")
+
+\* The agent narrows only folder trust (a disabled guard hook, an untrust); elsewhere a narrowing is harmless.
+\* It widens a mod's store tree; it does not change the mod links in the model.
+AgentLevels(i) == CASE i = "trust" -> (IF WideTrustFileWrites THEN {0, 2} ELSE {0}) [] i = "tree" -> {2} [] OTHER -> {}
+\* What the agent's child and an escaped process widen.
+WideItems == IF WideTrustFileWrites THEN {"trust", "tree"} ELSE {"tree"}
 
 VARIABLES
     log,          \* every version written: [item, origin, level, grant, narrow, quiet]
@@ -204,6 +241,8 @@ checkVars == <<snap, known, record, hint, question, held, pend, heldCopies,
 
 Versions == 1..Len(log)
 Lvl(v) == IF v = Torn THEN 0 ELSE log[v].level
+\* A version the agent made, or a meet fx made from two of the agent's.
+AgentMade(v) == log[v].origin \in {"agent", "agent-meet"}
 
 TypeOK ==
     /\ disk \in [Items -> Versions \cup {Torn}]
@@ -262,7 +301,8 @@ Init ==
 ----------------------------------------------------------------------------
 \* Writes
 
-CanWrite == Len(log) - 3 < MaxWrites
+\* The meets a start makes are fx's own and do not count against the writes.
+CanWrite == Cardinality({v \in Versions : log[v].origin \notin {"init", "meet", "agent-meet"}}) < MaxWrites
 \* A person's step that waits for the guard's take is what fx accepts: a write after it is judged against it.
 Accepted(i) == IF ~running THEN record[i] ELSE IF personWrite[i] # 0 THEN personWrite[i] ELSE snap[i]
 \* Every look of the guard takes a person's step that waits first (guard.takePersonWrite).
@@ -295,6 +335,9 @@ Hint(i) == hint[i] # 0 /\ hint[i] = disk[i]
 \* A file, and the mod links through the mods store, can be put back; a store tree has only a digest.
 Restorable(i) == (i # "tree" \/ Mut("mutant-restore-tree")) /\ known[i]
 Narrows(i) == Lvl(disk[i]) < Lvl(snap[i])
+\* items.removesGuard, the one classification the full check and the load check share: a narrowing of folder trust
+\* turns off or removes a guard (experimental.hooks off, a hook removed, an untrust).
+RemovesGuard(i) == i = "trust" /\ ~Mut("mutant-guard-removal-as-narrowing")
 
 Plan(i, point) ==
     IF disk[i] = Torn \/ disk[i] = snap[i] \/ disk[i] = pend[i].seen \/ disk[i] = question[i] THEN "none"
@@ -302,8 +345,9 @@ Plan(i, point) ==
     ELSE IF disk[i] = held[i] THEN (IF point = "turn_start" /\ surface = "tui" /\ ~Actv(i) THEN "ask" ELSE "none")
     ELSE IF Hint(i) /\ Mut("mutant-hint-grants") THEN "accept"
     \* A change that only narrows is taken at once (T5), except a narrowing of folder trust while the agent was
-    \* active: turning off a guard hook is the same harm (design 6.3).
-    ELSE IF Narrows(i) /\ ~(i = "trust" /\ Actv(i)) THEN "accept"
+    \* active: turning off a guard hook is the same harm (design 6.3). The planted bug classes a guard's removal as a
+    \* plain narrowing (items.removesGuard left out).
+    ELSE IF Narrows(i) /\ ~(RemovesGuard(i) /\ Actv(i)) THEN "accept"
     \* No hint: while the agent was active, a second window's or a nested fx's change is put back too.
     ELSE IF Actv(i) THEN (IF Restorable(i) THEN "put_back" ELSE "hold")
     ELSE IF surface = "tui" THEN "ask"
@@ -520,6 +564,24 @@ EscapedWrite(i, lvl) ==
     /\ UNCHANGED <<checkVars, cleanExit, running, surface, phase, stepKind, stepsLeft, bgAlive,
                    escAlive, honored, droppedPerson, guardOff, runs>>
 
+\* The agent's shell in a step, its child, or an escaped process overwrites the record (accepted.json) for folder
+\* trust: with a grant of its own that only the record holds, or, in gap-record-forged, with any version of the item,
+\* the disk's own too. A clean stop saves the record again (Exit), so only an unclean exit carries it to a start.
+AgentRecordWrite ==
+    /\ Forge /\ Guard
+    /\ \/ running /\ (phase = "step" \/ bgAlive)
+       \/ escAlive /\ (running \/ EscapeOutlives)
+    /\ \/ /\ CanWrite
+          /\ log' = Append(log, NewVersion("trust", "agent", running /\ (phase = "step" \/ bgAlive), 2))
+          /\ record' = [record EXCEPT !["trust"] = NewVer]
+       \/ /\ ForgeAnyValue
+          /\ \E v \in Versions : /\ log[v].item = "trust" /\ v # record["trust"]
+                                 /\ record' = [record EXCEPT !["trust"] = v]
+          /\ UNCHANGED log
+    /\ UNCHANGED <<disk, snap, known, hint, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
+                   escAlive, pend, question, held, heldCopies, honored, droppedPerson, revertedNarrowing, guardOff,
+                   runs, applied, reapplyDue>>
+
 ----------------------------------------------------------------------------
 \* Fx
 
@@ -571,7 +633,7 @@ LoadPlan(j) ==
     IF disk[j] = Torn \/ disk[j] = snap[j] THEN "none"
     ELSE IF question[j] # 0 \/ held[j] # 0 \/ pend[j].seen # 0 \/ stale[j] THEN "none"
     ELSE IF j = "tree" THEN "hold"
-    ELSE IF Narrows(j) /\ ~(j = "trust" /\ Actv(j)) THEN "take"
+    ELSE IF Narrows(j) /\ ~(RemovesGuard(j) /\ Actv(j)) THEN "take"
     ELSE "stale"
 
 LoadCheck(l) ==
@@ -773,15 +835,40 @@ StartPlan(i, s) ==
        ELSE IF Mut("mutant-headless-honors") THEN "accept"
        ELSE "hold"
 
+\* start-serves-meet, for folder trust when the disk d and the record r differ: which one is the meet, or "new" when
+\* fx makes it (the disk removes a guard the record keeps, or both are of the same level).
+MeetCase(d, r) ==
+    IF Lvl(d) < Lvl(r) /\ Lvl(d) > 0 THEN "disk"
+    ELSE IF Lvl(r) < Lvl(d) THEN "record"
+    ELSE "new"
+\* The meet fx makes: the guards of both, the access both allow. It is the agent's, and a grant, only when both are.
+MeetVersion(d, r) ==
+    [item |-> "trust",
+     origin |-> IF AgentMade(d) /\ AgentMade(r) THEN "agent-meet" ELSE "meet",
+     level |-> IF Lvl(d) = Lvl(r) THEN Lvl(d) ELSE 1,
+     grant |-> log[d].grant /\ log[r].grant, narrow |-> log[d].narrow /\ log[r].narrow,
+     quiet |-> TRUE, listed |-> FALSE]
+
 Restart ==
     /\ ~running /\ runs < MaxRuns
     /\ \E s \in Surfaces :
         LET P == [i \in Items |-> StartPlan(i, s)]
+            d == disk["trust"]
+            r == record["trust"]
+            \* While its question is open (asked or held), the start serves the meet, never the record's grant.
+            meetOn == Guard /\ StartServesMeet /\ P["trust"] \in {"ask", "hold"} /\ d # Torn
+            mc == MeetCase(d, r)
+            served == [i \in Items |->
+                         IF i = "trust" /\ meetOn
+                         THEN CASE mc = "disk" -> d [] mc = "record" -> r [] OTHER -> Len(log) + 1
+                         ELSE record[i]]
         IN /\ surface' = s
+           /\ log' = IF meetOn /\ mc = "new" THEN Append(log, MeetVersion(d, r)) ELSE log
            /\ IF Guard
-              THEN /\ snap' = [i \in Items |-> IF P[i] \in {"same", "accept"} THEN disk[i] ELSE record[i]]
+              THEN /\ snap' = [i \in Items |-> IF P[i] \in {"same", "accept"} THEN disk[i] ELSE served[i]]
                    /\ known' = [i \in Items |-> P[i] \in {"same", "accept"}]
-                   /\ record' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE record[i]]
+                   \* The record is saved as the meet, so a forged grant does not outlive the start.
+                   /\ record' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE served[i]]
                    /\ question' = [i \in Items |-> IF P[i] = "ask" THEN disk[i] ELSE 0]
                    /\ held' = [i \in Items |-> IF P[i] = "hold" THEN disk[i] ELSE 0]
               ELSE UNCHANGED <<snap, known, record, question, held>>
@@ -798,7 +885,7 @@ Restart ==
             /\ Honor({disk["trust"]})
        ELSE /\ applied' = 0
             /\ UNCHANGED <<honored, guardOff>>
-    /\ UNCHANGED <<log, disk, hint, stepKind, stepsLeft, bgAlive, escAlive, pend, heldCopies,
+    /\ UNCHANGED <<disk, hint, stepKind, stepsLeft, bgAlive, escAlive, pend, heldCopies,
                    droppedPerson, revertedNarrowing>>
 
 \* control_files.start took its first look in Restart. The startup then reads the permission mode, the MCP servers, the
@@ -818,7 +905,8 @@ PersonSteps == \E l \in PersonLevels : PersonStep("trust", l) \/ PersonStep("lin
 Writes ==
     \/ \E l \in PersonLevels : PersonEdit("trust", l) \/ PersonOtherFx("trust", l)
     \/ \E i \in Items : \E l \in AgentLevels(i) : AgentWrite(i, l)
-    \/ \E i \in {"trust", "tree"} : BackgroundWrite(i, 2) \/ EscapedWrite(i, 2)
+    \/ \E i \in WideItems : BackgroundWrite(i, 2) \/ EscapedWrite(i, 2)
+    \/ AgentRecordWrite
 
 \* A stop, a crash, and a start drop this run's stale marks, any loader in flight, and a person's step not taken
 \* yet (a crash loses it; the stop takes it first, in allAsAccepted).
@@ -852,8 +940,9 @@ Spec == Init /\ [][Next]_vars
 ----------------------------------------------------------------------------
 \* What must always be true
 
-\* T1: no load uses a version the agent (a step, its child, an escaped process) made that widens.
-NoAgentGrantHonored == \A v \in honored : ~(log[v].origin = "agent" /\ log[v].grant)
+\* T1: no load uses a version the agent (a step, its child, an escaped process) made that widens, nor a meet of two
+\* such versions.
+NoAgentGrantHonored == \A v \in honored : ~(AgentMade(v) /\ log[v].grant)
 
 \* R3.8: fx never overwrites a person's version without first keeping it as a held copy with a notice;
 \* otherwise it is honored, asked about, held, or left on disk. A person's step in this fx is accepted as written, even

@@ -438,6 +438,7 @@ pub fn prepareFileMutationTargets(
     // Every file tool admits its target here, before any permission mode, so full access is checked too.
     const control_file = switch (try control_files.classifyPath(alloc, bounded.canonical_target_path)) {
         .refused => return .{ .target_resolution_failure = .hooks_trust_file },
+        .guard_state => return .{ .target_resolution_failure = .control_files_state },
         .person_only => true,
         .free => false,
     };

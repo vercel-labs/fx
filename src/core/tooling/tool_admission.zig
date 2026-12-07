@@ -501,6 +501,7 @@ fn decodeFileMutationInput(
 fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTargetResolutionFailure) ![]const u8 {
     return switch (failure) {
         .hooks_trust_file => try alloc.dupe(u8, "the hooks trust file changes only through fx hook trust"),
+        .control_files_state => try alloc.dupe(u8, "fx keeps its record of your control files itself, and no tool changes it"),
         else => try fmt_rt.allocPrint(alloc, "file mutation target resolution failed: {s}", .{@tagName(failure)}),
     };
 }

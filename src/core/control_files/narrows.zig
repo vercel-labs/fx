@@ -25,13 +25,13 @@ pub fn classifyKeys(arena: std.mem.Allocator, old: []const keys.Entry, new: []co
     return .narrows;
 }
 
-fn keyAddedNarrows(key: []const u8, value: []const u8) bool {
+pub fn keyAddedNarrows(key: []const u8, value: []const u8) bool {
     if (std.mem.eql(u8, key, "permission_mode")) return std.mem.eql(u8, value, "\"ask\"");
     if (std.mem.eql(u8, key, "enableAllProjectMcpServers") or std.mem.eql(u8, key, "yolo_acknowledged")) return std.mem.eql(u8, value, "false");
     return std.mem.eql(u8, key, "disabledMcpjsonServers");
 }
 
-fn keyRemovedNarrows(arena: std.mem.Allocator, key: []const u8, value: []const u8) std.mem.Allocator.Error!bool {
+pub fn keyRemovedNarrows(arena: std.mem.Allocator, key: []const u8, value: []const u8) std.mem.Allocator.Error!bool {
     if (std.mem.eql(u8, key, "enableAllProjectMcpServers") or std.mem.eql(u8, key, "yolo_acknowledged")) return !std.mem.eql(u8, value, "false");
     // No rules left: only allow rules may go. No flags left: each turns off.
     if (std.mem.eql(u8, key, "permission")) return rulesOnlyTighten(parse(arena, value) orelse return false, .{ .object = .empty });
@@ -41,7 +41,7 @@ fn keyRemovedNarrows(arena: std.mem.Allocator, key: []const u8, value: []const u
         std.mem.eql(u8, key, "skill_symlink_authorities");
 }
 
-fn keyNarrows(arena: std.mem.Allocator, key: []const u8, old_text: []const u8, new_text: []const u8) std.mem.Allocator.Error!bool {
+pub fn keyNarrows(arena: std.mem.Allocator, key: []const u8, old_text: []const u8, new_text: []const u8) std.mem.Allocator.Error!bool {
     const old = parse(arena, old_text) orelse return false;
     const new = parse(arena, new_text) orelse return false;
     if (std.mem.eql(u8, key, "permission_mode")) {
@@ -62,6 +62,24 @@ fn keyNarrows(arena: std.mem.Allocator, key: []const u8, old_text: []const u8, n
     if (std.mem.eql(u8, key, "experimental")) return flagsOnlyTurnedOff(old, new);
     if (std.mem.eql(u8, key, "permission")) return rulesOnlyTighten(old, new);
     return false;
+}
+
+/// The `permission` rules in `text` with every rule that does not deny or ask taken out, as canonical JSON: what the
+/// rules forbid, and nothing they allow. Null when `text` is not rules fx reads.
+pub fn rulesWithoutAllows(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const value = parse(arena, text) orelse return null;
+    if (value != .object) return null;
+    var out: std.json.ObjectMap = .empty;
+    for (value.object.keys(), value.object.values()) |category, patterns| {
+        if (patterns != .object) return null;
+        var kept: std.json.ObjectMap = .empty;
+        for (patterns.object.keys(), patterns.object.values()) |pattern, action| {
+            const rank = actionRank(action) orelse continue;
+            if (rank < 2) try kept.put(arena, pattern, action);
+        }
+        if (kept.count() > 0) try out.put(arena, category, .{ .object = kept });
+    }
+    return try keys.canonical(arena, .{ .object = out });
 }
 
 fn parse(arena: std.mem.Allocator, text: []const u8) ?Value {

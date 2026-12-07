@@ -83,7 +83,13 @@ pub fn readKnowing(
     var entries: std.ArrayList(Entry) = .empty;
     switch (items.spec(item).kind) {
         .whole_file, .keys => {
-            if (try readEntry(arena, item_path, "")) |entry| try entries.append(arena, entry);
+            if (try readEntry(arena, item_path, "")) |found| {
+                var entry = found;
+                // A file its loader refuses when the group or others can write it holds no bytes fx keeps: its loader
+                // reads the disk, and refuses it there (`hooks_host/trust.zig` TrustFileUnsafe).
+                if (entry.kind == .file and items.othersMayNotWrite(item) and othersCanWrite(item_path)) entry.kind = .other;
+                try entries.append(arena, entry);
+            }
         },
         .agents => {
             observation.root_stat = lstat(item_path);
@@ -119,6 +125,12 @@ fn readEntry(arena: std.mem.Allocator, root: []const u8, rel: []const u8) std.me
         },
         else => return .{ .rel = rel_copy, .kind = .other, .bytes = "", .stat = key },
     }
+}
+
+/// Whether the group or others can write the file at `full`, by its own mode; a file fx cannot stat counts as one.
+fn othersCanWrite(full: []const u8) bool {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), full, .{ .follow_symlinks = false }) catch return true;
+    return io_mod.othersCanWrite(stat.permissions);
 }
 
 fn readRegular(arena: std.mem.Allocator, full: []const u8) ?[]const u8 {

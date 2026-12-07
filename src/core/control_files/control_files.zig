@@ -20,6 +20,7 @@ const observe = @import("observe.zig");
 const guard_mod = @import("guard.zig");
 const plan = @import("plan.zig");
 const put_back = @import("put_back.zig");
+const record = @import("record.zig");
 
 pub const Item = items.Item;
 pub const Surface = plan.Surface;
@@ -297,6 +298,9 @@ pub const PathClass = enum {
     person_only,
     /// `hooks-trust.json`: no file tool changes it, in any mode.
     refused,
+    /// The guard's own state (`control-files/`: the record, the run markers, the writer lock, the held copies): no
+    /// file tool changes it, in any mode.
+    guard_state,
 };
 
 /// What `target`, a canonical path from the file tools' resolver, is. The profile root's folder is resolved the way a
@@ -311,6 +315,11 @@ pub fn classifyPath(alloc: std.mem.Allocator, target: []const u8) !PathClass {
     defer alloc.free(root);
     const real_home = try resolveThroughExisting(alloc, home);
     defer alloc.free(real_home);
+    // The guard's own state (the record, the run markers, the writer lock, the held copies) is never the agent's to
+    // write: refused, as the trust file is.
+    const guard_state = try record.folder(alloc, root);
+    defer alloc.free(guard_state);
+    if (isSameOrInside(guard_state, target)) return .guard_state;
     for (items.all) |item| {
         const path = try items.path(alloc, item, root, real_home);
         defer alloc.free(path);
@@ -408,6 +417,12 @@ test "control files are classified under the profile and home folders, and other
     const settings = try std.Io.Dir.path.join(alloc, &.{ root, "settings.json" });
     defer alloc.free(settings);
     try std.testing.expectEqual(PathClass.person_only, try classifyPath(alloc, settings));
+    // The guard's own state is refused, as the trust file is.
+    for ([_][]const u8{ "accepted.json", "runs/1-2", "writer.lock", "held/x" }) |rel| {
+        const state = try std.Io.Dir.path.join(alloc, &.{ root, "control-files", rel });
+        defer alloc.free(state);
+        try std.testing.expectEqual(PathClass.guard_state, try classifyPath(alloc, state));
+    }
     const beside = try std.Io.Dir.path.join(alloc, &.{ root, "agents-notes.txt" });
     defer alloc.free(beside);
     try std.testing.expectEqual(PathClass.free, try classifyPath(alloc, beside));

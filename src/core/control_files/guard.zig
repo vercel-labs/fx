@@ -15,6 +15,7 @@ const observe = @import("observe.zig");
 const compare = @import("compare.zig");
 const plan = @import("plan.zig");
 const put_back = @import("put_back.zig");
+const meet = @import("meet.zig");
 const record = @import("record.zig");
 const run_id = @import("run_id.zig");
 
@@ -353,7 +354,7 @@ pub const Guard = struct {
             .window = window,
             .surface = self.config.surface,
             .restorable = item != .mods and now.complete and slot.accepted.?.complete,
-            .narrowing_removes_guard = item == .hooks_trust or item == .hooks,
+            .narrowing_removes_guard = items.removesGuard(item, result.changed_keys),
         });
         if (result.change == .none or (result.change == .narrows and action == .accept)) {
             slot.replaceAccepted(now);
@@ -497,8 +498,19 @@ pub const Guard = struct {
                 continue;
             }
             differs = true;
+            // Any process of the person's can write the record, so while the person has not decided, loaders get
+            // only what the record and the disk both allow, never a grant of the record's alone.
+            var both = if (window == .after_unclean_exit) try fromEntries(self.gpa, try meet.narrower(arena, item, entries, now.entries)) else null;
+            errdefer if (both) |*value| value.deinit();
             slot.replaceAccepted(try fromEntries(self.gpa, entries));
             try self.carryOut(arena, out, item, &now, result, window, 0);
+            if (both) |value| {
+                both = null;
+                if (slot.state == .accepted) {
+                    var unused = value;
+                    unused.deinit();
+                } else slot.replaceAccepted(value);
+            }
         }
         self.forgetPastIfAnswered();
         // Saved with the marker, at the first agent step.
@@ -608,7 +620,7 @@ pub const Guard = struct {
             .window = window,
             .surface = self.config.surface,
             .restorable = item != .mods and now.complete and accepted.complete,
-            .narrowing_removes_guard = item == .hooks_trust or item == .hooks,
+            .narrowing_removes_guard = items.removesGuard(item, result.changed_keys),
         };
         const action = plan.plan(facts);
         debug_trace.logf("control_files", "change item={s} change={s} window={s} action={s}", .{ @tagName(item), @tagName(result.change), @tagName(window), @tagName(action) });
@@ -1922,4 +1934,82 @@ test "a mod tree rewritten in place between turns is held at its load, asked abo
     try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
     _ = try guard.answer(arena, asked.questions[0].id, true);
     try std.testing.expect(guard.mayLoadMod("m"));
+}
+
+test "the agent turning hooks off removes a guard and is put back; the person turning them off between turns is taken" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    const on = "{\"experimental\":{\"hooks\":true}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = on });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    _ = try guard.check(arena);
+
+    for ([_][]const u8{ "{\"experimental\":{\"hooks\":false}}", "{}" }) |off| {
+        noteAgentStep();
+        try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = off });
+        noteAgentStepEnd();
+        // Not taken: put back, so what fx derives again has the hooks on.
+        const put = try guard.check(arena);
+        try std.testing.expectEqual(@as(usize, 1), put.notices.len);
+        try std.testing.expectEqual(NoticeAction.put_back, put.notices[0].action);
+        var buffer: [256]u8 = undefined;
+        const back = try std.json.parseFromSliceLeaky(std.json.Value, arena, try tmp.dir.readFile(io, "home/.fx/settings.json", &buffer), .{});
+        try std.testing.expect(back.object.get("experimental").?.object.get("hooks").?.bool);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{\"experimental\":{\"hooks\":false}}" });
+    const taken = try guard.check(arena);
+    try std.testing.expectEqual(NoticeAction.narrowed, taken.notices[0].action);
+    try std.testing.expect(taken.reapply.contains(.hooks));
+}
+
+test "after an unclean exit a record that trusts more than the disk is no authority: loaders get what both allow" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[\"/real\"]}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = try record.folder(arena, root);
+    for ([_][]const u8{ "{\"version\":1,\"folders\":[]}", "{\"version\":1,\"folders\":[\"/real\",\"/other\"]}" }) |disk| {
+        // A record that also trusts /evil, as a process could write it, and a run that ended unclean.
+        var lists: [item_count]?[]const observe.Entry = @splat(null);
+        const forged = [_]observe.Entry{.{ .rel = "", .kind = .file, .bytes = "{\"version\":1,\"folders\":[\"/real\",\"/evil\"]}", .stat = zero_stat }};
+        lists[@backingInt(Item.hooks_trust)] = &forged;
+        try record.writeAccepted(alloc, folder, &lists);
+        const stale = try record.writeMarker(alloc, folder, .{ .pid = 999_999_999, .start = 7 });
+        defer alloc.free(stale);
+        try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = disk });
+
+        const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
+        defer guard.deinit();
+        try guard.checkAndKeep(arena);
+        switch (try guard.acceptedBytes(alloc, .hooks_trust)) {
+            .bytes => |bytes| {
+                defer alloc.free(bytes);
+                try std.testing.expect(std.mem.find(u8, bytes, "/evil") == null);
+            },
+            .disk, .absent => {},
+        }
+        record.removeMarker(stale);
+    }
 }

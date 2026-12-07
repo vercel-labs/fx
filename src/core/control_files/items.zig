@@ -104,6 +104,26 @@ pub const AppliedSet = std.EnumSet(Applied);
 /// What fx derives again when `item`'s accepted state changes in `changed_keys` (the guarded keys of a settings file;
 /// empty for a whole file). Profiles and mods are read at each load, and the sandbox rules once at the start, from the
 /// accepted state, so nothing of them waits here.
+/// Whether the loader of `item` refuses the file when the group or others can write it, so another account cannot add
+/// trust: the guard keeps no bytes of such a file either.
+pub fn othersMayNotWrite(item: Item) bool {
+    return item == .hooks_trust;
+}
+
+/// Whether a narrowing of `item` that changed `changed_keys` turns off or removes a hook or the hooks switch: a guard
+/// the agent may never take away. The trust file (untrust, a disabled hook), the hook files, Claude's hooks, and the
+/// settings' `experimental` (hooks off) and `hooks` keys. Every other narrowing only takes access away. A change
+/// to the sandbox config is always a widening, so it never comes here.
+pub fn removesGuard(item: Item, changed_keys: []const []const u8) bool {
+    return switch (item) {
+        .hooks_trust, .hooks, .claude_settings => true,
+        .settings => for (changed_keys) |key| {
+            if (std.mem.eql(u8, key, "experimental") or std.mem.eql(u8, key, "hooks")) break true;
+        } else false,
+        .mcp, .sandbox, .agents, .mods => false,
+    };
+}
+
 pub fn appliedBy(item: Item, changed_keys: []const []const u8) AppliedSet {
     return switch (item) {
         .settings => blk: {

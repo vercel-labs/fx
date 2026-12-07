@@ -298,12 +298,16 @@ pub fn stateNow(alloc: std.mem.Allocator, snapshot: *const Snapshot, index: usiz
 /// (`tests/tla/control_files/ControlGuard.tla` NoAgentGrantHonored).
 fn loadGuardedTrust(alloc: std.mem.Allocator, trust_file: []const u8) trust.LoadError!trust.Store {
     control_files.checkBeforeLoad();
+    // A trust file fx refuses stays refused, whatever the guard accepted: one that the group or others can write
+    // stops every hook (TrustFileUnsafe), so another account cannot add trust.
+    try trust.checkFile(trust_file);
     const accepted = control_files.acceptedBytes(alloc, .hooks_trust) catch return error.OutOfMemory;
     return switch (accepted) {
         .disk => trust.load(alloc, trust_file),
         .absent => .{},
         .bytes => |bytes| blk: {
             defer alloc.free(bytes);
+            if (bytes.len > trust.max_file_bytes) break :blk error.TrustFileInvalid;
             break :blk trust.parse(alloc, bytes);
         },
     };
@@ -1324,4 +1328,33 @@ test "profile hooks written after the control-file guard's check never load, fro
     var snapshot = try load(alloc, .{ .home = home, .workspace_root = work });
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
+}
+
+test "with the control-file guard running, a trust file the group or others can write stops every hook, at its first read and after the guard took it" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    const trust_bytes = "{\"version\":1,\"folders\":[\"/w\"]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = trust_bytes });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const trust_file = try trust.path(alloc, home);
+    defer alloc.free(trust_file);
+
+    // Another account can write it from the start: the guard keeps no bytes of it, and the read refuses it.
+    try tmp.dir.setFilePermissions(io, "home/.fx/hooks-trust.json", std.Io.File.Permissions.fromMode(0o666), .{});
+    control_files.startLookingForTest(alloc, home);
+    try std.testing.expectError(error.TrustFileUnsafe, loadGuardedTrust(alloc, trust_file));
+    control_files.stop();
+
+    // Private when the guard takes it, then opened to others: refused right before a hook runs.
+    try tmp.dir.setFilePermissions(io, "home/.fx/hooks-trust.json", std.Io.File.Permissions.fromMode(0o600), .{});
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+    var store = try loadGuardedTrust(alloc, trust_file);
+    store.deinit(alloc);
+    try tmp.dir.setFilePermissions(io, "home/.fx/hooks-trust.json", std.Io.File.Permissions.fromMode(0o620), .{});
+    try std.testing.expectError(error.TrustFileUnsafe, loadGuardedTrust(alloc, trust_file));
 }

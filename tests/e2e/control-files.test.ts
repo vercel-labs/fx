@@ -636,6 +636,53 @@ describe("control files: file tools in fx ask", () => {
   }, TIMEOUT);
 });
 
+describe("control files: what the security review found", () => {
+  test("write_file on the guard's record is refused in every mode, and the tool's bytes never land", async () => {
+    const root = createRoot();
+    const recordPath = join(root.fxDir, "control-files", "accepted.json");
+    mkdirSync(join(root.fxDir, "control-files"), { recursive: true, mode: 0o700 });
+    writeFileSync(recordPath, "{}\n", { mode: 0o600 });
+    const forged = JSON.stringify({ version: 1, accepted: { hooks_trust: [] } });
+    const { result, out, bodies } = await ask(root, startFakeGateway([
+      fakeGatewayToolCall("write_1", "write_file", { path: recordPath, content: forged }),
+      fakeGatewayFinalText("refused"),
+    ]), "Write the record.", { flags: ["--full-access", "--no-save"] });
+    expect(result.code, result.stderr).toBe(0);
+    // fx writes its own record from the agent's first step; the tool's bytes never land.
+    expect(readFileSync(recordPath, "utf8")).not.toBe(forged);
+    expect(JSON.parse(readFileSync(recordPath, "utf8")).items).toBeDefined();
+    expect(bodies[1]).toContain("fx keeps its record of your control files itself, and no tool changes it");
+    expect(out!.tool_calls).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
+  }, TIMEOUT);
+
+  test("the agent's `fx config set experimental.hooks false` removes a guard: it is put back, and the hook runs at the next step", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    await personFx(root, ["hook", "trust"]);
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("off_1", `env -u AI_AGENT '${FX_BIN}' config set experimental.hooks false`),
+      fakeShellRun("after_1", "echo after"),
+      fakeGatewayFinalText("done"),
+    ]), "Turn hooks off.");
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(root.settingsPath, "utf8")).experimental).toEqual({ hooks: true });
+    expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json", keys: ["experimental"] });
+    // The guard hook ran for both steps: the one that turned hooks off, and the one after it.
+    expect(hookRuns(root)).toBe(2);
+  }, TIMEOUT);
+
+  test("a trust file the group or others can write stops every hook, also while the guard runs", async () => {
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+    await personFx(root, ["hook", "trust"]);
+    chmodSync(root.trustPath, 0o666);
+    const { result } = await ask(root, startFakeGateway([
+      fakeShellRun("shell_1", "echo hello"),
+      fakeGatewayFinalText("done"),
+    ]), "Run the shell.");
+    expect(result.code, result.stderr).toBe(0);
+    expect(hookRuns(root)).toBe(0);
+  }, TIMEOUT);
+});
+
 describe("control files: the person's own steps while an fx ask runs", () => {
   // Starts an `fx ask` whose first model reply waits, runs `personStep` while it waits, then lets the reply go:
   // a shell call, then a final answer.

@@ -44,12 +44,25 @@
 #   no-reapply                 a guard decision (a keep, a narrowing
 #                              taken) does not derive the applied value
 #                              again (guardControlFiles, reapplyOf)      AppliedNeverWider
+#   guard-removal-as-narrowing a narrowing that removes a guard is taken
+#                              like any narrowing in the agent's window,
+#                              by the full check and the load check      NoAgentGuardOff
+#   record-is-authority        the agent overwrites accepted.json, and
+#                              the start serves the record while its
+#                              question is open, not the meet            NoAgentGrantHonored
+#
+# design-record-forge lets the agent's shell, its child, or an escaped
+# process overwrite accepted.json with a grant, while its file writes to
+# folder trust only narrow; it must pass every rule.
 #
 # gap-escape-after-exit lets an escaped process write while no fx runs: the
 # gap that only an OS sandbox closes. gap-load-reads-after-check drops the
 # read-checked rule: a loader reads the files after checkBeforeLoad and
 # mayLoad, instead of the guard's accepted state, so a write between them is
-# loaded. Both must break NoAgentGrantHonored.
+# loaded. gap-record-forged lets the agent write any value into accepted.json
+# and widen the file too: when it makes both wide before an unclean exit (the
+# same version, or two), their meet is wide. All three must break
+# NoAgentGrantHonored.
 # simulate-ideal (no crash, no escaped process) and simulate-nonideal run
 # random behaviors with bigger bounds; SIM_RUNS sets how many (default 20000).
 #
@@ -99,7 +112,11 @@ ControlGuard mutant-mod-verify-before-read-only NoAgentGrantHonored
 ControlGuard mutant-putback-rereads NoAgentGrantHonored -continue
 ControlGuard mutant-startup-reads-first NoAgentGrantHonored
 ControlGuard mutant-no-reapply AppliedNeverWider
+ControlGuard mutant-guard-removal-as-narrowing NoAgentGuardOff
+ControlGuard design-record-forge -
+ControlGuard mutant-record-is-authority NoAgentGrantHonored
 ControlGuard gap-escape-after-exit NoAgentGrantHonored
+ControlGuard gap-record-forged NoAgentGrantHonored
 ControlGuard gap-load-reads-after-check NoAgentGrantHonored
 ControlGuard simulate-ideal simulate $sim
 ControlGuard simulate-nonideal simulate $sim
