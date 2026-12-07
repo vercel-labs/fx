@@ -1019,19 +1019,37 @@ class SessionStoreTests(unittest.TestCase):
                     'test "t" {\n'
                     "    _ = session.wasm_revision;\n"
                     "}\n"
+                    "fn alias(session: anytype) void {\n"
+                    "    const store = session.sink;\n"
+                    "    const held = store.journal;\n"
+                    "    held.log.dropOutsideWindow(undefined, undefined, undefined);\n"
+                    "}\n"
+                    "fn any(session: anytype) void {\n"
+                    "    switch (session.sink) {\n"
+                    "        inline else => |payload| _ = payload,\n"
+                    "    }\n"
+                    "}\n"
                 ),
-                listed_path: f"fn {listed_name}(active: anytype) void {{\n    _ = active.wasm_state;\n}}\n",
+                # A listed site keeps only the snapshot store's names: a
+                # journal reach there is found too.
+                listed_path: (
+                    f"fn {listed_name}(active: anytype) void {{\n"
+                    "    _ = active.wasm_state;\n"
+                    "    active.sink.journal.log.startYieldClock(null);\n"
+                    "}\n"
+                ),
                 "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    _ = sink.journal.log;\n}\n",
             }
         )
         result = repo.check("session-store")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
-        for line in (1, 3, 6, 7, 8, 13, 16, 17):
+        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
+        self.assertIn(f"{listed_path}:3: ".encode(), result.stderr)
         # A comment, a string that only reads like a name, another .journal,
-        # a test, a listed site, and the sink itself are not.
-        for line in (b"new.zig:19:", b"new.zig:20:", b"new.zig:22:", b"new.zig:25:", f"{listed_path}:".encode(), b"session_sink.zig:"):
+        # a test, a listed site's snapshot field, and the sink itself are not.
+        for line in (b"new.zig:19:", b"new.zig:20:", b"new.zig:22:", b"new.zig:25:", f"{listed_path}:2:".encode(), b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 

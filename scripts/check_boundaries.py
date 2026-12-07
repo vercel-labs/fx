@@ -304,19 +304,29 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 # (`session_sink.zig`): src/acp reaches a session's store through the sink,
 # never past it. A journal's file and its handle: `libfx_journal`,
 # `libfxJournal`, `Journaled`, and the sink's journal case, read, matched, or
-# built (`sink.journal`, `.journal.log`, `.journal =>`, `.journal = .{`, and
-# `@field` of it). The snapshot store's file and its fields on the session:
-# `js_host_session_store`, `.wasm_state`, `.wasm_revision`.
-SESSION_STORE_NAMES = (
+# built: a `.journal` field read after a name, `)` or `]`, however the sink
+# was named first (`sink.journal`, `store.journal`, `.journal.log`), a
+# `.journal =>` prong, a `.journal = .{` literal, `@field` of it, and a
+# switch over the sink itself, whose `inline else` takes any case. No site
+# may keep any of these.
+SESSION_JOURNAL_NAMES = (
     r"\blibfx_?[jJ]ournal\b",
     r"\bJournaled\b",
-    r"\bsink\s*\.\s*journal\b",
+    r"(?<=[\w)\]])\s*\.\s*journal\b(?!\s*\()",
     r"\.\s*journal\s*\.\s*log\b",
     r"\.journal\s*=>",
     r"\.journal\s*=\s*\.\{",
-    r"@field\s*\([^,]*,\s*\"(?:journal|v2|wasm_state|wasm_revision)\"",
+    r"@field\s*\([^,]*,\s*\"(?:journal|v2)\"",
+    r"\bswitch\s*\([^()]*\bsink\s*\)",
+)
+
+# The snapshot store's file and its fields on the session:
+# `js_host_session_store`, `.wasm_state`, `.wasm_revision`, and `@field` of
+# them. Until sink PR 3b, the sites on the list below may keep them.
+SESSION_SNAPSHOT_NAMES = (
     r"\bjs_host_session_store\b",
     r"\.\s*wasm_(?:state|revision)\b",
+    r"@field\s*\([^,]*,\s*\"(?:wasm_state|wasm_revision)\"",
 )
 
 # The top-level declarations of src/acp that still reach the snapshot store
@@ -606,10 +616,20 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         ),
         Scan(
             "src/acp",
-            SESSION_STORE_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no store's "
-            "file, field, or case here, so no code holds a journal or writes a snapshot past the sink (RULES.md R6.6). "
-            "Call the sink. The snapshot store's sites in the rule's list move behind the sink in sink PR 3b:",
+            SESSION_JOURNAL_NAMES,
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no journal's "
+            "file, handle, or case here, so no code holds a journal or appends to one past the sink (RULES.md R6.6). "
+            "Call the sink:",
+            view="code_and_strings",
+            outside_tests=True,
+            multiline=True,
+        ),
+        Scan(
+            "src/acp",
+            SESSION_SNAPSHOT_NAMES,
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no snapshot "
+            "store's file or field here, so no code writes a snapshot past the sink (RULES.md R6.6). Call the sink. "
+            "The snapshot store's sites in the rule's list move behind the sink in sink PR 3b:",
             view="code_and_strings",
             outside_tests=True,
             allowed_in=SESSION_STORE_SITES_BEFORE,
