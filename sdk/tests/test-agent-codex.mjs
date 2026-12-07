@@ -7,7 +7,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory, supportsJspi } from "../node.js";
-import { redirectingIssuer } from "./redirecting-issuer.mjs";
+import { opaqueRedirect, redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const backend = process.argv[2] || "native";
 if (!new Set(["native", "wasm"]).has(backend)) throw new Error("usage: test-agent-codex.mjs [native|wasm]");
@@ -304,18 +304,33 @@ for (const status of [302, 307]) {
 
 // 8. A refresh carries the refresh token in its body, and a 307 keeps the
 // body, so the refresh never follows a redirect: it fails, the redirect's
-// target hears nothing, and no reply is sent on the expiring token.
-{
+// target hears nothing, and no reply is sent on the expiring token. The
+// refused refresh fails its request without a transport retry, so each
+// request that needed a refresh (the model list and the reply) sends the
+// refresh token once, also when the browser answers with an opaque redirect
+// or the host's fetch follows the redirect to its target.
+for (const host of ["refused", "opaque", "followed"]) {
   const issuer = await redirectingIssuer({ access_token: jwt("redirected", tenDays), refresh_token: "rt-redirected", expires_in: tenDays });
+  const redirect = host === "refused" ? issuer.send : host === "opaque" ? opaqueRedirect : issuer.follow;
   const world = codexWorld({ refreshedToken: jwt("unused", tenDays) });
   const shown = [];
+  let refreshes = 0;
   try {
     const outcome = await runTurn({
-      fetch: (input, init) => String(input?.url ?? input) === "https://auth.openai.com/oauth/token" ? issuer.send(input, init) : world.fetch(input, init),
+      fetch: (input, init) => {
+        if (String(input?.url ?? input) !== "https://auth.openai.com/oauth/token") return world.fetch(input, init);
+        refreshes += 1;
+        return redirect(input, init);
+      },
       onEvent: (event) => shown.push(event),
       credentials: () => ({ accessToken: jwt("expiring", 60), refreshToken: "rt-1" }),
     }).catch((error) => ({ error }));
-    assert.deepEqual(issuer.reached, [], "the refresh token must not reach the redirect's target");
+    const requests = shown.filter((event) => event.type === "transport.start" && event.endpoint.startsWith("https://chatgpt.com/backend-api/codex/"));
+    assert.deepEqual(requests.map((event) => event.method), ["GET", "POST"], `${host}: the model list and the reply are each sent once`);
+    assert.equal(refreshes, requests.length, `${host}: each request sends the refresh token once`);
+    const retried = new Set(shown.filter((event) => event.type === "transport.retry").map((event) => event.attempt));
+    assert.deepEqual(requests.filter((event) => retried.has(event.attempt)), [], `${host}: a refused refresh is never retried`);
+    assert.equal(issuer.reached.length, host === "followed" ? requests.length : 0, `${host}: the redirect's target hears at most one refresh for each request`);
     assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", "the turn fails without a refresh");
     assert.equal(replyRequests(world.log).length, 0, "nothing is sent on the expiring credentials");
     assert.ok(shown.some((event) => event.type === "transport.error"), "the refresh fails the request");
