@@ -15,6 +15,7 @@ const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const process_door = @import("process_door.zig");
+const process_group = @import("../shared/process_group.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1398,6 +1399,9 @@ pub const Runtime = struct {
                     };
                 }
             }
+            // A shared owner or a stop helper that exited is reaped here, at
+            // least once a second, so none stays a zombie while fx runs.
+            process_group.reapOutliving();
             r.expireLogins();
             r.endLogouts();
             r.retryRefreshes();
@@ -4015,7 +4019,7 @@ fn serveOwner(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Va
 
 /// Waits until an owner answers on `home`'s socket.
 fn waitForOwner(home: []const u8) !void {
-    const path = try std.Io.Dir.path.join(testing.allocator, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(testing.allocator, home);
     defer testing.allocator.free(path);
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {

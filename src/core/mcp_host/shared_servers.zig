@@ -13,6 +13,7 @@ const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const owner_client = @import("owner_client.zig");
 const owner_wire = @import("owner_wire.zig");
 const share_key = @import("share_key.zig");
@@ -387,6 +388,9 @@ pub const Shared = struct {
     fn handleDisconnect(s: *Shared) void {
         if (!s.client.isClosed() or s.disconnected) return;
         s.disconnected = true;
+        // An owner that died is this session's child until it is waited for;
+        // one not yet exited is reaped on a later pass of the runtime.
+        process_group.reapOutliving();
         for (s.slots.items) |*slot| slot.registered = false;
         s.buildSlackEvents();
         // The lost calls are the runtime's to end: it hears now, not at its
@@ -755,7 +759,7 @@ fn serveOnThread(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic
 }
 
 fn waitForSocket(alloc: Allocator, home: []const u8) ![]u8 {
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (std.Io.Clock.awake.now(testing.io).toMilliseconds() < deadline) {
         const address = std.Io.net.UnixAddress.init(path) catch return error.NameTooLong;
@@ -1220,7 +1224,7 @@ test "a refused call ends as never run, and the other calls stay in flight" {
     const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
     defer alloc.free(run);
     try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
-    const path = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name, owner.socket_name });
+    const path = try owner.socketPathForTest(alloc, home);
     defer alloc.free(path);
     var stop: std.Io.Event = .unset;
     const thread = try std.Thread.spawn(.{}, welcomingOwner, .{ testing.io, path, &stop });

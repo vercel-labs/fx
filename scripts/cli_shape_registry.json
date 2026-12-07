@@ -331,6 +331,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_MCP_OWNER_BUILD": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_OAUTH_ISSUER_URL": {
       "job": "test",
       "stability": "internal"

@@ -245,7 +245,7 @@ describe("eval helpers", () => {
       expect(homesBefore.has(basename(evalHome))).toBe(false);
 
       for (const home of [isolatedHome, evalHome]) {
-        const macSocketPath = join("/private/tmp", basename(home), ".fx", "run", "mcp-owner-v2.sock");
+        const macSocketPath = join("/private/tmp", basename(home), ".fx", "run", "mcp-owner-0123456789.sock");
         expect(macSocketPath.length).toBeLessThanOrEqual(MAX_MACOS_OWNER_SOCKET_PATH);
       }
     } finally {
