@@ -70,14 +70,16 @@ const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
-const profiles = @import("core/profiles/profiles.zig");
+const profiles = @import("host/profiles/profile_loader.zig");
 const app_workspace_runtime = @import("core/app/app_workspace_runtime.zig");
 const terminal_clipboard_runtime = @import("core/app/terminal_clipboard_runtime.zig");
 const app_callbacks = @import("core/app/app_callbacks.zig");
 const app_commands = @import("core/app/app_commands.zig");
 const trace_report = @import("core/app/trace_report.zig");
 const change_tracker_mod = @import("core/workspace/change_tracker.zig");
-const context_contract = @import("core/workspace/context_contract.zig");
+const context_contract = @import("libfx/lib.zig").workspace.context_contract;
+const trace_sink = @import("libfx/lib.zig").trace_sink;
+const diagnostics = @import("core/workspace/diagnostics.zig");
 const statusline_identity = @import("core/workspace/statusline_identity.zig");
 const collections = @import("shared").collections;
 const agent_steps = @import("core/config/agent_steps.zig");
@@ -136,7 +138,7 @@ const shell_snapshot = @import("core/terminal/shell_snapshot.zig");
 const command_runner = @import("core/execution/command_runner.zig");
 const command_admission = @import("libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("host/permissions/auto_classifier.zig");
-const auto_classifier_context = @import("host/permissions/auto_classifier_context.zig");
+const auto_classifier_context = @import("libfx/lib.zig").auto_classifier_context;
 const agent_runtime = @import("libfx/lib.zig").agent_runtime;
 const assistant_presentation = @import("host/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
@@ -4379,6 +4381,7 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
     }
     io_mod.setIo(init.io);
     io_mod.setEnvironMap(init.environ_map);
+    installTraceSink();
     const alloc = std.heap.c_allocator;
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer args.deinit();
@@ -4420,7 +4423,15 @@ pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char)
     return 0;
 }
 
+/// The engine's `/trace` records reach `/trace`'s rings. Process-wide, as
+/// `debug_trace` is, so each entry installs it first, before any thread that
+/// can make a model call starts.
+fn installTraceSink() void {
+    _ = trace_sink.install(&diagnostics.sink);
+}
+
 fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !void {
+    installTraceSink();
     // Before any mode reads the environment or starts a program, so none inherits the terminal's token.
     ui_program_resume.takeToken(c_envp);
     if (c_argc > 0) ui_program_resume.rememberProgramName(c_argv[0]);
@@ -6149,7 +6160,7 @@ test {
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
-    _ = @import("core/workspace/context_contract.zig");
+    _ = @import("libfx/lib.zig").workspace.context_contract;
     _ = @import("core/workspace/subagent_turn_metrics.zig");
     _ = @import("core/workspace/output_limit_metrics.zig");
     _ = @import("core/workspace/workspace_access.zig");
@@ -6287,8 +6298,9 @@ test {
     _ = @import("core/agents/agents.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/host_record.zig");
-    _ = @import("core/profiles/profiles.zig");
-    _ = @import("core/profiles/started_with.zig");
+    _ = @import("host/profiles/profile_loader.zig");
+    _ = @import("libfx/profiles/profiles.zig");
+    _ = @import("libfx/profiles/profiles.zig").started_with;
     _ = @import("core/input/file_completion_state.zig");
     _ = @import("gateway/vercel_protocol.zig");
     _ = @import("core/gateway/provider_set.zig");
@@ -10017,7 +10029,7 @@ const IdleSubagentHost = struct {
     const authority = @import("libfx/lib.zig").subagent_authority;
 
     fn create(alloc: Allocator, parent: *@import("libfx/lib.zig").subagent_child_state.TestParent) !*subagent_tool_host.Runtime {
-        return subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = resolve }, .{ .run_fn = run });
+        return subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = resolve }, .{ .run_fn = run }, profiles.loadForSocket);
     }
 
     fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -11202,7 +11214,7 @@ test "a subagent's always approval reaches its instance's list at once, for main
     const arena = arena_state.allocator();
 
     // The grants a file change's approval offers: the workspace tree.
-    const file_grants = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", "/tmp/workspace/app/page.tsx", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
+    const file_grants = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", "/tmp/workspace/app/page.tsx", .path_create_parent, shell_snapshot.processOwner().approvalEpoch(), false);
     try std.testing.expect(file_grants.len > 0);
 
     // They are in the list when the call returns, before the event that
@@ -11617,7 +11629,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
     defer parent.deinit();
     // The host the subagent runs on. Its owner messages the subagent once, so
     // the subagent exists and is idle.
-    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Child.resolve }, .{ .run_fn = Child.run });
+    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Child.resolve }, .{ .run_fn = Child.run }, profiles.loadForSocket);
     defer parent_host.deinit();
     var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
     defer request.deinit(alloc);
@@ -11738,7 +11750,7 @@ test "the restart's queued-work check names the subagent on screen while its par
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run });
+    const parent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AnsweringReviewer.resolve }, .{ .run_fn = AnsweringReviewer.run }, profiles.loadForSocket);
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
     try AnsweringReviewer.waitQuiet(parent_host);
@@ -11795,7 +11807,7 @@ test "a message to a persistent subagent not opened in this process is refused w
         .context = &app,
         .run_fn = AnsweringReviewer.run,
         .restart_waits_fn = App.subagentRestartWaits,
-    });
+    }, profiles.loadForSocket);
     defer parent_host.deinit();
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-1");
     try AnsweringReviewer.waitQuiet(parent_host);

@@ -15,7 +15,7 @@ const agent_frame = @import("shared").agent_frame;
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const model_contract = @import("model_contract.zig");
-const profiles = @import("../../core/profiles/profiles.zig");
+const profiles = @import("../profiles/profiles.zig");
 const types = @import("shared").types;
 
 const Allocator = std.mem.Allocator;

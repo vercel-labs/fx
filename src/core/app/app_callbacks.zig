@@ -10,6 +10,7 @@ const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
+const permission_targets = @import("../../host/permissions/permission_targets.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -33,6 +34,7 @@ const diff_mod = @import("shared").diff;
 const file_mutation = @import("../../host/tools/file_mutation.zig");
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tool_admission = @import("../../host/tools/tool_admission.zig");
+const profile_loader = @import("../../host/profiles/profile_loader.zig");
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const gateway_error_format = @import("shared").gateway_error_format;
 const execution_memory = @import("../../libfx/lib.zig").execution_memory;
@@ -370,6 +372,10 @@ pub fn Bindings(comptime App: type) type {
                 .request_tool_permission = agentRequestToolPermission,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
                 .permission_target_for_call = agentPermissionTargetForCall,
+                .resolve_call_targets = permission_targets.resolveCallTargets,
+                .describe_target_failure = tool_admission.describeTargetFailure,
+                .load_profile = profile_loader.loadForSocket,
+                .prepare_file_mutation = tool_admission.prepareFileMutation,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
                 .propagate_history_turn = agentPropagateHistoryTurn,
@@ -1249,10 +1255,10 @@ pub fn Bindings(comptime App: type) type {
             return app.dynamicToolAvailable(agent, name, advertised_dynamic_tool_names);
         }
 
-        fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+        fn agentPermissionTargetForCall(ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !tool_admission.PermissionTarget {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.permissionTargetForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names);
+            return tool_admission.permissionTargetAnswer(try app.permissionTargetForCallWithAdvertised(agent, arena, call, advertised_dynamic_tool_names));
         }
 
         fn agentExecuteToolCall(
@@ -4062,6 +4068,10 @@ fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindi
         .dynamic_tool_available = if (comptime @hasDecl(App, "dynamicToolAvailable")) B.agentDynamicToolAvailable else null,
         .subagent_status_renderer = B.subagentStatusRenderer(agent),
         .permission_target_for_call = B.agentPermissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
+        .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
+        .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = B.agentExecuteToolCall,
         .publish_committed_file_handoff = B.agentPublishCommittedFileHandoff,
         .propagate_history_turn = B.agentPropagateHistoryTurn,

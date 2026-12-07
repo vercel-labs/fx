@@ -27,10 +27,10 @@ const session_codec = @import("../../session/session.zig").session_codec;
 const result_store = @import("../../session/session.zig").result_store;
 const debug_trace = @import("shared").debug_trace;
 const gateway_error_format = @import("shared").gateway_error_format;
-const diagnostics = @import("../../../core/workspace/diagnostics.zig");
+const trace_records = @import("trace_records.zig");
 const mem_utils = @import("shared").mem_utils;
 const text_utils = @import("shared").text_utils;
-const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../tools/tools.zig").file_mutation_contract;
 const io_mod = @import("shared").io;
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("shared").target;
@@ -43,15 +43,16 @@ const model_tool_schema = @import("../../tools/tools.zig").model_tool_schema;
 const command_result_mapping = @import("../../tools/tools.zig").command_result_mapping;
 const tooling_presentation = @import("../../tools/tools.zig").tool_presentation;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
-const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
+const file_mutation_preparation = @import("../file_mutation_preparation.zig");
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_args = @import("../../tools/tools.zig").tool_args;
 const hooks = @import("../../hooks/hooks.zig");
 const command_environment = @import("../../../core/execution/command_environment.zig");
-const context_contract = @import("../../../core/workspace/context_contract.zig");
+const context_contract = @import("../../workspace/workspace.zig").context_contract;
 const tool_preparation = @import("../tool_preparation.zig");
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
-const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
-const auto_classifier_context = @import("../../../host/permissions/auto_classifier_context.zig");
+const review_contract = @import("review_contract.zig");
+const auto_classifier_context = @import("auto_classifier_context.zig");
 const subagent_model_contract = @import("../../subagent/subagent.zig").model_contract;
 const subagent_reports = @import("../../subagent/subagent.zig").reports;
 
@@ -3024,6 +3025,7 @@ const LiveTargetFailure = struct {
 
 fn resolveLiveToolAuthority(
     deps: *const AgentRuntimeDeps,
+    walks: ?*runtime_tool_admission.CallTargetWalks,
     arena: Allocator,
     call: ToolCall,
     workspace_root: []const u8,
@@ -3031,18 +3033,19 @@ fn resolveLiveToolAuthority(
     target_override: ?[]const u8,
 ) !LiveToolAuthorityResolution {
     const provider = deps.live_tool_authority orelse unreachable;
-    const target = target_override orelse
-        deps.permission_target_for_call(
-            deps.ctx,
-            arena,
-            call,
-            advertised_dynamic_tool_names,
-        ) catch |err| {
-        const failure = (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return err;
-        debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
-        return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
+    const target = target_override orelse walked: {
+        const answer = if (walks) |known|
+            known.get(deps, call, advertised_dynamic_tool_names)
+        else
+            deps.permission_target_for_call(deps.ctx, arena, call, advertised_dynamic_tool_names);
+        const walked_target = answer catch |err| {
+            const failure = (try deps.describeTargetFailure(arena, call, err)) orelse return err;
+            debug_trace.logf("permission", "event=live_authority_target_failure call_id={s} tool_name={s} err={s}", .{ call.id, call.name, @errorName(err) });
+            return .{ .tool_failure = .{ .model = failure.model, .display = failure.display } };
+        };
+        break :walked walked_target.path;
     };
-    const target_kind = try tooling_tool_admission.permissionTargetKindForCallWithRegistry(
+    const target_kind = try call_permission.permissionTargetKindForCallWithRegistry(
         deps.tool_registry,
         arena,
         call,
@@ -3387,7 +3390,7 @@ noinline fn preparedCandidateClassificationComplete(
 
 fn preparedFileMutationTargetMatches(
     maybe_preparation: ?*tool_preparation.Result,
-    prepared: tooling_tool_admission.PreparedFileMutationCall,
+    prepared: file_mutation_preparation.PreparedFileMutationCall,
 ) bool {
     const preparation = maybe_preparation orelse return false;
     return switch (preparation.*) {
@@ -3413,7 +3416,7 @@ const PreparedCallFreshness = enum {
 };
 
 fn fileMutationAdmissionFreshness(
-    admission: tooling_tool_admission.FileMutationExecutionPreparation,
+    admission: file_mutation_preparation.FileMutationExecutionPreparation,
     preparation: ?*tool_preparation.Result,
 ) PreparedCallFreshness {
     return switch (admission) {
@@ -3441,6 +3444,7 @@ fn preparedCallApplicableTargetsFreshness(
             arena,
             call,
             deps.tool_registry,
+            deps.callTargetResolver(),
             config.workspace_root,
             config.access_scope,
             candidate,
@@ -3592,6 +3596,7 @@ fn lateTargetResolution(
         arena,
         tool_call,
         deps.tool_registry,
+        deps.callTargetResolver(),
         config.workspace_root,
         config.access_scope,
         stale_candidate,
@@ -3691,16 +3696,16 @@ const replaced_rules_preface = "The rules below replace the earlier copy from th
 /// The notes design's commit (D93): records the delivery and queues the
 /// selected rules as a context note, which joins the turn after this step's
 /// results. Takes `selected.content`. The note keeps each delivered file with
-/// its stamp from `instruction_files`, which read it, so a later turn counts
-/// an unchanged file as delivered. When a file changed since an earlier note,
-/// the note says it replaces that copy. Reminders for rules an earlier turn
+/// its stamp from the host's provider in `registry`, which read it, so a
+/// later turn counts an unchanged file as delivered. When a file changed
+/// since an earlier note, the note says it replaces that copy. Reminders for rules an earlier turn
 /// delivered follow in a note of their own, without sources, and leave
 /// `remind_sources` for this turn.
 fn commitContextNote(
     arena: Allocator,
     pending_notes: *std.ArrayList(ChatMessage),
     context_delivery_state: *context_contract.DeliveryState,
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     selected: *context_contract.ProviderContext,
     replaced_sources: []const []const u8,
     remind_sources: *std.ArrayList([]const u8),
@@ -3709,7 +3714,7 @@ fn commitContextNote(
         if (TestHooks.context_gate_commit) |hook| try hook();
     }
     if (selected.content != null) {
-        try commitRulesNote(arena, pending_notes, context_delivery_state, instruction_files, selected, replaced_sources);
+        try commitRulesNote(arena, pending_notes, context_delivery_state, registry, selected, replaced_sources);
     } else {
         try context_delivery_state.commit(arena, selected);
     }
@@ -3724,7 +3729,7 @@ fn commitRulesNote(
     arena: Allocator,
     pending_notes: *std.ArrayList(ChatMessage),
     context_delivery_state: *context_contract.DeliveryState,
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     selected: *context_contract.ProviderContext,
     replaced_sources: []const []const u8,
 ) Allocator.Error!void {
@@ -3732,7 +3737,7 @@ fn commitRulesNote(
     const sources = try arena.alloc(types.ContextNoteSource, selected.delivered_sources.len);
     var replaces = false;
     for (selected.delivered_sources, sources) |source, *dest| {
-        dest.* = .{ .path = try arena.dupe(u8, source), .stamp = instruction_files.sourceStamp(arena, source) };
+        dest.* = .{ .path = try arena.dupe(u8, source), .stamp = registry.sourceStamp(arena, source) };
         if (containsString(replaced_sources, source)) replaces = true;
     }
     const text = if (replaces) try std.mem.concat(arena, u8, &.{ replaced_rules_preface, content }) else content;
@@ -3788,7 +3793,7 @@ fn queueAttachedFolderRules(
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.emit(.{ .context_notice = notice });
     const queued_before = pending_notes.items.len;
-    try commitContextNote(arena, pending_notes, context_delivery_state, registry.instruction_files, &selected, replaced_sources, remind_sources);
+    try commitContextNote(arena, pending_notes, context_delivery_state, registry, &selected, replaced_sources, remind_sources);
     debug_trace.logf("context", "attached folder rules images={d} files={d} omitted={d} notes_queued={d}", .{
         images.len,
         attached.targets.len,
@@ -3798,7 +3803,7 @@ fn queueAttachedFolderRules(
 }
 
 /// Counts each instruction file a saved note delivered as delivered when the
-/// file has not changed since, by its stamp from `instruction_files`, so the
+/// file has not changed since, by the stamp `registry` gives, so the
 /// gate does not deliver it again (D93). A changed or missing file goes to
 /// `replaced` instead, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
@@ -3809,7 +3814,7 @@ fn seedNoteDeliveredSources(
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
     remindable: *std.ArrayList([]const u8),
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     history: []const types.HistoryTurn,
     recovery: ?types.ExecutionMemory,
 ) Allocator.Error!void {
@@ -3819,9 +3824,9 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, instruction_files, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, registry, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, instruction_files, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, registry, execution.context_notes);
 }
 
 fn seedNoteSources(
@@ -3829,11 +3834,11 @@ fn seedNoteSources(
     state: *context_contract.DeliveryState,
     replaced: *std.ArrayList([]const u8),
     remindable: ?*std.ArrayList([]const u8),
-    instruction_files: context_contract.InstructionFiles,
+    registry: context_contract.Registry,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
     for (notes) |note| for (note.sources) |source| {
-        const current = instruction_files.sourceStamp(arena, source.path);
+        const current = registry.sourceStamp(arena, source.path);
         if (source.stamp == 0 or source.stamp != current) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
                 if (current == 0) "missing" else "changed",
@@ -3850,6 +3855,52 @@ fn seedNoteSources(
         const list = remindable orelse continue;
         if (!containsString(list.items, source.path)) try list.append(arena, try arena.dupe(u8, source.path));
     };
+}
+
+test "a saved note's rules file counts as delivered by the stamp the host's provider gives (D93)" {
+    // The paths are not on this disk: a stat by the engine would find
+    // nothing, so only the host's stamp can count the file as delivered
+    // (`tests/tla/libfx/Sockets.tla` WorkspaceThroughSocket).
+    const Host = struct {
+        var asked: usize = 0;
+        fn stamp(_: Allocator, files: context_contract.InstructionFiles, path: []const u8) u64 {
+            std.debug.assert(files == .filesystem);
+            asked += 1;
+            if (std.mem.eql(u8, path, "/no/such/workspace/AGENTS.md")) return 41;
+            if (std.mem.eql(u8, path, "/no/such/workspace/sub/AGENTS.md")) return 43;
+            return 0;
+        }
+    };
+    var provider = context_contract.empty_provider;
+    provider.stamp_instruction_file_fn = Host.stamp;
+    const registry = context_contract.Registry{ .default_provider = provider };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var sources = [_]types.ContextNoteSource{
+        .{ .path = "/no/such/workspace/AGENTS.md", .stamp = 41 },
+        .{ .path = "/no/such/workspace/sub/AGENTS.md", .stamp = 42 },
+    };
+    const notes = [_]types.PersistedContextNote{.{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &sources }};
+
+    try seedNoteSources(arena, &state, &replaced, &remindable, registry, &notes);
+
+    try std.testing.expectEqual(@as(usize, 2), Host.asked);
+    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings("/no/such/workspace/AGENTS.md", state.delivered_sources.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), replaced.items.len);
+    try std.testing.expectEqualStrings("/no/such/workspace/sub/AGENTS.md", replaced.items[0]);
+
+    // A provider that fills no stamp counts nothing as delivered.
+    const unstamped = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    var unstamped_state: context_contract.DeliveryState = .{};
+    var unstamped_replaced: std.ArrayList([]const u8) = .empty;
+    try seedNoteSources(arena, &unstamped_state, &unstamped_replaced, null, unstamped, &notes);
+    try std.testing.expectEqual(@as(usize, 0), unstamped_state.delivered_sources.items.len);
+    try std.testing.expectEqual(@as(usize, 2), unstamped_replaced.items.len);
 }
 
 fn candidateHasApplicableContextDelta(
@@ -7241,7 +7292,7 @@ pub fn processAgentPrompt(
     // A subagent's turn is recorded for `/trace`, which says which subagent
     // each `subagent_id` in its tool and network records belongs to.
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
-    if (traced_subagent_id != 0) diagnostics.recordSubagentTurnStart(.{
+    if (traced_subagent_id != 0) trace_records.recordSubagentTurnStart(.{
         .subagent_id = traced_subagent_id,
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
@@ -7262,7 +7313,7 @@ pub fn processAgentPrompt(
             }
         }
         if (deps.observer) |observer| observer.endTurn(outcome, if (observed_error) |err| @errorName(err) else null);
-        if (traced_subagent_id != 0) diagnostics.recordSubagentTurnEnd(traced_subagent_id, @tagName(outcome));
+        if (traced_subagent_id != 0) trace_records.recordSubagentTurnEnd(traced_subagent_id, @tagName(outcome));
     }
 
     processQueuedPromptInner(deps, semantic_presentation, effective_lifecycle, effective_config, effective_job, &finalization, agent) catch |err| {
@@ -8287,7 +8338,7 @@ fn buildReviewTurnContext(
     credential: types.CredentialLease,
     target_call_id: []const u8,
     review_attempt_available: bool,
-) permission_auto_classifier.ReviewTurnContext {
+) review_contract.ReviewTurnContext {
     const trusted_root_context = auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
     ) orelse "";
@@ -9370,6 +9421,7 @@ fn processQueuedPromptLoop(
     var local_grants = local_grants_ptr.*;
     var turn_file_mutation_denials: runtime_tool_admission.TurnFileMutationDenials = .{};
     var turn_review_cache: runtime_tool_admission.TurnReviewCache = .{};
+    var call_target_walks: runtime_tool_admission.CallTargetWalks = .{ .alloc = arena };
     var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = deps };
     var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag);
     // A replacement tool output is cut to the same limit as the tool's own output.
@@ -9428,7 +9480,7 @@ fn processQueuedPromptLoop(
         &context_delivery_state,
         &replaced_note_sources,
         &remind_sources,
-        registry.instruction_files,
+        registry,
         job.history,
         if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
     );
@@ -10015,7 +10067,7 @@ fn processQueuedPromptLoop(
             }
             if (image_failure) |reason| switch (reason) {
                 .capability_unknown => {
-                    diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=unknown err=ModelImageCapabilityUnavailable", .{gateway_model});
+                    trace_records.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=unknown err=ModelImageCapabilityUnavailable", .{gateway_model});
                     // The host's error says the image was not sent. A fresh
                     // reading, since resolving capabilities may have made the
                     // first catalog request, says first when the cause is a
@@ -10028,7 +10080,7 @@ fn processQueuedPromptLoop(
                     return error.ModelImageCapabilityUnavailable;
                 },
                 .no_native_image => {
-                    diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
+                    trace_records.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
                     return error.SubscriptionNativeImageUnavailable;
                 },
             };
@@ -12296,7 +12348,7 @@ fn processQueuedPromptLoop(
                 raised,
                 if (lowered_effort) |effort| effort.label() else step_effort.label(),
             });
-            diagnostics.recordOutputLimitStop(.{
+            trace_records.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
                 .turn_id = turn_id,
@@ -12373,7 +12425,7 @@ fn processQueuedPromptLoop(
 
         if (output_limit_action == .end_turn) {
             const calls = cut_reply.?;
-            diagnostics.recordOutputLimitStop(.{
+            trace_records.recordOutputLimitStop(.{
                 .model = job.model,
                 .subagent_id = config.subagent_id,
                 .turn_id = turn_id,
@@ -12888,6 +12940,8 @@ fn processQueuedPromptLoop(
                     .tool_registry = deps.tool_registry,
                     .workspace_root = config.workspace_root,
                     .access_scope = config.access_scope,
+                    .target_resolver = deps.callTargetResolver(),
+                    .file_mutation_preparer = deps.fileMutationPreparer(),
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                     .cancel_flag = config.cancel_flag,
                     .classifiers = .{
@@ -13068,7 +13122,7 @@ fn processQueuedPromptLoop(
                 return;
             }
 
-            commitContextNote(arena, &pending_context_notes, &context_delivery_state, context_registry.instruction_files, &selected, replaced_note_sources.items, &remind_sources) catch |err| {
+            commitContextNote(arena, &pending_context_notes, &context_delivery_state, context_registry, &selected, replaced_note_sources.items, &remind_sources) catch |err| {
                 return settleFailedContextGate(
                     deps,
                     &stream_ctx.provisional_statuses,
@@ -13303,12 +13357,12 @@ fn processQueuedPromptLoop(
                             "call_id={s} tool_name={s}",
                             .{ parallel_call.id, parallel_call.name },
                         );
-                        tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent);
+                        runtime_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent);
                     }
                     const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
                         outcome
                     else
-                        runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call, parallel_review_context, root_action_permission_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
+                        runtime_tool_admission.requestToolPermissionTraced(deps, &call_target_walks, arena, parallel_call, parallel_review_context, root_action_permission_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
                             if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
                             break :blk null;
                         };
@@ -13389,8 +13443,8 @@ fn processQueuedPromptLoop(
                     }
 
                     if (decision == .always) {
-                        const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path, permission_outcome.human_approval.shell_epoch);
+                        const target = try call_target_walks.get(deps, parallel_call, advertised_dynamic_tool_names);
+                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target, permission_outcome.human_approval.shell_epoch);
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -14107,13 +14161,13 @@ fn processQueuedPromptLoop(
                 // missing registry entry keeps the contract's own failure path.
                 (deps.tool_registry.lookup(tool_call.name) == null or
                     deps.tool_registry.lookup(tool_call.name).?.executor_kind != .host);
-            var prepared_file_mutation: ?tooling_tool_admission.PreparedFileMutationCall = null;
+            var prepared_file_mutation: ?file_mutation_preparation.PreparedFileMutationCall = null;
             defer if (prepared_file_mutation) |*prepared| prepared.deinit(arena);
 
             const call_freshness: PreparedCallFreshness = if (is_file_mutation and
                 preparation_batch.preparations[tool_call_index] != null)
             fresh: {
-                const admission = tooling_tool_admission.prepareFileMutationCallForExecution(
+                const admission = deps.prepareFileMutation(
                     arena,
                     tool_call,
                     .{
@@ -14215,6 +14269,7 @@ fn processQueuedPromptLoop(
             var live_authority = if (deps.live_tool_authority != null) live: {
                 const resolved = switch (try resolveLiveToolAuthority(
                     deps,
+                    &call_target_walks,
                     arena,
                     authorityCall(tool_call),
                     config.workspace_root,
@@ -14356,7 +14411,7 @@ fn processQueuedPromptLoop(
             }
             // The review hold decides the call only when nothing before it does.
             if (live_target_failure == null and preserved_denial == null) {
-                if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
+                if (preserved_review_hold) |hold| runtime_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent);
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_target_failure) |failure|
                 .{ .tool_failure = failure.model, .display_output = failure.display }
@@ -14366,6 +14421,7 @@ fn processQueuedPromptLoop(
                 (if (prepared_file_mutation) |*prepared|
                     runtime_tool_admission.requestPreparedFileMutationPermissionTraced(
                         deps,
+                        &call_target_walks,
                         arena,
                         execution_call,
                         prepared,
@@ -14380,6 +14436,7 @@ fn processQueuedPromptLoop(
                 else
                     runtime_tool_admission.requestToolPermissionTraced(
                         deps,
+                        &call_target_walks,
                         call_allocator,
                         execution_call,
                         review_context,
@@ -14441,8 +14498,12 @@ fn processQueuedPromptLoop(
                 !permission_result.decision.isDenied() and
                 deps.live_tool_authority != null)
             {
+                // After the prompt, the target is walked again, fresh: a target
+                // that fails now settles the call with no effect. This walk is
+                // not kept, so the grant still reads the first walk.
                 const refreshed = switch (try resolveLiveToolAuthority(
                     deps,
+                    null,
                     arena,
                     tool_call,
                     config.workspace_root,
@@ -14475,6 +14536,7 @@ fn processQueuedPromptLoop(
                     return error.MissingToolExecutionAuthority;
                 const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
                     deps,
+                    &call_target_walks,
                     call_allocator,
                     execution_call,
                     review_context,
@@ -14718,7 +14780,7 @@ fn processQueuedPromptLoop(
                 );
                 return error.MissingToolExecutionAuthority;
             };
-            if (try tooling_tool_admission.callUsesCommandAuthority(
+            if (try call_permission.callUsesCommandAuthority(
                 deps.tool_registry,
                 call_allocator,
                 tool_call,
@@ -14783,13 +14845,13 @@ fn processQueuedPromptLoop(
                             &local_grants,
                             config.workspace_root,
                             tool_call,
-                            target.canonical_path,
+                            .{ .path = target.canonical_path, .is_folder = target.identity.kind == .directory },
                             permission_outcome.human_approval.shell_epoch,
                         );
                     }
                 } else {
-                    const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path, permission_outcome.human_approval.shell_epoch);
+                    const target = try call_target_walks.get(deps, tool_call, advertised_dynamic_tool_names);
+                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target, permission_outcome.human_approval.shell_epoch);
                 }
             }
 
@@ -16036,6 +16098,10 @@ test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_outp
 }
 
 test "file mutation execution freshness gives true reasons for host tools and decode failures" {
+    // The fake host prepares the changes; the host's own preparation of the
+    // same calls is twinned in src/host/permissions/permission_targets_twins.zig.
+    const fake_disk = @import("tests/fake_disk.zig");
+    var fake_host: u8 = 0;
     const builtin_tools = @import("../../../builtins/tools.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -16080,7 +16146,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
         .irreversible_fn = HostHooks.irreversible,
     }};
 
-    const host_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+    const host_admission = try fake_disk.prepareFileMutationCall(&fake_host, arena, .{
         .id = "host_write",
         .name = "write_file",
         .arguments_json = "{\"path\":\"ignored.txt\"}",
@@ -16096,7 +16162,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
         host_reason.model_output,
     );
 
-    const parse_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+    const parse_admission = try fake_disk.prepareFileMutationCall(&fake_host, arena, .{
         .id = "bad_json",
         .name = "write_file",
         .arguments_json = "{",
@@ -16112,7 +16178,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
         parse_reason.model_output,
     );
 
-    const missing_admission = try tooling_tool_admission.prepareFileMutationCallForExecution(arena, .{
+    const missing_admission = try fake_disk.prepareFileMutationCall(&fake_host, arena, .{
         .id = "missing_edit",
         .name = "edit_file",
         .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}",
@@ -16175,6 +16241,7 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
 
     const plain_res = try resolveLiveToolAuthority(
         &deps,
+        null,
         arena,
         .{
             .id = "call-run",
@@ -16189,6 +16256,7 @@ test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with targ
 
     const lookup_res = try resolveLiveToolAuthority(
         &deps,
+        null,
         arena,
         .{
             .id = "call-lookup",

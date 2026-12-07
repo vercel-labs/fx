@@ -45,11 +45,19 @@ pub const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 pub const provider_set = @import("../core/gateway/provider_set.zig");
 pub const stream_provider = @import("agent/agent.zig").stream_provider;
 pub const agent_steps = @import("../core/config/agent_steps.zig");
-pub const context_contract = @import("../core/workspace/context_contract.zig");
 pub const host = @import("host/host.zig");
+/// The workspace socket's types: the folders a session may act in and the
+/// context contract.
+pub const workspace = @import("workspace/workspace.zig");
+/// Agent profiles: a profile's type, its rules and its parse. The host reads
+/// the profile files and gives the engine a loaded profile.
+pub const profiles = @import("profiles/profiles.zig");
 pub const secret = @import("../core/auth/secret.zig");
 pub const host_attachments = @import("host/host.zig").host_attachments;
 pub const agent_checkpoint = @import("agent/agent.zig").runtime_checkpoint;
+/// The `/trace` records the engine writes, and the process-wide sink a host
+/// installs once for them.
+pub const trace_sink = @import("agent/agent.zig").runtime_trace_records;
 pub const io_mod = @import("shared").io;
 pub const http_config = @import("mcp/mcp.zig").http_config;
 pub const openai_codex = @import("../gateway/openai_codex.zig");
@@ -92,7 +100,7 @@ pub const agent_runtime = @import("agent/agent.zig").agent_runtime;
 pub const display_width = @import("shared").display_width;
 pub const compaction_activity = @import("../core/output/compaction_activity.zig");
 pub const command_output_content = @import("tools/tools.zig").command_output_content;
-pub const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
+pub const file_mutation_contract = @import("tools/tools.zig").file_mutation_contract;
 pub const activity_status = @import("../core/output/activity_status.zig");
 pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
 pub const agent_frame = @import("shared").agent_frame;
@@ -172,6 +180,11 @@ pub const request_recovery = @import("agent/agent.zig").runtime_request_recovery
 pub const closeActiveRequests = request_recovery.RequestRecovery.closeActive;
 pub const runtime_context = @import("agent/agent.zig").runtime_runtime_context;
 pub const tool_preparation = @import("agent/agent.zig").tool_preparation;
+/// A typed file change as the host prepares it (`Socket.prepare_file_mutation`).
+pub const file_mutation_preparation = @import("agent/agent.zig").file_mutation_preparation;
+/// Which text counts as the root user's request when the host's reviewer
+/// judges an action (`trusted_root_context`).
+pub const auto_classifier_context = @import("agent/agent.zig").runtime_auto_classifier_context;
 pub const user_hooks = @import("agent/agent.zig").runtime_user_hooks;
 /// Test helpers for turns; only test code uses it.
 pub const agent_test_support = @import("agent/agent.zig").runtime_tests_support;

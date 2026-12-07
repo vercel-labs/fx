@@ -6,7 +6,7 @@
 //! TLA+ model: `tests/tla/mcp/Subscription.tla`.
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 const request = @import("request.zig");
 
 pub const Id = request.Id;

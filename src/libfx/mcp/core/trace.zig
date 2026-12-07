@@ -1,6 +1,8 @@
 //! JSONL trace of core steps (format version 1).
 //!
-//! The I/O layer writes one line per `step` call when tracing is on. The Bun
+//! Each core machine writes one line per `step` call when tracing is on, to the
+//! writer its owner hands in (the MCP engine's `Options.trace`); the core never
+//! makes one (`tests/tla/libfx/Sockets.tla` TraceThroughSocket). The Bun
 //! bridge in `tests/tla/drivers/mcp/bridge.ts` turns a trace into a TLA+
 //! observation and asks TLC whether it is a behavior of the machine's model
 //! in `tests/tla/mcp/`. `data` carries only model projections (ids, versions,
@@ -12,7 +14,8 @@ pub const format_version = 1;
 
 /// Whether trace code is compiled in. Release fx leaves it out:
 /// a program has it only by declaring `pub const mcpv2_trace = true;` in its
-/// root file, and tests always have it.
+/// root file, and tests always have it. Plan row L18 turns this into a
+/// `build_options` field, so libfx does not read its host's root file.
 pub const enabled = @import("builtin").is_test or
     (@hasDecl(@import("root"), "mcpv2_trace") and @import("root").mcpv2_trace);
 
@@ -161,4 +164,27 @@ test "escapes strings so a record never spans two lines" {
     const written = buffer.written();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\n"));
     try std.testing.expect(std.mem.find(u8, written, "\"line\\nbreak \\\"quoted\\\" back\\\\slash\"") != null);
+}
+
+/// Writes `step` the way each core machine does: only through the writer its
+/// owner handed in, or not at all.
+fn traceStep(writer: ?*Writer, step: Step) !void {
+    if (on(writer)) |t| try t.write(step);
+}
+
+test "with no writer from its owner, a core step writes nothing, and with one it writes only there" {
+    try std.testing.expect(on(null) == null);
+    try traceStep(null, .{ .machine = "request", .instance = "linear#1", .event = "send", .from = "idle", .to = "sent" });
+
+    var buffer: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buffer.deinit();
+    var trace: Writer = .init(&buffer.writer);
+    try std.testing.expect(on(&trace).? == &trace);
+    try traceStep(&trace, .{ .machine = "request", .instance = "linear#1", .event = "send", .from = "idle", .to = "sent" });
+    try traceStep(null, .{ .machine = "request", .instance = "linear#2", .event = "send", .from = "idle", .to = "sent" });
+    try std.testing.expectEqualStrings(
+        "{\"v\":1,\"seq\":1,\"machine\":\"request\",\"inst\":\"linear#1\",\"event\":\"send\",\"from\":\"idle\",\"to\":\"sent\",\"effects\":[],\"data\":{}}\n",
+        buffer.written(),
+    );
+    try std.testing.expectEqual(@as(u64, 2), trace.next_seq);
 }

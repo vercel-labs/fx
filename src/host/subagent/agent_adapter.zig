@@ -11,6 +11,7 @@ const model_provider = @import("../../core/config/model_provider.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const provider_set = @import("../../core/gateway/provider_set.zig");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const permission_targets = @import("../permissions/permission_targets.zig");
 const command_admission = @import("../../libfx/permissions/permissions.zig").command_admission;
 const command_output_content = @import("../../libfx/tools/tools.zig").command_output_content;
 const file_mutation = @import("../tools/file_mutation.zig");
@@ -22,7 +23,7 @@ const tool_runtime = @import("../tools/tool_runtime.zig");
 const toolbox = @import("../../libfx/tools/tools.zig").toolbox;
 const tool_mcp_runtime = @import("../../libfx/tools/tools.zig").tool_mcp_runtime;
 const mcp_access = @import("../../libfx/mcp/mcp.zig").access_policy;
-const context_contract = @import("../../core/workspace/context_contract.zig");
+const context_contract = @import("../../libfx/lib.zig").workspace.context_contract;
 const hooks = @import("../../libfx/hooks/hooks.zig");
 const execution_memory = @import("../../libfx/agent/agent.zig").execution_memory;
 const gateway_error_format = @import("shared").gateway_error_format;
@@ -34,12 +35,13 @@ const io_mod = @import("shared").io;
 const domain = @import("../../libfx/subagent/subagent.zig").domain;
 const execution = @import("../../libfx/subagent/subagent.zig").execution;
 const managed_execution = @import("../../core/execution/managed_execution.zig");
-const profiles = @import("../../core/profiles/profiles.zig");
+const profiles = @import("../profiles/profile_loader.zig");
 const authority_mod = @import("../../libfx/subagent/subagent.zig").authority;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_host = @import("tool_host.zig");
 const child_state = @import("../../libfx/subagent/subagent.zig").child_state;
 const turn_capture = @import("../../core/workspace/turn_capture.zig");
+const ChildCapture = @import("child_capture.zig").ChildCapture;
 const session_adapter = @import("../../libfx/session/session.zig").session_adapter;
 const libfx = @import("../../libfx/lib.zig");
 
@@ -229,8 +231,7 @@ pub fn run(
         .subagent_id = trace_context.subagent_id,
     };
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
-    turn.workspace_capture = config.workspace_capture;
-    turn.capture_cancel = cancel;
+    try ChildCapture.attach(turn, config.workspace_capture, cancel);
     turn.beginTurn() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         turn.setFailureDiagnostic("turn_open_failed", @errorName(err));
@@ -535,7 +536,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
 }
 
 fn childSocketCore(context: *Context) libfx.socket.Core {
-    const captures_workspace = context.turn.capturesWorkspace();
+    const captures_workspace = ChildCapture.capturesWorkspace(context.turn);
     return .{
         .ctx = context,
         .finalize_turn = finalizeTurn,
@@ -550,6 +551,10 @@ fn childSocketCore(context: *Context) libfx.socket.Core {
         .request_tool_permission = requestToolPermission,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
+        .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profiles.loadForSocket,
+        .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -618,12 +623,12 @@ fn childModelCatalogFailure(raw: *anyopaque) ?model_capabilities.CatalogFailureC
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.startWorkspaceCapture(fresh, step);
+    ChildCapture.startWorkspaceCapture(context.turn, fresh, step);
 }
 
 fn reachWorkspace(raw: *anyopaque, dir: []const u8, tool_name: []const u8) void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.reachWorkspace(dir, tool_name);
+    ChildCapture.reachWorkspace(context.turn, dir, tool_name);
 }
 
 fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -682,7 +687,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     try parent.init(alloc);
     defer parent.deinit();
     const root = parent.home;
-    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Fixture.resolve }, .{});
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Fixture.resolve }, .{}, profiles.loadForSocket);
     defer host.deinit();
     const child = try parent.openChild("capability-child", &.{});
     defer child.close();
@@ -794,11 +799,15 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolAction,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
+        .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profiles.loadForSocket,
+        .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
-        .start_workspace_capture = if (context.turn.capturesWorkspace()) startWorkspaceCapture else null,
-        .reach_workspace = if (context.turn.capturesWorkspace()) reachWorkspace else null,
+        .start_workspace_capture = if (ChildCapture.capturesWorkspace(context.turn)) startWorkspaceCapture else null,
+        .reach_workspace = if (ChildCapture.capturesWorkspace(context.turn)) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .propagate_grant = discardGrant,
         .emit_event = emitLiveEvent,
@@ -851,7 +860,7 @@ const TestChildTurn = struct {
         self.parent_cancel = .init(false);
         try self.parent.init(alloc);
         errdefer self.parent.deinit();
-        self.host = try tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = Fixture.resolve }, .{});
+        self.host = try tool_host.Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = Fixture.resolve }, .{}, profiles.loadForSocket);
         errdefer self.host.deinit();
         self.child = try self.parent.openChild("socket-child", &.{});
         errdefer self.child.close();
@@ -917,7 +926,7 @@ test "a subagent's socket is the shared builder's, field for field, for a turn t
     const context = &fixture.context;
 
     // A turn that does not capture the workspace.
-    try std.testing.expect(!turn.capturesWorkspace());
+    try std.testing.expect(!ChildCapture.capturesWorkspace(turn));
     try expectChildSocketIsBuilders(context);
     const without_capture = runtimeDeps(context);
     // A child's turn reports its tool calls to its parent and saves only its
@@ -939,9 +948,10 @@ test "a subagent's socket is the shared builder's, field for field, for a turn t
 
     // A turn that captures the workspace.
     if (comptime turn_capture.supported) {
-        turn.workspace_capture = .{ .home = root, .path = root };
-        defer turn.workspace_capture = null;
-        try std.testing.expect(turn.capturesWorkspace());
+        try ChildCapture.attach(turn, .{ .home = root, .path = root }, null);
+        // A null target never allocates, so it cannot fail.
+        defer ChildCapture.attach(turn, null, null) catch unreachable;
+        try std.testing.expect(ChildCapture.capturesWorkspace(turn));
         try expectChildSocketIsBuilders(context);
         try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, runtimeDeps(context)));
     }
@@ -1293,14 +1303,14 @@ fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolC
     return arena.print("{s}: {s}", .{ label, action });
 }
 
-fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {
+fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !tool_admission.PermissionTarget {
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
-    return tool_admission.permissionTargetForLiveAuthority(
+    return tool_admission.permissionTargetAnswer(try tool_admission.permissionTargetForLiveAuthority(
         tool_ctx.admissionInput(),
         arena,
         call,
-    );
+    ));
 }
 
 fn executeToolCall(raw: *anyopaque, request: agent_runtime.ToolExecutionRequest) !agent_runtime.ToolExecutionResult {

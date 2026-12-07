@@ -1,5 +1,5 @@
 const std = @import("std");
-const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 

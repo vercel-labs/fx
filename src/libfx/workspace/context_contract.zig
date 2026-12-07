@@ -1,9 +1,8 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
-const io_mod = @import("shared").io;
 const types = @import("shared").types;
-const context_limits = @import("../config/context_limits.zig");
-const workspace_access = @import("workspace_access.zig");
+const context_limits = @import("../../core/config/context_limits.zig");
+const access_scope = @import("access_scope.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -139,38 +138,6 @@ pub const InstructionFiles = union(enum) {
     host_unreadable,
     /// No workspace exists, so there are no instruction files to read.
     none,
-
-    /// A stamp of the instruction file at `path` as this source reads it, so
-    /// a later turn can tell whether the file changed since a context note
-    /// delivered it (D93). A local file is stamped by the metadata of the file
-    /// the rules come from, through a symlink too, as the indexer stamps its
-    /// sources: inode, size, and modification and change times. A host file
-    /// has no metadata here, so it is stamped by the bytes the host returns.
-    /// Never 0; returns 0 when the file cannot be read.
-    pub fn sourceStamp(self: InstructionFiles, alloc: Allocator, path: []const u8) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        switch (self) {
-            .filesystem => {
-                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch return 0;
-                const fields = [_]u64{
-                    stat.size,
-                    @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds))),
-                    @bitCast(@as(i64, @truncate(stat.ctime.nanoseconds))),
-                    @intCast(stat.inode),
-                };
-                hasher.update(std.mem.sliceAsBytes(&fields));
-            },
-            .host => |host_files| {
-                const file = (host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch return 0) orelse return 0;
-                defer alloc.free(file.bytes);
-                hasher.update(std.mem.asBytes(&file.total_bytes));
-                hasher.update(file.bytes);
-            },
-            .host_unreadable, .none => return 0,
-        }
-        // 53 bits stay exact for any JSON reader of the saved session.
-        return (hasher.final() & ((@as(u64, 1) << 53) - 1)) | 1;
-    }
 };
 
 pub const ContextOmissionInput = struct {
@@ -246,7 +213,7 @@ pub const InstructionFilter = struct {
 /// (`AttachedFiles`).
 pub const InitialContextInput = struct {
     workspace_root: []const u8,
-    access_scope: ?workspace_access.AccessScope = null,
+    access_scope: ?access_scope.AccessScope = null,
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
@@ -256,7 +223,7 @@ pub const InitialContextInput = struct {
 
 pub const LaterContextInput = struct {
     workspace_root: []const u8,
-    access_scope: ?workspace_access.AccessScope = null,
+    access_scope: ?access_scope.AccessScope = null,
     targets: []const ApplicableTarget,
     delivered_sources: []const []const u8,
     evaluated_endpoints: []const []const u8,
@@ -386,7 +353,7 @@ pub const HostWorkspaceContext = struct {
 pub const TransientContextInput = struct {
     workspace_root: []const u8,
     host_workspace: ?HostWorkspaceContext = null,
-    access_scope: ?workspace_access.AccessScope = null,
+    access_scope: ?access_scope.AccessScope = null,
     interactive: bool,
     permission_mode: types.PermissionMode,
     model: []const u8 = "",
@@ -402,6 +369,11 @@ pub const Provider = struct {
     select_applicable_project_context_fn: *const fn (Allocator, LaterContextInput) ProviderError!ProviderContext,
     append_static_fn: *const fn (StaticContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
     append_transient_fn: *const fn (TransientContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
+    /// The host's stamp of the instruction file at `path`, as `files` reads
+    /// it, so a later turn can tell whether the file changed since a context
+    /// note delivered it (D93). Never 0; 0 when the file cannot be read. Null
+    /// for a provider that delivers no instruction files: every stamp is 0.
+    stamp_instruction_file_fn: ?*const fn (Allocator, InstructionFiles, path: []const u8) u64 = null,
 
     pub fn gatherProjectContext(self: Provider, alloc: Allocator, input: InitialContextInput) ProviderError!ProviderContext {
         return self.gather_project_context_fn(alloc, input);
@@ -417,6 +389,11 @@ pub const Provider = struct {
 
     pub fn appendTransient(self: Provider, input: TransientContextInput, alloc: Allocator, messages: *std.ArrayList(types.ChatMessage)) ProviderError!void {
         return self.append_transient_fn(input, alloc, messages);
+    }
+
+    pub fn stampInstructionFile(self: Provider, alloc: Allocator, files: InstructionFiles, path: []const u8) u64 {
+        const stamp = self.stamp_instruction_file_fn orelse return 0;
+        return stamp(alloc, files, path);
     }
 };
 
@@ -448,6 +425,14 @@ pub const Registry = struct {
 
     pub fn defaultProvider(self: Registry) Provider {
         return self.default_provider;
+    }
+
+    /// The stamp of an instruction file the engine delivered, from the host's
+    /// provider, as this registry's source reads it (D93). The engine never
+    /// reads the file itself (`tests/tla/libfx/Sockets.tla`
+    /// WorkspaceThroughSocket).
+    pub fn sourceStamp(self: Registry, alloc: Allocator, path: []const u8) u64 {
+        return self.default_provider.stampInstructionFile(alloc, self.instruction_files, path);
     }
 
     pub fn gatherDefaultSnapshot(self: Registry, alloc: Allocator, input: InitialContextInput) ProviderError!GatheredContextSnapshot {
@@ -1142,52 +1127,4 @@ test "gathered context snapshot cleans partial allocation failures" {
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
-}
-
-test "an instruction file's stamp follows a symlink to its rules and reads a host's bytes (D93)" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CLAUDE.md", .data = "V1" });
-    tmp.dir.symLink(std.testing.io, "CLAUDE.md", "AGENTS.md", .{ .is_directory = false }) catch |err| {
-        if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
-        return err;
-    };
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const link = try std.Io.Dir.path.join(alloc, &.{ root, "AGENTS.md" });
-    defer alloc.free(link);
-    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "AGENTS.md" });
-    defer alloc.free(missing);
-
-    const local: InstructionFiles = .filesystem;
-    const first = local.sourceStamp(alloc, link);
-    try std.testing.expect(first != 0);
-    try std.testing.expectEqual(first, local.sourceStamp(alloc, link));
-    // Editing the file the link names changes the stamp, though the link
-    // itself is untouched.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CLAUDE.md", .data = "V2 edited" });
-    try std.testing.expect(local.sourceStamp(alloc, link) != first);
-    try std.testing.expectEqual(@as(u64, 0), local.sourceStamp(alloc, missing));
-
-    // A host path need not exist on this disk: the host's bytes stamp it.
-    const Host = struct {
-        var text: []const u8 = "H1";
-        fn read(read_alloc: Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile {
-            if (!std.mem.eql(u8, path, "/host/work/AGENTS.md")) return null;
-            return .{ .bytes = try read_alloc.dupe(u8, text[0..@min(text.len, max_bytes)]), .total_bytes = text.len };
-        }
-    };
-    const host: InstructionFiles = .{ .host = .{
-        .home = "/host",
-        .reader = .{ .read_fn = Host.read, .max_read_bytes = 1024 },
-    } };
-    const host_first = host.sourceStamp(alloc, "/host/work/AGENTS.md");
-    try std.testing.expect(host_first != 0);
-    try std.testing.expectEqual(host_first, host.sourceStamp(alloc, "/host/work/AGENTS.md"));
-    Host.text = "H2";
-    try std.testing.expect(host.sourceStamp(alloc, "/host/work/AGENTS.md") != host_first);
-    try std.testing.expectEqual(@as(u64, 0), host.sourceStamp(alloc, "/host/work/sub/AGENTS.md"));
-    try std.testing.expectEqual(@as(u64, 0), (InstructionFiles{ .host_unreadable = {} }).sourceStamp(alloc, link));
 }

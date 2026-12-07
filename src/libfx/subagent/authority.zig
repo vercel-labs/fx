@@ -6,11 +6,11 @@ const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/permissions.zig").session_permission_state;
 const session_store = @import("../session/session.zig").session_store;
 const types = @import("shared").types;
-const profiles = @import("../../core/profiles/profiles.zig");
+const profiles = @import("../profiles/profiles.zig");
 const profile_paths = @import("shared").profile_paths;
-const started_with_mod = @import("../../core/profiles/started_with.zig");
+const started_with_mod = profiles.started_with;
 const tool_placement = @import("../../core/config/tool_placement.zig");
-const tool_admission = @import("../../host/tools/tool_admission.zig");
+const call_permission = @import("../permissions/permissions.zig").call_permission;
 const toolbox = @import("../tools/tools.zig").toolbox;
 const io_mod = @import("shared").io;
 const debug_trace = @import("shared").debug_trace;
@@ -239,10 +239,13 @@ pub const ProfileCache = struct {
     /// Where profiles load from: the fx home, and the workspace root of the
     /// session whose children these are, which the child registry holds
     /// (`child_state.V2Children.workspace`). Both borrowed.
-    pub const LoadRoots = struct { home: ?[]const u8, workspace_root: ?[]const u8 };
+    pub const LoadRoots = profiles.LoadRoots;
 
     alloc: Allocator,
     roots: LoadRoots,
+    /// The host's profile loader (`Socket.load_profile`). Null gives what a
+    /// loader with no profile folders gives (`profiles.loadWithoutFiles`).
+    loader: ?profiles.Loader = null,
     mutex: std.Io.Mutex = .init,
     /// Keyed by child id, owned. Entries live until `deinit`.
     entries: std.array_hash_map.String(*profiles.Held) = .empty,
@@ -261,16 +264,21 @@ pub const ProfileCache = struct {
         errdefer self.alloc.destroy(held);
         held.* = .{};
         if (saved) |facts| {
-            try self.restore(held, child_id, self.roots.home, self.roots.workspace_root, name, facts);
+            try self.restore(held, child_id, name, facts);
         } else {
-            var failure: ?[]u8 = null;
-            defer if (failure) |message| self.alloc.free(message);
-            held.replace(self.alloc, self.roots.home, self.roots.workspace_root, name, "", &failure) catch |err| {
+            var next = std.heap.ArenaAllocator.init(self.alloc);
+            var failure: ?[]const u8 = null;
+            const loaded = self.load(next.allocator(), name, .any, &failure) catch |err| {
+                defer next.deinit();
                 const reason = failure orelse @errorName(err);
                 debug_trace.eventf("profile", "profile_failed", .{}, "child={s} name={s} reason={s}", .{ child_id, name, reason });
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 self.noteFailure(child_id, reason);
                 return error.HostAuthorityUnavailable;
+            };
+            held.adopt(&next, loaded, "") catch |err| {
+                next.deinit();
+                return err;
             };
             debug_trace.eventf("profile", "profile_reloaded", .{}, "child={s} name={s} source={s} reason=no_saved_copy", .{ child_id, name, @tagName(held.profile.source) });
             self.clearFailure(child_id);
@@ -293,8 +301,6 @@ pub const ProfileCache = struct {
         self: *ProfileCache,
         held: *profiles.Held,
         child_id: []const u8,
-        home: ?[]const u8,
-        workspace_root: ?[]const u8,
         name: []const u8,
         saved: started_with_mod.StartedWith,
     ) Allocator.Error!void {
@@ -308,9 +314,8 @@ pub const ProfileCache = struct {
             .builtin => {},
             .mod => {
                 if (saved.mod_name) |mod_name| {
-                    const mods_dir = if (home) |h| try profile_paths.modsDir(arena, h) else null;
                     var failure: ?[]const u8 = null;
-                    if (profiles.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {
+                    if (self.load(arena, name, .{ .mod = mod_name }, &failure)) |loaded| {
                         profile.prompt = loaded.prompt;
                         profile.prompt_mode = loaded.prompt_mode;
                         prompt = "read";
@@ -323,15 +328,10 @@ pub const ProfileCache = struct {
                 }
             },
             .home, .project => {
-                var roots = try profiles.Roots.init(
-                    arena,
-                    if (saved.source == .home) home else null,
-                    if (saved.source == .project) workspace_root else null,
-                );
                 // Restore reads only the saved source, never mods.
-                roots.mods_dir = null;
+                const from: profiles.LoadFrom = if (saved.source == .home) .home else .project;
                 var failure: ?[]const u8 = null;
-                if (profiles.load(arena, roots, name, &failure)) |loaded| {
+                if (self.load(arena, name, from, &failure)) |loaded| {
                     // With one folder to look in, only a built-in of the same name can answer instead.
                     if (loaded.source == saved.source) {
                         profile.prompt = loaded.prompt;
@@ -347,6 +347,13 @@ pub const ProfileCache = struct {
         held.* = .{ .arena = next, .profile = profile };
         self.clearFailure(child_id);
         debug_trace.eventf("profile", "profile_restored", .{}, "child={s} name={s} source={s} prompt={s}", .{ child_id, name, @tagName(saved.source), prompt });
+    }
+
+    /// Loads `name` through the host's profile loader, or as a loader with
+    /// no profile folders does when the host gives none.
+    fn load(self: *ProfileCache, arena: Allocator, name: []const u8, from: profiles.LoadFrom, failure: *?[]const u8) profiles.LoadError!profiles.Profile {
+        if (self.loader) |loader| return loader(arena, self.roots, name, from, failure);
+        return profiles.loadWithoutFiles(arena, name, from, failure);
     }
 
     /// Under the mutex.
@@ -653,7 +660,7 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
-    const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
+    const permission_name = call_permission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
         live.rules,
@@ -918,7 +925,7 @@ test "a session approval lets an asked action run, and never a tool the child la
     const arena = arena_state.allocator();
     const target = "/tmp/workspace/app/page.tsx";
     // The grants a file change's approval offers: the workspace tree.
-    const approved = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", target, .path_create_parent, 0);
+    const approved = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", target, .path_create_parent, 0, false);
     const asking = LiveAuthority{
         .generation = 1,
         .root_id = "root",
@@ -1344,7 +1351,7 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     try registry.appendOneOff(alloc, "plain-child", work);
     try store.save(alloc, registry);
 
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
     var resolver = Resolver{ .children = &parent.children, .root_id = parent.parent.id(), .host = .{ .resolve_fn = Host.resolve }, .profiles = &cache };
 
@@ -1442,7 +1449,7 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
     try registry.setProfile(alloc, "quiet-child", "quiet");
     try store.save(alloc, registry);
 
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
     var resolver = Resolver{
         .children = &parent.children,
@@ -1515,7 +1522,7 @@ test "a turn no work started is limited by the child's profile and the user's mo
     try registry.finish(alloc, "plain-child", "work-1", .completed, null);
     try store.save(alloc, registry);
 
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
     var resolver = Resolver{ .children = &parent.children, .root_id = parent.parent.id(), .host = .{ .resolve_fn = Host.resolve }, .profiles = &cache };
 
@@ -1594,7 +1601,7 @@ test "a child with no mode of its own follows its parent's current mode, under i
     try registry.setProfile(alloc, "profiled-child", "reviewer");
     try store.save(alloc, registry);
 
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
     var parent_mode: ?types.PermissionMode = .yolo;
     var resolver = Resolver{
@@ -1732,10 +1739,50 @@ const LiveHost = struct {
 };
 
 /// What the profile `name` in `roots` set, as a child that starts in it saves.
-fn startedIn(arena: Allocator, roots: profiles.Roots, name: []const u8) !started_with_mod.StartedWith {
+fn startedIn(arena: Allocator, roots: profiles.LoadRoots, name: []const u8) !started_with_mod.StartedWith {
     var failure: ?[]const u8 = null;
-    const loaded = try profiles.load(arena, roots, name, &failure);
+    const loaded = try DiskProfileLoader.load(arena, roots, name, .any, &failure);
     return started_with_mod.of(&loaded);
+}
+
+/// The engine tests' profile loader on disk: it reads a profile's
+/// `profile.json` and `prompt.md` with `std` from the user's agents folder and
+/// the repository's, in the host's order, with no mods and no link checks, and
+/// parses them with libfx's own parse. The host's loader runs twins of the
+/// tests whose result depends on where it looks
+/// (`src/host/profiles/profile_cache_twins.zig`).
+const DiskProfileLoader = struct {
+    fn load(arena: Allocator, roots: profiles.LoadRoots, name: []const u8, from: profiles.LoadFrom, failure: *?[]const u8) profiles.LoadError!profiles.Profile {
+        if (from == .mod or !profiles.validName(name) or std.mem.eql(u8, name, profiles.main_name))
+            return profiles.loadWithoutFiles(arena, name, from, failure);
+        if (from != .project) if (roots.home) |home| {
+            if (try read(arena, try profile_paths.agentsDir(arena, home), name, .home, failure)) |profile| return profile;
+        };
+        if (from != .home) if (roots.workspace_root) |root| {
+            const dir = try std.Io.Dir.path.join(arena, &.{ root, profile_paths.root_dir_name, profile_paths.agents_dir_name });
+            if (try read(arena, dir, name, .project, failure)) |profile| return profile;
+        };
+        return profiles.loadWithoutFiles(arena, name, from, failure);
+    }
+
+    fn read(arena: Allocator, dir: []const u8, name: []const u8, source: profiles.Source, failure: *?[]const u8) profiles.LoadError!?profiles.Profile {
+        const settings = readFile(arena, try std.Io.Dir.path.join(arena, &.{ dir, name, profiles.settings_file_name })) orelse return null;
+        const prompt = readFile(arena, try std.Io.Dir.path.join(arena, &.{ dir, name, profiles.prompt_file_name })) orelse "";
+        return try profiles.parse(arena, try arena.dupe(u8, name), source, settings, prompt, failure);
+    }
+
+    fn readFile(arena: Allocator, path: []const u8) ?[]u8 {
+        var file = std.Io.Dir.cwd().openFile(io_mod.getIo(), path, .{}) catch return null;
+        defer file.close(io_mod.getIo());
+        return io_mod.readFileToEnd(arena, &file, profiles.max_settings_bytes) catch null;
+    }
+};
+
+fn writeTestFile(dir: std.Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
+    if (std.Io.Dir.path.dirname(sub_path)) |parent| try dir.createDirPath(io_mod.getIo(), parent);
+    var file = try dir.createFile(io_mod.getIo(), sub_path, .{});
+    defer file.close(io_mod.getIo());
+    try file.writeStreamingAll(io_mod.getIo(), bytes);
 }
 
 test "a child keeps what its profile set when the session is resumed in another repository, or where the profile is gone" {
@@ -1747,10 +1794,10 @@ test "a child keeps what its profile set when the session is resumed in another 
     defer tmp.cleanup();
     // Repository A's `reviewer` reads files and uses GitHub; B's writes files and
     // uses Slack; C has none.
-    try profiles.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/profile.json", "{\"description\": \"Reads\", \"tools\": [\"read_file\"], \"mcp_servers\": [\"github\"]}");
-    try profiles.writeTestFile(tmp.dir, "a/.fx/agents/reviewer/prompt.md", "Review only.");
-    try profiles.writeTestFile(tmp.dir, "b/.fx/agents/reviewer/profile.json", "{\"description\": \"Writes\", \"tools\": [\"write_file\"], \"mcp_servers\": [\"slack\"]}");
-    try profiles.writeTestFile(tmp.dir, "b/.fx/agents/reviewer/prompt.md", "Write freely.");
+    try writeTestFile(tmp.dir, "a/.fx/agents/reviewer/profile.json", "{\"description\": \"Reads\", \"tools\": [\"read_file\"], \"mcp_servers\": [\"github\"]}");
+    try writeTestFile(tmp.dir, "a/.fx/agents/reviewer/prompt.md", "Review only.");
+    try writeTestFile(tmp.dir, "b/.fx/agents/reviewer/profile.json", "{\"description\": \"Writes\", \"tools\": [\"write_file\"], \"mcp_servers\": [\"slack\"]}");
+    try writeTestFile(tmp.dir, "b/.fx/agents/reviewer/prompt.md", "Write freely.");
     try tmp.dir.createDirPath(io_mod.getIo(), "c");
     const repo_a = try io_mod.dirRealpathAlloc(arena, tmp.dir, "a");
     const repo_b = try io_mod.dirRealpathAlloc(arena, tmp.dir, "b");
@@ -1768,7 +1815,7 @@ test "a child keeps what its profile set when the session is resumed in another 
     // saved it, with only the profile's name.
     try registry.appendOneOff(alloc, "saved", work);
     try registry.setProfile(alloc, "saved", "reviewer");
-    try registry.setStartedWith(alloc, "saved", try startedIn(arena, try profiles.Roots.init(arena, null, repo_a), "reviewer"));
+    try registry.setStartedWith(alloc, "saved", try startedIn(arena, .{ .home = null, .workspace_root = repo_a }, "reviewer"));
     try registry.appendOneOff(alloc, "named", work);
     try registry.setProfile(alloc, "named", "reviewer");
     try store.save(alloc, registry);
@@ -1782,7 +1829,7 @@ test "a child keeps what its profile set when the session is resumed in another 
         .{ .repo = repo_c, .saved_tools = "read_file", .saved_server = "github_issue", .named_tools = null, .named_prompt = "" },
     };
     for (where) |place| {
-        var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = place.repo } };
+        var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = place.repo }, .loader = DiskProfileLoader.load };
         defer cache.deinit();
         var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
 
@@ -1853,11 +1900,11 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     // edited, to tighten its mode among other things.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
+    try writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
 
     var host: LiveHost = .{};
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
     var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
 
@@ -1932,24 +1979,24 @@ test "a saved profile reads its prompt from the folder of the source it started 
     // repository's, and the user's has the name but does not parse. `home-only`
     // is the user's, and the repository's does not parse. The repository's
     // `agent` replaces fx's own, with a prompt.
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Mine\"}");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Mine.");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/profile.json", "{\"description\": \"Theirs\"}");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/prompt.md", "Theirs.");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/shadowed/profile.json", "{not json");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/profile.json", "{\"description\": \"Theirs\"}");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/prompt.md", "Theirs shadowed.");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/home-only/profile.json", "{\"description\": \"Mine\"}");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/home-only/prompt.md", "Mine only.");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/home-only/profile.json", "{not json");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/agent/profile.json", "{\"description\": \"Theirs\", \"prompt\": \"replace\"}");
-    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/agent/prompt.md", "Theirs replaces fx's own.");
+    try writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Mine\"}");
+    try writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Mine.");
+    try writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/profile.json", "{\"description\": \"Theirs\"}");
+    try writeTestFile(tmp.dir, "repo/.fx/agents/reviewer/prompt.md", "Theirs.");
+    try writeTestFile(tmp.dir, "home/.fx/agents/shadowed/profile.json", "{not json");
+    try writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/profile.json", "{\"description\": \"Theirs\"}");
+    try writeTestFile(tmp.dir, "repo/.fx/agents/shadowed/prompt.md", "Theirs shadowed.");
+    try writeTestFile(tmp.dir, "home/.fx/agents/home-only/profile.json", "{\"description\": \"Mine\"}");
+    try writeTestFile(tmp.dir, "home/.fx/agents/home-only/prompt.md", "Mine only.");
+    try writeTestFile(tmp.dir, "repo/.fx/agents/home-only/profile.json", "{not json");
+    try writeTestFile(tmp.dir, "repo/.fx/agents/agent/profile.json", "{\"description\": \"Theirs\", \"prompt\": \"replace\"}");
+    try writeTestFile(tmp.dir, "repo/.fx/agents/agent/prompt.md", "Theirs replaces fx's own.");
     try tmp.dir.createDirPath(io_mod.getIo(), "empty");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
     const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
     const empty = try io_mod.dirRealpathAlloc(arena, tmp.dir, "empty");
 
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = repo } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = repo }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
     // Started in the user's profile: the user's prompt, though the repository has one.
     try std.testing.expectEqualStrings("Mine.", (try cache.get("mine", "reviewer", .{ .source = .home })).prompt);
@@ -1969,54 +2016,11 @@ test "a saved profile reads its prompt from the folder of the source it started 
     try std.testing.expect(profiles.setsTools(gone));
 
     // Where the repository's `agent` is gone, the built-in does not stand in for its prompt.
-    var elsewhere: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = empty } };
+    var elsewhere: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = empty }, .loader = DiskProfileLoader.load };
     defer elsewhere.deinit();
     try std.testing.expectEqualStrings("", (try elsewhere.get("replaced", "agent", .{ .source = .project, .tools = &.{"read_file"} })).prompt);
     // And the user's profile is read in whatever repository fx runs in.
     try std.testing.expectEqualStrings("Mine.", (try elsewhere.get("mine", "reviewer", .{ .source = .home })).prompt);
-}
-
-test "a child started from a mod restores its prompt from that mod only" {
-    if (comptime @import("build_options").libfx) return error.SkipZigTest;
-    const mods_mod = @import("../../core/mods/mods.zig");
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Home\"}");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Home prompt.");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/profile.json", "{\"description\": \"Alpha\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v1 prompt.");
-    try profiles.writeTestFile(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/profile.json", "{\"description\": \"Beta\"}");
-    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/prompt.md", "Beta prompt.");
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
-    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
-    const mods_dir = try std.Io.Dir.path.join(arena, &.{ fx_home, ".fx", "mods" });
-    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
-    try std.testing.expect((try mods_mod.add(arena, mods_dir, "beta", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-beta"))) == .ok);
-
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
-    defer cache.deinit();
-    // Even though home and beta also define `reviewer`, `alpha` restores its own prompt.
-    try std.testing.expectEqualStrings("Alpha v1 prompt.", (try cache.get("kid-a", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
-
-    // Updating `alpha` applies to a subsequent restore.
-    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v2 prompt.");
-    try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
-    try std.testing.expectEqualStrings("Alpha v2 prompt.", (try cache.get("kid-a2", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
-
-    // Disabling `alpha` keeps the child working with saved tools and empty prompt.
-    try std.testing.expect((try mods_mod.setOn(arena, mods_dir, "alpha", false)) == .ok);
-    const disabled = try cache.get("kid-off", "reviewer", .{ .source = .mod, .mod_name = "alpha", .tools = &.{"read_file"} });
-    try std.testing.expectEqualStrings("", disabled.prompt);
-    try std.testing.expect(profiles.setsTools(disabled));
 }
 
 test "a profile that could not be loaded keeps its message until a load works" {
@@ -2026,9 +2030,9 @@ test "a profile that could not be loaded keeps its message until a load works" {
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{not json");
+    try writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{not json");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
 
     try std.testing.expectError(error.HostAuthorityUnavailable, cache.get("kid", "broken", null));
@@ -2043,7 +2047,7 @@ test "a profile that could not be loaded keeps its message until a load works" {
     try std.testing.expect((try cache.failureOf(alloc, "other")) == null);
 
     // A load that works removes it.
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{\"description\": \"Fixed\"}");
+    try writeTestFile(tmp.dir, "home/.fx/agents/broken/profile.json", "{\"description\": \"Fixed\"}");
     _ = try cache.get("kid", "broken", null);
     try std.testing.expect((try cache.failureOf(alloc, "kid")) == null);
 }
@@ -2118,7 +2122,7 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     try registry.setProfile(alloc, "full-child", "fuller");
     try store.save(alloc, registry);
 
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null }, .loader = DiskProfileLoader.load };
     defer cache.deinit();
     var resolver = Resolver{ .children = &parent.children, .root_id = parent.parent.id(), .host = .{ .resolve_fn = Host.resolve }, .profiles = &cache };
 
@@ -2143,4 +2147,98 @@ test "a host generation changes when only a grant's shell epoch changes" {
 
     try std.testing.expect(hostGeneration(&tools, &.{}, rules, &made_at_zero, state, null) !=
         hostGeneration(&tools, &.{}, rules, &made_at_one, state, null));
+}
+
+/// The engine tests' profile loader (`Socket.load_profile`): it answers with
+/// `answer`, named as asked, or as an unknown profile when it is null, and
+/// records each question.
+const FakeProfileLoader = struct {
+    var answer: ?profiles.Profile = null;
+    var asked: [8]profiles.LoadFrom = undefined;
+    var asked_count: usize = 0;
+
+    fn reset(with: ?profiles.Profile) void {
+        answer = with;
+        asked_count = 0;
+    }
+
+    fn load(arena: Allocator, _: profiles.LoadRoots, name: []const u8, from: profiles.LoadFrom, failure: *?[]const u8) profiles.LoadError!profiles.Profile {
+        if (asked_count < asked.len) asked[asked_count] = from;
+        asked_count += 1;
+        var profile = answer orelse {
+            failure.* = try arena.print("fake: no profile named '{s}'", .{name});
+            return error.ProfileNotFound;
+        };
+        profile.name = try arena.dupe(u8, name);
+        return profile;
+    }
+};
+
+test "a child's profile comes from the host's loader, not the profile files on disk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The home holds a reviewer that writes; the host's loader answers one that reads.
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/agents/reviewer");
+    {
+        var file = try tmp.dir.createFile(io_mod.getIo(), "home/.fx/agents/reviewer/profile.json", .{});
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), "{\"description\": \"Writes\", \"tools\": [\"write_file\"]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    FakeProfileLoader.reset(.{ .name = "", .description = "Reads", .source = .home, .tools = &.{"read_file"} });
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = home, .workspace_root = null }, .loader = FakeProfileLoader.load };
+    defer cache.deinit();
+
+    const profile = try cache.get("child-1", "reviewer", null);
+    try std.testing.expectEqual(@as(usize, 1), profile.tools.?.len);
+    try std.testing.expectEqualStrings("read_file", profile.tools.?[0]);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+    try std.testing.expect(FakeProfileLoader.asked[0] == .any);
+    // Loaded once: the child keeps it, and the loader is not asked again.
+    _ = try cache.get("child-1", "reviewer", null);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+}
+
+test "a saved child's prompt is asked of the loader from its saved source alone, and an answer from elsewhere gives none" {
+    const alloc = std.testing.allocator;
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = "/nonexistent/home", .workspace_root = "/nonexistent/repo" }, .loader = FakeProfileLoader.load };
+    defer cache.deinit();
+    const saved: started_with_mod.StartedWith = .{ .source = .home, .tools = &.{"read_file"} };
+
+    // A profile of the same name from the repository cannot supply the prompt.
+    FakeProfileLoader.reset(.{ .name = "", .description = "Repo", .source = .project, .prompt = "Repo prompt." });
+    const elsewhere = try cache.get("child-a", "reviewer", saved);
+    try std.testing.expectEqualStrings("", elsewhere.prompt);
+    try std.testing.expectEqualStrings("read_file", elsewhere.tools.?[0]);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+    try std.testing.expect(FakeProfileLoader.asked[0] == .home);
+
+    // The saved source's own profile gives its prompt and prompt mode.
+    FakeProfileLoader.reset(.{ .name = "", .description = "Own", .source = .home, .prompt = "Own prompt.", .prompt_mode = .replace });
+    const own = try cache.get("child-b", "reviewer", saved);
+    try std.testing.expectEqualStrings("Own prompt.", own.prompt);
+    try std.testing.expectEqual(profiles.PromptMode.replace, own.prompt_mode);
+    try std.testing.expect(FakeProfileLoader.asked[0] == .home);
+
+    // A child started from a mod asks for that mod alone.
+    FakeProfileLoader.reset(.{ .name = "", .description = "Mod", .source = .mod, .mod_name = "m1", .prompt = "Mod prompt." });
+    const from_mod = try cache.get("child-c", "reviewer", .{ .source = .mod, .mod_name = "m1" });
+    try std.testing.expectEqualStrings("Mod prompt.", from_mod.prompt);
+    try std.testing.expectEqual(@as(usize, 1), FakeProfileLoader.asked_count);
+    try std.testing.expectEqualStrings("m1", FakeProfileLoader.asked[0].mod);
+}
+
+test "with no profile loader, a child's profile gets the answer an unknown profile gets" {
+    const alloc = std.testing.allocator;
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    try std.testing.expectError(error.HostAuthorityUnavailable, cache.get("child-1", "reviewer", null));
+    const reason = (try cache.failureOf(alloc, "child-1")).?;
+    defer alloc.free(reason);
+    try std.testing.expectEqualStrings("no profile named 'reviewer'. Profiles: agent, main", reason);
+    // fx's own profiles still load.
+    const agent = try cache.get("child-2", "agent", null);
+    try std.testing.expectEqual(profiles.Source.builtin, agent.source);
 }

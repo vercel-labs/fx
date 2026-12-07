@@ -70,8 +70,8 @@ test {
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("host/permissions/auto_classifier.zig");
     _ = @import("libfx/session/session_adapter.zig");
-    _ = @import("core/profiles/profiles.zig");
-    _ = @import("core/profiles/started_with.zig");
+    _ = @import("libfx/profiles/profiles.zig");
+    _ = @import("libfx/profiles/started_with.zig");
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
     _ = @import("libfx/session/session_codec.zig");

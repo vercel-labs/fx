@@ -27,7 +27,7 @@ const collections = @import("shared").collections;
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
-const profiles = @import("../profiles/profiles.zig");
+const profiles = @import("../../host/profiles/profile_loader.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("shared").debug_trace;
 const doctor_check = @import("../output/doctor_check.zig");
@@ -68,7 +68,7 @@ const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
     struct {};
-const context_contract = @import("../workspace/context_contract.zig");
+const context_contract = @import("../../libfx/lib.zig").workspace.context_contract;
 const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mcp_health = @import("../../libfx/lib.zig").mcp_health;

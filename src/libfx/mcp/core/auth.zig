@@ -13,7 +13,7 @@
 //! TLA+ models: `tests/tla/mcp/AuthGate.tla` (`Gate`) and `tests/tla/mcp/AuthFlow.tla` (`Flow`).
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 
 // ---------------------------------------------------------------------------
 // Gate

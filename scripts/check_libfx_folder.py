@@ -15,6 +15,15 @@ never imports it, and no baseline line can allow it. Test code may: a file
 under a tests/ folder or named *_test.zig or *_tests.zig, a test block, and
 the branch of `if (builtin.is_test) @import(...)` that runs in test builds.
 
+The folders in CLOSED are closed: the engine reaches the workspace (plan row
+L18c) and agent profiles (plan row L18e) through their sockets, and the MCP
+engine in src/mcp/ uses the MCP core, never the other way (plan row L18f), so
+no code under src/libfx/, product or test, imports them, whatever the
+baseline says.
+Only the pairs in CLOSED_STILL_ALLOWED stay, each until the slice it names
+removes the import and the entry in one commit; an entry whose import is gone
+fails, so the list only shrinks.
+
 Imports that are not paths, such as std or build_options, are named modules
 and do not count. The check reads imports as scripts/check_libfx_boundary.py
 does. It fails on a host import with no baseline line, on a baseline line
@@ -42,6 +51,16 @@ LIBFX = "src/libfx/"
 PACK = "src/builtins/"
 TEST_START = re.compile(r"^\s*test\b\s*(\"(?:[^\"\\\\]|\\\\.)*\"|[A-Za-z_][A-Za-z0-9_]*)?\s*\{")
 IS_TEST_BRANCH = re.compile(r"\bif\s*\(\s*(?:@import\(\s*\"builtin\"\s*\)|[A-Za-z_][A-Za-z0-9_]*)\.is_test\s*\)\s*$")
+# Each closed folder, with the socket the engine reaches it through.
+CLOSED: dict[str, str] = {
+    "src/core/workspace/": "the workspace through the workspace socket",
+    "src/core/profiles/": "agent profiles through the profiles socket",
+    "src/host/profiles/": "agent profiles through the profiles socket",
+    "src/mcp/": "the MCP engine only from the host; the MCP core's trace writer comes from its owner",
+}
+# The imports of a closed folder that stay until their slice removes them.
+# The slice that removes the last entry leaves this list empty.
+CLOSED_STILL_ALLOWED: dict[str, str] = {}
 PENDING = "scripts/libfx-folder-pending.txt"
 BASELINE = "scripts/libfx-folder-baseline.txt"
 BASELINE_HEADER = (
@@ -86,6 +105,8 @@ class Report:
     new: list[HostImport]
     stale_baseline: list[str]
     stale_pending: list[str]
+    closed: list[HostImport]
+    stale_closed: list[str]
 
 
 def read_lines(repo: pathlib.Path, path: str) -> list[str]:
@@ -221,13 +242,27 @@ def stale_pending(repo: pathlib.Path, pending: Pending) -> list[str]:
     return stale
 
 
-def report(repo: pathlib.Path) -> Report:
+def closed_imports(repo: pathlib.Path) -> list[HostImport]:
+    """Each import of a closed folder from a file under src/libfx/, test code included."""
+    return [HostImport(source, found.line, found.target) for source, found in libfx_imports(repo) if found.target.startswith(tuple(CLOSED))]
+
+
+def report(repo: pathlib.Path, still_allowed: dict[str, str]) -> Report:
     pending = read_pending(repo)
     imports = host_imports(repo, pending)
     allowed = set(read_lines(repo, BASELINE))
     pairs = {f"{found.source} -> {found.target}" for found in imports}
     new = [found for found in imports if f"{found.source} -> {found.target}" not in allowed]
-    return Report(pack_imports(repo), new, sorted(allowed - pairs), stale_pending(repo, pending))
+    closed = closed_imports(repo)
+    closed_pairs = {f"{found.source} -> {found.target}" for found in closed}
+    return Report(
+        pack_imports(repo),
+        new,
+        sorted(allowed - pairs),
+        stale_pending(repo, pending),
+        [found for found in closed if f"{found.source} -> {found.target}" not in still_allowed],
+        sorted(set(still_allowed) - closed_pairs),
+    )
 
 
 def write_baseline(repo: pathlib.Path) -> int:
@@ -237,7 +272,7 @@ def write_baseline(repo: pathlib.Path) -> int:
     return len(pairs)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, still_allowed: dict[str, str] = CLOSED_STILL_ALLOWED) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", type=pathlib.Path, default=pathlib.Path("."), help="repository root (default: .)")
     parser.add_argument("--write-baseline", action="store_true", help=f"write {BASELINE} from today's host imports")
@@ -246,9 +281,20 @@ def main(argv: list[str] | None = None) -> int:
         count = write_baseline(args.repo)
         print(f"wrote {count} lines to {BASELINE}", file=sys.stderr)
         return 0
-    found = report(args.repo)
-    if not found.pack and not found.new and not found.stale_baseline and not found.stale_pending:
+    found = report(args.repo, still_allowed)
+    if not found.pack and not found.new and not found.stale_baseline and not found.stale_pending and not found.closed and not found.stale_closed:
         return 0
+    for folder, reached in CLOSED.items():
+        items = [item for item in found.closed if item.target.startswith(folder)]
+        if not items:
+            continue
+        print(f"Files under {LIBFX} reach {reached} and never import {folder}, even with a baseline line:", file=sys.stderr)
+        for item in items:
+            print(f"  {item.source}:{item.line} imports {item.target}", file=sys.stderr)
+    if found.stale_closed:
+        print("CLOSED_STILL_ALLOWED names imports that no longer exist; remove them:", file=sys.stderr)
+        for pair in found.stale_closed:
+            print(f"  {pair}", file=sys.stderr)
     if found.pack:
         print(
             f"Product code under {LIBFX} never imports fx's tool pack, {PACK}; only test code may, and no baseline line allows it:",

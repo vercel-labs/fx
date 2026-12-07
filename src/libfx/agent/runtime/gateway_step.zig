@@ -8,7 +8,7 @@ const gateway_error_format = @import("shared").gateway_error_format;
 const text_utils = @import("shared").text_utils;
 const io_mod = @import("shared").io;
 const runtime_telemetry = @import("telemetry.zig");
-const diagnostics = @import("../../../core/workspace/diagnostics.zig");
+const trace_testing = @import("trace_records_testing.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const observation = @import("observation.zig");
 const testing_allocator = @import("shared").testing_allocator;
@@ -303,8 +303,8 @@ test "cache counts reach the trace as reported: zero stays zero, unreported stay
 }
 
 test "a reply's generation ID and served-by reach the trace only as valid text" {
-    diagnostics.resetForTest();
-    defer diagnostics.resetForTest();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     const long_provider: [300]u8 = @splat('p');
     const forged: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
         .generation_id = "gen_\x1b[2J",
@@ -317,8 +317,8 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
     recordProviderResultMetric("test/model", "", 0, forged, .{}, null, null, null);
     recordProviderResultMetric("test/model", "", 0, valid, .{}, null, null, null);
 
-    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
-    const count = diagnostics.snapshotNetworkCalls(&calls);
+    const calls = trace_testing.networkCalls();
+    const count = calls.len;
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expectEqualStrings("", calls[0].generationId());
     try std.testing.expectEqualStrings("", calls[0].servedBy());
@@ -403,7 +403,6 @@ test "gateway request scratch is released across success failure cancellation an
 }
 
 test "the trace's error message masks the credential a provider quotes back" {
-    const network_metrics = @import("../../../core/workspace/network_metrics.zig");
     const Fake = struct {
         fn stream(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !StreamResult {
             try request.admission.admit();
@@ -413,8 +412,8 @@ test "the trace's error message masks the credential a provider quotes back" {
 
         fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
     };
-    network_metrics.resetForTest();
-    defer network_metrics.resetForTest();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     var turn = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer turn.deinit();
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -437,15 +436,14 @@ test "the trace's error message masks the credential a provider quotes back" {
         .provider_attempt_owner = .agent,
     });
     defer result.deinit(turn.allocator());
-    var calls: [1]network_metrics.NetworkCall = undefined;
-    try std.testing.expectEqual(@as(usize, 1), network_metrics.snapshot(&calls));
+    const calls = trace_testing.networkCalls();
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
     const message = calls[0].gatewayErrorMessage();
     try std.testing.expect(std.mem.find(u8, message, "is not valid") != null);
     try std.testing.expect(std.mem.find(u8, message, "fixture-secret-key") == null);
 }
 
 test "the trace names the provider of a finished and a failed call" {
-    const network_metrics = @import("../../../core/workspace/network_metrics.zig");
     const Fake = struct {
         fail: bool = false,
 
@@ -458,8 +456,8 @@ test "the trace names the provider of a finished and a failed call" {
 
         fn emit(_: *anyopaque, _: agent_stream_provider.Event) void {}
     };
-    network_metrics.resetForTest();
-    defer network_metrics.resetForTest();
+    const old_trace_sink = trace_testing.start();
+    defer trace_testing.stop(old_trace_sink);
     var turn = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer turn.deinit();
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -489,11 +487,11 @@ test "the trace names the provider of a finished and a failed call" {
             owned.deinit(turn.allocator());
         } else |err| try std.testing.expectEqual(error.ConnectionResetByPeer, err);
     }
-    var calls: [2]network_metrics.NetworkCall = undefined;
-    try std.testing.expectEqual(@as(usize, 2), network_metrics.snapshot(&calls));
+    const calls = trace_testing.networkCalls();
+    try std.testing.expectEqual(@as(usize, 2), calls.len);
     for (calls) |call| {
         try std.testing.expectEqualStrings("google", call.providerName());
-        try std.testing.expectEqual(network_metrics.NetworkCallKind.gateway, call.kind);
+        try std.testing.expectEqual(@import("trace_records.zig").NetworkCallKind.gateway, call.kind);
     }
     try std.testing.expect(calls[1].isError());
 }

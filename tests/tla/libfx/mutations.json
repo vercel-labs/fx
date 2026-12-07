@@ -110,6 +110,62 @@
       "breaks": "With the hooks socket empty, the engine runs a user's PreToolUse hook for a ready call itself, as if it read the hook files on its own.",
       "change": "EngineRunsHook is enabled and records the call in ownHooks (only when Bug is engine_hooks)",
       "expect": "HooksThroughSocket"
+    },
+    {
+      "id": "engine_stats",
+      "config": "sockets-mutation-engine-stats.cfg",
+      "others": "sockets-mutation-engine-stats-others.cfg",
+      "breaks": "The engine stamps a delivered instruction file by its own stat of the local file instead of asking the host through the context registry.",
+      "change": "StampSource records the read as \"engine\" instead of \"host\" (only when Bug is engine_stats)",
+      "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_resolves",
+      "config": "sockets-mutation-engine-resolves.cfg",
+      "others": "sockets-mutation-engine-resolves-others.cfg",
+      "breaks": "The engine resolves the paths a ready call acts on, on disk, itself instead of asking the host through the socket.",
+      "change": "ResolveTargets records the read as \"engine\" instead of \"host\" (only when Bug is engine_resolves)",
+      "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_grant_stat",
+      "config": "sockets-mutation-engine-grant-stat.cfg",
+      "others": "sockets-mutation-engine-grant-stat-others.cfg",
+      "breaks": "The engine stats a target outside the workspace itself to pick an always grant's root instead of taking the host's answer.",
+      "change": "GrantRoot records the read as \"engine\" instead of \"host\" (only when Bug is engine_grant_stat)",
+      "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_walks_change",
+      "config": "sockets-mutation-engine-walks-change.cfg",
+      "others": "sockets-mutation-engine-walks-change-others.cfg",
+      "breaks": "The engine walks a typed file change's target on disk itself instead of asking the host through the socket.",
+      "change": "PrepareChange records the read as \"engine\" instead of \"host\" (only when Bug is engine_walks_change)",
+      "expect": "WorkspaceThroughSocket"
+    },
+    {
+      "id": "engine_reviews",
+      "config": "sockets-mutation-engine-reviews.cfg",
+      "others": "sockets-mutation-engine-reviews-others.cfg",
+      "breaks": "The engine makes an automatic review or its /trace record itself instead of through the host's permission socket and trace sink.",
+      "change": "ReuseReviewHold records the hand as \"engine\" instead of \"host\" (only when Bug is engine_reviews)",
+      "expect": "ReviewThroughSocket"
+    },
+    {
+      "id": "engine_reads_profile",
+      "config": "sockets-mutation-engine-reads-profile.cfg",
+      "others": "sockets-mutation-engine-reads-profile-others.cfg",
+      "breaks": "The engine reads a child's agent profile files itself instead of asking the host's profile loader through the socket.",
+      "change": "LoadChildProfile and RestoreChildProfile record the read as \"engine\" instead of \"host\" (only when Bug is engine_reads_profile)",
+      "expect": "ProfilesThroughSocket"
+    },
+    {
+      "id": "core_owns_trace",
+      "config": "sockets-mutation-core-owns-trace.cfg",
+      "others": "sockets-mutation-core-owns-trace-others.cfg",
+      "breaks": "The MCP core writes a trace step to a sink of its own instead of the writer its owner handed in.",
+      "change": "CoreTraceStep records the sink as \"core\" instead of \"host\" (only when Bug is core_owns_trace)",
+      "expect": "TraceThroughSocket"
     }
   ]
 }

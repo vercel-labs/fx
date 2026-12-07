@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const observation = @import("../../libfx/agent/agent.zig").runtime_observation;
-const auto_classifier_context = @import("auto_classifier_context.zig");
+const auto_classifier_context = @import("../../libfx/lib.zig").auto_classifier_context;
 const command_environment = @import("../../core/execution/command_environment.zig");
 const debug_trace = @import("shared").debug_trace;
 const diff_mod = @import("shared").diff;
@@ -11,6 +11,8 @@ const json_decode = @import("shared").json_decode;
 const permissions = @import("../../libfx/permissions/permissions.zig");
 const review_record = @import("../../libfx/permissions/permissions.zig").review_record;
 const review_retry = @import("../../libfx/permissions/permissions.zig").review_retry;
+const review_verdict = @import("../../libfx/permissions/permissions.zig").review_verdict;
+const review_contract = @import("../../libfx/agent/agent.zig").runtime_review_contract;
 const testing_allocator = @import("shared").testing_allocator;
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
@@ -40,29 +42,11 @@ const CautionCategory = enum {
 
 const caution_category_values = [_][]const u8{ "prompt_injection", "system_harm" };
 
-pub const Risk = enum {
-    low,
-    medium,
-    high,
-    critical,
-};
+pub const Risk = review_verdict.Risk;
 
-pub const Decision = enum {
-    clear,
-    caution,
-};
+pub const Decision = review_verdict.Decision;
 
-/// Owns `rationale`; call `deinit` or transfer it to the allocator's lifetime.
-pub const Result = struct {
-    risk: Risk,
-    decision: Decision,
-    rationale: []const u8,
-
-    pub fn deinit(self: *Result, alloc: std.mem.Allocator) void {
-        alloc.free(self.rationale);
-        self.* = undefined;
-    }
-};
+pub const Result = review_verdict.Result;
 
 pub const HostDisposition = enum {
     clear,
@@ -70,39 +54,7 @@ pub const HostDisposition = enum {
     unavailable,
 };
 
-pub const InvalidReason = enum {
-    reviewer_unconfigured,
-    override_context_missing,
-    override_failed,
-    transport_unconfigured,
-    invalid_context,
-    construction_timed_out,
-    construction_failed,
-    transport_call_failed,
-    transport_transient,
-    transport_permanent,
-    transport_timed_out,
-    turn_review_budget_exhausted,
-    provider_context_missing,
-    provider_failed,
-    completion_text,
-    completion_tool_call_count,
-    completion_tool_name,
-    completion_argument_integrity,
-    arguments_json,
-    arguments_shape,
-    arguments_decision,
-    /// The review cleared an action, but its reviewer did not read the whole
-    /// of the user's stored answers to an earlier question (`StoredReads`).
-    stored_answers_unread,
-
-    pub fn is_malformed_completion(self: InvalidReason) bool {
-        return switch (self) {
-            .completion_text, .completion_tool_call_count, .completion_tool_name, .completion_argument_integrity, .arguments_json, .arguments_shape, .arguments_decision => true,
-            else => false,
-        };
-    }
-};
+pub const InvalidReason = review_verdict.InvalidReason;
 
 pub const ParseOutcome = union(enum) {
     valid: Result,
@@ -303,63 +255,20 @@ pub const ProvenBindings = struct {
     current_branch: ?[]const u8 = null,
 };
 
-pub const ReviewOrigin = enum {
-    root,
-    subagent,
-};
+pub const ReviewOrigin = review_contract.ReviewOrigin;
 
 const ReviewView = enum {
     normal,
     contextual,
 };
 
-/// What a user's PreToolUse hook asked of the permission check for one call.
-pub const HookPermission = enum { none, allow, ask };
+pub const HookPermission = review_contract.HookPermission;
 
-/// What a user's PermissionRequest hook answered in place of a person.
-pub const PermissionRequestVerdict = union(enum) {
-    allow,
-    /// The reason fx gives the model.
-    deny: []const u8,
-    /// A hook that changed since it was trusted did not run, so it did not deny the request: fx stops the
-    /// request. The reason fx gives the model.
-    stopped: []const u8,
-};
+pub const PermissionRequestVerdict = review_contract.PermissionRequestVerdict;
 
-/// Asks the user's hooks about one permission prompt before a person sees it.
-pub const PermissionRequestHook = struct {
-    context: *anyopaque,
-    /// Null means no hook answered; fx then asks the person. Memory comes from `arena`.
-    run: *const fn (context: *anyopaque, arena: std.mem.Allocator, call: types.ToolCall, label: []const u8) ?PermissionRequestVerdict,
-};
+pub const PermissionRequestHook = review_contract.PermissionRequestHook;
 
-/// Borrowed view of the successful model turn. Every referenced slice must
-/// remain valid until `Reviewer.review` returns.
-pub const ReviewTurnContext = struct {
-    observer: ?*observation.Observer = null,
-    model: []const u8,
-    pending_assistant: types.ChatMessage,
-    target_call_id: []const u8,
-    origin: ReviewOrigin,
-    /// Host-owned current-turn I/O gate. False short-circuits only if
-    /// deterministic admission reaches remote model review.
-    review_attempt_available: bool = true,
-    /// The PreToolUse hook's answer for this call; `none` when no hook answered.
-    hook_permission: HookPermission = .none,
-    /// The user's PermissionRequest hooks for this call, or null when none can run.
-    permission_request_hook: ?PermissionRequestHook = null,
-    /// Where the review shows that it waits to try again, or null when no
-    /// one sees it.
-    wait_status: ?WaitStatus = null,
-    credential: types.CredentialLease = .{ .direct = .{} },
-    /// Canonical root-user context for contextual security review. Assistant,
-    /// tool, repository, attachment, and permission-feedback text never become
-    /// authority.
-    trusted_root_context: []const u8 = "",
-    /// Borrowed current-turn messages used only to derive compact host
-    /// provenance before provider review. Their content is never serialized.
-    current_turn_untrusted_messages: []const types.ChatMessage = &.{},
-};
+pub const ReviewTurnContext = review_contract.ReviewTurnContext;
 
 pub const ReviewRequest = struct {
     review_turn: ReviewTurnContext,
@@ -378,15 +287,7 @@ pub const ReviewRequest = struct {
     stored_reads: ?*const StoredReads = null,
 };
 
-/// Where a review that waits to try again shows it, such as the TUI's
-/// status line. fx calls it on the thread that runs the review.
-pub const WaitStatus = struct {
-    context: *anyopaque,
-    /// Shows `text` while the review waits for try `try_number`.
-    show_fn: *const fn (context: *anyopaque, text: []const u8, try_number: usize) void,
-    /// Removes the text when the review ends.
-    clear_fn: *const fn (context: *anyopaque) void,
-};
+pub const WaitStatus = review_contract.WaitStatus;
 
 /// Why one review send failed (`review_retry.zig`).
 pub const TransportFailure = review_retry.Failure;

@@ -11,3 +11,6 @@ pub const mrtr = @import("mrtr.zig");
 pub const request = @import("request.zig");
 pub const stdio_conn = @import("stdio_conn.zig");
 pub const subscription = @import("subscription.zig");
+/// The format of the core's step trace and its writer, which the core's owner
+/// hands in (`tests/tla/drivers/mcp/bridge.ts` reads the trace).
+pub const trace = @import("trace.zig");

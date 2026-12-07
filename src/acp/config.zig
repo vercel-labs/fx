@@ -14,7 +14,7 @@ const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const mode_registry = @import("../libfx/modes/modes.zig").mode_registry;
 const prompt_policy = @import("../core/config/prompt_policy.zig");
-const context_contract = @import("../core/workspace/context_contract.zig");
+const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const types = @import("shared").types;
 
 pub const Config = struct {

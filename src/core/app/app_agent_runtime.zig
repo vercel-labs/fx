@@ -1,6 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const profiles = @import("../profiles/profiles.zig");
+const profiles = @import("../../host/profiles/profile_loader.zig");
 const agent_runtime = @import("../../libfx/lib.zig").agent_runtime;
 const runtime_deps = @import("../../libfx/lib.zig").agent_deps;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
@@ -53,7 +53,7 @@ const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
 const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
-const context_contract = @import("../workspace/context_contract.zig");
+const context_contract = @import("../../libfx/lib.zig").workspace.context_contract;
 const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const test_builtin_gateway = if (@import("builtin").is_test)
@@ -209,12 +209,6 @@ pub fn Runtime(comptime App: type) type {
             }
             if (agent.worker.active_context_snapshot) |snapshot| return snapshot.modelVisibleBytes();
             return agent.context_snapshot.modelVisibleBytes();
-        }
-
-        fn childToolContext(root_context: tool_runtime.Context) tool_runtime.Context {
-            var child_context = root_context;
-            child_context.tracker = null;
-            return child_context;
         }
 
         pub fn toolContext(
@@ -571,7 +565,6 @@ pub fn Runtime(comptime App: type) type {
                     .prompt => .prompt,
                 } else .none,
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider() else null,
-                .tracker = &agent.change_tracker,
                 .mcp_progress_ctx = @ptrCast(agent),
                 .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,
                 .tool_progress_ctx = @ptrCast(agent),
@@ -2957,9 +2950,6 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expect(ctx.subagent_host == null);
     try std.testing.expect(ctx.subagent_caller_id == null);
     try std.testing.expectEqual(&app.agent().session, ctx.session);
-    try std.testing.expectEqual(&app.agent().change_tracker, ctx.tracker.?);
-    const child_ctx = Runtime(FakeApp).childToolContext(ctx);
-    try std.testing.expect(child_ctx.tracker == null);
     try std.testing.expect(ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted));
 
     const result = try ctx.mcp_call_tool.?(

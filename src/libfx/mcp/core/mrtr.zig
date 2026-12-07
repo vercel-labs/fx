@@ -6,7 +6,7 @@
 //! TLA+ model: `tests/tla/mcp/Mrtr.tla`.
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 
 pub const Config = struct {
     /// Requests per chain.

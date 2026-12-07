@@ -10,6 +10,7 @@
 const std = @import("std");
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
+const records = @import("../../libfx/lib.zig").trace_sink;
 
 pub const ring_capacity: usize = 128;
 pub const max_session_id_len: usize = 64;
@@ -64,14 +65,7 @@ pub const Turn = struct {
     }
 };
 
-pub const Start = struct {
-    subagent_id: u64,
-    session_id: []const u8,
-    model: []const u8,
-    effort: []const u8,
-    prompt: []const u8,
-    started_at_ms: i64,
-};
+pub const Start = records.SubagentTurnStart;
 
 var mutex: std.Io.Mutex = .init;
 // All-zero, so the ring lands in .bss. Snapshots read only `stored` slots,

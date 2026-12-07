@@ -78,6 +78,7 @@ pub const unicode_classes = @import("unicode_classes.zig");
 pub const unicode_display_data = @import("unicode_display_data.zig");
 pub const url_authority = @import("url_authority.zig");
 pub const wildcard = @import("wildcard.zig");
+pub const workspace_path = @import("workspace_path.zig");
 
 // Compiles every file's tests in the module's own test builds
 // (`zig build test-shared`).

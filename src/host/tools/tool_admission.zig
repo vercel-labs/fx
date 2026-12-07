@@ -1,4 +1,5 @@
 const std = @import("std");
+const permission_targets = @import("../permissions/permission_targets.zig");
 const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -12,7 +13,8 @@ const command_environment = @import("../../core/execution/command_environment.zi
 const command_effect = @import("../../core/shell_command/command_effect.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const file_mutation = @import("file_mutation.zig");
-const file_mutation_contract = @import("file_mutation_contract.zig");
+const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
+const file_mutation_preparation = @import("../../libfx/lib.zig").file_mutation_preparation;
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const io_mod = @import("shared").io;
 const model_context_encoding = @import("shared").model_context_encoding;
@@ -26,6 +28,7 @@ const terminal_managed_observer = @import("../../core/terminal/managed_observer.
 const permission_prompter = @import("../../libfx/permissions/permissions.zig").permission_prompter;
 const permission_request = @import("../../libfx/permissions/permissions.zig").permission_request;
 const permissions = @import("../../libfx/permissions/permissions.zig");
+const call_permission = permissions.call_permission;
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const tool_args = @import("../../libfx/tools/tools.zig").tool_args;
 const tool_dispatch = @import("../../libfx/tools/tools.zig").tool_dispatch;
@@ -139,9 +142,7 @@ fn accessScope(input: Input) workspace_access.AccessScope {
     return input.access_scope orelse workspace_access.AccessScope.primaryOnly(input.workspace_root);
 }
 
-fn permissionTargetKind(registry: tool_dispatch.Registry, name: []const u8) permissions.PermissionTargetKind {
-    return if (registry.lookup(name)) |tool| tool.permission_target_kind else .none;
-}
+const permissionTargetKind = call_permission.permissionTargetKind;
 
 fn toolHasPermissionContract(input: Input, name: []const u8) bool {
     return registeredTool(input, name) != null;
@@ -191,56 +192,17 @@ fn toolApprovalPolicy(input: Input, name: []const u8) tool_dispatch.ApprovalPoli
     return if (registeredTool(input, name)) |spec| spec.approval_policy else .standard;
 }
 
-pub fn callUsesCommandAuthority(
-    registry: tool_dispatch.Registry,
-    arena: Allocator,
-    call: ToolCall,
-) !bool {
-    if (!builtin_tools_built) return false;
-    const tool = registry.lookup(call.name) orelse return false;
-    if (tool.executor_kind == .run_command) return true;
-    const expected_action = tool.captured_command_action orelse return false;
-    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
-    const action = tool_args.optionalStringArg(args, "action") orelse return false;
-    return std.mem.eql(u8, action, expected_action);
-}
+pub const callUsesCommandAuthority = call_permission.callUsesCommandAuthority;
 
 fn isRunCommandCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     return callUsesCommandAuthority(input.tool_registry, arena, call);
 }
 
-pub fn permissionNameForTool(
-    tool_name: []const u8,
-    target_kind: permissions.PermissionTargetKind,
-) []const u8 {
-    if (target_kind == .command_cwd) return "run_command";
-    // The monitor tool's list and stop are the shell tool's kind of action on
-    // the agent's own commands, so the terminal rules cover them too.
-    return if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "monitor")) "terminal" else tool_name;
-}
+pub const permissionNameForTool = call_permission.permissionNameForTool;
 
-fn permissionNameForCallWithRegistry(
-    tool_registry: tool_dispatch.Registry,
-    arena: Allocator,
-    call: ToolCall,
-) ![]const u8 {
-    // A toolbox open or search meets the rules of the tool it replaced.
-    if (call.toolbox_lookup) |lookup| return lookup.permission;
-    const command_call = try callUsesCommandAuthority(tool_registry, arena, call);
-    return permissionNameForTool(call.name, if (command_call) .command_cwd else .none);
-}
+const permissionNameForCallWithRegistry = call_permission.permissionNameForCallWithRegistry;
 
-pub fn permissionTargetKindForCallWithRegistry(
-    tool_registry: tool_dispatch.Registry,
-    arena: Allocator,
-    call: ToolCall,
-) !permissions.PermissionTargetKind {
-    if (call.toolbox_lookup != null) return .none;
-    return if (try callUsesCommandAuthority(tool_registry, arena, call))
-        .command_cwd
-    else
-        permissionTargetKind(tool_registry, call.name);
-}
+pub const permissionTargetKindForCallWithRegistry = call_permission.permissionTargetKindForCallWithRegistry;
 
 pub fn suggestedSessionGrantsForCall(
     workspace_root: []const u8,
@@ -259,6 +221,7 @@ pub fn suggestedSessionGrantsForCall(
         target_path,
         target_kind,
         shell_epoch,
+        permission_targets.namesExistingFolder(target_path),
     );
 }
 
@@ -305,113 +268,13 @@ const FileMutationPreflightRequest = struct {
     hook_allows: bool = false,
 };
 
-const FileMutationPreparationRequest = struct {
-    tool_registry: tool_dispatch.Registry,
-    workspace_root: []const u8,
-    access_scope: ?workspace_access.AccessScope = null,
-};
+const FileMutationPreparationRequest = file_mutation_preparation.FileMutationPreparationRequest;
 
-pub const PreparedFileMutationCall = struct {
-    call_id: []u8,
-    arguments_hash: types.ContentHash,
-    workspace_root: []u8,
-    input: file_mutation_contract.FileMutationInput,
-    targets: file_mutation_contract.ResolvedFileMutationTargets,
-    workspace_root_owned: bool = true,
-    call_id_owned: bool = true,
-    input_owned: bool = true,
+pub const PreparedFileMutationCall = file_mutation_preparation.PreparedFileMutationCall;
 
-    pub fn targetPath(self: PreparedFileMutationCall) []const u8 {
-        return self.targets.canonical_target_path;
-    }
+pub const FileMutationActionIdentity = file_mutation_preparation.FileMutationActionIdentity;
 
-    pub fn externalActionIdentity(
-        self: PreparedFileMutationCall,
-    ) ?FileMutationActionIdentity {
-        if (self.targets.anchor.scope != .external) return null;
-        return FileMutationActionIdentity.init(
-            self.targets.canonical_target_path,
-            self.input,
-        );
-    }
-
-    pub fn deinit(self: *PreparedFileMutationCall, alloc: Allocator) void {
-        if (self.input_owned) {
-            self.input.deinit(alloc);
-            self.input_owned = false;
-        }
-        self.targets.deinit(alloc);
-        if (self.call_id_owned) {
-            alloc.free(self.call_id);
-            self.call_id_owned = false;
-        }
-        if (self.workspace_root_owned) {
-            alloc.free(self.workspace_root);
-            self.workspace_root_owned = false;
-        }
-    }
-
-    fn takeInput(self: *PreparedFileMutationCall) file_mutation_contract.FileMutationInput {
-        std.debug.assert(self.input_owned);
-        self.input_owned = false;
-        return self.input;
-    }
-
-    fn takeTargets(self: *PreparedFileMutationCall) file_mutation_contract.ResolvedFileMutationTargets {
-        std.debug.assert(self.targets.owns_memory);
-        const targets = self.targets;
-        self.targets.relinquish();
-        return targets;
-    }
-};
-
-/// Canonical, provider-call-ID-independent identity for one external file
-/// mutation request. The fixed-size value is safe to retain for one agent turn
-/// without retaining decoded tool inputs or filesystem proof allocations.
-pub const FileMutationActionIdentity = struct {
-    kind: file_mutation_contract.Kind,
-    target_hash: types.ContentHash,
-    first_argument_hash: types.ContentHash,
-    second_argument_hash: types.ContentHash,
-
-    fn init(
-        canonical_target_path: []const u8,
-        input: file_mutation_contract.FileMutationInput,
-    ) FileMutationActionIdentity {
-        var identity: FileMutationActionIdentity = .{
-            .kind = std.meta.activeTag(input),
-            .target_hash = hashIdentityField(canonical_target_path),
-            .first_argument_hash = undefined,
-            .second_argument_hash = undefined,
-        };
-        switch (input) {
-            .write => |write| {
-                identity.first_argument_hash = hashIdentityField(write.content);
-                identity.second_argument_hash = hashIdentityField(
-                    "write-file-no-second-argument",
-                );
-            },
-            .edit => |edit| {
-                identity.first_argument_hash = hashIdentityField(edit.old_string);
-                identity.second_argument_hash = hashIdentityField(edit.new_string);
-            },
-        }
-        return identity;
-    }
-
-    pub fn eql(
-        a: FileMutationActionIdentity,
-        b: FileMutationActionIdentity,
-    ) bool {
-        return std.meta.eql(a, b);
-    }
-};
-
-fn hashIdentityField(value: []const u8) types.ContentHash {
-    var digest: types.ContentHash = undefined;
-    std.crypto.hash.sha2.Sha256.hash(value, &digest, .{});
-    return digest;
-}
+const hashIdentityField = file_mutation_preparation.hashIdentityField;
 
 const FileMutationPreparation = union(enum) {
     prepared: PreparedFileMutationCall,
@@ -423,12 +286,7 @@ const FileMutationPreparation = union(enum) {
     not_file_mutation,
 };
 
-pub const FileMutationExecutionPreparation = union(enum) {
-    prepared: PreparedFileMutationCall,
-    target_resolution_failure: []const u8,
-    tool_failure: []const u8,
-    not_file_mutation,
-};
+pub const FileMutationExecutionPreparation = file_mutation_preparation.FileMutationExecutionPreparation;
 
 const FileMutationDecodeResult = union(enum) {
     input: file_mutation_contract.FileMutationInput,
@@ -506,6 +364,16 @@ fn targetFailureText(alloc: Allocator, failure: file_mutation_contract.FileTarge
     };
 }
 
+/// Fills `Socket.prepare_file_mutation` for every fx host.
+pub fn prepareFileMutation(
+    _: *anyopaque,
+    alloc: Allocator,
+    call: ToolCall,
+    request: FileMutationPreparationRequest,
+) anyerror!FileMutationExecutionPreparation {
+    return prepareFileMutationCallForExecution(alloc, call, request);
+}
+
 pub fn prepareFileMutationCall(
     alloc: Allocator,
     call: ToolCall,
@@ -537,7 +405,7 @@ pub fn prepareFileMutationCallForExecution(
     defer if (input_owned) input.deinit(alloc);
 
     if (builtin.is_test) file_mutation_resolution_count += 1;
-    var targets = switch (try permissions.prepareFileMutationTargets(
+    var targets = switch (try permission_targets.prepareFileMutationTargets(
         alloc,
         request.workspace_root,
         input,
@@ -1206,29 +1074,6 @@ fn recordAutoReview(
         .attempts = trace.attempts,
         .attempts_omitted = trace.attempts_omitted,
         .at_ms = started_ms,
-    });
-}
-
-/// Records, for `/trace`, a hold the turn's review cache returned for `call`
-/// with no new review. Its arguments stand in for the reviewed action.
-pub fn recordReusedReviewHold(
-    call: ToolCall,
-    hold: command_admission.PermissionOutcome,
-    from_subagent: bool,
-) void {
-    const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
-    const caution = hold.auto_review_result;
-    diagnostics.recordAutoReview(.{
-        .outcome = if (evidence_incomplete) .held else .caution,
-        .risk = if (caution) |result| traceRisk(result.risk) else .none,
-        .origin = if (from_subagent) .subagent else .root,
-        .reused = true,
-        .call_id = call.id,
-        .tool_name = call.name,
-        .action = call.arguments_json,
-        .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
-        .rationale = if (caution) |result| result.rationale else "",
-        .at_ms = io_mod.milliTimestamp(),
     });
 }
 
@@ -1999,25 +1844,7 @@ pub fn appendGrants(
     return grants;
 }
 
-pub fn exactTargetReadGrants(
-    arena: Allocator,
-    policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
-    shell_epoch: u64,
-) ![]const PermissionGrant {
-    var grants: std.ArrayList(PermissionGrant) = .empty;
-    for (policy_targets.items) |item| {
-        if (item.kind != .target) continue;
-        try grants.append(arena, .{
-            .shell_epoch = shell_epoch,
-            .tool_name = try arena.dupe(u8, "read"),
-            .target_path = try arena.dupe(
-                u8,
-                policy_targets.permissionPath(item),
-            ),
-        });
-    }
-    return grants.toOwnedSlice(arena);
-}
+pub const exactTargetReadGrants = call_permission.exactTargetReadGrants;
 
 fn exactFileMutationGrants(
     arena: Allocator,
@@ -3653,6 +3480,17 @@ fn shellResolutionFailureMessageTexts(
     ) };
 }
 
+/// Fills `Socket.describe_target_failure` for every fx host: the words for an
+/// error this host's callbacks raised for a call's target.
+pub fn describeTargetFailure(
+    _: *anyopaque,
+    arena: Allocator,
+    call: ToolCall,
+    err: anyerror,
+) anyerror!?model_context_encoding.ModelAndDisplay {
+    return permissionTargetResolutionFailureMessageTexts(arena, call, err);
+}
+
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,
@@ -3768,7 +3606,7 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
     if (std.mem.eql(u8, permission_call.name, "shell")) {
         permission_call.name = "shell";
     }
-    return permissions.permissionTargetsForCallInScope(
+    return permission_targets.permissionTargetsForCallInScope(
         arena,
         accessScope(input),
         permission_call,
@@ -3813,12 +3651,22 @@ pub fn permissionTargetForCall(input: Input, arena: Allocator, call: ToolCall) !
     // A host tool that reuses a reserved file-mutation name has no typed
     // mutation target; its permission target is its own name.
     if (tool.executor_kind == .host) return arena.dupe(u8, call.name);
-    return permissions.permissionTargetForCallInScope(
+    return permission_targets.permissionTargetForCallInScope(
         arena,
         accessScope(input),
         call,
         tool.permission_target_kind,
     );
+}
+
+pub const PermissionTarget = call_permission.PermissionTarget;
+
+/// A host's answer to `Socket.permission_target_for_call`: the target its
+/// walk resolved, and whether that target names an existing folder, read
+/// with it. The engine keeps this answer for the call, so a grant covers the
+/// same folder fact the person saw when they approved.
+pub fn permissionTargetAnswer(path: []const u8) PermissionTarget {
+    return .{ .path = path, .is_folder = permission_targets.namesExistingFolder(path) };
 }
 
 /// Resolves the target used only for inherited live-authority checks. A
@@ -3835,7 +3683,7 @@ pub fn permissionTargetForLiveAuthority(
         if (tool.permission_target_kind != .path_existing) {
             return err;
         }
-        return permissions.missingPathTargetForCallInScope(
+        return permission_targets.missingPathTargetForCallInScope(
             arena,
             accessScope(input),
             call,
@@ -4226,6 +4074,7 @@ test "terminal exec timeout and profile omission share user grants while clean s
         clean,
         .command_cwd,
         shell_snapshot.processOwner().approvalEpoch(),
+        false,
     );
     try std.testing.expect(permissions.sessionGrantAllowed(grants, "run_command", clean));
     try std.testing.expect(!permissions.sessionGrantAllowed(grants, "run_command", user));
@@ -5633,7 +5482,7 @@ test "an always shell answer given after a refresh while the question was open i
 
     const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.always, outcome.decision);
-    const stored = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "run_command", target, .command_cwd, outcome.human_approval.shell_epoch);
+    const stored = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "run_command", target, .command_cwd, outcome.human_approval.shell_epoch, false);
     try std.testing.expectEqual(false, permissions.sessionGrantAllowed(stored, "run_command", target));
 }
 
@@ -7652,6 +7501,7 @@ test "TTY admission fingerprints route and explicit shell startup" {
         captured_target,
         .command_cwd,
         shell_snapshot.processOwner().approvalEpoch(),
+        false,
     );
     try std.testing.expect(permissions.sessionGrantAllowed(
         captured_grants,
@@ -8244,7 +8094,7 @@ test "a session approval merged into a turn's list lets its command run with no 
     const target = try permissionTargetForCall(input, arena, call);
     // What a subagent's answer adds to the instance's list, as it reaches the
     // list a turn of main checks against.
-    const grants = try permissions.suggestedSessionGrants(arena, input.workspace_root, "run_command", target, .command_cwd, shell_snapshot.processOwner().approvalEpoch());
+    const grants = try permissions.suggestedSessionGrants(arena, input.workspace_root, "run_command", target, .command_cwd, shell_snapshot.processOwner().approvalEpoch(), false);
 
     // Without it the command asks.
     _ = try requestPermissionOutcome(input, arena, call, .ask, &.{});
@@ -8269,7 +8119,7 @@ test "a session approval merged into a turn's list lets its command run with no 
 
     // The approval of a file change covers the tree it was given in, and no
     // other root.
-    const tree = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", "/tmp/workspace/app/page.tsx", .path_create_parent, shell_snapshot.processOwner().approvalEpoch());
+    const tree = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "write_file", "/tmp/workspace/app/page.tsx", .path_create_parent, shell_snapshot.processOwner().approvalEpoch(), false);
     try std.testing.expect(permissions.sessionGrantAllowed(tree, "write_file", "/tmp/workspace/other/file.txt"));
     try std.testing.expect(!permissions.sessionGrantAllowed(tree, "write_file", "/tmp/elsewhere/file.txt"));
 

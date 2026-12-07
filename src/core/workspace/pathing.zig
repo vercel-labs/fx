@@ -1,9 +1,13 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const builtin_mod = @import("builtin");
-const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
 const io_mod = @import("shared").io;
 const types = @import("shared").types;
+const workspace_path = @import("shared").workspace_path;
+
+pub const pathInside = workspace_path.pathInside;
+pub const workspaceRelative = workspace_path.workspaceRelative;
 
 const PathScope = enum {
     workspace_only,
@@ -1152,50 +1156,6 @@ fn resolveWorkspacePathEntryCreateParent(
 
 fn invalidPathEntryBasename(basename: []const u8) bool {
     return basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..");
-}
-
-pub fn pathInside(root: []const u8, candidate: []const u8) bool {
-    if (std.mem.eql(u8, root, candidate)) return true;
-    if (!std.mem.startsWith(u8, candidate, root)) return false;
-    if (root.len == 0) return false;
-    if (root[root.len - 1] == std.Io.Dir.path.sep) return true;
-    return candidate.len > root.len and candidate[root.len] == std.Io.Dir.path.sep;
-}
-
-/// The model-visible form of `path`: relative to `workspace_root` when it lies
-/// inside it, so worktrees of one repository render the same prompt text, and
-/// unchanged otherwise. Borrows `path`; returns "." for the root itself.
-pub fn workspaceRelative(workspace_root: []const u8, path: []const u8) []const u8 {
-    if (workspace_root.len <= 1 or !std.Io.Dir.path.isAbsolute(workspace_root)) return path;
-    if (!pathInside(workspace_root, path)) return path;
-    const start = if (workspace_root[workspace_root.len - 1] == std.Io.Dir.path.sep) workspace_root.len else workspace_root.len + 1;
-    return if (start >= path.len) "." else path[start..];
-}
-
-test "workspaceRelative shortens only paths inside the workspace" {
-    try std.testing.expectEqualStrings("AGENTS.md", workspaceRelative("/w/repo", "/w/repo/AGENTS.md"));
-    try std.testing.expectEqualStrings(".fx/skills", workspaceRelative("/w/repo/", "/w/repo/.fx/skills"));
-    try std.testing.expectEqualStrings(".", workspaceRelative("/w/repo", "/w/repo"));
-    try std.testing.expectEqualStrings(".", workspaceRelative("/w/repo/", "/w/repo/"));
-    try std.testing.expectEqualStrings("/w/repo-evil/AGENTS.md", workspaceRelative("/w/repo", "/w/repo-evil/AGENTS.md"));
-    try std.testing.expectEqualStrings("/w/AGENTS.md", workspaceRelative("/w/repo", "/w/AGENTS.md"));
-    try std.testing.expectEqualStrings("/home/u/.fx/skills", workspaceRelative("/w/repo", "/home/u/.fx/skills"));
-    try std.testing.expectEqualStrings("/etc/x", workspaceRelative("/", "/etc/x"));
-    try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("", "/w/repo/a"));
-    try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("w/repo", "/w/repo/a"));
-}
-
-test "pathInside preserves exact child empty-root and prefix semantics" {
-    try std.testing.expect(pathInside("/workspace", "/workspace"));
-    try std.testing.expect(pathInside("/workspace", "/workspace/file.txt"));
-    try std.testing.expect(pathInside("/workspace/", "/workspace/file.txt"));
-    try std.testing.expect(pathInside("", ""));
-    try std.testing.expect(!pathInside("", "/workspace"));
-    try std.testing.expect(!pathInside("/workspace", "/workspace-evil/file.txt"));
-    try std.testing.expect(pathInside("/", "/anywhere"));
-    try std.testing.expect(!pathInside("/", "anywhere"));
-    try std.testing.expect(pathInside("/Users/example/repo/", "/Users/example/repo/sub"));
-    try std.testing.expect(!pathInside("/Users/example/repo", "/Users/example/repo2"));
 }
 
 fn writeTestFile(dir: std.Io.Dir, path: []const u8, content: []const u8) !void {

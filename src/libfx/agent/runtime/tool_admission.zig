@@ -1,15 +1,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
+const review_verdict = @import("../../permissions/permissions.zig").review_verdict;
+const review_contract = @import("review_contract.zig");
+const trace_records = @import("trace_records.zig");
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
 const permissions = @import("../../permissions/permissions.zig");
 const shell_snapshot = @import("../../../core/terminal/shell_snapshot.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
-const pathing = @import("../../../core/workspace/pathing.zig");
+const workspace_path = @import("shared").workspace_path;
 const debug_trace = @import("shared").debug_trace;
-const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
-const tooling_tool_admission = @import("../../../host/tools/tool_admission.zig");
+const file_mutation_contract = @import("../../tools/tools.zig").file_mutation_contract;
+const file_mutation_preparation = @import("../file_mutation_preparation.zig");
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
 const test_builtin_tools = if (builtin.is_test)
@@ -41,7 +44,7 @@ const CachedReviewHold = struct {
     exact_id: PermissionActionId,
     detail: union(enum) {
         caution: struct {
-            risk: permission_auto_classifier.Risk,
+            risk: review_verdict.Risk,
             rationale: []u8,
         },
         evidence_incomplete,
@@ -143,12 +146,12 @@ pub const TurnReviewCache = struct {
 };
 
 /// Shows on the host's status line that a safety review waits to try again
-/// (`permission_auto_classifier.WaitStatus`), where a model request's
+/// (`review_contract.WaitStatus`), where a model request's
 /// recovery shows its own waits. The review runs on the turn's thread.
 pub const ReviewWaitLine = struct {
     deps: *const AgentRuntimeDeps,
 
-    pub fn status(self: *ReviewWaitLine) permission_auto_classifier.WaitStatus {
+    pub fn status(self: *ReviewWaitLine) review_contract.WaitStatus {
         return .{ .context = self, .show_fn = show, .clear_fn = clear };
     }
 
@@ -829,7 +832,7 @@ test "the same action is reviewed again after an unavailable review until the tu
 /// canonical external file action rather than the provider's tool-call ID.
 pub const TurnFileMutationDenials = struct {
     identities: std.ArrayList(
-        tooling_tool_admission.FileMutationActionIdentity,
+        file_mutation_preparation.FileMutationActionIdentity,
     ) = .empty,
 
     pub noinline fn deinit(self: *TurnFileMutationDenials, alloc: Allocator) void {
@@ -840,7 +843,7 @@ pub const TurnFileMutationDenials = struct {
     pub fn rememberHumanDenial(
         self: *TurnFileMutationDenials,
         alloc: Allocator,
-        identity: tooling_tool_admission.FileMutationActionIdentity,
+        identity: file_mutation_preparation.FileMutationActionIdentity,
         outcome: command_admission.PermissionOutcome,
     ) Allocator.Error!void {
         const reason = outcome.denial_reason orelse
@@ -852,7 +855,7 @@ pub const TurnFileMutationDenials = struct {
 
     pub fn preservedOutcome(
         self: TurnFileMutationDenials,
-        identity: tooling_tool_admission.FileMutationActionIdentity,
+        identity: file_mutation_preparation.FileMutationActionIdentity,
     ) ?command_admission.PermissionOutcome {
         for (self.identities.items) |denied| {
             if (denied.eql(identity)) {
@@ -880,7 +883,7 @@ pub fn deferCapturedCommandLifecycleForAutoPermissionNotice(
 ) !bool {
     return interactive_presentation and
         permission_mode == .auto and
-        try tooling_tool_admission.callUsesCommandAuthority(
+        try call_permission.callUsesCommandAuthority(
             registry,
             arena,
             call,
@@ -939,11 +942,84 @@ fn dynamicToolReviewSchema(
     return null;
 }
 
+/// The host's answer about each call's permission target, walked once for
+/// the call and kept for the turn: the trace class, the live authority and
+/// the grant all read the same answer.
+pub const CallTargetWalks = struct {
+    /// Lives as long as the turn; it holds the answers.
+    alloc: Allocator,
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        call_id: []const u8,
+        call_name: []const u8,
+        arguments_hash: u64,
+        answer: anyerror!call_permission.PermissionTarget,
+    };
+
+    pub fn get(
+        self: *CallTargetWalks,
+        hooks: *const AgentRuntimeDeps,
+        call: ToolCall,
+        advertised_dynamic_tool_names: []const []const u8,
+    ) anyerror!call_permission.PermissionTarget {
+        const arguments_hash = std.hash.Wyhash.hash(0, call.arguments_json);
+        for (self.entries.items) |entry| {
+            if (entry.arguments_hash == arguments_hash and std.mem.eql(u8, entry.call_id, call.id) and std.mem.eql(u8, entry.call_name, call.name)) return entry.answer;
+        }
+        const answer: anyerror!call_permission.PermissionTarget = if (hooks.permission_target_for_call(hooks.ctx, self.alloc, call, advertised_dynamic_tool_names)) |target|
+            target
+        else |err|
+            err;
+        try self.entries.append(self.alloc, .{
+            .call_id = try self.alloc.dupe(u8, call.id),
+            .call_name = try self.alloc.dupe(u8, call.name),
+            .arguments_hash = arguments_hash,
+            .answer = answer,
+        });
+        return answer;
+    }
+};
+
+/// Records, for `/trace`, a hold the turn's review cache returned for `call`
+/// with no new review. Its arguments stand in for the reviewed action. The
+/// record goes through the host's trace sink.
+pub fn recordReusedReviewHold(
+    call: ToolCall,
+    hold: command_admission.PermissionOutcome,
+    from_subagent: bool,
+) void {
+    const evidence_incomplete = hold.denial_reason == .review_evidence_incomplete;
+    const caution = hold.auto_review_result;
+    trace_records.recordAutoReview(.{
+        .outcome = if (evidence_incomplete) .held else .caution,
+        .risk = if (caution) |result| traceRisk(result.risk) else .none,
+        .origin = if (from_subagent) .subagent else .root,
+        .reused = true,
+        .call_id = call.id,
+        .tool_name = call.name,
+        .action = call.arguments_json,
+        .reason = if (evidence_incomplete) "review_evidence_incomplete" else "",
+        .rationale = if (caution) |result| result.rationale else "",
+        .at_ms = io_mod.milliTimestamp(),
+    });
+}
+
+fn traceRisk(risk: review_verdict.Risk) trace_records.AutoReviewRisk {
+    return switch (risk) {
+        .low => .low,
+        .medium => .medium,
+        .high => .high,
+        .critical => .critical,
+    };
+}
+
 pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
+    walks: ?*CallTargetWalks,
     arena: Allocator,
     call: ToolCall,
-    review_turn: permission_auto_classifier.ReviewTurnContext,
+    review_turn: review_contract.ReviewTurnContext,
     mode: PermissionMode,
     local_grants: []const PermissionGrant,
     live_authority: ?runtime_tool_contracts.LiveToolAuthority,
@@ -953,7 +1029,7 @@ pub fn requestToolPermissionTraced(
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
+    const target_class = classifyPermissionTarget(hooks, walks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
     if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
@@ -961,7 +1037,7 @@ pub fn requestToolPermissionTraced(
     observed_review.observer = hooks.observer;
     const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, observed_review, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, review_schema) catch |err| {
         if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
-        return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
+        return permissionErrorOutcome(hooks, arena, call, mode, err, target_class, ctx);
     };
     if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
@@ -970,10 +1046,11 @@ pub fn requestToolPermissionTraced(
 
 pub fn requestPreparedFileMutationPermissionTraced(
     hooks: *const AgentRuntimeDeps,
+    walks: ?*CallTargetWalks,
     arena: Allocator,
     call: ToolCall,
-    prepared: *tooling_tool_admission.PreparedFileMutationCall,
-    review_turn: permission_auto_classifier.ReviewTurnContext,
+    prepared: *file_mutation_preparation.PreparedFileMutationCall,
+    review_turn: review_contract.ReviewTurnContext,
     mode: PermissionMode,
     local_grants: []const PermissionGrant,
     live_authority: ?runtime_tool_contracts.LiveToolAuthority,
@@ -981,10 +1058,11 @@ pub fn requestPreparedFileMutationPermissionTraced(
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
+    const target_class = classifyPermissionTarget(hooks, walks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const request = hooks.request_prepared_file_mutation_permission orelse {
         return permissionErrorOutcome(
+            hooks,
             arena,
             call,
             mode,
@@ -998,7 +1076,7 @@ pub fn requestPreparedFileMutationPermissionTraced(
     observed_review.observer = hooks.observer;
     const outcome = request(hooks.ctx, arena, call, prepared, observed_review, mode, local_grants, live_authority, advertised_dynamic_tool_names) catch |err| {
         if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
-        return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
+        return permissionErrorOutcome(hooks, arena, call, mode, err, target_class, ctx);
     };
     if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
@@ -1017,6 +1095,7 @@ fn tracePermissionRequest(
 }
 
 fn permissionErrorOutcome(
+    hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
     mode: PermissionMode,
@@ -1024,7 +1103,7 @@ fn permissionErrorOutcome(
     target_class: []const u8,
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
-    if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
+    if (try hooks.describeTargetFailure(arena, call, err)) |failure| {
         debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
         return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
@@ -1050,14 +1129,18 @@ fn tracePermissionOutcome(
     }
 }
 
-fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8, workspace_root: []const u8) []const u8 {
+fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, walks: ?*CallTargetWalks, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8, workspace_root: []const u8) []const u8 {
     if (file_mutation_contract.isToolName(call.name)) return "unknown";
-    const target = hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names) catch |err| {
+    const answer = if (walks) |known|
+        known.get(hooks, call, advertised_dynamic_tool_names)
+    else
+        hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names);
+    const target = (answer catch |err| {
         return if (err == error.PathOutsideWorkspace) "true" else "unknown";
-    };
+    }).path;
     const path_part = if (std.mem.find(u8, target, "::")) |sep| target[0..sep] else target;
     if (!std.Io.Dir.path.isAbsolute(path_part)) return "not_path";
-    return if (pathing.pathInside(workspace_root, path_part)) "false" else "true";
+    return if (workspace_path.pathInside(workspace_root, path_part)) "false" else "true";
 }
 
 fn permissionOutcomeSource(
@@ -1153,16 +1236,18 @@ pub fn applyInitialSessionGrants(
     local_grants: *std.ArrayList(PermissionGrant),
     workspace_root: []const u8,
     call: ToolCall,
-    target_path: []const u8,
+    target: call_permission.PermissionTarget,
     shell_epoch: u64,
 ) !void {
-    const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
-        workspace_root,
-        hooks.tool_registry,
+    // The folder fact comes from the walk that produced the approved target.
+    const grants = try permissions.suggestedSessionGrants(
         arena,
-        call,
-        target_path,
+        workspace_root,
+        try call_permission.permissionNameForCallWithRegistry(hooks.tool_registry, arena, call),
+        target.path,
+        try call_permission.permissionTargetKindForCallWithRegistry(hooks.tool_registry, arena, call),
         shell_epoch,
+        target.is_folder,
     );
     for (grants) |grant| {
         try appendLocalGrant(arena, local_grants, grant);
@@ -1212,7 +1297,7 @@ pub fn appendOnceFileMutationExecutionGrants(
         file_auth.approved_once_grants
     else if (file_auth.read_disclosure_required and
         file_auth.approval_intent == .equality_disclosure)
-        try tooling_tool_admission.exactTargetReadGrants(
+        try call_permission.exactTargetReadGrants(
             arena,
             file_auth.policy_targets,
             shell_epoch,
@@ -1313,7 +1398,7 @@ pub noinline fn recordFailedToolCall(
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {
-    const Identity = tooling_tool_admission.FileMutationActionIdentity;
+    const Identity = file_mutation_preparation.FileMutationActionIdentity;
     const action_a: Identity = .{
         .kind = .write,
         .target_hash = @splat(1),
@@ -1344,6 +1429,10 @@ test "turn file mutation denial follows canonical action rather than call identi
 }
 
 test "preserved external file denial stops equivalent retry before effects or disclosure" {
+    // The fake host prepares the changes; the host's own preparation of the
+    // same calls is twinned in src/host/permissions/permission_targets_twins.zig.
+    const fake_disk = @import("tests/fake_disk.zig");
+    var fake_host: u8 = 0;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1368,7 +1457,8 @@ test "preserved external file denial stops equivalent retry before effects or di
         .{target},
     );
 
-    var first = switch (try tooling_tool_admission.prepareFileMutationCall(
+    var first = switch (try fake_disk.prepareFileMutationCall(
+        &fake_host,
         arena,
         .{
             .id = "first-call-id",
@@ -1380,12 +1470,13 @@ test "preserved external file denial stops equivalent retry before effects or di
             .workspace_root = workspace,
         },
     )) {
-        .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .tool_failure, .target_resolution_failure => return error.TestExpectedPreparedFileMutation,
         .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
     defer first.deinit(arena);
-    var retry = switch (try tooling_tool_admission.prepareFileMutationCall(
+    var retry = switch (try fake_disk.prepareFileMutationCall(
+        &fake_host,
         arena,
         .{
             .id = "different-call-id",
@@ -1397,12 +1488,13 @@ test "preserved external file denial stops equivalent retry before effects or di
             .workspace_root = workspace,
         },
     )) {
-        .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .tool_failure, .target_resolution_failure => return error.TestExpectedPreparedFileMutation,
         .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
     defer retry.deinit(arena);
-    var changed = switch (try tooling_tool_admission.prepareFileMutationCall(
+    var changed = switch (try fake_disk.prepareFileMutationCall(
+        &fake_host,
         arena,
         .{
             .id = "changed-call-id",
@@ -1414,7 +1506,7 @@ test "preserved external file denial stops equivalent retry before effects or di
             .workspace_root = workspace,
         },
     )) {
-        .tool_failure => return error.TestExpectedPreparedFileMutation,
+        .tool_failure, .target_resolution_failure => return error.TestExpectedPreparedFileMutation,
         .not_file_mutation => return error.TestExpectedPreparedFileMutation,
         .prepared => |value| value,
     };
@@ -1449,7 +1541,7 @@ test "preserved external file denial stops equivalent retry before effects or di
 }
 
 test "turn file mutation denial state is local and does not retain approvals" {
-    const Identity = tooling_tool_admission.FileMutationActionIdentity;
+    const Identity = file_mutation_preparation.FileMutationActionIdentity;
     const action_a: Identity = .{
         .kind = .write,
         .target_hash = @splat(1),

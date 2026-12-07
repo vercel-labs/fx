@@ -20,7 +20,7 @@ const secret = @import("../auth/secret.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
-const context_contract = @import("../workspace/context_contract.zig");
+const context_contract = @import("../../libfx/lib.zig").workspace.context_contract;
 const workspace_diagnostics = @import("../workspace/diagnostics.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -66,7 +66,8 @@ const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mode_registry = @import("../../libfx/modes/modes.zig").mode_registry;
 const permission_auto_classifier = @import("../../host/permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const auto_classifier_context = @import("../../host/permissions/auto_classifier_context.zig");
+const auto_classifier_context = @import("../../libfx/lib.zig").auto_classifier_context;
+const permission_targets = @import("../../host/permissions/permission_targets.zig");
 const permission_gate = @import("../../libfx/lib.zig").permission_gate;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
 const permissions = @import("../../libfx/lib.zig").permissions;
@@ -99,6 +100,7 @@ const shell_projection = @import("../../builtins/shell_projection.zig");
 const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
 const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
 const tool_admission = @import("../../host/tools/tool_admission.zig");
+const profile_loader = @import("../../host/profiles/profile_loader.zig");
 const tool_args = @import("../../libfx/lib.zig").tool_args;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
@@ -1230,6 +1232,7 @@ const AskContext = struct {
             children,
             .{ .context = self, .resolve_fn = resolveAskSubagentAuthority },
             .{ .context = self, .run_fn = runAskChild },
+            profile_loader.loadForSocket,
         ) catch |err| {
             if (err == error.OutOfMemory) return err;
             debug_trace.logf("subagent", "ask subagent host unavailable root_id={s} err={s}", .{ v2.id(), @errorName(err) });
@@ -2723,6 +2726,10 @@ fn askSocketCore(ctx: *AskContext) libfx.socket.Core {
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
+        .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
+        .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -3345,13 +3352,13 @@ fn dynamicMcpToolAvailable(registry: tool_dispatch.Registry, name: []const u8, a
     return has(raw_ctx, name, access);
 }
 
-fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !tool_admission.PermissionTarget {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
         ctx.toolContext(),
         advertised_dynamic_tool_names,
     );
-    return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
+    return tool_admission.permissionTargetAnswer(try tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call));
 }
 
 fn executeToolCallAuthorized(
@@ -11287,6 +11294,10 @@ fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .dynamic_tool_available = dynamicToolAvailableHook,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
+        .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
+        .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,

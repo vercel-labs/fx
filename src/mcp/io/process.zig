@@ -23,7 +23,7 @@ const core = @import("../../libfx/mcp/core/core.zig").stdio_conn;
 const wire = @import("../../libfx/mcp/protocol/protocol.zig").wire;
 const lines = @import("lines.zig");
 const Budget = @import("budget.zig").Budget;
-const trace = @import("trace.zig");
+const trace = @import("../../libfx/mcp/core/core.zig").trace;
 const Bell = @import("bell.zig").Bell;
 
 /// Every `Process` between `init` and `deinit`, and whether the program

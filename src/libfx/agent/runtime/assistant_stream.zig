@@ -1,7 +1,8 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
-const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
+const review_contract = @import("review_contract.zig");
 const types = @import("shared").types;
 const text_utils = @import("shared").text_utils;
 const debug_trace = @import("shared").debug_trace;
@@ -770,7 +771,7 @@ const NoticeCapture = struct {
 
     fn appendRuntimeContext(_: *anyopaque, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) !void {}
 
-    fn requestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
+    fn requestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: review_contract.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
         return .{
             .decision = .once,
             .execution_authority = .ordinary,
@@ -785,8 +786,8 @@ const NoticeCapture = struct {
         return arena.print("{s} {s}", .{ label, call.name });
     }
 
-    fn permissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
-        return arena.dupe(u8, "");
+    fn permissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
+        return .{ .path = try arena.dupe(u8, "") };
     }
 
     fn execute(
@@ -893,7 +894,7 @@ const StreamCapture = struct {
     }
 
     fn noopAppendRuntimeContext(_: *anyopaque, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) !void {}
-    fn noopRequestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
+    fn noopRequestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: review_contract.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
         return .{ .decision = .once, .execution_authority = .ordinary };
     }
     fn noopDescribeAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
@@ -902,8 +903,8 @@ const StreamCapture = struct {
     fn noopDescribeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         return arena.print("{s} {s}", .{ label, call.name });
     }
-    fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
-        return arena.dupe(u8, "");
+    fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
+        return .{ .path = try arena.dupe(u8, "") };
     }
     fn noopExecute(_: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) !ToolExecutionResult {
         return .{ .model_output = "" };

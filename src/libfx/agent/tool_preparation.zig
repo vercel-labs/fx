@@ -1,13 +1,17 @@
 const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
-const context_contract = @import("../../core/workspace/context_contract.zig");
+const context_contract = @import("../workspace/workspace.zig").context_contract;
 const io_mod = @import("shared").io;
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("shared").types;
-const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
-const tool_admission = @import("../../host/tools/tool_admission.zig");
+const file_mutation_contract = @import("../tools/tools.zig").file_mutation_contract;
+const file_mutation_preparation = @import("file_mutation_preparation.zig");
 const tool_dispatch = @import("../tools/tools.zig").tool_dispatch;
-const workspace_access = @import("../../core/workspace/workspace_access.zig");
+const workspace_access = @import("../workspace/workspace.zig");
+const fake_disk = if (@import("builtin").is_test)
+    @import("runtime/tests/fake_disk.zig")
+else
+    struct {};
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../builtins/tools.zig")
 else
@@ -44,10 +48,46 @@ pub const Classifiers = struct {
     deferred_dynamic: ?CandidateClassifierFn = null,
 };
 
+/// What the engine asks the host to resolve for one call: a captured
+/// command's working folder, or the paths a builtin tool acts on for its
+/// permission target kind.
+pub const CallTargets = union(enum) {
+    command_cwd,
+    paths: permissions.PermissionTargetKind,
+};
+
+/// The host's resolution of a call's paths on disk
+/// (`Socket.resolve_call_targets`). The result is canonical; for
+/// `.command_cwd` it holds the one working folder. Any error but
+/// `OutOfMemory` means the call's targets do not resolve now.
+pub const ResolveCallTargetsFn = *const fn (
+    ctx: *anyopaque,
+    alloc: Allocator,
+    scope: workspace_access.AccessScope,
+    call: ToolCall,
+    want: CallTargets,
+) anyerror!permissions.PermissionCallTargets;
+
+/// The host's resolution of a call's paths, as the socket gives it. Null
+/// leaves every call that needs it a legacy candidate.
+pub const TargetResolver = struct {
+    ctx: *anyopaque,
+    resolve: ResolveCallTargetsFn,
+};
+
+/// The host's preparation of a typed file change, as the socket gives it.
+/// Null leaves every typed file change a legacy candidate.
+pub const FileMutationPreparer = struct {
+    ctx: *anyopaque,
+    prepare: file_mutation_preparation.PrepareFileMutationFn,
+};
+
 pub const Config = struct {
     tool_registry: tool_dispatch.Registry,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
+    target_resolver: ?TargetResolver = null,
+    file_mutation_preparer: ?FileMutationPreparer = null,
     advertised_dynamic_tool_names: []const []const u8 = &.{},
     cancel_flag: ?*std.atomic.Value(bool) = null,
     classifiers: Classifiers,
@@ -229,12 +269,15 @@ pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Resul
         return .{ .terminal = terminalFromCallback(.availability_failure, terminal) };
     }
     const targets = if (file_mutation_contract.isToolName(call.name)) blk: {
-        var projection = try tool_admission.prepareFileMutationCall(alloc, call, .{
+        // Walking a file change's target on disk is the host's.
+        const preparer = config.file_mutation_preparer orelse
+            return .{ .candidate = .{ .kind = .legacy_target_resolution } };
+        var projection = try preparer.prepare(preparer.ctx, alloc, call, .{
             .tool_registry = config.tool_registry,
             .workspace_root = config.workspace_root,
         });
         switch (projection) {
-            .tool_failure => |reason| {
+            .tool_failure, .target_resolution_failure => |reason| {
                 try checkCancellationWithOutput(alloc, config.cancel_flag, @constCast(reason));
                 return .{ .terminal = .{
                     .kind = .file_mutation_failure,
@@ -245,7 +288,7 @@ pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Resul
                 // A host tool reuses a reserved file-mutation name; it belongs
                 // to ordinary registered-tool dispatch, not the builtin
                 // mutation contract.
-                break :blk switch (try prepareRegisteredApplicableTargets(alloc, config.workspace_root, config.access_scope, call, tool.*)) {
+                break :blk switch (try prepareRegisteredApplicableTargets(alloc, config.target_resolver, config.workspace_root, config.access_scope, call, tool.*)) {
                     .prepared => |prepared| prepared,
                     .legacy_candidate => return .{ .candidate = .{ .kind = .legacy_target_resolution } },
                 };
@@ -255,7 +298,7 @@ pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Resul
                 break :blk try dupeSingleApplicableTarget(alloc, prepared.targetPath(), .file);
             },
         }
-    } else switch (try prepareRegisteredApplicableTargets(alloc, config.workspace_root, config.access_scope, call, tool.*)) {
+    } else switch (try prepareRegisteredApplicableTargets(alloc, config.target_resolver, config.workspace_root, config.access_scope, call, tool.*)) {
         .prepared => |prepared| prepared,
         .legacy_candidate => return .{ .candidate = .{ .kind = .legacy_target_resolution } },
     };
@@ -324,26 +367,25 @@ const RegisteredTargetPreparation = union(enum) {
 
 fn prepareRegisteredApplicableTargets(
     alloc: Allocator,
+    target_resolver: ?TargetResolver,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope,
     call: ToolCall,
     tool: tool_dispatch.Tool,
 ) Allocator.Error!RegisteredTargetPreparation {
+    const scope = access_scope orelse workspace_access.AccessScope.primaryOnly(workspace_root);
     if (try isCapturedCommandCall(alloc, call, tool)) {
-        const command_cwd = permissions.resolveCommandCwdForCallInScope(
-            alloc,
-            access_scope orelse workspace_access.AccessScope.primaryOnly(workspace_root),
-            call,
-        ) catch |err| {
+        var command_cwd = resolveCallTargets(alloc, target_resolver, scope, call, .command_cwd) catch |err| {
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => .legacy_candidate,
             };
         };
-        defer alloc.free(@constCast(command_cwd));
+        defer command_cwd.deinit(alloc);
+        if (command_cwd.items.len != 1) return .legacy_candidate;
         return .{ .prepared = try dupeSingleApplicableTarget(
             alloc,
-            command_cwd,
+            command_cwd.items[0].path,
             .directory,
         ) };
     }
@@ -354,11 +396,12 @@ fn prepareRegisteredApplicableTargets(
     // path entirely.
     if (tool.executor_kind == .host) return .{ .prepared = @constCast(&.{}) };
 
-    var permission_targets = permissions.permissionTargetsForCallInScope(
+    var permission_targets = resolveCallTargets(
         alloc,
-        access_scope orelse workspace_access.AccessScope.primaryOnly(workspace_root),
+        target_resolver,
+        scope,
         call,
-        tool.permission_target_kind,
+        .{ .paths = tool.permission_target_kind },
     ) catch |err| {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -374,6 +417,19 @@ fn prepareRegisteredApplicableTargets(
         @constCast(&.{});
 
     return .{ .prepared = applicable_targets };
+}
+
+/// Asks the host for the call's paths. Resolving them on disk is host work;
+/// with no resolver the call's targets do not resolve.
+fn resolveCallTargets(
+    alloc: Allocator,
+    target_resolver: ?TargetResolver,
+    scope: workspace_access.AccessScope,
+    call: ToolCall,
+    want: CallTargets,
+) anyerror!permissions.PermissionCallTargets {
+    const resolver = target_resolver orelse return error.NoTargetResolver;
+    return resolver.resolve(resolver.ctx, alloc, scope, call, want);
 }
 
 fn isCapturedCommandCall(
@@ -400,6 +456,7 @@ pub fn ordinaryApplicableTargetsFresh(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,
+    target_resolver: ?TargetResolver,
     workspace_root: []const u8,
     candidate: *const Candidate,
 ) Allocator.Error!bool {
@@ -407,6 +464,7 @@ pub fn ordinaryApplicableTargetsFresh(
         alloc,
         call,
         tool_registry,
+        target_resolver,
         workspace_root,
         null,
         candidate,
@@ -423,6 +481,7 @@ pub fn ordinaryApplicableTargetFreshnessInScope(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,
+    target_resolver: ?TargetResolver,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope,
     candidate: *const Candidate,
@@ -439,6 +498,7 @@ pub fn ordinaryApplicableTargetFreshnessInScope(
 
     const current_preparation = try prepareRegisteredApplicableTargets(
         alloc,
+        target_resolver,
         workspace_root,
         access_scope,
         call,
@@ -468,6 +528,7 @@ pub fn ordinaryApplicableTargetsFreshInScope(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,
+    target_resolver: ?TargetResolver,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope,
     candidate: *const Candidate,
@@ -476,6 +537,7 @@ pub fn ordinaryApplicableTargetsFreshInScope(
         alloc,
         call,
         tool_registry,
+        target_resolver,
         workspace_root,
         access_scope,
         candidate,
@@ -490,6 +552,7 @@ pub fn lateResolvedApplicableTargets(
     alloc: Allocator,
     call: ToolCall,
     tool_registry: tool_dispatch.Registry,
+    target_resolver: ?TargetResolver,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope,
     candidate: *const Candidate,
@@ -498,6 +561,7 @@ pub fn lateResolvedApplicableTargets(
     const tool = tool_registry.lookup(call.name) orelse return null;
     const current = switch (try prepareRegisteredApplicableTargets(
         alloc,
+        target_resolver,
         workspace_root,
         access_scope,
         call,
@@ -596,6 +660,8 @@ test "advertised dynamic calls stay opaque while unsupported calls are terminal"
     }, .{
         .tool_registry = empty_registry,
         .workspace_root = "/tmp/workspace",
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .advertised_dynamic_tool_names = &advertised,
         .classifiers = test_classifiers,
     });
@@ -606,6 +672,7 @@ test "advertised dynamic calls stay opaque while unsupported calls are terminal"
         alloc,
         .{ .id = "dynamic", .name = "mcp_filesystem", .arguments_json = "{not parsed by Fx" },
         empty_registry,
+        fake_disk.resolver(),
         "/tmp/workspace",
         &dynamic.candidate,
     ));
@@ -617,6 +684,8 @@ test "advertised dynamic calls stay opaque while unsupported calls are terminal"
     }, .{
         .tool_registry = empty_registry,
         .workspace_root = "/tmp/workspace",
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = test_classifiers,
     });
     defer unsupported.deinit(alloc);
@@ -635,6 +704,8 @@ test "live deferred dynamic calls reach dispatch while true unknown calls stay t
     const config = Config{
         .tool_registry = .{ .tools = &.{} },
         .workspace_root = "/tmp/workspace",
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = classifiers,
     };
 
@@ -702,7 +773,7 @@ test "classifiers are ordered" {
         .id = "toolbox",
         .name = "toolbox",
         .arguments_json = "{\"name\":\"demo\",\"location\":\"/tmp/demo\"}",
-    }, .{ .tool_registry = registry, .workspace_root = "/tmp/workspace", .classifiers = classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = "/tmp/workspace", .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = classifiers });
     defer skipped.deinit(alloc);
     try std.testing.expectEqual(TerminalKind.idempotent_skip, skipped.terminal.kind);
     try std.testing.expectEqual(@as(usize, 1), Fixture.idempotent_calls);
@@ -713,7 +784,7 @@ test "classifiers are ordered" {
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"fx context\"}",
-    }, .{ .tool_registry = registry, .workspace_root = "/tmp/workspace", .classifiers = classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = "/tmp/workspace", .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = classifiers });
     defer unavailable.deinit(alloc);
     try std.testing.expectEqual(TerminalKind.availability_failure, unavailable.terminal.kind);
     try std.testing.expectEqual(@as(usize, 2), Fixture.idempotent_calls);
@@ -741,6 +812,8 @@ test "classifier validation failures remain terminal before execution" {
     }, .{
         .tool_registry = registry,
         .workspace_root = "/tmp/workspace",
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = .{
             .idempotent = testNoClassification,
             .validation = Fixture.validation,
@@ -750,6 +823,146 @@ test "classifier validation failures remain terminal before execution" {
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(TerminalKind.validation_failure, result.terminal.kind);
     try std.testing.expect(result.terminal.model_output.?.len > 0);
+}
+
+test "a call's targets are the paths the host resolves, and with no host resolver the call is a legacy candidate" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        asked: std.ArrayList(CallTargets) = .empty,
+
+        fn resolve(
+            raw: *anyopaque,
+            arena: Allocator,
+            _: workspace_access.AccessScope,
+            _: ToolCall,
+            want: CallTargets,
+        ) anyerror!permissions.PermissionCallTargets {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.asked.append(std.testing.allocator, want);
+            const path = switch (want) {
+                .command_cwd => "/host/only/dir",
+                .paths => "/host/only/dir/notes.txt",
+            };
+            const items = try arena.alloc(permissions.PermissionCallTarget, 1);
+            items[0] = .{ .role = "target", .path = try arena.dupe(u8, path) };
+            return .{ .items = items };
+        }
+    };
+    var host: Host = .{};
+    defer host.asked.deinit(std.testing.allocator);
+    const tools = [_]tool_dispatch.Tool{ builtin_tools.read_file, builtin_tools.shell };
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+    const resolver: TargetResolver = .{ .ctx = &host, .resolve = Host.resolve };
+    // Neither path is on this disk, so only the host can give them.
+    const command_call: ToolCall = .{
+        .id = "command",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"far/away\"}",
+    };
+    const read_call: ToolCall = .{
+        .id = "read",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"far/away/notes.txt\"}",
+    };
+    const config: Config = .{
+        .tool_registry = registry,
+        .workspace_root = "/no/such/workspace",
+        .target_resolver = resolver,
+        .classifiers = test_classifiers,
+    };
+
+    var command = try prepareReadyCall(alloc, command_call, config);
+    defer command.deinit(alloc);
+    try std.testing.expectEqual(CandidateKind.registered, command.candidate.kind);
+    try std.testing.expectEqual(@as(usize, 1), command.candidate.applicable_targets.len);
+    try std.testing.expectEqual(context_contract.TargetKind.directory, command.candidate.applicable_targets[0].kind);
+    try std.testing.expectEqualStrings("/host/only/dir", command.candidate.applicable_targets[0].path);
+
+    var read = try prepareReadyCall(alloc, read_call, config);
+    defer read.deinit(alloc);
+    try std.testing.expectEqual(CandidateKind.registered, read.candidate.kind);
+    try std.testing.expectEqualStrings("/host/only/dir/notes.txt", read.candidate.applicable_targets[0].path);
+    try std.testing.expect(try ordinaryApplicableTargetsFresh(alloc, read_call, registry, resolver, config.workspace_root, &read.candidate));
+
+    try std.testing.expectEqual(@as(usize, 3), host.asked.items.len);
+    try std.testing.expect(host.asked.items[0] == .command_cwd);
+    try std.testing.expectEqual(permissions.PermissionTargetKind.path_existing, host.asked.items[1].paths);
+
+    var no_host_config = config;
+    no_host_config.target_resolver = null;
+    var unresolved = try prepareReadyCall(alloc, command_call, no_host_config);
+    defer unresolved.deinit(alloc);
+    try std.testing.expectEqual(CandidateKind.legacy_target_resolution, unresolved.candidate.kind);
+    try std.testing.expectEqual(@as(?[]context_contract.ApplicableTarget, null), try lateResolvedApplicableTargets(
+        alloc,
+        command_call,
+        registry,
+        null,
+        config.workspace_root,
+        null,
+        &unresolved.candidate,
+    ));
+}
+
+test "a file change's target is the one the host prepares, and with no host preparer the call is a legacy candidate" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        prepared: usize = 0,
+
+        fn prepare(
+            raw: *anyopaque,
+            a: Allocator,
+            call: ToolCall,
+            request: file_mutation_preparation.FileMutationPreparationRequest,
+        ) anyerror!file_mutation_preparation.FileMutationExecutionPreparation {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.prepared += 1;
+            // Nothing here is on this disk; only the host's walk knows it.
+            const canonical = try a.dupe(u8, "/host/only/notes.txt");
+            const parent_end = "/host/only".len;
+            const components = try a.dupe(file_mutation_contract.PathSpan, &.{.{ .start = parent_end + 1, .end = canonical.len }});
+            const items = try a.dupe(file_mutation_contract.ResolvedPermissionTarget, &.{
+                .{ .kind = .target, .disposition = .target_entry, .path_end = canonical.len, .expected_identity = null },
+                .{ .kind = .parent, .disposition = .existing_parent, .path_end = parent_end, .expected_identity = .{ .device = 1, .inode = 2, .kind = .directory } },
+            });
+            return .{ .prepared = .{
+                .call_id = try a.dupe(u8, call.id),
+                .arguments_hash = @splat(0),
+                .workspace_root = try a.dupe(u8, request.workspace_root),
+                .input = .{ .write = .{ .path = try a.dupe(u8, "notes.txt"), .content = try a.dupe(u8, "x") } },
+                .targets = .{
+                    .canonical_target_path = canonical,
+                    .anchor = .{ .scope = .workspace, .path_end = parent_end, .identity = .{ .device = 1, .inode = 2, .kind = .directory }, .relative_components = components },
+                    .traversal_directories = try a.alloc(file_mutation_contract.TraversalDirectory, 0),
+                    .items = items,
+                },
+            } };
+        }
+    };
+    var host: Host = .{};
+    const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    const call: ToolCall = .{ .id = "write", .name = "write_file", .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"x\"}" };
+    const config: Config = .{
+        .tool_registry = .{ .tools = &tools },
+        .workspace_root = "/no/such/workspace",
+        .file_mutation_preparer = .{ .ctx = &host, .prepare = Host.prepare },
+        .classifiers = test_classifiers,
+    };
+
+    var prepared = try prepareReadyCall(alloc, call, config);
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), host.prepared);
+    try std.testing.expectEqual(CandidateKind.registered, prepared.candidate.kind);
+    try std.testing.expectEqual(@as(usize, 1), prepared.candidate.applicable_targets.len);
+    try std.testing.expectEqualStrings("/host/only/notes.txt", prepared.candidate.applicable_targets[0].path);
+
+    var no_host_config = config;
+    no_host_config.file_mutation_preparer = null;
+    var unprepared = try prepareReadyCall(alloc, call, no_host_config);
+    defer unprepared.deinit(alloc);
+    try std.testing.expectEqual(CandidateKind.legacy_target_resolution, unprepared.candidate.kind);
 }
 
 test "registered candidates expose only authoritative canonical targets" {
@@ -790,7 +1003,7 @@ test "registered candidates expose only authoritative canonical targets" {
         .id = "read",
         .name = "read_file",
         .arguments_json = "{\"path\":\"build/pkg/existing.txt\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = test_classifiers });
     defer read.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), read.candidate.applicable_targets.len);
     try std.testing.expectEqual(context_contract.TargetKind.file, read.candidate.applicable_targets[0].kind);
@@ -800,7 +1013,7 @@ test "registered candidates expose only authoritative canonical targets" {
         .id = "missing",
         .name = "read_file",
         .arguments_json = "{\"path\":\"build/pkg/missing.txt\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = test_classifiers });
     defer missing.deinit(alloc);
     try std.testing.expectEqual(
         CandidateKind.legacy_target_resolution,
@@ -814,6 +1027,7 @@ test "registered candidates expose only authoritative canonical targets" {
         alloc,
         .{ .id = "missing", .name = "read_file", .arguments_json = "{\"path\":\"build/pkg/missing.txt\"}" },
         registry,
+        fake_disk.resolver(),
         workspace,
         &missing.candidate,
     ));
@@ -822,7 +1036,7 @@ test "registered candidates expose only authoritative canonical targets" {
         .id = "command",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"cat unrelated/AGENTS.md\",\"cwd\":\"build\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = test_classifiers });
     defer command.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), command.candidate.applicable_targets.len);
     try std.testing.expectEqual(context_contract.TargetKind.directory, command.candidate.applicable_targets[0].kind);
@@ -832,7 +1046,7 @@ test "registered candidates expose only authoritative canonical targets" {
         .id = "delimiter-command",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"segment::scope\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = test_classifiers });
     defer delimiter_command.deinit(alloc);
     try std.testing.expectEqual(
         @as(usize, 1),
@@ -851,7 +1065,7 @@ test "registered candidates expose only authoritative canonical targets" {
         .id = "write",
         .name = "write_file",
         .arguments_json = "{\"path\":\"build/pkg/new.txt\",\"content\":\"new contents\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = test_classifiers });
     defer write.deinit(alloc);
     try std.testing.expectEqualStrings(new_path, write.candidate.applicable_targets[0].path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, new_path, .{}));
@@ -860,7 +1074,7 @@ test "registered candidates expose only authoritative canonical targets" {
         .id = "edit",
         .name = "edit_file",
         .arguments_json = "{\"path\":\"build/pkg/existing.txt\",\"old_string\":\"old\",\"new_string\":\"new\"}",
-    }, .{ .tool_registry = registry, .workspace_root = workspace, .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = workspace, .target_resolver = fake_disk.resolver(), .file_mutation_preparer = fake_disk.preparer(), .classifiers = test_classifiers });
     defer edit.deinit(alloc);
     try std.testing.expectEqualStrings(existing_path, edit.candidate.applicable_targets[0].path);
     var unchanged_file = try std.Io.Dir.openFileAbsolute(std.testing.io, existing_path, .{});
@@ -870,35 +1084,35 @@ test "registered candidates expose only authoritative canonical targets" {
     try std.testing.expectEqualStrings("old contents", unchanged);
 }
 
-test "a write to the hooks trust file is a terminal whose owner frees its text" {
+test "a file change the host refuses is a terminal whose owner frees its text" {
+    // The host decides which targets it refuses (the hooks trust file among
+    // them, twinned with the host's preparation in
+    // src/host/permissions/permission_targets_twins.zig).
     const builtin_tools = @import("../../builtins/tools.zig");
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    try tmp.dir.createDirPath(std.testing.io, ".fx");
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", home);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-
+    const Host = struct {
+        fn prepare(
+            _: *anyopaque,
+            a: Allocator,
+            _: ToolCall,
+            _: file_mutation_preparation.FileMutationPreparationRequest,
+        ) anyerror!file_mutation_preparation.FileMutationExecutionPreparation {
+            return .{ .target_resolution_failure = try a.dupe(u8, "the fake host refuses this target") };
+        }
+    };
+    var host: u8 = 0;
     const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
     const registry = tool_dispatch.Registry{ .tools = &tools };
     var result = try prepareReadyCall(alloc, .{
         .id = "trust",
         .name = "write_file",
         .arguments_json = "{\"path\":\".fx/hooks-trust.json\",\"content\":\"{}\"}",
-    }, .{ .tool_registry = registry, .workspace_root = home, .classifiers = test_classifiers });
+    }, .{ .tool_registry = registry, .workspace_root = "/no/such/home", .file_mutation_preparer = .{ .ctx = &host, .prepare = Host.prepare }, .classifiers = test_classifiers });
     defer result.deinit(alloc);
     switch (result) {
         .terminal => |terminal| {
             try std.testing.expectEqual(TerminalKind.file_mutation_failure, terminal.kind);
-            try std.testing.expectEqualStrings(
-                "the hooks trust file changes only through fx hook trust",
-                terminal.model_output.?,
-            );
+            try std.testing.expectEqualStrings("the fake host refuses this target", terminal.model_output.?);
         },
         .candidate => return error.TestExpectedTerminal,
     }
@@ -929,6 +1143,8 @@ test "ordinary applicable target freshness detects retarget and resolution failu
     const config: Config = .{
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = test_classifiers,
     };
 
@@ -948,6 +1164,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
         alloc,
         .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"link/input.txt\"}" },
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         &read.candidate,
     ));
@@ -955,6 +1172,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
         alloc,
         .{ .id = "command", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"link\"}" },
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         &command.candidate,
     ));
@@ -966,6 +1184,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
             alloc,
             .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"link/input.txt\"}" },
             config.tool_registry,
+            fake_disk.resolver(),
             config.workspace_root,
             null,
             &read.candidate,
@@ -975,6 +1194,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
         alloc,
         .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"link/input.txt\"}" },
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         &read.candidate,
     ));
@@ -982,6 +1202,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
         alloc,
         .{ .id = "command", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"link\"}" },
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         &command.candidate,
     ));
@@ -998,6 +1219,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
             alloc,
             .{ .id = "missing", .name = "read_file", .arguments_json = "{\"path\":\"new/input.txt\"}" },
             config.tool_registry,
+            fake_disk.resolver(),
             config.workspace_root,
             null,
             &missing.candidate,
@@ -1007,6 +1229,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
         alloc,
         .{ .id = "missing", .name = "read_file", .arguments_json = "{\"path\":\"new/input.txt\"}" },
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         &missing.candidate,
     ));
@@ -1019,6 +1242,7 @@ test "ordinary applicable target freshness detects retarget and resolution failu
             alloc,
             .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"link/input.txt\"}" },
             config.tool_registry,
+            fake_disk.resolver(),
             config.workspace_root,
             null,
             &read.candidate,
@@ -1038,6 +1262,8 @@ test "legacy ordinary applicable target freshness detects newly resolvable scope
     const config: Config = .{
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = test_classifiers,
     };
     const call: ToolCall = .{
@@ -1056,6 +1282,7 @@ test "legacy ordinary applicable target freshness detects newly resolvable scope
         alloc,
         call,
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         &missing.candidate,
     ));
@@ -1066,6 +1293,7 @@ test "legacy ordinary applicable target freshness detects newly resolvable scope
         alloc,
         call,
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         &missing.candidate,
     ));
@@ -1083,6 +1311,8 @@ test "late resolved applicable targets return a file created after preparation" 
     const config: Config = .{
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = test_classifiers,
     };
     const call: ToolCall = .{
@@ -1103,6 +1333,7 @@ test "late resolved applicable targets return a file created after preparation" 
         alloc,
         call,
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         null,
         &missing.candidate,
@@ -1117,6 +1348,7 @@ test "late resolved applicable targets return a file created after preparation" 
         alloc,
         call,
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         null,
         &missing.candidate,
@@ -1144,6 +1376,8 @@ test "late resolved applicable targets ignore candidates resolved at preparation
     const config: Config = .{
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = test_classifiers,
     };
     const call: ToolCall = .{
@@ -1160,6 +1394,7 @@ test "late resolved applicable targets ignore candidates resolved at preparation
         alloc,
         call,
         config.tool_registry,
+        fake_disk.resolver(),
         config.workspace_root,
         null,
         &prepared.candidate,
@@ -1175,6 +1410,8 @@ fn checkPreparationAllocationFailures(alloc: Allocator, workspace: []const u8) !
     }, .{
         .tool_registry = .{ .tools = &tools },
         .workspace_root = workspace,
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .classifiers = test_classifiers,
     });
     defer result.deinit(alloc);
@@ -1193,6 +1430,8 @@ test "preparation cancellation and allocation failures clean owned state" {
     }, .{
         .tool_registry = .{ .tools = &tools },
         .workspace_root = "/tmp/workspace",
+        .target_resolver = fake_disk.resolver(),
+        .file_mutation_preparer = fake_disk.preparer(),
         .cancel_flag = &cancelled,
         .classifiers = test_classifiers,
     }));

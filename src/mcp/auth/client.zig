@@ -13,7 +13,7 @@ const core = @import("../../libfx/mcp/core/core.zig").auth;
 const discovery = @import("discovery.zig");
 const oauth = @import("oauth.zig");
 const http = @import("../io/http.zig");
-const trace = @import("../io/trace.zig");
+const trace = @import("../../libfx/mcp/core/core.zig").trace;
 const wire = @import("../../libfx/mcp/protocol/protocol.zig").wire;
 
 const Allocator = std.mem.Allocator;

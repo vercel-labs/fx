@@ -15,6 +15,7 @@ const output_limit_metrics = @import("output_limit_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("shared").io;
 const os_errors = @import("shared").os_errors;
+const trace_sink = @import("../../libfx/lib.zig").trace_sink;
 
 pub const NetworkCall = network_metrics.NetworkCall;
 pub const NetworkCallKind = network_metrics.NetworkCallKind;
@@ -257,4 +258,48 @@ pub fn resetSession() void {
 
 pub fn resetForTest() void {
     resetSession();
+}
+
+fn recordFormattedModelCatalogEvent(failed: bool, kind: model_catalog_metrics.Kind, detail: []const u8, cut: bool) void {
+    model_catalog_metrics.recordFormatted(kind, failed, detail, cut);
+}
+
+/// The engine's `/trace` records land in these rings. fx's host installs it
+/// once, before any model call (`trace_sink.install` in src/main.zig).
+pub const sink = trace_sink.Sink{
+    .network_call = recordNetworkCall,
+    .subagent_turn_start = recordSubagentTurnStart,
+    .subagent_turn_end = recordSubagentTurnEnd,
+    .model_catalog_event = recordFormattedModelCatalogEvent,
+    .output_limit_stop = recordOutputLimitStop,
+    .auto_review = recordAutoReview,
+};
+
+test "the trace sink stores the engine's reused review hold as /trace shows it" {
+    const std = @import("std");
+    resetSession();
+    defer resetSession();
+    sink.auto_review(.{
+        .outcome = .caution,
+        .risk = .high,
+        .origin = .subagent,
+        .reused = true,
+        .call_id = "blocked-2",
+        .tool_name = "run_command",
+        .action = "{\"command\":\"touch blocked\"}",
+        .rationale = "The requested action needs a safer alternative.",
+        .at_ms = 7,
+    });
+    var held: [auto_review_held_capacity]AutoReview = undefined;
+    const n = snapshotHeldAutoReviews(&held);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("blocked-2", held[0].callId());
+    try std.testing.expect(held[0].reused);
+    try std.testing.expectEqual(AutoReviewOutcome.caution, held[0].outcome);
+    try std.testing.expectEqual(AutoReviewRisk.high, held[0].risk);
+    try std.testing.expectEqual(AutoReviewOrigin.subagent, held[0].origin);
+    try std.testing.expectEqualStrings("run_command", held[0].toolName());
+    try std.testing.expectEqualStrings("{\"command\":\"touch blocked\"}", held[0].action());
+    try std.testing.expectEqualStrings("The requested action needs a safer alternative.", held[0].rationale());
+    try std.testing.expectEqual(AutoReviewCounts{ .reused = 1 }, autoReviewCounts());
 }

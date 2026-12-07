@@ -2134,6 +2134,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(events.some((event) => event.startsWith(`lookup failed outcome=cache_failed model=${MODEL}`))).toBe(true);
     expect(events.some((event) =>
       event.startsWith(`image_gate failed model=${MODEL} image_support=unknown err=ModelImageCapabilityUnavailable`))).toBe(true);
+    // The engine's image gate line, byte for byte but its time: people and
+    // tests search a shared trace for it.
+    const lines = report.text.split("\n");
+    const gateLine = lines.find((line) => line.startsWith('{"type":"model_catalog_event"') && line.includes('"event":"image_gate"'));
+    expect(gateLine?.replace(/"at":"[^"]*"/, '"at":"<at>"').replace(/"at_ms":\d+/, '"at_ms":<at_ms>')).toBe(
+      `{"type":"model_catalog_event","at":"<at>","at_ms":<at_ms>,"sequence":3,"event":"image_gate","failed":true,` +
+        `"detail":"model=${MODEL} image_support=unknown err=ModelImageCapabilityUnavailable","truncated":false}`,
+    );
+    expect(lines.find((line) => line.startsWith('{"type":"problem","kind":"model_catalog","event":"image_gate"'))).toBe(
+      `{"type":"problem","kind":"model_catalog","event":"image_gate","detail":"model=${MODEL} image_support=unknown err=ModelImageCapabilityUnavailable"}`,
+    );
 
     const problems = report.problems("model_catalog");
     expect(problems.some((problem) => problem.event === "image_gate" && String(problem.detail).startsWith(`model=${MODEL}`))).toBe(true);

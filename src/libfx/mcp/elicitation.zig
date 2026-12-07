@@ -1,5 +1,5 @@
 const std = @import("std");
-const mcp = @import("../../mcp/mcp.zig");
+const elicitation_url = @import("protocol/protocol.zig").elicitation_url;
 const testing_allocator = @import("shared").testing_allocator;
 const server_json_depth = @import("server_json_depth.zig");
 const json_number = @import("json_number.zig");
@@ -573,18 +573,18 @@ fn parseMode(wire: Wire, mode: ?std.json.Value) Mode {
     return .unknown;
 }
 
-/// The host to show for `url`, by the rule the engine shares (`mcp.elicitation_url`): `InvalidUrl` for a URL fx cannot
+/// The host to show for `url`, by the rule the MCP engine shares (`protocol/elicitation_url.zig`): `InvalidUrl` for a URL fx cannot
 /// read, `InsecureUrl` for one it will not open.
 fn classifyUrl(alloc: Allocator, url: []const u8, limits: Limits) Error![]u8 {
     if (url.len == 0 or url.len > limits.max_string_bytes) return error.InvalidUrl;
-    switch (mcp.elicitation_url.classify(url)) {
+    switch (elicitation_url.classify(url)) {
         .unreadable => return error.InvalidUrl,
         .unsafe => return error.InsecureUrl,
         .ok => {},
     }
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
     var host_buffer: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = mcp.elicitation_url.hostOf(uri, &host_buffer) orelse return error.InvalidUrl;
+    const host = elicitation_url.hostOf(uri, &host_buffer) orelse return error.InvalidUrl;
     return alloc.dupe(u8, host);
 }
 

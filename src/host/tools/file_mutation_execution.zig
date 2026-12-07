@@ -1,10 +1,11 @@
 const std = @import("std");
+const permission_targets = @import("../permissions/permission_targets.zig");
 const testing_allocator = @import("shared").testing_allocator;
 const debug_trace = @import("shared").debug_trace;
 const tool_contracts = @import("../../libfx/agent/agent.zig").runtime_tool_contracts;
 const diff_mod = @import("shared").diff;
 const file_mutation = @import("file_mutation.zig");
-const file_mutation_contract = @import("file_mutation_contract.zig");
+const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
 const text_utils = @import("shared").text_utils;
 const tool_result_limits = @import("../../libfx/tools/tools.zig").tool_result_limits;
 const types = @import("shared").types;
@@ -349,7 +350,6 @@ fn fileMutationRejectionResult(
 
 test "canonical file executor rejects aliased call and result owners before mutation" {
     const io_mod = @import("shared").io;
-    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -370,7 +370,7 @@ test "canonical file executor rejects aliased call and result owners before muta
         .path = try arena.dupe(u8, "aliased.txt"),
         .content = try arena.dupe(u8, "blocked\n"),
     } };
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+    const policy_targets = switch (try permission_targets.evaluateFileMutationTargets(
         arena,
         workspace,
         mutation_input,
@@ -411,7 +411,6 @@ test "canonical file executor rejects aliased call and result owners before muta
 
 test "file executor retains full review input after committing an interactive write" {
     const io_mod = @import("shared").io;
-    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -440,7 +439,7 @@ test "file executor retains full review input after committing an interactive wr
         .pattern = @constCast("**"),
         .action = .allow,
     }};
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+    const policy_targets = switch (try permission_targets.evaluateFileMutationTargets(
         call_alloc,
         workspace,
         mutation_input,
@@ -479,7 +478,6 @@ test "file executor retains full review input after committing an interactive wr
 
 test "post-commit full view capture failure preserves the committed file" {
     const io_mod = @import("shared").io;
-    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = testing_allocator.no_resize;
     var tmp = std.testing.tmpDir(.{});
@@ -503,7 +501,7 @@ test "post-commit full view capture failure preserves the committed file" {
         .path = try call_alloc.dupe(u8, "fallback.txt"),
         .content = try call_alloc.dupe(u8, "committed\n"),
     } };
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+    const policy_targets = switch (try permission_targets.evaluateFileMutationTargets(
         call_alloc,
         workspace,
         mutation_input,
@@ -565,7 +563,6 @@ test "post-commit full view capture failure preserves the committed file" {
 
 test "file executor kinds semantic failures preflight and missing authority denied" {
     const io_mod = @import("shared").io;
-    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -601,7 +598,7 @@ test "file executor kinds semantic failures preflight and missing authority deni
         .pattern = @constCast("**"),
         .action = .allow,
     }};
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+    const policy_targets = switch (try permission_targets.evaluateFileMutationTargets(
         call_alloc,
         workspace,
         mutation_input,
@@ -648,7 +645,6 @@ test "file executor kinds semantic failures preflight and missing authority deni
 
 test "1998_U3: prepared no-op rejects stale file bytes changed on disk after preview" {
     const io_mod = @import("shared").io;
-    const permissions = @import("../../libfx/permissions/permissions.zig");
 
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -682,7 +678,7 @@ test "1998_U3: prepared no-op rejects stale file bytes changed on disk after pre
         .pattern = @constCast("**"),
         .action = .allow,
     }};
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+    const policy_targets = switch (try permission_targets.evaluateFileMutationTargets(
         call_alloc,
         workspace,
         mutation_input,
@@ -747,8 +743,6 @@ fn prepareNoopFixture(
     call: ToolCall,
     path: []const u8,
 ) !NoopFixture {
-    const permissions = @import("../../libfx/permissions/permissions.zig");
-
     const mutation_input: file_mutation_contract.FileMutationInput = .{ .write = .{
         .path = try call_alloc.dupe(u8, path),
         .content = try call_alloc.dupe(u8, "same\n"),
@@ -758,7 +752,7 @@ fn prepareNoopFixture(
         .pattern = @constCast("**"),
         .action = .allow,
     }});
-    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+    const policy_targets = switch (try permission_targets.evaluateFileMutationTargets(
         call_alloc,
         workspace,
         mutation_input,

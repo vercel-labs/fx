@@ -28,13 +28,27 @@
 #   own-credential         the engine reads the credential store       HostProviderOnly
 #   authority-kept         a call's authority outlives the call        LiveAuthorityPerCall
 #   engine-hooks           the engine runs a hook with no hooks socket HooksThroughSocket
+#   engine-stats           the engine stats an instruction file itself WorkspaceThroughSocket
+#   engine-resolves        the engine resolves a call's paths itself   WorkspaceThroughSocket
+#   engine-grant-stat      the engine stats a grant's target itself    WorkspaceThroughSocket
+#   engine-walks-change    the engine walks a file change itself       WorkspaceThroughSocket
+#   engine-reviews         the engine makes a review record itself     ReviewThroughSocket
+#   engine-reads-profile   the engine reads a profile's files itself   ProfilesThroughSocket
+#   core-owns-trace        the MCP core traces to a sink of its own    TraceThroughSocket
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
 # sockets-mutation-drop-on-failure-others.cfg does the same for LeaseGivenBack,
 # sockets-mutation-own-credential-others.cfg for HostProviderOnly,
-# sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall, and
-# sockets-mutation-engine-hooks-others.cfg for HooksThroughSocket.
+# sockets-mutation-authority-kept-others.cfg for LiveAuthorityPerCall,
+# sockets-mutation-engine-hooks-others.cfg for HooksThroughSocket, and
+# sockets-mutation-engine-stats-others.cfg,
+# sockets-mutation-engine-resolves-others.cfg,
+# sockets-mutation-engine-grant-stat-others.cfg and
+# sockets-mutation-engine-walks-change-others.cfg for WorkspaceThroughSocket,
+# sockets-mutation-engine-reviews-others.cfg for ReviewThroughSocket, and
+# sockets-mutation-engine-reads-profile-others.cfg for ProfilesThroughSocket,
+# and sockets-mutation-core-owns-trace-others.cfg for TraceThroughSocket.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -49,6 +63,33 @@
 # sockets-authority.cfg and the authority-kept configs run the authority part
 # (MCSocketsAuthority.tla): two calls, each of which asks the host for its
 # authority before it is asked about or run.
+#
+# sockets-workspace.cfg, sockets-workspace-today.cfg and the engine-stats
+# configs run the workspace part (MCSocketsWorkspace.tla): the stamps of
+# delivered instruction files. sockets-workspace-today.cfg is the code before
+# L18c (history): the engine stamped a local file by its own stat, so
+# WorkspaceThroughSocket must fail there. sockets-targets-today.cfg is the
+# code before L18c-2 (history): the engine resolved a call's paths on disk
+# itself, so WorkspaceThroughSocket must fail there too, and so must
+# sockets-grant-root-today.cfg: the engine stat'd an external grant's target,
+# and sockets-change-walk-today.cfg, the code before L18d: the engine walked a
+# typed file change's target through the host's tool_admission.
+#
+# sockets-review.cfg, sockets-review-today.cfg and the engine-reviews configs
+# run the review part (MCSocketsReview.tla): a reused review hold's /trace
+# record. sockets-review-today.cfg is the code before L18d (history): the
+# engine called the host's recordReusedReviewHold itself, so
+# ReviewThroughSocket must fail there.
+#
+# sockets-profiles.cfg, sockets-profiles-today.cfg and the engine-reads-profile
+# configs run the profiles part (MCSocketsProfiles.tla): a child's agent
+# profile and a saved child's prompt. sockets-profiles-today.cfg is the code
+# before L18e (history): the engine read the profile files itself, so
+# ProfilesThroughSocket must fail there.
+#
+# sockets-mcp-trace.cfg and the core-owns-trace configs run the MCP trace part
+# (MCSocketsMcpTrace.tla): each MCP core trace step goes to the writer its
+# owner handed in. It has no history config: the code before L18f already did.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -113,6 +154,30 @@ MCSocketsCreds sockets-mutation-own-credential-others -
 MCSocketsAuthority sockets-authority -
 MCSocketsAuthority sockets-mutation-authority-kept LiveAuthorityPerCall
 MCSocketsAuthority sockets-mutation-authority-kept-others -
+MCSocketsWorkspace sockets-workspace -
+MCSocketsWorkspace sockets-workspace-today WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-stats WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-stats-others -
+MCSocketsWorkspace sockets-targets-today WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-resolves WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-resolves-others -
+MCSocketsWorkspace sockets-grant-root-today WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-grant-stat WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-grant-stat-others -
+MCSocketsWorkspace sockets-change-walk-today WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-walks-change WorkspaceThroughSocket
+MCSocketsWorkspace sockets-mutation-engine-walks-change-others -
+MCSocketsReview sockets-review -
+MCSocketsReview sockets-review-today ReviewThroughSocket
+MCSocketsReview sockets-mutation-engine-reviews ReviewThroughSocket
+MCSocketsReview sockets-mutation-engine-reviews-others -
+MCSocketsProfiles sockets-profiles -
+MCSocketsProfiles sockets-profiles-today ProfilesThroughSocket
+MCSocketsProfiles sockets-mutation-engine-reads-profile ProfilesThroughSocket
+MCSocketsProfiles sockets-mutation-engine-reads-profile-others -
+MCSocketsMcpTrace sockets-mcp-trace -
+MCSocketsMcpTrace sockets-mutation-core-owns-trace TraceThroughSocket
+MCSocketsMcpTrace sockets-mutation-core-owns-trace-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins

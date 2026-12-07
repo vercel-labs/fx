@@ -1992,6 +1992,19 @@ describe("effect-aware command permissions", () => {
     expect(typeof failedId).toBe("number");
     expect(turnsOf(cards.session_id).find((turn) => turn.subagent_id === failedId))
       .toMatchObject({ source: "subagent", outcome: "completed", model: MODEL });
+    // The engine's subagent turn line, byte for byte but its ids and times:
+    // people and tests search a shared trace for it.
+    const turnLine = report.text.split("\n").find((line) =>
+      line.startsWith('{"type":"subagent_turn"') && line.includes(`"subagent_id":${String(failedId)},`));
+    expect(turnLine
+      ?.replace(/"session_id":"[^"]*"/, '"session_id":"<session>"')
+      .replace(/"subagent_id":\d+/, '"subagent_id":<id>')
+      .replace(/"started_at":"[^"]*"/, '"started_at":"<at>"')
+      .replace(/"started_at_ms":\d+/, '"started_at_ms":<at_ms>')
+      .replace(/"duration_ms":\d+/, '"duration_ms":<ms>')).toBe(
+      `{"type":"subagent_turn","session_id":"<session>","source":"subagent","subagent_id":<id>,"outcome":"completed",` +
+        `"model":"${MODEL}","effort":"auto","started_at":"<at>","started_at_ms":<at_ms>,"duration_ms":<ms>}`,
+    );
     // Each subagent model request names exactly one listed turn.
     const turnIds = report.all("subagent_turn").map((turn) => turn.subagent_id);
     for (const call of report.all("network_call").filter((call) => call.source === "subagent")) {

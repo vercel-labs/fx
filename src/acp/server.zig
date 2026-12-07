@@ -63,11 +63,12 @@ const session_title_generation = @import("../libfx/session/session.zig").session
 const worker_runtime = @import("../libfx/agent/agent.zig").worker_runtime;
 const terminal_client_runtime = @import("../core/terminal/client.zig");
 const subagent_tool_host = @import("../host/subagent/tool_host.zig");
+const profile_loader = @import("../host/profiles/profile_loader.zig");
 const subagent_reports = @import("../libfx/subagent/subagent.zig").reports;
 const subagent_child_state = @import("../libfx/subagent/subagent.zig").child_state;
 const subagent_authority = @import("../libfx/subagent/subagent.zig").authority;
 const types = @import("shared").types;
-const context_contract = @import("../core/workspace/context_contract.zig");
+const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const web_fetch_runtime = @import("../host/tools/web_fetch_runtime.zig");
 const web_search_runtime = @import("../host/tools/web_search_runtime.zig");
@@ -2634,6 +2635,7 @@ fn enableSubagentHostV2(active: *ActiveSessionState, v2: *session_adapter.Sessio
         children,
         .{ .context = active, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = acpParentPermissionMode },
         .{ .context = active, .run_fn = prompt_handler.runSubagentChild },
+        profile_loader.loadForSocket,
     ) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         children.deinit();

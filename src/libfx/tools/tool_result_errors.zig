@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const auto_classifier = @import("../../host/permissions/auto_classifier.zig");
+const review_verdict = @import("../permissions/permissions.zig").review_verdict;
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
 
@@ -191,7 +191,7 @@ pub fn toolReviewHeldJson(
     tool_name: []const u8,
     reason: types.ToolPermissionDenialReason,
     advice: ?[]const u8,
-    review_cause: ?auto_classifier.InvalidReason,
+    review_cause: ?review_verdict.InvalidReason,
 ) Allocator.Error![]u8 {
     switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => {},
@@ -237,7 +237,7 @@ pub fn permissionDenialText(
     tool_name: []const u8,
     reason: types.ToolPermissionDenialReason,
     advice: ?[]const u8,
-    review_cause: ?auto_classifier.InvalidReason,
+    review_cause: ?review_verdict.InvalidReason,
 ) Allocator.Error![]const u8 {
     const held = switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => true,
@@ -260,7 +260,7 @@ pub fn permissionDenialText(
 /// Whether a held review failed because the reviewer's reply was malformed.
 fn heldByMalformedResponse(
     reason: types.ToolPermissionDenialReason,
-    review_cause: ?auto_classifier.InvalidReason,
+    review_cause: ?review_verdict.InvalidReason,
 ) bool {
     return reason == .review_unavailable and
         if (review_cause) |cause| cause.is_malformed_completion() else false;
@@ -270,7 +270,7 @@ fn heldByMalformedResponse(
 /// answers, so fx holds it as unavailable.
 fn heldByUnreadStoredAnswers(
     reason: types.ToolPermissionDenialReason,
-    review_cause: ?auto_classifier.InvalidReason,
+    review_cause: ?review_verdict.InvalidReason,
 ) bool {
     return reason == .review_unavailable and
         if (review_cause) |cause| cause == .stored_answers_unread else false;
@@ -279,7 +279,7 @@ fn heldByUnreadStoredAnswers(
 fn heldMessage(
     tool_name: []const u8,
     reason: types.ToolPermissionDenialReason,
-    review_cause: ?auto_classifier.InvalidReason,
+    review_cause: ?review_verdict.InvalidReason,
 ) []const u8 {
     if (heldByMalformedResponse(reason, review_cause)) return "Safety reviewer returned an invalid response; action held";
     if (heldByUnreadStoredAnswers(reason, review_cause)) return "Held: the review could not read the user's full answers to the earlier question.";
@@ -288,7 +288,7 @@ fn heldMessage(
 
 fn heldSuggestion(
     reason: types.ToolPermissionDenialReason,
-    review_cause: ?auto_classifier.InvalidReason,
+    review_cause: ?review_verdict.InvalidReason,
 ) []const u8 {
     if (heldByMalformedResponse(reason, review_cause))
         return "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.";
@@ -622,7 +622,7 @@ test "tool permission denied JSON carries stable fields only" {
 
 test "review response errors distinguish invalid decisions from unavailable transport" {
     const alloc = std.testing.allocator;
-    for ([_]auto_classifier.InvalidReason{ .completion_text, .completion_tool_call_count, .completion_tool_name, .completion_argument_integrity, .arguments_json, .arguments_shape, .arguments_decision }) |cause| {
+    for ([_]review_verdict.InvalidReason{ .completion_text, .completion_tool_call_count, .completion_tool_name, .completion_argument_integrity, .arguments_json, .arguments_shape, .arguments_decision }) |cause| {
         const output = try toolReviewHeldJson(alloc, "edit_file", .review_unavailable, null, cause);
         defer alloc.free(output);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
@@ -732,7 +732,7 @@ test "denial text says why a tool did not run and what to change" {
     const Case = struct {
         reason: types.ToolPermissionDenialReason,
         advice: ?[]const u8 = null,
-        cause: ?auto_classifier.InvalidReason = null,
+        cause: ?review_verdict.InvalidReason = null,
         expected: []const u8,
     };
     const cases = [_]Case{

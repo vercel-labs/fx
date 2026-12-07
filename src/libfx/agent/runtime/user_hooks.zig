@@ -14,11 +14,11 @@ const old_hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("shared").io;
 const testing_listener = @import("shared").testing_listener;
 const profile_paths = @import("shared").profile_paths;
-const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
+const review_contract = @import("review_contract.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const tool_result_limits = @import("../../tools/tools.zig").tool_result_limits;
 const testing_allocator = @import("shared").testing_allocator;
-const context_contract = @import("../../../core/workspace/context_contract.zig");
+const context_contract = @import("../../workspace/workspace.zig").context_contract;
 const hooks_host = @import("../../../core/hooks_host/hooks_host.zig");
 
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
@@ -179,7 +179,7 @@ pub const TurnHooks = struct {
     }
 
     /// The callback that asks the user's PermissionRequest hooks before a person is asked, or null when no hook can run.
-    pub fn permissionRequestHook(self: *TurnHooks) ?permission_auto_classifier.PermissionRequestHook {
+    pub fn permissionRequestHook(self: *TurnHooks) ?review_contract.PermissionRequestHook {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
         return .{ .context = self, .run = runPermissionRequest };
@@ -192,7 +192,7 @@ pub const TurnHooks = struct {
         arena: std.mem.Allocator,
         call: types.ToolCall,
         label: []const u8,
-    ) ?permission_auto_classifier.PermissionRequestVerdict {
+    ) ?review_contract.PermissionRequestVerdict {
         const self: *TurnHooks = @ptrCast(@alignCast(context));
         const fields = [_]hooks_engine.Field{
             .{ .key = "tool_name", .value = .{ .string = call.name } },
@@ -873,7 +873,7 @@ fn changeRefusal(arena: std.mem.Allocator, kind: ChangeKind, outcome: *const hoo
 
 /// The PermissionRequest verdict for a hook's deny. A changed hook did not run, so fx stops the request
 /// instead of denying it; tool admission words the two differently.
-fn permissionRequestDenial(outcome: *const hooks_engine.Outcome) permission_auto_classifier.PermissionRequestVerdict {
+fn permissionRequestDenial(outcome: *const hooks_engine.Outcome) review_contract.PermissionRequestVerdict {
     const reason = outcome.reason orelse "no reason given";
     if (decidedByChangedHook(outcome)) return .{ .stopped = reason };
     return .{ .deny = reason };
@@ -898,7 +898,7 @@ pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allo
 }
 
 /// What a PreToolUse hook asked of fx's permission check for one call.
-pub const PermissionHint = permission_auto_classifier.HookPermission;
+pub const PermissionHint = review_contract.HookPermission;
 
 /// What PreToolUse changed beyond the call itself.
 pub const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };

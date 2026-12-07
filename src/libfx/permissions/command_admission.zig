@@ -1,8 +1,8 @@
 const std = @import("std");
-const auto_classifier = @import("../../host/permissions/auto_classifier.zig");
+const review_verdict = @import("review_verdict.zig");
 const command_effect = @import("../../core/shell_command/command_effect.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
-const file_mutation_contract = @import("../../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../tools/tools.zig").file_mutation_contract;
 const launch = @import("../../core/runner/runner.zig");
 const types = @import("shared").types;
 
@@ -158,8 +158,8 @@ pub const PermissionOutcome = struct {
     display_output: ?[]const u8 = null,
     feedback: ?[]const u8 = null,
     /// Owned by the allocator passed to the permission request.
-    auto_review_result: ?auto_classifier.Result = null,
-    auto_review_failure: ?auto_classifier.InvalidReason = null,
+    auto_review_result: ?review_verdict.Result = null,
+    auto_review_failure: ?review_verdict.InvalidReason = null,
     /// For an unavailable review: why no decision came, in words for the
     /// person a prompt asks. Owned by the allocator passed to the permission
     /// request.

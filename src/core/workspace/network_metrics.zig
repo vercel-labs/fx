@@ -10,216 +10,25 @@ const std = @import("std");
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
+const records = @import("../../libfx/lib.zig").trace_sink;
 
-pub const max_model_len: usize = 64;
-pub const max_error_len: usize = 48;
-pub const max_stop_reason_len: usize = 48;
-pub const max_gateway_schema_diagnostic_len: usize = 160;
-pub const max_gateway_request_shape_len: usize = 512;
-/// The gateway's own words for a failed call, so a trace says why it failed.
-pub const max_gateway_error_message_len: usize = 200;
-/// The gateway's generation ID and the provider that served the call, cut to
-/// the same limit a model call record uses.
-pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
-pub const max_served_by_len: usize = types.model_call_text_max_bytes;
-/// The reasoning effort the request sent, cut to the name limit.
-pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
-/// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
-/// where the agent runtime records a call).
-pub const max_provider_len: usize = 64;
+pub const NetworkCallKind = records.NetworkCallKind;
+pub const NetworkCall = records.NetworkCall;
+pub const max_model_len = records.max_model_len;
+pub const max_error_len = records.max_error_len;
+pub const max_stop_reason_len = records.max_stop_reason_len;
+pub const max_gateway_schema_diagnostic_len = records.max_gateway_schema_diagnostic_len;
+pub const max_gateway_request_shape_len = records.max_gateway_request_shape_len;
+pub const max_gateway_error_message_len = records.max_gateway_error_message_len;
+pub const max_generation_id_len = records.max_generation_id_len;
+pub const max_served_by_len = records.max_served_by_len;
+pub const max_effort_len = records.max_effort_len;
+pub const max_provider_len = records.max_provider_len;
+
 pub const ring_capacity: usize = 32;
 /// Failed calls kept apart from the window, so later successful calls never
 /// push them out.
 pub const failure_ring_capacity: usize = 32;
-
-pub const NetworkCallKind = enum {
-    gateway,
-    web_search,
-    web_fetch_target,
-};
-
-pub const NetworkCall = struct {
-    kind: NetworkCallKind = .gateway,
-    started_at_ms: i64 = 0,
-    duration_ms: u32 = 0,
-    status: u16 = 0,
-    response_bytes: u32 = 0,
-    input_tokens: u32 = 0,
-    output_tokens: u32 = 0,
-    /// Input tokens the provider read from its prompt cache and wrote to it;
-    /// null when the reply reported none.
-    cache_read_tokens: ?u32 = null,
-    cache_write_tokens: ?u32 = null,
-    /// Milliseconds from the call's start to its first streamed output; null
-    /// when none arrived.
-    first_output_ms: ?u32 = null,
-    is_web_search: bool = false,
-    web_search_requests: u32 = 0,
-    turn_id: u64 = 0,
-    step_id: u64 = 0,
-    subagent_id: u64 = 0,
-    model_buf: [max_model_len]u8 = @splat(0),
-    model_len: u8 = 0,
-    error_buf: [max_error_len]u8 = @splat(0),
-    error_len: u8 = 0,
-    stop_reason_buf: [max_stop_reason_len]u8 = @splat(0),
-    stop_reason_len: u8 = 0,
-    /// The provider's own reason behind the unified stop reason, such as
-    /// Gemini's UNEXPECTED_TOOL_CALL behind `other`.
-    provider_stop_reason_buf: [max_stop_reason_len]u8 = @splat(0),
-    provider_stop_reason_len: u8 = 0,
-    gateway_schema_diagnostic_buf: [max_gateway_schema_diagnostic_len]u8 = @splat(0),
-    gateway_schema_diagnostic_len: u16 = 0,
-    gateway_request_shape_buf: [max_gateway_request_shape_len]u8 = @splat(0),
-    gateway_request_shape_len: u16 = 0,
-    gateway_error_message_buf: [max_gateway_error_message_len]u8 = @splat(0),
-    gateway_error_message_len: u16 = 0,
-    generation_id_buf: [max_generation_id_len]u8 = @splat(0),
-    generation_id_len: u16 = 0,
-    served_by_buf: [max_served_by_len]u8 = @splat(0),
-    served_by_len: u16 = 0,
-    effort_buf: [max_effort_len]u8 = @splat(0),
-    effort_len: u8 = 0,
-    /// The provider a model call went to, such as `google`. Web search and
-    /// fetch calls have none.
-    provider_buf: [max_provider_len]u8 = @splat(0),
-    provider_len: u8 = 0,
-
-    pub fn model(self: *const NetworkCall) []const u8 {
-        return self.model_buf[0..self.model_len];
-    }
-
-    pub fn errorName(self: *const NetworkCall) []const u8 {
-        return self.error_buf[0..self.error_len];
-    }
-
-    pub fn terminalStopReason(self: *const NetworkCall) []const u8 {
-        return self.stop_reason_buf[0..self.stop_reason_len];
-    }
-
-    pub fn providerStopReason(self: *const NetworkCall) []const u8 {
-        return self.provider_stop_reason_buf[0..self.provider_stop_reason_len];
-    }
-
-    pub fn gatewaySchemaDiagnostic(self: *const NetworkCall) []const u8 {
-        return self.gateway_schema_diagnostic_buf[0..self.gateway_schema_diagnostic_len];
-    }
-
-    pub fn gatewayRequestShape(self: *const NetworkCall) []const u8 {
-        return self.gateway_request_shape_buf[0..self.gateway_request_shape_len];
-    }
-
-    pub fn gatewayErrorMessage(self: *const NetworkCall) []const u8 {
-        return self.gateway_error_message_buf[0..self.gateway_error_message_len];
-    }
-
-    pub fn generationId(self: *const NetworkCall) []const u8 {
-        return self.generation_id_buf[0..self.generation_id_len];
-    }
-
-    pub fn servedBy(self: *const NetworkCall) []const u8 {
-        return self.served_by_buf[0..self.served_by_len];
-    }
-
-    pub fn effort(self: *const NetworkCall) []const u8 {
-        return self.effort_buf[0..self.effort_len];
-    }
-
-    pub fn setModel(self: *NetworkCall, name: []const u8) void {
-        self.model_len = @intCast(keepPrefix(&self.model_buf, name));
-    }
-
-    pub fn setError(self: *NetworkCall, name: []const u8) void {
-        self.error_len = @intCast(keepPrefix(&self.error_buf, name));
-    }
-
-    pub fn setTerminalStopReason(self: *NetworkCall, reason: []const u8) void {
-        self.stop_reason_len = @intCast(keepPrefix(&self.stop_reason_buf, reason));
-    }
-
-    pub fn setProviderStopReason(self: *NetworkCall, reason: []const u8) void {
-        self.provider_stop_reason_len = @intCast(keepPrefix(&self.provider_stop_reason_buf, reason));
-    }
-
-    pub fn setGatewaySchemaDiagnostic(self: *NetworkCall, diagnostic: []const u8) void {
-        self.gateway_schema_diagnostic_len = @intCast(keepPrefix(&self.gateway_schema_diagnostic_buf, diagnostic));
-    }
-
-    pub fn setGatewayRequestShape(self: *NetworkCall, shape: []const u8) void {
-        self.gateway_request_shape_len = @intCast(keepPrefix(&self.gateway_request_shape_buf, shape));
-    }
-
-    pub fn setGenerationId(self: *NetworkCall, id: []const u8) void {
-        self.generation_id_len = @intCast(keepPrefix(&self.generation_id_buf, id));
-    }
-
-    pub fn setServedBy(self: *NetworkCall, provider: []const u8) void {
-        self.served_by_len = @intCast(keepPrefix(&self.served_by_buf, provider));
-    }
-
-    pub fn setEffort(self: *NetworkCall, name: []const u8) void {
-        self.effort_len = @intCast(keepPrefix(&self.effort_buf, name));
-    }
-
-    pub fn providerName(self: *const NetworkCall) []const u8 {
-        return self.provider_buf[0..self.provider_len];
-    }
-
-    pub fn setProvider(self: *NetworkCall, name: []const u8) void {
-        self.provider_len = @intCast(keepPrefix(&self.provider_buf, name));
-    }
-
-    /// Keeps `message` as one line the trace can quote: control bytes and
-    /// double quotes become spaces and single quotes, and a cut never splits
-    /// a UTF-8 sequence. Bytes that are not UTF-8 become `?`. The cut also
-    /// keeps no part of a secret it splits, since `/trace` masks the kept
-    /// text only when it finds a secret whole.
-    pub fn setGatewayErrorMessage(self: *NetworkCall, message: []const u8) void {
-        const kept = message[0..text_utils.secretSafePrefixLen(message, max_gateway_error_message_len)];
-        var out: usize = 0;
-        var at: usize = 0;
-        while (at < kept.len) {
-            const byte = kept[at];
-            const width: usize = std.unicode.utf8ByteSequenceLength(byte) catch 0;
-            const valid = width > 0 and at + width <= kept.len and
-                (width == 1 or std.unicode.utf8ValidateSlice(kept[at .. at + width]));
-            if (!valid) {
-                if (out + 1 > max_gateway_error_message_len) break;
-                self.gateway_error_message_buf[out] = '?';
-                out += 1;
-                at += 1;
-                continue;
-            }
-            if (out + width > max_gateway_error_message_len) break;
-            if (width == 1) {
-                self.gateway_error_message_buf[out] = switch (byte) {
-                    0...0x1f, 0x7f => ' ',
-                    '"' => '\'',
-                    else => byte,
-                };
-            } else {
-                @memcpy(self.gateway_error_message_buf[out .. out + width], kept[at .. at + width]);
-            }
-            out += width;
-            at += width;
-        }
-        self.gateway_error_message_len = @intCast(out);
-    }
-
-    /// Failure predicate shared by the /trace renderer and the lifetime
-    /// counters so the window and the session totals never disagree.
-    pub fn isError(self: *const NetworkCall) bool {
-        return self.error_len > 0 or (self.status != 0 and self.status >= 400);
-    }
-};
-
-/// Copies the longest prefix of `value` that fits `buf` and does not end
-/// inside a UTF-8 sequence, and returns its length.
-fn keepPrefix(buf: []u8, value: []const u8) usize {
-    const kept = text_utils.utf8PrefixByBytes(value, buf.len);
-    @memcpy(buf[0..kept.len], kept);
-    return kept.len;
-}
 
 var mutex: std.Io.Mutex = .init;
 var ring: [ring_capacity]NetworkCall = @splat(.{});

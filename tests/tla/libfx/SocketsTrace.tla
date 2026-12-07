@@ -37,14 +37,14 @@ TReg(o) ==
     /\ registry' = registry \cup {o.name}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TPolicy(o) ==
     /\ policy = "none"
     /\ policy' = "some"
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TProvider(o) ==
     /\ o.name \in Providers
@@ -53,7 +53,7 @@ TProvider(o) ==
     /\ turnedOn' = turnedOn \cup {o.name}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 \* The model offers the names it lists as offered. A provider tool counts as
 \* offered only when the observed request listed it.
@@ -67,7 +67,7 @@ TCall(o) ==
     /\ unknownCall' = IF Available(o.name) THEN unknownCall ELSE unknownCall \cup {o.id}
     /\ seenProviders' = seenProviders \cup (o.offered \cap Providers)
     /\ effects' = EffAdd(o)
-    /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+    /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TAsk(o) ==
     /\ o.id \in pending
@@ -77,7 +77,7 @@ TAsk(o) ==
     /\ everAsked' = everAsked \cup {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   pending, unknownCall, answer, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TAnswer(o) ==
     /\ o.id \in asked
@@ -86,7 +86,7 @@ TAnswer(o) ==
     /\ asked' = asked \ {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, everAsked, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   pending, unknownCall, everAsked, ran, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TRun(o) ==
     /\ o.id \in pending
@@ -94,7 +94,7 @@ TRun(o) ==
     /\ ran' = ran \cup {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   unknownCall, asked, everAsked, answer, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   unknownCall, asked, everAsked, answer, errored, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TError(o) ==
     /\ o.id \in pending
@@ -102,7 +102,7 @@ TError(o) ==
     /\ errored' = errored \cup {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TPowerOff(o) ==
     /\ power = "on"
@@ -110,7 +110,7 @@ TPowerOff(o) ==
     /\ ranAtOff' = ran
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, everAsked, answer, ran, errored, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, startSnap, hookVars, leaseVars, providerVars, authVars, ownHooks, wsVars>>
 
 TStep(o) ==
     CASE o.op = "register" -> TReg(o)

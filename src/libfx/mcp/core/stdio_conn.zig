@@ -10,7 +10,7 @@
 //! TLA+ model: `tests/tla/mcp/StdioConn.tla`.
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 
 pub const Generation = u32;
 

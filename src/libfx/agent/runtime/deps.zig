@@ -6,7 +6,9 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../../core/auth/auth_runtime.zig");
 const session_codec = @import("../../session/session.zig").session_codec;
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
-const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
+const profiles = @import("../../profiles/profiles.zig");
+const review_contract = @import("review_contract.zig");
 const model_capabilities = @import("../../../core/config/model_capabilities.zig");
 const model_provider = @import("../../../core/config/model_provider.zig");
 const model_catalog = @import("../../../core/gateway/model_catalog.zig");
@@ -14,13 +16,15 @@ const types = @import("shared").types;
 const route_recovery_status = @import("../route_recovery_status.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../../host/tools/file_mutation.zig");
-const tool_admission = @import("../../../host/tools/tool_admission.zig");
+const file_mutation_preparation = @import("../file_mutation_preparation.zig");
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
+const tool_preparation = @import("../tool_preparation.zig");
 const tool_contracts = @import("tool_contracts.zig");
-const context_contract = @import("../../../core/workspace/context_contract.zig");
+const context_contract = @import("../../workspace/workspace.zig").context_contract;
 const compaction_activity = @import("../../../core/output/compaction_activity.zig");
 const turn_event = @import("turn_event.zig");
 const debug_trace = @import("shared").debug_trace;
+const model_context_encoding = @import("shared").model_context_encoding;
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -317,9 +321,9 @@ pub const AgentRuntimeDeps = struct {
     /// the call runs under the normal MCP validation and permission path.
     resolve_unselected_mcp_tool: ?*const fn (ctx: *anyopaque, arena: Allocator, name: []const u8) anyerror!?@import("../../tools/tools.zig").tool_mcp_runtime.SelectedTool = null,
     check_tool_availability: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 = null,
-    request_tool_permission: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, revalidation: ?tool_contracts.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) anyerror!command_admission.PermissionOutcome,
+    request_tool_permission: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, review_turn: review_contract.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, revalidation: ?tool_contracts.LivePermissionRevalidation, advertised_dynamic_tool_names: []const []const u8, mcp_review_schema_json: ?[]const u8) anyerror!command_admission.PermissionOutcome,
     /// Admission consumes `prepared`; callers must not retry the same value through the raw callback.
-    request_prepared_file_mutation_permission: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) anyerror!command_admission.PermissionOutcome = null,
+    request_prepared_file_mutation_permission: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, prepared: *file_mutation_preparation.PreparedFileMutationCall, review_turn: review_contract.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) anyerror!command_admission.PermissionOutcome = null,
     resolve_tool_action_display_target: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 = null,
     resolve_command_placement: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?types.CommandPlacement = null,
     /// The row a call's start, success, or denial words, from the call, its
@@ -339,7 +343,37 @@ pub const AgentRuntimeDeps = struct {
     /// answer. A host whose rows never name an MCP tool leaves it unset.
     dynamic_tool_available: ?*const fn (ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool = null,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
-    permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// Walks the target a call acts on and says whether it names an existing
+    /// folder, both from that one walk. The engine keeps the answer for the
+    /// call (`tool_admission.CallTargetWalks`): an "always" grant reads it, so
+    /// the grant follows the target as the person's check saw it. Only a
+    /// subagent's live authority walks again after the prompt, and keeps
+    /// nothing from that walk.
+    /// Loads an agent profile's files for the engine: a subagent's profile
+    /// the first time its authority is resolved, and a saved child's prompt
+    /// from its saved source alone. Null gives what a loader with no profile
+    /// folders gives (`profiles.loadWithoutFiles`). The subagent host's
+    /// profile cache takes the same loader (`src/host/subagent/tool_host.zig`
+    /// `Runtime.create`).
+    load_profile: ?profiles.Loader = null,
+    permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!call_permission.PermissionTarget,
+    /// Resolves on disk the paths a ready call acts on: a captured command's
+    /// working folder, or a builtin file tool's paths. The engine reads only
+    /// the canonical paths it gets back, to choose the folder rules the call
+    /// brings (D93). Null makes every such call a legacy candidate, as a
+    /// failed resolution does.
+    resolve_call_targets: ?tool_preparation.ResolveCallTargetsFn = null,
+    /// Words an error that one of the host's own callbacks raised for a call's
+    /// target (`permission_target_for_call`, `request_tool_permission`): the
+    /// text the model reads and the text people see. Which paths and shells
+    /// exist is host knowledge, so the engine never words these errors itself.
+    /// Null, or a null answer, leaves the error as it is.
+    /// Prepares a typed file change (write_file, edit_file): decodes it and
+    /// walks its target on disk. The engine reads only the answer. Null leaves
+    /// a typed file change a legacy candidate in preparation and a tool
+    /// failure at execution.
+    prepare_file_mutation: ?file_mutation_preparation.PrepareFileMutationFn = null,
+    describe_target_failure: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, err: anyerror) anyerror!?model_context_encoding.ModelAndDisplay = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,
@@ -474,6 +508,36 @@ pub const AgentRuntimeDeps = struct {
     /// allocated once `emit` returns.
     pub fn emit(self: *const AgentRuntimeDeps, event: TurnEvent) !void {
         return self.emit_event(self.ctx, event);
+    }
+
+    /// The host's preparation of a typed file change, for the tool preparation.
+    pub fn fileMutationPreparer(self: *const AgentRuntimeDeps) ?tool_preparation.FileMutationPreparer {
+        const prepare = self.prepare_file_mutation orelse return null;
+        return .{ .ctx = self.ctx, .prepare = prepare };
+    }
+
+    /// The host's preparation of a typed file change before it runs.
+    pub fn prepareFileMutation(
+        self: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        call: ToolCall,
+        request: file_mutation_preparation.FileMutationPreparationRequest,
+    ) !file_mutation_preparation.FileMutationExecutionPreparation {
+        const prepare = self.prepare_file_mutation orelse
+            return .{ .tool_failure = try alloc.dupe(u8, "file changes are unavailable: this host prepares none") };
+        return prepare(self.ctx, alloc, call, request);
+    }
+
+    /// The host's words for an error its callback raised for a call's target.
+    pub fn describeTargetFailure(self: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall, err: anyerror) !?model_context_encoding.ModelAndDisplay {
+        const describe = self.describe_target_failure orelse return null;
+        return describe(self.ctx, arena, call, err);
+    }
+
+    /// The host's resolution of a call's paths, for the tool preparation.
+    pub fn callTargetResolver(self: *const AgentRuntimeDeps) ?tool_preparation.TargetResolver {
+        const resolve = self.resolve_call_targets orelse return null;
+        return .{ .ctx = self.ctx, .resolve = resolve };
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {

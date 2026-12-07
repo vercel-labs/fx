@@ -2,7 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("shared").testing_allocator;
 const builtin = @import("builtin");
 const diff_mod = @import("shared").diff;
-const file_mutation_contract = @import("file_mutation_contract.zig");
+const file_mutation_contract = @import("../../libfx/lib.zig").file_mutation_contract;
 const io_mod = @import("shared").io;
 const testing_fifo = @import("shared").testing_fifo;
 const model_context_encoding = @import("shared").model_context_encoding;
@@ -10,8 +10,8 @@ const pathing = @import("../../core/workspace/pathing.zig");
 const text_utils = @import("shared").text_utils;
 const types = @import("shared").types;
 
-const testing_permissions = if (builtin.is_test)
-    @import("../../libfx/permissions/permissions.zig")
+const testing_permission_targets = if (builtin.is_test)
+    @import("../permissions/permission_targets.zig")
 else
     struct {};
 const testing_builtin_tools = if (builtin.is_test)
@@ -2124,7 +2124,7 @@ fn evaluatePolicy(
     call: types.ToolCall,
 ) !PolicyEvaluatedFileTargets {
     const input = try decodeTestMutationInput(alloc, call);
-    const result = try testing_permissions.evaluateFileMutationTargets(
+    const result = try testing_permission_targets.evaluateFileMutationTargets(
         alloc,
         workspace_root,
         input,
@@ -3143,7 +3143,7 @@ fn prepareForApply(
     call: types.ToolCall,
 ) !TestPreparedMutation {
     const input = try decodeTestMutationInput(alloc, call);
-    const result = try testing_permissions.evaluateFileMutationTargets(
+    const result = try testing_permission_targets.evaluateFileMutationTargets(
         alloc,
         workspace_root,
         input,

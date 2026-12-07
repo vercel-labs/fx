@@ -1,13 +1,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
-const command_admission = @import("../../../permissions/permissions.zig").command_admission;
+pub const command_admission = @import("../../../permissions/permissions.zig").command_admission;
 const shell_snapshot = @import("../../../../core/terminal/shell_snapshot.zig");
-const permission_auto_classifier = @import("../../../../host/permissions/auto_classifier.zig");
+const review_verdict = @import("../../../permissions/permissions.zig").review_verdict;
+pub const review_contract = @import("../review_contract.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../../route_recovery_status.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
+const call_permission = permissions.call_permission;
+const fake_disk = @import("fake_disk.zig");
+pub const context_fixtures = @import("context_fixtures.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
 const builtin_gateway = @import("../../../../builtins/gateway.zig");
@@ -23,10 +27,9 @@ const model_capabilities = @import("../../../../core/config/model_capabilities.z
 const model_catalog = @import("../../../../core/gateway/model_catalog.zig");
 const provider_set = @import("../../../../core/gateway/provider_set.zig");
 const file_mutation = @import("../../../../host/tools/file_mutation.zig");
-const file_mutation_contract = @import("../../../../host/tools/file_mutation_contract.zig");
-const context_contract = @import("../../../../core/workspace/context_contract.zig");
+pub const file_mutation_contract = @import("../../../tools/tools.zig").file_mutation_contract;
+const context_contract = @import("../../../workspace/workspace.zig").context_contract;
 const io_mod = @import("shared").io;
-const pathing = @import("../../../../core/workspace/pathing.zig");
 const tool_dispatch = @import("../../../tools/tools.zig").tool_dispatch;
 const tool_runtime = @import("../../../../host/tools/tool_runtime.zig");
 const command_output_content = @import("../../../tools/tools.zig").command_output_content;
@@ -40,12 +43,12 @@ else
     struct {};
 
 const runtime_config = @import("../config.zig");
-const runtime_deps = @import("../deps.zig");
+pub const runtime_deps = @import("../deps.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_request_recovery = @import("../request_recovery.zig");
-const runtime_tool_contracts = @import("../tool_contracts.zig");
+pub const runtime_tool_contracts = @import("../tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -58,8 +61,8 @@ const QueuedPrompt = worker_runtime.QueuedPrompt;
 const WorkerEvent = worker_runtime.WorkerEvent;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const Config = runtime_config.Config;
-const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
-const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
+pub const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
+pub const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
 const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationResult;
 const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationReport;
@@ -462,7 +465,7 @@ pub const PermissionRequestOverride = struct {
         *anyopaque,
         Allocator,
         ToolCall,
-        permission_auto_classifier.ReviewTurnContext,
+        review_contract.ReviewTurnContext,
         PermissionMode,
         []const PermissionGrant,
         ?runtime_tool_contracts.LiveToolAuthority,
@@ -481,7 +484,7 @@ pub const ToolExecutionOverride = struct {
 
 fn captureReviewAuthority(
     alloc: Allocator,
-    review_turn: permission_auto_classifier.ReviewTurnContext,
+    review_turn: review_contract.ReviewTurnContext,
 ) ![]u8 {
     var captured: std.ArrayList(u8) = .empty;
     errdefer captured.deinit(alloc);
@@ -529,7 +532,7 @@ pub const FakeAgentRuntimeDeps = struct {
     permission_user_intent_contexts: std.ArrayList([]u8) = .empty,
     permission_review_models: std.ArrayList([]u8) = .empty,
     permission_review_target_call_ids: std.ArrayList([]u8) = .empty,
-    permission_review_origins: std.ArrayList(permission_auto_classifier.ReviewOrigin) = .empty,
+    permission_review_origins: std.ArrayList(review_contract.ReviewOrigin) = .empty,
     permission_review_root_authority_counts: std.ArrayList(usize) = .empty,
     permission_review_feedback_counts: std.ArrayList(usize) = .empty,
     permission_review_pending_call_counts: std.ArrayList(usize) = .empty,
@@ -570,7 +573,7 @@ pub const FakeAgentRuntimeDeps = struct {
     last_live_authority_grant_count: usize = 0,
     last_frozen_file_grants: std.ArrayList(PermissionGrant) = .empty,
     permission_decisions: []const ToolPermissionDecision = &.{},
-    permission_auto_review_results: []const ?permission_auto_classifier.Result = &.{},
+    permission_auto_review_results: []const ?review_verdict.Result = &.{},
     permission_denial_reasons: []const types.ToolPermissionDenialReason = &.{},
     permission_feedback: []const []const u8 = &.{},
     permission_errors: []const ?anyerror = &.{},
@@ -593,6 +596,28 @@ pub const FakeAgentRuntimeDeps = struct {
     execute_timeout_started_ms: std.ArrayList(?i64) = .empty,
     permission_target: []const u8 = "/tmp/workspace/file.txt",
     resolve_permission_target: bool = false,
+    /// Whether the fake host's walk finds the permission target to be a folder.
+    permission_target_is_folder: bool = false,
+    /// The fake disk turns the target from a file into a folder, or from a
+    /// folder into a file, after this many walks, as a disk that changes
+    /// between the permission check and the grant does.
+    permission_target_flips_after_walks: ?usize = null,
+    /// How many times the engine asked the fake host to walk a call's target.
+    permission_target_walks: usize = 0,
+    /// How the fake host resolves paths on disk: a call's paths, a file
+    /// change's targets, and a file's identity. Engine tests use the
+    /// stand-ins in fake_disk.zig; a host-side twin of an engine test sets
+    /// the host's own.
+    call_target_resolver: @FieldType(AgentRuntimeDeps, "resolve_call_targets") = fake_disk.resolveCallTargets,
+    file_mutation_evaluator: *const @TypeOf(fake_disk.evaluateFileMutation) = fake_disk.evaluateFileMutation,
+    file_identity: *const @TypeOf(fake_disk.fileIdentity) = fake_disk.fileIdentity,
+    /// The host's words for an error its callback raised for a call's target.
+    /// The engine tests' fake words none; a host test sets the host's own.
+    target_failure_describer: @FieldType(AgentRuntimeDeps, "describe_target_failure") = null,
+    /// How the fake host prepares a typed file change.
+    file_mutation_preparer: @FieldType(AgentRuntimeDeps, "prepare_file_mutation") = fake_disk.prepareFileMutationCall,
+    /// The call whose permission target fails, and with which error.
+    permission_target_failure: ?struct { call_id: []const u8, err: anyerror } = null,
     tool_display_target: ?[]const u8 = null,
     tool_display_target_after_execute: ?[]const u8 = null,
     tool_display_target_resolve_count: usize = 0,
@@ -933,6 +958,9 @@ pub const FakeAgentRuntimeDeps = struct {
             .describe_tool_action_completed = describeCompleted,
             .describe_tool_action_denied = describeDenied,
             .permission_target_for_call = permissionTarget,
+            .resolve_call_targets = self.call_target_resolver,
+            .describe_target_failure = self.target_failure_describer,
+            .prepare_file_mutation = self.file_mutation_preparer,
             .execute_tool_call = execute,
             .start_workspace_capture = if (self.record_workspace_capture) startWorkspaceCapture else null,
             .publish_committed_file_handoff = publishCommittedFileHandoff,
@@ -1362,12 +1390,12 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn scriptedAutoReview(
         arena: Allocator,
-        results: []const ?permission_auto_classifier.Result,
+        results: []const ?review_verdict.Result,
         index: usize,
-    ) !?permission_auto_classifier.Result {
+    ) !?review_verdict.Result {
         if (index >= results.len) return null;
         const result = results[index] orelse return null;
-        return permission_auto_classifier.Result{
+        return review_verdict.Result{
             .risk = result.risk,
             .decision = result.decision,
             .rationale = try arena.dupe(u8, result.rationale),
@@ -1378,7 +1406,7 @@ pub const FakeAgentRuntimeDeps = struct {
         raw: *anyopaque,
         arena: Allocator,
         call: ToolCall,
-        review_turn: permission_auto_classifier.ReviewTurnContext,
+        review_turn: review_contract.ReviewTurnContext,
         permission_mode: PermissionMode,
         local_grants: []const PermissionGrant,
         live_authority: ?runtime_tool_contracts.LiveToolAuthority,
@@ -1507,7 +1535,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (permission_index < self.permission_errors.len) {
             if (self.permission_errors[permission_index]) |err| return err;
         }
-        return .{
+        const outcome: command_admission.PermissionOutcome = .{
             .decision = decision,
             .execution_authority = execution_authority,
             .human_approval = if (permission_index < self.permission_human_approvals.len)
@@ -1522,6 +1550,9 @@ pub const FakeAgentRuntimeDeps = struct {
             .feedback = if (feedback.len == 0) null else try arena.dupe(u8, feedback),
             .auto_review_result = auto_review_result,
         };
+        // The answer holds its epoch now; a refresh lands before its grant is recorded.
+        self.refreshBeforeRecord();
+        return outcome;
     }
 
     fn testVisionPathAuthority(
@@ -1537,11 +1568,12 @@ pub const FakeAgentRuntimeDeps = struct {
         defer request.deinit(arena);
         if (request.paths() == null) return null;
 
-        var targets = try permissions.permissionTargetsForCall(
+        var targets = try self.call_target_resolver.?(
+            self,
             arena,
-            self.workspace_root,
+            .primaryOnly(self.workspace_root),
             call,
-            .none,
+            .{ .paths = .none },
         );
         defer targets.deinit(arena);
         const execution_targets = try arena.alloc(
@@ -1560,10 +1592,7 @@ pub const FakeAgentRuntimeDeps = struct {
             const stat = try file.stat(io_mod.getIo());
             execution_target.* = .{
                 .canonical_path = try arena.dupe(u8, target.path),
-                .identity = pathing.fileIdentity(
-                    try pathing.descriptorDevice(file.handle),
-                    stat,
-                ),
+                .identity = try self.file_identity(file.handle, stat),
             };
         }
         return .{ .targets = execution_targets };
@@ -1606,13 +1635,11 @@ pub const FakeAgentRuntimeDeps = struct {
                 };
             },
         };
-        const evaluated = try permissions.evaluateFileMutationTargets(
+        const evaluated = try self.file_mutation_evaluator(
             arena,
             self.workspace_root,
             input,
             permission_mode,
-            .{},
-            &.{},
             local_grants,
         );
         const policy_targets = switch (evaluated) {
@@ -1680,18 +1707,19 @@ pub const FakeAgentRuntimeDeps = struct {
         self.refresh_count += 1;
     }
 
-    fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall, _: []const []const u8) ![]const u8 {
+    fn permissionTarget(raw: *anyopaque, arena: Allocator, call: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        self.refreshBeforeRecord();
-        if (self.resolve_permission_target) {
-            return permissions.permissionTargetForCall(
-                arena,
-                self.permission_target,
-                call,
-                .none,
-            );
+        self.permission_target_walks += 1;
+        if (self.permission_target_failure) |failure| {
+            if (std.mem.eql(u8, failure.call_id, call.id)) return failure.err;
         }
-        return arena.dupe(u8, self.permission_target);
+        const flipped = if (self.permission_target_flips_after_walks) |walks| self.permission_target_walks > walks else false;
+        const is_folder = self.permission_target_is_folder != flipped;
+        if (self.resolve_permission_target) {
+            if (try permissions.staticPermissionTargetForCall(arena, call)) |target| return .{ .path = target, .is_folder = is_folder };
+            return .{ .path = try arena.dupe(u8, call.name), .is_folder = is_folder };
+        }
+        return .{ .path = try arena.dupe(u8, self.permission_target), .is_folder = is_folder };
     }
 
     fn execute(
@@ -2598,6 +2626,43 @@ pub fn logIndex(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) ?usize {
         if (std.mem.eql(u8, entry, needle)) return i;
     }
     return null;
+}
+
+/// A fake host's words for a path error its callback raised: a model text
+/// and a different display text, so tests can tell which one reached where.
+/// Other errors get none, as the real host gives none for them.
+/// A live authority provider that allows `read_file` for every call, for
+/// tests of a call's target failure on the live-authority path.
+pub const AllowReadAuthority = struct {
+    pub fn provider(self: *AllowReadAuthority) runtime_deps.LiveToolAuthorityProvider {
+        return .{ .context = self, .resolve_fn = resolve };
+    }
+
+    fn resolve(_: *anyopaque, _: Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+        return .{
+            .authority = .{
+                .generation = 1,
+                .root_id = "root",
+                .tools = &.{"read_file"},
+                .integrations = &.{},
+                .rules = .{ .rules = &.{} },
+                .grants = &.{},
+                .permission_mode = .auto,
+            },
+            .decision = .allow,
+        };
+    }
+};
+
+pub fn fakeTargetFailureWords(_: *anyopaque, arena: Allocator, _: ToolCall, err: anyerror) anyerror!?@import("shared").model_context_encoding.ModelAndDisplay {
+    switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied, error.PermissionDenied, error.PathOutsideWorkspace => {},
+        else => return null,
+    }
+    return .{
+        .model = try arena.print("Fake host words for {s} &quot;", .{@errorName(err)}),
+        .display = try arena.print("Fake host words for {s} \"", .{@errorName(err)}),
+    };
 }
 
 pub fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {

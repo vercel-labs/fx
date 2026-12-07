@@ -6,14 +6,15 @@ const types = @import("shared").types;
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
-const context_contract = @import("../workspace/context_contract.zig");
+const turn_capture = @import("../workspace/turn_capture.zig");
+const context_contract = @import("../../libfx/lib.zig").workspace.context_contract;
 const diff = @import("shared").diff;
 const submission_state = @import("../../libfx/session/session.zig").submission_state;
 const session_runtime = @import("../../libfx/session/session.zig");
 const session_persistence = @import("../../libfx/session/session.zig").session_persistence;
 const worker_runtime = @import("../../libfx/agent/agent.zig").worker_runtime;
 const child_run_mod = @import("child_run.zig");
-const profiles = @import("../profiles/profiles.zig");
+const profiles = @import("../../host/profiles/profile_loader.zig");
 const tool_set = @import("../../libfx/tools/tools.zig").tool_set;
 
 /// How many history turns an agent's session keeps in memory.
@@ -58,6 +59,13 @@ pub const Agent = struct {
     /// Commands this agent started as monitors; they run in `managed_executions`.
     monitors: monitor.Registry = .{},
     change_tracker: change_tracker.ChangeTracker = .{},
+    /// The current turn's workspace captures, while
+    /// `experimental.workspace_capture` is on (D98). Freed before the
+    /// session closes: a start capture still running uses it.
+    turn_capture: turn_capture.TurnCapture = .{},
+    /// Forks' capture copies still running or not yet reaped, off the UI
+    /// thread (D98); finished at teardown, after the session closes.
+    fork_copies: std.ArrayList(*turn_capture.ForkCopy) = .empty,
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     effort: types.ReasoningEffort = .auto,
     diff_entries: std.ArrayList(diff.DiffEntry) = .empty,

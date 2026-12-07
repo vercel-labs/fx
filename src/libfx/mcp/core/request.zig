@@ -25,7 +25,7 @@
 //! `TimersBounded`).
 
 const std = @import("std");
-const trace = @import("../../../mcp/io/trace.zig");
+const trace = @import("trace.zig");
 const wire = @import("../protocol/protocol.zig").wire;
 
 /// Request ids are allocated from 1 and never reused on a connection.

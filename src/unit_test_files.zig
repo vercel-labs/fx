@@ -289,8 +289,6 @@ test {
     _ = @import("core/output/transcript_release.zig");
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/output/worker_status.zig");
-    _ = @import("core/profiles/profiles.zig");
-    _ = @import("core/profiles/started_with.zig");
     _ = @import("core/rex_rename/answers.zig");
     _ = @import("core/rex_rename/gate.zig");
     _ = @import("core/rex_rename/plan.zig");
@@ -359,7 +357,6 @@ test {
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/capture_store.zig");
     _ = @import("core/workspace/change_tracker.zig");
-    _ = @import("core/workspace/context_contract.zig");
     _ = @import("core/workspace/current_branch.zig");
     _ = @import("core/workspace/directory_completion_job.zig");
     _ = @import("core/workspace/file_index.zig");
@@ -370,7 +367,6 @@ test {
     _ = @import("core/workspace/output_limit_metrics.zig");
     _ = @import("core/workspace/path_completion.zig");
     _ = @import("core/workspace/pathing.zig");
-    _ = @import("core/workspace/read_tracker.zig");
     _ = @import("core/workspace/record_tape.zig");
     _ = @import("core/workspace/render_metrics.zig");
     _ = @import("core/workspace/repo_root.zig");
@@ -429,16 +425,22 @@ test {
     _ = @import("host/agent/assistant_presentation.zig");
     _ = @import("host/agent/presentation/inline_render.zig");
     _ = @import("host/permissions/auto_classifier.zig");
-    _ = @import("host/permissions/auto_classifier_context.zig");
+    _ = @import("host/permissions/permission_targets.zig");
+    _ = @import("host/permissions/permission_targets_twins.zig");
+    _ = @import("host/permissions/review_admission_tests.zig");
+    _ = @import("host/profiles/permission_mode_pins.zig");
+    _ = @import("host/profiles/profile_cache_twins.zig");
+    _ = @import("host/profiles/profile_loader.zig");
     _ = @import("host/session/prompt_history_store.zig");
     _ = @import("host/subagent/agent_adapter.zig");
+    _ = @import("host/subagent/child_capture.zig");
     _ = @import("host/subagent/delivery_test_controls.zig");
     _ = @import("host/subagent/tool_host.zig");
     _ = @import("host/theme/theme_loading.zig");
     _ = @import("host/tools/file_mutation.zig");
-    _ = @import("host/tools/file_mutation_contract.zig");
     _ = @import("host/tools/file_mutation_execution.zig");
     _ = @import("host/tools/host_tool_runtime.zig");
+    _ = @import("host/tools/target_failure_pins.zig");
     _ = @import("host/tools/tool_admission.zig");
     _ = @import("host/tools/tool_runtime.zig");
     _ = @import("host/tools/web_fetch_content_contract.zig");
@@ -451,6 +453,7 @@ test {
     _ = @import("libfx/agent/route_recovery_status.zig");
     _ = @import("libfx/agent/runtime/agent.zig");
     _ = @import("libfx/agent/runtime/assistant_stream.zig");
+    _ = @import("libfx/agent/runtime/auto_classifier_context.zig");
     _ = @import("libfx/agent/runtime/cache_warmer.zig");
     _ = @import("libfx/agent/runtime/cache_warming.zig");
     _ = @import("libfx/agent/runtime/checkpoint.zig");
@@ -524,6 +527,7 @@ test {
     _ = @import("libfx/mcp/core/request.zig");
     _ = @import("libfx/mcp/core/stdio_conn.zig");
     _ = @import("libfx/mcp/core/subscription.zig");
+    _ = @import("libfx/mcp/core/trace.zig");
     _ = @import("libfx/mcp/elicitation.zig");
     _ = @import("libfx/mcp/elicitation_interaction.zig");
     _ = @import("libfx/mcp/features/tools.zig");
@@ -559,6 +563,8 @@ test {
     _ = @import("libfx/permissions/review_record.zig");
     _ = @import("libfx/permissions/review_retry.zig");
     _ = @import("libfx/permissions/session_permission_state.zig");
+    _ = @import("libfx/profiles/profiles.zig");
+    _ = @import("libfx/profiles/started_with.zig");
     _ = @import("libfx/quiesce/quiesce.zig");
     _ = @import("libfx/recovery/recovery.zig");
     _ = @import("libfx/session/artifact_digest.zig");
@@ -615,6 +621,7 @@ test {
     _ = @import("libfx/tools/command_output_content.zig");
     _ = @import("libfx/tools/command_policy.zig");
     _ = @import("libfx/tools/command_result_mapping.zig");
+    _ = @import("libfx/tools/file_mutation_contract.zig");
     _ = @import("libfx/tools/model_request_budget.zig");
     _ = @import("libfx/tools/model_tool_schema.zig");
     _ = @import("libfx/tools/read_tool_result_presentation.zig");
@@ -631,6 +638,8 @@ test {
     _ = @import("libfx/tools/tool_result_limits.zig");
     _ = @import("libfx/tools/tool_set.zig");
     _ = @import("libfx/tools/toolbox.zig");
+    _ = @import("libfx/workspace/access_scope.zig");
+    _ = @import("libfx/workspace/context_contract.zig");
     _ = @import("main.zig");
     _ = @import("mcp/auth/client.zig");
     _ = @import("mcp/auth/discovery.zig");
@@ -641,7 +650,6 @@ test {
     _ = @import("mcp/io/http.zig");
     _ = @import("mcp/io/lines.zig");
     _ = @import("mcp/io/process.zig");
-    _ = @import("mcp/io/trace.zig");
     _ = @import("mcp/server.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("protocol/acp/types.zig");

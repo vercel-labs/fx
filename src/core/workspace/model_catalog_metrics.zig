@@ -8,18 +8,15 @@
 const std = @import("std");
 const io_mod = @import("shared").io;
 const text_utils = @import("shared").text_utils;
+const records = @import("../../libfx/lib.zig").trace_sink;
 
 pub const ring_capacity = 32;
 /// Failed events kept apart from the window, so later events never push them
 /// out.
 pub const failure_ring_capacity = 32;
-const max_detail_bytes = 256;
+const max_detail_bytes = records.model_catalog_detail_bytes;
 
-pub const Kind = enum {
-    load,
-    lookup,
-    image_gate,
-};
+pub const Kind = records.ModelCatalogKind;
 
 pub const Event = struct {
     sequence: u64 = 0,
@@ -110,6 +107,28 @@ pub fn record(kind: Kind, failed: bool, comptime fmt: []const u8, args: anytype)
         event.truncated = true;
     };
     keepDetail(&event, writer.buffered().len);
+    store(event);
+}
+
+/// Records one catalog event whose detail the engine formatted
+/// (`trace_records.recordModelCatalogEvent`): at most one byte past what an
+/// event keeps, and `cut` when it did not fit. It is kept as `record` keeps
+/// its own.
+pub fn recordFormatted(kind: Kind, failed: bool, formatted: []const u8, cut: bool) void {
+    var event: Event = .{
+        .timestamp_ms = io_mod.milliTimestamp(),
+        .failed = failed,
+        .kind = kind,
+        .truncated = cut,
+    };
+    const written = @min(formatted.len, event.detail_buf.len);
+    @memcpy(event.detail_buf[0..written], formatted[0..written]);
+    if (written < formatted.len) event.truncated = true;
+    keepDetail(&event, written);
+    store(event);
+}
+
+fn store(event: Event) void {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);

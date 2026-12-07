@@ -60,14 +60,15 @@ const runtime_user_hooks = @import("../libfx/agent/agent.zig").runtime_user_hook
 const agent_execution_memory = @import("../libfx/agent/agent.zig").execution_memory;
 const diff_mod = @import("shared").diff;
 const file_mutation = @import("../host/tools/file_mutation.zig");
-const file_mutation_contract = @import("../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../libfx/lib.zig").file_mutation_contract;
 const catalog_state = @import("../libfx/mcp/mcp.zig").catalog_state;
 const mcp_elicitation = @import("../libfx/mcp/mcp.zig").elicitation;
 const request_recovery_rules = @import("../libfx/recovery/recovery.zig");
 const mrtr = @import("../libfx/mcp/mcp.zig").mrtr;
 const mcp_tools = @import("../libfx/mcp/mcp.zig").features_tools;
 const permission_auto_classifier = @import("../host/permissions/auto_classifier.zig");
-const auto_classifier_context = @import("../host/permissions/auto_classifier_context.zig");
+const auto_classifier_context = @import("../libfx/lib.zig").auto_classifier_context;
+const permission_targets = @import("../host/permissions/permission_targets.zig");
 const permission_gate = @import("../libfx/permissions/permissions.zig").permission_gate;
 const permissions = @import("../libfx/permissions/permissions.zig");
 const permission_request = @import("../libfx/permissions/permissions.zig").permission_request;
@@ -89,7 +90,7 @@ const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const skill_runtime = @import("../libfx/skills/skills.zig").skill_runtime;
 const skill_invocation = @import("../libfx/skills/skills.zig").skill_invocation;
-const context_contract = @import("../core/workspace/context_contract.zig");
+const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const config_runtime = @import("../core/config/config_runtime.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
@@ -100,6 +101,7 @@ const text_utils = @import("shared").text_utils;
 const tool_projection_mod = @import("../libfx/tools/tools.zig").tool_projection;
 const model_tool_schema = @import("../libfx/tools/tools.zig").model_tool_schema;
 const tool_admission = @import("../host/tools/tool_admission.zig");
+const profile_loader = @import("../host/profiles/profile_loader.zig");
 const tool_dispatch = @import("../libfx/tools/tools.zig").tool_dispatch;
 const tool_specs = @import("../libfx/tools/tools.zig").tool_specs;
 const tool_set_contract = @import("../libfx/tools/tools.zig").tool_set;
@@ -2937,6 +2939,10 @@ fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
+        .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
+        .prepare_file_mutation = tool_admission.prepareFileMutation,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -3771,13 +3777,13 @@ fn dynamicMcpToolAvailable(registry: tool_dispatch.Registry, name: []const u8, a
     return has(raw_ctx, name, access);
 }
 
-fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !tool_admission.PermissionTarget {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
         try ctx.toolContext(arena),
         advertised_dynamic_tool_names,
     );
-    return tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call);
+    return tool_admission.permissionTargetAnswer(try tool_admission.permissionTargetForCall(tool_ctx.admissionInput(), arena, call));
 }
 
 /// The id a client knows the call by (`turn_messages.announcedCallId`),
@@ -9173,6 +9179,10 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_denied = describeToolActionDenied,
         .dynamic_tool_available = dynamicToolAvailableHook,
         .permission_target_for_call = permissionTargetForCall,
+        .resolve_call_targets = permission_targets.resolveCallTargets,
+        .describe_target_failure = tool_admission.describeTargetFailure,
+        .load_profile = profile_loader.loadForSocket,
+        .prepare_file_mutation = tool_admission.prepareFileMutation,
         .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .ask_resume_retry = if (comptime server.has_v2_session_store) askResumeRetry else null,
         .execute_tool_call = executeToolCall,

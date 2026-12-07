@@ -2,8 +2,9 @@ const std = @import("std");
 const toolbox = @import("../../tools/tools.zig").toolbox;
 const testing_allocator = @import("shared").testing_allocator;
 const command_admission = @import("../../permissions/permissions.zig").command_admission;
+const call_permission = @import("../../permissions/permissions.zig").call_permission;
 const managed_execution = @import("../../../core/execution/managed_execution.zig");
-const permission_auto_classifier = @import("../../../host/permissions/auto_classifier.zig");
+const review_contract = @import("review_contract.zig");
 const types = @import("shared").types;
 const shared_theme = @import("shared").theme;
 const text_utils = @import("shared").text_utils;
@@ -15,7 +16,7 @@ const debug_trace = @import("shared").debug_trace;
 const mcp_tool_result = @import("../../mcp/mcp.zig").tool_result;
 const result_store = @import("../../session/session.zig").result_store;
 const diff = @import("shared").diff;
-const file_mutation_contract = @import("../../../host/tools/file_mutation_contract.zig");
+const file_mutation_contract = @import("../../tools/tools.zig").file_mutation_contract;
 const tool_result_errors = @import("../../tools/tools.zig").tool_result_errors;
 const tool_result_notice = @import("../../tools/tools.zig").shell_result_notice;
 const tool_result_display = @import("../../tools/tools.zig").tool_result_display;
@@ -3102,7 +3103,7 @@ const ProvisionalStatusTestCapture = struct {
     }
 
     fn noopAppendRuntimeContext(_: *anyopaque, _: Allocator, _: []const u8, _: *std.ArrayList(types.ChatMessage)) !void {}
-    fn noopRequestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: types.PermissionMode, _: []const types.PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
+    fn noopRequestPermission(_: *anyopaque, _: Allocator, _: ToolCall, _: review_contract.ReviewTurnContext, _: types.PermissionMode, _: []const types.PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
         return .{ .decision = .once, .execution_authority = .ordinary };
     }
     fn describeToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, _: bool) ![]const u8 {
@@ -3111,8 +3112,8 @@ const ProvisionalStatusTestCapture = struct {
     fn describeDeniedToolAction(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: bool) ![]const u8 {
         return arena.print("{s} {s}", .{ label, call.name });
     }
-    fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
-        return arena.dupe(u8, "");
+    fn noopPermissionTarget(_: *anyopaque, arena: Allocator, _: ToolCall, _: []const []const u8) !call_permission.PermissionTarget {
+        return .{ .path = try arena.dupe(u8, "") };
     }
     fn noopExecuteToolCall(_: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) !ToolExecutionResult {
         return .{ .model_output = "" };

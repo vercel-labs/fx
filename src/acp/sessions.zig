@@ -71,7 +71,7 @@ const testing_allocator = @import("shared").testing_allocator;
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const builtin_tools = @import("../builtins/tools.zig");
-const context_contract = @import("../core/workspace/context_contract.zig");
+const context_contract = @import("../libfx/lib.zig").workspace.context_contract;
 const test_builtin_gateway = if (builtin.is_test)
     @import("../builtins/gateway.zig")
 else
