@@ -220,6 +220,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
+    .{ .field = "theme_setting_source", .reason = "where the theme preference is set, for fx theme show" },
     .{ .field = "theme_notice", .reason = "a terminal notice" },
 };
 
@@ -2658,6 +2659,16 @@ pub const WorkerRuntime = struct {
         }
         self.commit_gate_logged = false;
         self.worker_cond.broadcast(io_mod.getIo());
+    }
+
+    /// Whether a turn's finish the worker pushed is still waiting for the
+    /// main loop to commit or drop it, so that turn's end is not in its
+    /// session's log yet. Always false without the commit gate, which alone
+    /// counts finishes.
+    pub fn hasUnsavedFinish(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.commit_gate and self.unacknowledged_finishes > 0;
     }
 
     fn noteFinishPushedLocked(self: *WorkerRuntime) void {
