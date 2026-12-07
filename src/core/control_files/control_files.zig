@@ -12,6 +12,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const build_options = @import("build_options");
 const host_target = @import("../hosts/target.zig");
 const process_group = @import("../shared/process_group.zig");
 const items = @import("items.zig");
@@ -93,8 +94,10 @@ pub fn allowRulesPaused() bool {
     return guard_mod.allowRulesPaused();
 }
 
-/// libfx starts no process and has no profile folder of the terminal's, so every call is a no-op there.
-const is_wasm = host_target.is_wasm;
+/// libfx, in wasm or as the Node addon's kernel, reads no control file: its host passes the providers, the mode, and
+/// the MCP servers, and hooks, mods, profiles, and skills are built out. Every call is a no-op there, and the guard's
+/// code is not built into it.
+const is_wasm = host_target.is_wasm or build_options.libfx_kernel;
 
 var current: std.atomic.Value(?*guard_mod.Guard) = .init(null);
 

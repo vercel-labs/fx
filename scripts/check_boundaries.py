@@ -369,7 +369,8 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         OwnImports(
             "src/core/control_files",
             "The control-file guard may import only shared basics; the files' owners hand their writers in through start:",
-            names=frozenset({"std", "builtin"}),
+            # `build_options` only says what the build is, so libfx's kernel builds the guard out.
+            names=frozenset({"std", "builtin", "build_options"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("io", "debug_trace", "process_group", "profile_paths", "text_utils"))
             + ("src/core/hosts/target.zig", "src/core/execution/darwin_pidinfo.zig"),
         ),

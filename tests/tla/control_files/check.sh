@@ -96,7 +96,7 @@ ControlGuard mutant-unclean-narrowing-accepted NoAgentGuardOff
 ControlGuard mutant-link-step-retakes-tree NoAgentGrantHonored
 ControlGuard mutant-accept-rereads NoAgentGrantHonored -continue
 ControlGuard mutant-mod-verify-before-read-only NoAgentGrantHonored
-ControlGuard mutant-putback-rereads NoAgentGrantHonored
+ControlGuard mutant-putback-rereads NoAgentGrantHonored -continue
 ControlGuard mutant-startup-reads-first NoAgentGrantHonored
 ControlGuard mutant-no-reapply AppliedNeverWider
 ControlGuard gap-escape-after-exit NoAgentGrantHonored
