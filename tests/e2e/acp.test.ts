@@ -28300,6 +28300,71 @@ test("ACP drops a refused first request from a native session log: the turn is s
   }
 }, 60000);
 
+// A call whose arguments stream in before it starts keeps the messages fx acp
+// sends for it, byte for byte, to a client with fx's extensions and to a
+// plain client (plan row L18g-7: the streaming row's text loses its styles in
+// the engine, and fx's terminals style it themselves).
+test("ACP sends the same messages for a call whose arguments stream in before it starts", async () => {
+  const streamedRead = () => fakeGatewaySse([
+    { type: "tool-input-start", id: "pin_read", toolName: "read_file" },
+    { type: "tool-input-delta", id: "pin_read", delta: JSON.stringify({ path: "notes.md" }) },
+    { type: "tool-call", toolCallId: "pin_read", toolName: "read_file", input: { path: "notes.md" } },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+  const seen: Record<string, string[]> = {};
+  const clients: Array<{ kind: string; plain: boolean; meta?: Record<string, object> }> = [
+    { kind: "fx", plain: false },
+    { kind: "plain", plain: true },
+    { kind: "presentation", plain: false, meta: { "sh.fx/toolCall": {}, "sh.fx/toolPresentation": {} } },
+  ];
+  for (const { kind, plain, meta } of clients) {
+    const root = createIsolatedRoot("fx-acp-streamed-row-");
+    writeFileSync(join(root.workspace, "notes.md"), "one line\n");
+    const gateway = startFakeGateway([streamedRead(), finalText("The notes are read.")]);
+    let client: AcpClient | undefined;
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway), plain });
+      await client.request("initialize", meta ? { protocolVersion: 1, clientCapabilities: { _meta: meta } } : { protocolVersion: 1 }, 1);
+      const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      await client.request("session/set_mode", { modeId: "full-access" }, 3);
+      sendPrompt(client, 10, "Read the notes.");
+      const done = await readUntilResponses(client, [10]);
+      expect(done.responses.get(10)!.result.stopReason).toBe("end_turn");
+      expect(client.stderr).toBe("");
+      seen[kind] = client.rawLines
+        .filter((line) => line.includes("pin_read"))
+        .map((line) => line.replaceAll(root.root, "<root>").replace(/"sessionId":"[^"]+"/g, '"sessionId":"<id>"')
+        .replace(/result-[0-9a-f]{64}\.txt/g, "result-<hash>.txt"));
+    } finally {
+      if (client) await client.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+  expect(seen).toEqual({
+    fx: [
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"pin_read\",\"name\":\"read_file\",\"title\":\"Reading\",\"kind\":\"read\",\"status\":\"pending\",\"rawInput\":{\"path\":\"notes.md\"},\"_meta\":{\"sh.fx/toolCall\":{\"internal\":false}}}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"status\":\"in_progress\"}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"<path>notes.md</path>\\n<content>\\n1\\tone line\\n</content>\"}}]}}}",
+    ],
+    plain: [
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"pin_read\",\"name\":\"read_file\",\"title\":\"Reading\",\"kind\":\"read\",\"status\":\"pending\",\"rawInput\":{\"path\":\"notes.md\"}}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"status\":\"in_progress\"}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"<path>notes.md</path>\\n<content>\\n1\\tone line\\n</content>\"}}]}}}",
+    ],
+    presentation: [
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"pin_read\",\"name\":\"read_file\",\"title\":\"Reading\",\"kind\":\"read\",\"status\":\"pending\",\"_meta\":{\"sh.fx/toolCall\":{\"internal\":false,\"provisional\":true,\"activity\":\"read\",\"group\":\"1-1\"}}}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"_meta\":{\"sh.fx/toolCall\":{\"activity\":\"read\",\"target\":\"notes.md\"}}}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"_meta\":{\"sh.fx/toolCall\":{\"activity\":\"read\",\"target\":\"notes.md\",\"providerLabel\":\"notes.md\"}}}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"pin_read\",\"name\":\"read_file\",\"title\":\"Reading\",\"kind\":\"read\",\"status\":\"pending\",\"rawInput\":{\"path\":\"notes.md\"},\"_meta\":{\"sh.fx/toolCall\":{\"internal\":false,\"activity\":\"read\",\"group\":\"1-1\",\"replaces\":\"pin_read\",\"target\":\"notes.md\"}}}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"status\":\"in_progress\"}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"status\":\"completed\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"<path>notes.md</path>\\n<content>\\n1\\tone line\\n</content>\"}}]}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"<id>\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"pin_read\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"resultFile\":\"result-<hash>.txt\",\"resultText\":\"<path>notes.md</path>\\n<content>\\n1\\tone line\\n</content>\"},\"path\":\"notes.md\"}}}}}",
+    ],
+  });
+}, 60000);
+
 test("ACP answers a rejected stream inside a tool call with a JSON-RPC error and leaves the prompt out of the next request", async () => {
   // The provider starts a tool call, then rejects the request with a code a
   // resend cannot fix. The turn ends on that error, and fx keeps no part of it.
