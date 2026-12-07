@@ -7252,10 +7252,18 @@ fn showFetchUrl(scratch: Allocator, detail: *const ToolDetailRecord, arguments: 
     carried.* = run_arguments;
 }
 
+/// A `url` that is not a string holds no URL a reader reads, so it shows as
+/// `url_reader.unreadable_text`, as ACP and `fx ask` show it
+/// (`execution_memory.redactToolArgumentsJson`).
 fn showUrlField(scratch: Allocator, arguments: std.json.ObjectMap) Allocator.Error!void {
     const url = arguments.getPtr("url") orelse return;
-    if (url.* != .string) return;
-    url.* = .{ .string = try url_reader.displayAlloc(scratch, url.string) };
+    // Read before the write: `url.* = .{ .string = switch (url.*) ... }`
+    // sets the tag first, so the switch would read any value as a string.
+    const shown: []const u8 = switch (url.*) {
+        .string => |text| try url_reader.displayAlloc(scratch, text),
+        else => url_reader.unreadable_text,
+    };
+    url.* = .{ .string = shown };
 }
 
 fn isFetchDetail(detail: *const ToolDetailRecord) bool {
@@ -10112,6 +10120,41 @@ test "full projection shows none of a fetch's arguments that do not parse, as AC
         const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
         defer alloc.free(painted);
         errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool_name, painted });
+        try std.testing.expect(std.mem.find(u8, painted, "tok_test_") == null);
+        try std.testing.expect(std.mem.find(u8, painted, case.row) != null);
+    }
+}
+
+test "full projection shows a fetch's url that is not a string, its own or a toolbox run's, as [redacted URL]" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: []const u8 }{
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":[\"https://user:pw@host:tok_test_NONSTR1/x\"]}", .row = "url: [redacted URL]" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":{\"u\":\"https://user:tok_test_NONSTR2@host/x\"}}", .row = "url: [redacted URL]" },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":[\"https://user:pw@host:tok_test_NONSTR3/x\"]}}", .row = "arguments: {\"url\":\"[redacted URL]\"}" },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":{\"u\":\"https://user:tok_test_NONSTR4@host/x\"}}}", .row = "arguments: {\"url\":\"[redacted URL]\"}" },
+    };
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    for (cases) |case| {
+        // Core's status names no URL for a `url` that is not a string
+        // (`tool_dispatch.presentationLabelValue`).
+        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+            .id = 1,
+            .bytes = @constCast("⊘ Failed web_fetch\n"),
+            .class = .tool_status,
+        } }};
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, case.tool_name),
+            .activity_kind = .read,
+            .arguments_json = try alloc.dupe(u8, case.arguments_json),
+            .outcome = .failed,
+        }};
+        defer details[0].deinit(alloc);
+        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
+        defer projection.deinit(alloc);
+        const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
+        defer alloc.free(painted);
+        errdefer std.debug.print("{s}:\n{s}\n", .{ case.arguments_json, painted });
         try std.testing.expect(std.mem.find(u8, painted, "tok_test_") == null);
         try std.testing.expect(std.mem.find(u8, painted, case.row) != null);
     }

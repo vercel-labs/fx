@@ -25376,6 +25376,9 @@ test(
       { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
       { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
       { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
+      // A url that is not a string shows none of it (FXC-3432).
+      { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
+      { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: unreadable },
       // Normal URLs show as written.
       { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
       { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },

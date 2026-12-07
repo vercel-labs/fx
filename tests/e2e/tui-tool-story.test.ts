@@ -3365,6 +3365,9 @@ test.skipIf(!tmuxAvailable())(
         { type: "tool-call", toolCallId: "fetch_failed", toolName: "web_fetch", input: { url: failedUrl } },
         { type: "tool-call", toolCallId: "fetch_unreadable", toolName: "web_fetch", input: { url: unreadableUrl } },
         { type: "tool-call", toolCallId: "fetch_nested", toolName: "web_fetch", input: { url: nestedUrl } },
+        // A url that is not a string shows none of it (FXC-3432).
+        { type: "tool-call", toolCallId: "fetch_nonstr_array", toolName: "web_fetch", input: { url: ["https://user:pw@host:tok_test_NONSTR1/x"] } },
+        { type: "tool-call", toolCallId: "fetch_nonstr_object", toolName: "web_fetch", input: { url: { u: "https://user:pw@host:tok_test_NONSTR2/x" } } },
         TOOL_CALLS_FINISH,
       ]),
       fakeGatewayFinalText(finalText),
@@ -3403,9 +3406,14 @@ test.skipIf(!tmuxAvailable())(
       if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);
       for (const line of lines) expect(screen).toContain(line);
     };
+    // Both calls whose url is not a string show that url as unreadable in Ctrl+O.
+    const expectFull = (screen: string) => {
+      expectNoToken(screen, fullLines);
+      expect(screen.split("url: [redacted URL]").length - 1).toBe(2);
+    };
     expectNoToken(await session.captureFullScrollback(), rows);
     await session.sendKeys("C-o");
-    expectNoToken(await session.waitForText("esc close", TIMEOUT), fullLines);
+    expectFull(await session.waitForText("esc close", TIMEOUT));
     // The model gets its own calls back as it sent them.
     expect(gateway.requests[1]!.body).toContain(deniedUrl);
     await session.kill();
@@ -3414,7 +3422,7 @@ test.skipIf(!tmuxAvailable())(
     const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3024_DONE/, width: 120 });
     expectNoToken(lines.join("\n"), rows);
     await resumed.sendKeys("C-o");
-    expectNoToken(await resumed.waitForText("esc close", TIMEOUT), fullLines);
+    expectFull(await resumed.waitForText("esc close", TIMEOUT));
   },
   TIMEOUT * 2,
 );
