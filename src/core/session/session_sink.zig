@@ -279,6 +279,23 @@ pub const SessionSink = union(enum) {
         return .{ .v2 = log };
     }
 
+    /// A new session in the native session log of `log_store`, first written
+    /// with `seed`, as its sink, which owns the log. A host with no session
+    /// logs has none.
+    pub fn createLog(alloc: Allocator, log_store: *session_adapter.Store, workspace: []const u8, host: session_adapter.Host, seed: session_adapter.Seed) !SessionSink {
+        if (comptime !runtime_profile.host.durable_sessions) return error.SessionPersistenceUnavailable;
+        return .{ .v2 = try Session.create(alloc, log_store, workspace, host, seed) };
+    }
+
+    /// The session `session_id` from the native session log of `log_store`, as
+    /// its sink, which owns the log, on one try of the writer lock
+    /// (`Session.resumeSessionWithoutWaiting`). A host with no session logs
+    /// has none.
+    pub fn openLog(alloc: Allocator, log_store: *session_adapter.Store, session_id: []const u8, workspace: []const u8, host: session_adapter.Host) !SessionSink {
+        if (comptime !runtime_profile.host.durable_sessions) return error.SessionPersistenceUnavailable;
+        return .{ .v2 = try Session.resumeSessionWithoutWaiting(alloc, log_store, .{ .id = session_id }, workspace, host) };
+    }
+
     /// Whether the store keeps facts of `fact`'s kind. A fact of a kind it
     /// does not keep is not written.
     pub fn keeps(self: SessionSink, fact: Fact) bool {

@@ -493,7 +493,7 @@ fn startV2Session(
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
     try server.awaitTokenPassForNewSession(state);
-    const sink: session_sink.SessionSink = .{ .v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
+    const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
             .model = state.configured_model,
@@ -504,7 +504,7 @@ fn startV2Session(
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
     }) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" }) };
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" });
     var sink_owned = true;
     defer if (sink_owned) sink.close();
     if (start.client_system_prompt.*) |text| {
@@ -871,9 +871,8 @@ fn handleRestoreSession(
         // then close a log that never opened.
         // One try of the writer lock, so a session open in another fx is
         // busy at once; `resumeSessionWithoutWaiting` says why that is safe.
-        const log = session_adapter.Session.resumeSessionWithoutWaiting(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
+        sink = session_sink.SessionSink.openLog(alloc, v2_store, session_id, workspace_root, .acp) catch |err|
             return handleLoadFailure(state, alloc, msg, session_id, err);
-        sink = .{ .v2 = log };
         v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
             return handleLoadFailure(state, alloc, msg, session_id, err);
     }
