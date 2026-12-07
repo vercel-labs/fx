@@ -7755,10 +7755,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
   test("a silent CPU-busy direct read-only command reports still active in quiet_notice", async () => {
     const directLimitMs = 400;
+    const yieldMs = 800;
     let sessionId = "";
     const root = createFixtureRoot("shell-direct-quiet-active");
     const { gateway, failures } = scriptedGateway([
-      () => fakeShellRun("direct_cpu_busy_run", "git diff --check", { profile: "clean", yield_time_ms: 800 }),
+      () => fakeShellRun("direct_cpu_busy_run", "git diff --check", { profile: "clean", yield_time_ms: yieldMs }),
       (body) => {
         const result = shellResult(body, "direct_cpu_busy_run");
         expect(result.state).toBe("running");
@@ -7788,14 +7789,25 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const rightBlock = Array.from({ length: 150_000 }, (_, i) => `R${String(i).padStart(6, "0")}\n`).join("");
       const leftFile = leftBlock.repeat(10);
       const rightFile = rightBlock.repeat(10);
-      for (let idx = 0; idx < 4; idx += 1) {
-        writeFileSync(join(root.workspace, `big-${idx}.txt`), leftFile);
+      // The command must still run at the call's yield on every runner, so
+      // the diff grows until git itself takes twice that here.
+      const batchFiles = 4;
+      const maxFiles = 32;
+      let files = 0;
+      let diffMs = 0;
+      while (diffMs < 2 * yieldMs && files < maxFiles) {
+        const batch = Array.from({ length: batchFiles }, (_, i) => `big-${files + i}.txt`);
+        for (const name of batch) writeFileSync(join(root.workspace, name), leftFile);
+        runGit(["add", ...batch]);
+        runGit(["commit", "-q", "-m", `add ${batch.join(" ")}`]);
+        for (const name of batch) writeFileSync(join(root.workspace, name), rightFile);
+        files += batchFiles;
+        const started = performance.now();
+        const diff = Bun.spawnSync(["git", "diff", "--check"], { cwd: root.workspace, stdout: "pipe", stderr: "pipe" });
+        diffMs = performance.now() - started;
+        expect(diff.exitCode, diff.stderr.toString()).toBe(0);
       }
-      runGit(["add", "big-0.txt", "big-1.txt", "big-2.txt", "big-3.txt"]);
-      runGit(["commit", "-q", "-m", "init"]);
-      for (let idx = 0; idx < 4; idx += 1) {
-        writeFileSync(join(root.workspace, `big-${idx}.txt`), rightFile);
-      }
+      expect(diffMs, `git diff --check took ${Math.round(diffMs)} ms over ${files} files`).toBeGreaterThanOrEqual(2 * yieldMs);
 
       const result = await runFx(
         ["ask", "--json", "--auto", "--no-save", "Run the silent CPU-busy direct command fixture."],
