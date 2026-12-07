@@ -114,6 +114,10 @@ pub const FrameCut = struct {
     /// The first row whose cells differ from the frame's, or one past the
     /// last row.
     first_row_off_frame: u16,
+    /// Whether the paint changed that row before its bytes stopped: the row
+    /// is then part what it showed, part the frame's. False when no paint
+    /// byte changed it, so it still shows what it showed before the paint.
+    first_row_off_frame_painted: bool,
 };
 
 pub const TerminalMovementSegment = struct {
@@ -1013,14 +1017,14 @@ fn recoverPartialFrame(
     // what the terminal did not take, and a frame larger than one write
     // still reaches the terminal, a part each time it reads (FXC-3248;
     // `tests/tla/flow_ledger/FlowLedger.tla` BusyFrame, CutRepaired).
-    const cursor_row = shadowAfterCut(
+    const shadow_cut = shadowAfterCut(
         input.surface.alloc,
         input.previous,
-        input.surface.plan.layout.cols,
-        input.surface.plan.layout.rows,
+        target,
         wire_frame,
         cut_write,
         frame_movement_segments.document_append.skip,
+        frame_movement_segments.movement_end,
     ) catch |err| {
         // Only running out of memory, or bytes fx itself got wrong, stop the
         // shadow from following what the terminal took. Without the shadow
@@ -1037,7 +1041,7 @@ fn recoverPartialFrame(
     const append = frame_movement_segments.document_append;
     const accepted_bytes = accepted_write.accepted_bytes;
     const cut: FrameCut = .{
-        .cursor_row = cursor_row,
+        .cursor_row = shadow_cut.cursor_row,
         .phase = if (append.hasBytes() and accepted_bytes <= append.start)
             .before_document_append
         else if (append.hasBytes() and accepted_bytes <= append.document_start)
@@ -1048,7 +1052,8 @@ fn recoverPartialFrame(
             .after_document_append
         else
             .paint,
-        .first_row_off_frame = firstRowOffFrame(input.previous.*, target.*),
+        .first_row_off_frame = shadow_cut.first_row_off_frame,
+        .first_row_off_frame_painted = shadow_cut.first_row_off_frame_painted,
     };
     // A cut inside the history append is a partial write like any other:
     // the rows that scrolled are counted from the bytes the terminal took
@@ -1136,35 +1141,63 @@ fn cutWrite(
     };
 }
 
+/// What a cut frame left in the shadow (`FrameCut`).
+const ShadowCut = struct {
+    cursor_row: u16,
+    first_row_off_frame: u16,
+    first_row_off_frame_painted: bool,
+};
+
 /// Makes the shadow what the terminal got from a cut frame (`CutWrite`):
 /// the frame's first bytes, fed to a clone at the frame's size, then the
 /// recovery bytes of its cleanup. Returns the cursor's row where the frame's
-/// bytes ended. A terminal that took none of the frame holds what it held,
-/// at its old size, so only a cleanup reaches the shadow.
+/// bytes ended, the first row off `target`, and whether the paint, the bytes
+/// from `paint_start`, changed that row. A terminal that took none of the
+/// frame holds what it held, at its old size, so only a cleanup reaches the
+/// shadow.
 fn shadowAfterCut(
     alloc: Allocator,
     authoritative: *vt_emulator.Grid,
-    target_cols: u16,
-    target_rows: u16,
+    target: *const vt_emulator.Grid,
     wire: []const u8,
     cut_write: CutWrite,
     skip: ?WireSkip,
-) !u16 {
+    paint_start: usize,
+) !ShadowCut {
     if (consumeShadowTestFault(.cut_feed)) return error.OutOfMemory;
     if (cut_write.frame_taken == 0) {
         const cut_row = authoritative.cursor_row;
         try authoritative.feed(cut_write.recovery());
-        return cut_row;
+        return .{
+            .cursor_row = cut_row,
+            .first_row_off_frame = firstRowOffFrame(authoritative.*, target.*),
+            .first_row_off_frame_painted = false,
+        };
     }
-    var fed = try cloneAuthoritativeShadow(alloc, authoritative, target_cols, target_rows);
+    var fed = try cloneAuthoritativeShadow(alloc, authoritative, target.cols, target.rows);
     errdefer fed.deinit();
     var stats: vt_emulator.FeedStats = .{};
-    try feedWithSkip(&fed, wire, 0, cut_write.frame_taken, skip, &stats);
+    const before_paint = @min(paint_start, cut_write.frame_taken);
+    try feedWithSkip(&fed, wire, 0, before_paint, skip, &stats);
+    var unpainted: ?vt_emulator.Grid = null;
+    defer if (unpainted) |*grid| grid.deinit();
+    if (cut_write.frame_taken > before_paint) {
+        unpainted = try fed.duplicate(alloc);
+        try feedWithSkip(&fed, wire, before_paint, cut_write.frame_taken, skip, &stats);
+    }
     const cut_row = fed.cursor_row;
     try fed.feed(cut_write.recovery());
     authoritative.deinit();
     authoritative.* = fed;
-    return cut_row;
+    const first_off = firstRowOffFrame(authoritative.*, target.*);
+    return .{
+        .cursor_row = cut_row,
+        .first_row_off_frame = first_off,
+        .first_row_off_frame_painted = if (unpainted) |grid|
+            first_off <= target.rows and !vt_emulator.Grid.rowsMatch(grid, authoritative.*, first_off)
+        else
+            false,
+    };
 }
 
 fn retry_result(

@@ -537,12 +537,13 @@ fn recoveryOwesRows(receipt: TranscriptRecoveryReceipt, history_visual_offset: u
 /// progress, so only then may a scroll write them to scrollback; a deferred
 /// frame, or a cut in its paint, leaves the rows between on no screen
 /// (`tests/tla/flow_ledger/FlowLedger.tla` ScreenTop, GrowBack,
-/// CutDeferPaint).
+/// CutDeferPaint, CutDeferPaintTop).
 const ScreenTop = union(enum) {
     /// This visual row is at the area's top.
     at: u32,
-    /// A cut in a replay's band clear erased rows the frame before showed:
-    /// no row is known to be there until a frame paints it.
+    /// A cut in a frame's paint that changed the area's top row but did not
+    /// finish it, or a cut in a replay's band clear, left no known row there
+    /// until a frame paints it.
     unknown,
 
     fn followsProgress(self: ScreenTop, accepted_visual_offset: u32) bool {
@@ -15235,7 +15236,10 @@ const TranscriptRecoveryCommit = struct {
 /// The top of the transcript area once a frame that left a recovery
 /// committed (`ScreenTop`). A frame that painted the area's top row put its
 /// own view there: a whole frame, or a cut in its paint below that row. A cut
-/// in a replay's band clear erased rows the frame before showed. Otherwise
+/// in its paint inside that row, after the paint changed it, left it part old
+/// row, part view, and a cut in a replay's band clear erased rows the frame
+/// before showed: no row is known there. The paint goes down the screen, so
+/// a cut in it before it changed that row left the row as it was. Otherwise
 /// the rows on screen moved only by the rows the frame scrolled, as its
 /// progress did, so the screen keeps its distance from the progress: none
 /// after a stable anchor, whose view is on screen, or after an invalid state.
@@ -15249,7 +15253,10 @@ fn screenTopAfter(
     const area_top = transition.target_layout.transcript_area.top;
     if (commit.complete) return .{ .at = transition.visual_offset };
     if (result.cut) |cut| {
-        if (cut.phase == .paint and cut.first_row_off_frame > area_top) return .{ .at = transition.visual_offset };
+        if (cut.phase == .paint) {
+            if (cut.first_row_off_frame > area_top) return .{ .at = transition.visual_offset };
+            if (cut.first_row_off_frame == area_top and cut.first_row_off_frame_painted) return .unknown;
+        }
         if (cut.phase == .document_clear and transition.document_append.clear == .rows) return .unknown;
     }
     return switch (previous_state) {
@@ -15325,8 +15332,15 @@ fn resolveRecoveryMaterializedEndpoint(
         // stands, and the receipt owes the rows the scroll did not move.
         .after_document_append => return if (result.document_append_applied()) planned else transition.materialized_without_append,
         // The area holds the frame's rows down to the first that differs
-        // from the frame; the rows below the area are the footer's.
-        .paint => @min(@max(cut.first_row_off_frame, area.top), area.bottom + 1),
+        // from the frame; the rows below the area are the footer's. The
+        // paint goes down the screen, so a cut before it changed the area's
+        // top row left the area as the frame's movement did: the frame's own
+        // start stands, as after the scroll.
+        .paint => if (cut.first_row_off_frame < area.top or
+            (cut.first_row_off_frame == area.top and !cut.first_row_off_frame_painted))
+            return if (result.document_append_applied()) planned else transition.materialized_without_append
+        else
+            @min(cut.first_row_off_frame, area.bottom + 1),
     };
     if (cut_row < area.top) return transition.materialized_without_append;
     // The append's rows follow those it scrolled into scrollback, which a

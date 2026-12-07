@@ -130,6 +130,11 @@
 \*                                leaves its first rows on screen, but only a
 \*                                whole deferred frame counts as one, so the next
 \*                                frame scrolls from the recovery's progress.
+\*   "mutant_cut_top_trusted"      as #4787's first head: a deferred frame cut
+\*                                in its paint before the area's top row was
+\*                                whole (CutDeferPaintTop) counts as one that
+\*                                painted nothing, so the next frame scrolls
+\*                                that half-painted row from the progress.
 \*
 \* Keys: with Keys = TRUE, the person presses keys; fx reads them between
 \* frames, so a key waits for at most one frame, and a frame writes at most
@@ -174,7 +179,8 @@ VARIABLES
     shrunk,     \* the transcript area got shorter while fx recovers
     screenTop,  \* what the area's top row shows: "progress", the row after the
                 \* ledger; "view", a row of the view a deferred frame painted; or
-                \* "cut_view", one a deferred frame cut in its paint left there.
+                \* "cut_view", one a deferred frame cut in its paint left there;
+                \* or "cut_top", a row such a cut left half painted.
                 \* Every paint sets it (`ScreenTop` in
                 \* `src/ui/transcript/runtime.zig`).
     grown       \* the area grew back after a deferred paint
@@ -302,13 +308,17 @@ ScrollsAfterDeferral ==
     /\ CASE Variant = "mutant_scroll_after_deferral" -> screenTop = "view"
          [] Variant = "mutant_scroll_after_growback" -> screenTop = "view" /\ grown
          [] Variant = "mutant_cut_defer_trusted" -> screenTop = "cut_view"
+         [] Variant = "mutant_cut_top_trusted" -> screenTop = "cut_top"
          [] OTHER -> FALSE
 
 \* fx knows the screen's top row does not follow its progress: in the design
-\* after any deferred paint, whole or cut; in mutant_cut_defer_trusted only
-\* after a whole one.
+\* after any deferred paint, whole or cut; in mutant_cut_defer_trusted not
+\* after a cut below the area's top row, and in mutant_cut_top_trusted not
+\* after a cut in that row.
 ScreenOffProgress ==
-    screenTop \in IF Variant = "mutant_cut_defer_trusted" THEN {"view"} ELSE {"view", "cut_view"}
+    screenTop \in CASE Variant = "mutant_cut_defer_trusted" -> {"view", "cut_top"}
+                   [] Variant = "mutant_cut_top_trusted" -> {"view", "cut_view"}
+                   [] OTHER -> {"view", "cut_view", "cut_top"}
 
 \* A recovery frame that keeps the receipt it started from: it paints the
 \* live view, writes nothing, and stays recovering.
@@ -454,7 +464,7 @@ BusyFrame ==
     /\ \/ ~framed
        \/ recovering /\ ~ScreenOffProgress
        \* A frame cut in its paint asks for the frame that repairs it.
-       \/ cut /\ screenTop = "cut_view"
+       \/ cut /\ screenTop \in {"cut_view", "cut_top"}
        \/ /\ Gap > 0 /\ CanMoveDebt /\ Min(K, RelGap) > 0
     \* Each value is bound once (\E over one value): TLC's liveness checks do
     \* not keep LET values, and Write would run again for each use.
@@ -588,6 +598,22 @@ CutDeferPaint ==
                    changes, phase, key>>
     /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, base, shrunk, grown>>
 
+\* As CutDeferPaint, but the terminal took the paint only partway into the
+\* area's top row: that row is part the row it showed, part the view's first
+\* row, and no row is known there (`ScreenTop.unknown`).
+CutDeferPaintTop ==
+    /\ AreaShrinks /\ Take > 0 /\ Variant # "mutant_defer_forever"
+    /\ recovering /\ shrunk /\ screenTop = "progress" /\ pres < S
+    /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ screen' = [i \in 1..S |-> IF i = pres + 1 THEN Damaged ELSE screen[i]]
+    /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
+    /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
+    /\ idle' = IF screen' = screen THEN idle + 1 ELSE 0
+    /\ screenTop' = "cut_top" /\ cut' = TRUE
+    /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
+                   changes, phase, key>>
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, base, shrunk, grown>>
+
 ScrollFromProgress ==
     /\ ScrollsAfterDeferral /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
     /\ pres < S /\ Gap > 0
@@ -611,7 +637,7 @@ DeferFrame ==
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>> /\ UNCHANGED recoveryVars
 
-Frame == WholeFrame \/ BusyFrame \/ DeferFrame \/ DeferPaint \/ CutDeferPaint \/ ScrollFromProgress
+Frame == WholeFrame \/ BusyFrame \/ DeferFrame \/ DeferPaint \/ CutDeferPaint \/ CutDeferPaintTop \/ ScrollFromProgress
 
 LiveChange(l2, f2, rebase) ==
     /\ phase = "run" /\ changes < MaxChanges
@@ -813,5 +839,5 @@ TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in 
           /\ key \in BOOLEAN /\ keyWork \in Nat
           /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN
           /\ resetting \in BOOLEAN /\ cut \in BOOLEAN /\ base \in Nat /\ shrunk \in BOOLEAN
-          /\ screenTop \in {"progress", "view", "cut_view"} /\ grown \in BOOLEAN
+          /\ screenTop \in {"progress", "view", "cut_view", "cut_top"} /\ grown \in BOOLEAN
 =============================================================================

@@ -62,6 +62,7 @@ const TestFrameObservation = struct {
     committed_scroll_rows: u16 = 0,
     unplanned_scroll_rows: u16 = 0,
     changed_cells: usize = 0,
+    cut: ?render_engine.terminal_diff.FrameCut = null,
 };
 
 /// Test harness that captures every byte `TranscriptRuntime` emits and
@@ -741,6 +742,7 @@ fn commitTestFrame(
         .committed_scroll_rows = result.terminal_scroll_rows_applied(),
         .unplanned_scroll_rows = result.scrollCommit(scroll_plan).unplanned_terminal_scroll_rows,
         .changed_cells = result.changed_cells,
+        .cut = result.cut,
     };
 
     h.shell.consumeFrameScrollCommit(h.alloc, scroll_plan, result, transition);
@@ -13403,6 +13405,111 @@ test "a resumed fill whose slices are cut inside their band clears, then on a te
     try std.testing.expectEqual(@as(usize, 1), first_rows);
 }
 
+/// Takes each frame's first write up to the first character of its paint
+/// on row `top` while `torn` is set, which leaves that row part what it
+/// showed, part the frame's, and every other write whole; else `take` bytes
+/// of the first write.
+const TornTopSink = struct {
+    file: std.Io.File,
+    owed: *@import("transcript/io.zig").OwedBytes,
+    top: u16,
+    torn: bool,
+    take: usize,
+    writes: usize = 0,
+
+    fn sink(self: *TornTopSink) vt_emulator_frame_sink {
+        return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = oweBytes };
+    }
+
+    fn oweBytes(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *TornTopSink = @ptrCast(@alignCast(ctx));
+        return self.owed.oweCleanup(bytes);
+    }
+
+    fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {
+        const self: *TornTopSink = @ptrCast(@alignCast(ctx));
+        self.writes += 1;
+        var taken = bytes.len;
+        if (self.writes == 1) {
+            taken = @min(self.take, bytes.len);
+            if (self.torn) {
+                var move_buf: [16]u8 = undefined;
+                const move = std.fmt.bufPrint(&move_buf, "\x1b[{d};", .{self.top}) catch unreachable;
+                // The paint's move to the row is the frame's last one there.
+                if (std.mem.findLast(u8, bytes, move)) |at| {
+                    if (std.mem.findScalarPos(u8, bytes, at, 'H')) |end| taken = @min(end + 2, bytes.len);
+                }
+            }
+        }
+        self.file.writeStreamingAll(io_mod.getIo(), bytes[0..taken]) catch |err| return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
+        if (self.writes == 1) self.owed.frame_cut_open = taken > 0 and taken < bytes.len;
+        if (taken < bytes.len) return .{ .partial = .{ .accepted_bytes = taken, .err = error.WouldBlock } };
+        return .complete;
+    }
+};
+
+test "a resumed fill whose deferred frames are cut inside the area's top row, then on a terminal that takes 3000 bytes a write, ends with every row once" {
+    // A cut that leaves the area's top row half painted leaves no row known
+    // there, so the next frame owes the rows behind the live view. That must
+    // not become a frame that is cut the same way forever (FXC-3248): once
+    // the terminal takes its 3000 bytes a write again, the fill finishes in
+    // a bounded number of frames.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    h.shell.history_slice_bytes = 1024;
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try installNumberedHistoryForTest(&h, 200);
+    var torn_cuts: usize = 0;
+    var torn_unknown: usize = 0;
+    var drafted = false;
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 30) {
+            std.debug.print("rows still owed after {d} frames: {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
+            return error.TestFillNeverFinished;
+        }
+        // A draft that wraps the composer comes and goes, so the area gets
+        // shorter again and again and the next frame defers its projection.
+        const tearing = torn_cuts < 5 and frames < 20;
+        if (tearing and frames % 2 == 0) {
+            if (drafted) {
+                input.deinit(alloc);
+                input = InputRuntime{};
+            } else {
+                for (0..60) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
+            }
+            drafted = !drafted;
+        } else if (!tearing and drafted) {
+            input.deinit(alloc);
+            input = InputRuntime{};
+            drafted = false;
+        }
+        var cut = TornTopSink{ .file = h.file, .owed = &h.shell.terminal_owed, .top = h.shell.committed_frame_layout.transcript_area.top, .torn = tearing, .take = 3000 };
+        h.shell.test_frame_sink = cut.sink();
+        defer h.shell.test_frame_sink = null;
+        try fillFrame(&h, &screen, &input, &approval);
+        if (deferredCutTop(h.last_frame.cut, h.shell.committed_frame_layout.transcript_area.top) == .top_row_torn) {
+            torn_cuts += 1;
+            if (h.shell.transcriptCommitDiagnostic().screen_top == null) torn_unknown += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), torn_cuts);
+    try std.testing.expectEqual(@as(usize, 5), torn_unknown);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+    var first_rows: usize = 0;
+    for (screen.rows.items) |row| {
+        if (std.mem.startsWith(u8, row, "history row 00000")) first_rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), first_rows);
+}
+
 test "a recovery whose deferred frame painted past its progress, after the area grows back and a row lands, scrolls no row of the deferred view" {
     // Seven items are stable, an eighth lands, and the terminal takes none of
     // the frame. A long draft then makes the area two rows shorter, so the
@@ -13471,8 +13578,32 @@ fn expectItemsOnceInOrder(h: *Harness, screen: *FillScrollback, count: usize) !v
     try std.testing.expectEqual(count, next);
 }
 
-test "a deferred frame cut in its paint, after the area grows back and a row lands, lands every row once" {
-    // As above, but the deferred frame is cut in its paint (FXC-3312).
+test "a deferred frame cut anywhere in its paint, after the area grows back and a row lands, lands every row once" {
+    // As above, but the deferred frame is cut, at every byte up to 400
+    // (FXC-3312): before its paint, in its paint before it changed the
+    // area's top row, inside that row after the paint changed it (the row is
+    // then part old row, part view), and below it.
+    var seen: std.EnumSet(DeferredCutTop) = .empty;
+    var accept: usize = 0;
+    while (accept <= 400) : (accept += 1) {
+        errdefer std.debug.print("deferred frame cut after {d} bytes\n", .{accept});
+        seen.insert(try expectDeferredCutLandsRows(accept));
+    }
+    try std.testing.expect(seen.eql(.full));
+}
+
+/// Where a cut deferred frame's bytes stopped, as the area's top row shows.
+const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, whole };
+
+fn deferredCutTop(frame_cut: ?render_engine.terminal_diff.FrameCut, area_top: u16) DeferredCutTop {
+    const cut = frame_cut orelse return .whole;
+    if (cut.phase != .paint) return .before_paint;
+    if (cut.first_row_off_frame > area_top) return .top_row_painted;
+    if (cut.first_row_off_frame == area_top and cut.first_row_off_frame_painted) return .top_row_torn;
+    return .top_row_unpainted;
+}
+
+fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -13490,17 +13621,27 @@ test "a deferred frame cut in its paint, after the area grows back and a row lan
     try fillFrame(&h, &screen, &input, &approval);
     h.shell.test_frame_sink = null;
 
-    // A draft makes the area a row shorter, and the deferred frame is cut in
-    // its paint, after it painted its first rows at the area's top.
+    // A draft makes the area a row shorter, and the deferred frame is cut.
     for (0..60) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
-    var cut_defer = PartialFrameSink{ .file = h.file, .accept = 80, .owed = &h.shell.terminal_owed };
+    var cut_defer = PartialFrameSink{ .file = h.file, .accept = accept, .owed = &h.shell.terminal_owed };
+    const progress = h.shell.transcriptCommitDiagnostic().visual_offset;
     h.shell.test_frame_sink = cut_defer.sink();
     try fillFrame(&h, &screen, &input, &approval);
     h.shell.test_frame_sink = null;
-    try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
+    if (accept == 80) try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
+    // The screen's top row stays the progress's next row until the paint
+    // changes it, and no row is known there once it is half painted.
+    const area_top = h.shell.committed_frame_layout.transcript_area.top;
+    const top = deferredCutTop(h.last_frame.cut, area_top);
+    const after_cut = h.shell.transcriptCommitDiagnostic();
+    switch (top) {
+        .before_paint, .top_row_unpainted => try std.testing.expectEqual(@as(?u32, progress), after_cut.screen_top),
+        .top_row_torn => try std.testing.expectEqual(@as(?u32, null), after_cut.screen_top),
+        .top_row_painted, .whole => {},
+    }
 
-    // The draft goes and a ninth row lands: the screen's top row is a row
-    // of the cut deferred view, not the progress's next row.
+    // The draft goes and a ninth row lands: the screen's top row is not the
+    // progress's next row unless the cut came before the paint.
     input.deinit(alloc);
     input = InputRuntime{};
     _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 8\n", .unknown_raw);
@@ -13511,6 +13652,7 @@ test "a deferred frame cut in its paint, after the area grows back and a row lan
     }
 
     try expectItemsOnceInOrder(&h, &screen, 9);
+    return top;
 }
 
 test "the resumed fill's busy-frame law catches a recovery that only moves its screen top back and forth" {
