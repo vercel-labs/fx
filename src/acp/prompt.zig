@@ -1879,7 +1879,6 @@ pub fn handlePrompt(
 }
 
 fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
-    if (comptime !server.has_v2_session_store) return;
     const id = maybe_id orelse return;
     if (!session.sink.keeps(.inputs)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -2202,10 +2201,8 @@ const PromptExitScope = struct {
         if (self.skill_catalog) |cat| cat.deinit();
         if (self.owned_prompt) |s| self.alloc.free(s);
         if (self.tool_projection) |proj| proj.deinit(self.alloc);
-        if (comptime server.has_v2_session_store) {
-            if (self.native_taken) |taken_ptr| {
-                if (taken_ptr.*) |taken| returnStoppedTurn(self.state.alloc, self.session, taken);
-            }
+        if (self.native_taken) |taken_ptr| {
+            if (taken_ptr.*) |taken| returnStoppedTurn(self.state.alloc, self.session, taken);
         }
         if (self.recovery_checkpoint) |cp_ptr| {
             if (cp_ptr.*) |*cp| cp.deinit(self.alloc);
@@ -2461,7 +2458,7 @@ pub fn handlePromptWithInputId(
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
-    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.request_records)) {
+    } else if (prompt_input.continue_recovery and session.sink.keeps(.request_records)) {
         // A native session continues the turn its log left open, as the same turn.
         const found = (try session.sink.interruptedRequest()) orelse return noInterruptedTurn();
         if (prompt_input.rerun_call_ids.len > 0) {
@@ -2662,14 +2659,12 @@ fn endPrompt(
     native_taken: *?session_runtime.SessionRuntime.TakenTurn,
     first_turn: anyerror!void,
 ) !TerminalOutcome {
-    if (comptime server.has_v2_session_store) {
-        if (native_taken.*) |taken| {
-            const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
-            if (ctx.history_committed or yielded) {
-                types.freeHistoryTurn(state.alloc, taken.turn);
-            } else returnStoppedTurn(state.alloc, session, taken);
-            native_taken.* = null;
-        }
+    if (native_taken.*) |taken| {
+        const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
+        if (ctx.history_committed or yielded) {
+            types.freeHistoryTurn(state.alloc, taken.turn);
+        } else returnStoppedTurn(state.alloc, session, taken);
+        native_taken.* = null;
     }
     first_turn catch |err| {
         if (yieldedTurnStop(err)) |stop| {
@@ -3690,10 +3685,7 @@ fn takeSteeringBoundary(
     // An ACP client's steering is the user's own.
     const messages = try arena.alloc(worker_runtime.SteeringMessage, drained.texts.len);
     for (drained.texts, messages, 0..) |text, *message, index| {
-        const v2_input_id: ?u64 = if (comptime server.has_v2_session_store)
-            (if (index < drained.v2_input_ids.len) drained.v2_input_ids[index] else null)
-        else
-            null;
+        const v2_input_id: ?u64 = if (index < drained.v2_input_ids.len) drained.v2_input_ids[index] else null;
         message.* = .{ .text = text, .input_id = v2_input_id };
     }
     return .{ .continue_turn = messages };
@@ -5198,7 +5190,7 @@ fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_s
 var test_commit_failures = std.atomic.Value(u32).init(0);
 
 fn testCommitFails() bool {
-    if (comptime !server.has_v2_session_store or @import("build_options").libfx) return false;
+    if (comptime host_target.is_wasm or @import("build_options").libfx) return false;
     const raw = io_mod.getenv("FX_TEST_ACP_COMMIT_FAIL") orelse return false;
     const limit = std.fmt.parseInt(u32, raw, 10) catch return false;
     return test_commit_failures.fetchAdd(1, .seq_cst) < limit;
@@ -9897,7 +9889,7 @@ test "a report turn that yields stops as yielded and leaves its turn open" {
 }
 
 test "a continued turn that fx leaves out gives its stopped turn back before a report turn or the session info reads the history" {
-    if (comptime host_target.is_wasm or !server.has_v2_session_store) return error.SkipZigTest;
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
     const Case = enum { report_turn, session_info };
     for ([_]Case{ .report_turn, .session_info }) |case| {
         const alloc = std.testing.allocator;

@@ -12,12 +12,6 @@ const closer = @import("../core/agent/runtime/closer.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
-const runtime_profile = @import("../core/hosts/runtime_profile.zig");
-
-/// Only hosts with `durable_sessions` enabled open an fx v2 session store.
-/// Every wasm surface sets `.durable_sessions = false`, so v2 accepted-input
-/// records and notices compile out of all wasm builds under that shared rule.
-pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("jsonrpc.zig");
 const input_watch = @import("input_watch.zig");
 const catalog_update = @import("catalog_update.zig");
@@ -2230,13 +2224,11 @@ fn handleRequestCancellation(
             debug_trace.logf("acp", "event=cancel_steering_not_queued", .{});
             break :withdrawn false;
         };
-        if (comptime has_v2_session_store) {
-            if (queued.v2_input_id) |input_id| {
-                session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
-                    break :withdrawn false;
-                };
-            }
+        if (queued.v2_input_id) |input_id| {
+            session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
+                debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
+                break :withdrawn false;
+            };
         }
         if (!session.steering.withdrawRequest(state.alloc, requested)) {
             debug_trace.logf("acp", "event=cancel_steering_not_queued", .{});
@@ -2480,7 +2472,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     const enqueue_result: struct { err: ?libfx_steering.EnqueueError, accepted_id: ?u64 } = blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        const accepted_id: ?u64 = if (comptime !has_v2_session_store) null else accept_blk: {
+        const accepted_id: ?u64 = accept_blk: {
             // The session log numbers the steer; a journal keeps only the
             // inputs its host names (`libfx/steer`).
             if (session.sink.keeps(.inputs)) {
@@ -2492,13 +2484,11 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             break :accept_blk null;
         };
         session.steering.enqueueRequestWithV2Id(state.alloc, text, msg.id, accepted_id) catch |err| {
-            if (comptime has_v2_session_store) {
-                if (err != error.SteeringNotActive) {
-                    if (accepted_id) |id| {
-                        session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
-                            debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
-                        };
-                    }
+            if (err != error.SteeringNotActive) {
+                if (accepted_id) |id| {
+                    session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
+                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
+                    };
                 }
             }
             break :blk .{ .err = err, .accepted_id = accepted_id };
@@ -2513,7 +2503,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
                 state,
                 alloc,
                 msg,
-                if (comptime has_v2_session_store) enqueue_result.accepted_id else null,
+                enqueue_result.accepted_id,
             );
         },
         else => return writeSteeringEnqueueError(state, alloc, msg.id, err),
@@ -3119,16 +3109,14 @@ fn startPromptWithInputId(
     v2_input_id: ?u64,
 ) !void {
     var unused_v2_input_id = v2_input_id;
-    errdefer if (comptime has_v2_session_store) {
-        if (unused_v2_input_id) |id| {
-            if (state.active_session) |*active_session| {
-                if (active_session.sink.keeps(.inputs)) {
-                    active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                    defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-                    };
-                }
+    errdefer if (unused_v2_input_id) |id| {
+        if (state.active_session) |*active_session| {
+            if (active_session.sink.keeps(.inputs)) {
+                active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
+                defer active_session.session_write_mutex.unlock(io_mod.getIo());
+                active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+                };
             }
         }
     };
@@ -3148,7 +3136,7 @@ fn startPromptWithInputId(
         .mode = session.mode,
         .permission_mode = session.permission_mode,
         .accepts_steering = accepts_steering,
-        .v2_input_id = if (comptime has_v2_session_store) unused_v2_input_id else null,
+        .v2_input_id = unused_v2_input_id,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
 
@@ -3257,7 +3245,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.mode,
         active.permission_mode,
         &active.usage,
-        if (comptime has_v2_session_store) active.v2_input_id else null,
+        active.v2_input_id,
         !active.accepts_steering,
     ) catch |err| .{
         .rpc_error = .{
@@ -3272,17 +3260,15 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     const finished_steering: ?libfx_steering.Finished = if (active.state.active_session) |*session| blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        if (comptime has_v2_session_store) {
-            if (session.sink.keeps(.inputs)) {
-                var chunk_buf: [32]u64 = undefined;
-                var cursor: usize = 0;
-                while (true) {
-                    const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
-                    if (ids.len == 0) break;
-                    session.sink.inputsWithdrawn(ids) catch |err| {
-                        debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
-                    };
-                }
+        if (session.sink.keeps(.inputs)) {
+            var chunk_buf: [32]u64 = undefined;
+            var cursor: usize = 0;
+            while (true) {
+                const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
+                if (ids.len == 0) break;
+                session.sink.inputsWithdrawn(ids) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
+                };
             }
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {

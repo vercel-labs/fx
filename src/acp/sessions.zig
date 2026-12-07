@@ -2206,7 +2206,6 @@ fn notifyPendingAcceptedInputs(
     alloc: Allocator,
     session_id: []const u8,
 ) !void {
-    if (comptime !server.has_v2_session_store) return;
     const active = if (state.active_session) |*value| value else return;
     var reader = active.sink.pendingInputsReader() orelse return;
     defer reader.deinit();

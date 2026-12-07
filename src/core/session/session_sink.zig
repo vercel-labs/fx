@@ -31,6 +31,7 @@ const checkpoint_codec = @import("../agent/runtime/checkpoint.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const js_host_session_store = @import("js_host_session_store.zig");
 const model_provider = @import("../config/model_provider.zig");
+const runtime_profile = @import("../hosts/runtime_profile.zig");
 
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
@@ -204,13 +205,26 @@ pub const SessionSink = union(enum) {
     /// No store keeps the session: a libfx session before its journal
     /// opens, or a session that only memory keeps.
     none,
-    /// The native session log. The sink owns it: `close` closes it.
-    v2: *Session,
+    /// The native session log. The sink owns it: `close` closes it. A host
+    /// with no session logs (`runtime_profile.host.durable_sessions`, every
+    /// wasm build) has the case as `noreturn`. Zig does not analyze a switch
+    /// prong whose payload is `noreturn`, though the prong must still be
+    /// named, so there each call's `.v2` prong drops out of the build: the
+    /// build target is chosen here, once, and no caller gates a call on it.
+    v2: if (runtime_profile.host.durable_sessions) *Session else noreturn,
     /// The libfx journal a host keeps. The sink owns it: `close` frees it.
     journal: *JournalHandle,
     /// The snapshot a wasm host keeps of the whole session (`fx-core.wasm`'s
     /// `session/*`). The sink owns it: `close` frees it.
     snapshot_store: *SnapshotHandle,
+
+    /// The sink of a session that `maybe_log` keeps, or `.none` with no
+    /// log. A host with no session logs has none.
+    pub fn ofLog(maybe_log: ?*Session) SessionSink {
+        if (comptime !runtime_profile.host.durable_sessions) return .none;
+        const log = maybe_log orelse return .none;
+        return .{ .v2 = log };
+    }
 
     /// Whether the store keeps facts of `fact`'s kind. A fact of a kind it
     /// does not keep is not written.
