@@ -148,9 +148,9 @@ pub const SnapshotStored = struct {
 /// own choice (`session_codec.runChoices`), so an environment value, which
 /// applies to every run of the process, is never kept.
 pub const LiveSession = struct {
-    /// The provider the session keeps, which a snapshot session never
-    /// changes.
-    provider: model_provider.ProviderId,
+    /// The provider the session runs on: what it saved, or the
+    /// environment's. A snapshot session never changes it.
+    provider: session_codec.Sourced(model_provider.ProviderId),
     model: session_codec.Sourced([]const u8),
     effort: session_codec.Sourced(types.ReasoningEffort),
     fast_mode: session_codec.Sourced(bool),
@@ -1114,9 +1114,9 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
     next.conversation_language = runtime.languageSnapshot();
     next.updated_at_ms = live.now_ms;
     const choices = session_codec.runChoices(.{
-        // The provider the snapshot keeps: a model the session chose is
-        // kept with it.
-        .provider = .{ .value = live.provider, .source = .session },
+        // A model the session chose is kept only with a provider that
+        // outlives the run: not the environment's.
+        .provider = live.provider,
         .model = live.model,
         .effort = live.effort,
         .fast_mode = live.fast_mode,

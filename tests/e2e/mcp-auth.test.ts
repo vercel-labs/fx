@@ -1341,7 +1341,7 @@ describe("MCP login", () => {
     expect(exitedAfterMs).toBeLessThan(2_000);
 
     // Signed out, and the revocation kept with the refresh token it sent.
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
     expect(readFileSync(keptSignOuts(root), "utf8")).toContain(`"refresh_token":"${REFRESH_INITIAL}"`);
 
     // The server answers again: the next logout sends the kept revocation and forgets it.

@@ -862,43 +862,76 @@ fn isCompleteSgr(sequence: []const u8) bool {
     return sequence.len >= 3 and sequence[0] == 0x1b and sequence[1] == '[' and sequence[sequence.len - 1] == 'm';
 }
 
-/// SGR parameters that turn one style off: bold and dim, italic, underline,
-/// blink, inverse, hidden, strikethrough, the foreground, and the background.
-const sgr_off_parameters = [_][]const u8{ "22", "23", "24", "25", "27", "28", "29", "39", "49" };
-
 /// Whether `sequence` is an SGR that ends styles and starts none: every
 /// parameter after its last reset, or every parameter when it has none,
-/// turns a style off. `ESC[1;0m` ends styles; `ESC[0;1m` starts bold. A
-/// color's own parameters, as in `38;5;0`, are no reset.
+/// turns a style off (bold and dim, italic, underline, blink, inverse,
+/// hidden, strikethrough, the foreground, the background, or the underline
+/// color). It reads the parameters as the terminal engine does: by value, so
+/// `ESC[00m` resets, and with a color's own parameters only after a `5` or a
+/// `2` (`vt_emulator.Grid.applySgr`, `writeSgrWithoutColors`), so the 0 of
+/// `38;5;0` is no reset but the 0 of `38;0` is. `ESC[1;0m` ends styles;
+/// `ESC[0;1m` starts bold. A sequence with a private marker, such as
+/// `ESC[>4;0m`, is no SGR.
 fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
-    var parameters = std.mem.splitScalar(u8, sequence[2 .. sequence.len - 1], ';');
+    const parameters = sequence[2 .. sequence.len - 1];
+    for (parameters) |byte| switch (byte) {
+        '0'...'9', ';', ':' => {},
+        else => return false,
+    };
     var ends = true;
-    while (parameters.next()) |parameter| {
-        if (parameter.len == 0 or std.mem.eql(u8, parameter, "0")) {
-            ends = true;
+    // Parameters that belong to the 38, 48, or 58 before them.
+    var color_operands: usize = 0;
+    var groups = std.mem.splitScalar(u8, parameters, ';');
+    while (groups.next()) |group| {
+        if (color_operands > 0) {
+            color_operands -= 1;
             continue;
         }
-        if (std.mem.eql(u8, parameter, "38") or std.mem.eql(u8, parameter, "48") or std.mem.eql(u8, parameter, "58")) {
-            ends = false;
-            const form = parameters.next() orelse break;
-            const color_parameters: usize = if (std.mem.eql(u8, form, "5")) 1 else if (std.mem.eql(u8, form, "2")) 3 else 0;
-            for (0..color_parameters) |_| _ = parameters.next();
-            continue;
+        const head = group[0 .. std.mem.findScalar(u8, group, ':') orelse group.len];
+        // An empty parameter is 0; one too large to read is no style fx knows.
+        const value: u16 = if (head.len == 0) 0 else std.fmt.parseUnsigned(u16, head, 10) catch std.math.maxInt(u16);
+        switch (value) {
+            0 => ends = true,
+            22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
+            38, 48, 58 => {
+                ends = false;
+                // `38;5;N` and `38;2;R;G;B`; the colon form holds its own
+                // operands, and any other form is the introducer alone.
+                if (head.len == group.len) {
+                    const mode = groups.peek() orelse "";
+                    color_operands = if (std.mem.eql(u8, mode, "5")) 2 else if (std.mem.eql(u8, mode, "2")) 4 else 0;
+                }
+            },
+            else => ends = false,
         }
-        for (sgr_off_parameters) |off| {
-            if (std.mem.eql(u8, parameter, off)) break;
-        } else ends = false;
     }
     return ends;
 }
 
-/// Whether `sequence` only ends what the text before it opened: a link close
-/// (an OSC 8 with no address) or an SGR that ends styles (`sgrEndsStyles`).
-fn sequenceEndsStyles(sequence: []const u8) bool {
+/// Where the escape sequences at `text[start..end]`'s start end.
+fn leadingSequencesEnd(text: []const u8, start: usize, end: usize) usize {
+    var index = start;
+    while (index < end and text[index] == 0x1b) {
+        const sequence_end = display_width.ansiSequenceEnd(text, index);
+        if (sequence_end <= index or sequence_end > end) break;
+        index = sequence_end;
+    }
+    return index;
+}
+
+/// Whether `sequence` is a complete OSC 8 link close: an OSC 8 with no
+/// address, whether a link is open or not.
+fn isLinkClose(sequence: []const u8) bool {
     var link: ?[]const u8 = "";
     updateNoticeHyperlinkState(sequence, &link);
-    return link == null or sgrEndsStyles(sequence);
+    return link == null;
+}
+
+/// Whether `sequence` only ends what the text before it opened: a link close
+/// or an SGR that ends styles.
+fn sequenceEndsStyles(sequence: []const u8) bool {
+    return isLinkClose(sequence) or sgrEndsStyles(sequence);
 }
 
 fn appendSgrTransitions(
@@ -2257,11 +2290,12 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
     // after them does not fit, they go with it to the next row, as in
     // `scanToolStatusLine`: a link that opens for that character stays off
     // this row. A sequence that ends what the text before it opened, a link
-    // close or an SGR that resets or turns styles off, stays with that text
-    // and ends the run, so the next row neither opens the link only to close
-    // it nor loses the style it starts with. A zero-width mark after them
-    // marks the character before them, so it ends the run and keeps them on
-    // this row.
+    // close or an SGR that resets or turns styles off, starts no run, so one
+    // right after that text stays with it, and the next row neither opens
+    // the link only to close it nor loses the style it starts with. After an
+    // opener, an end is part of the opener's run and goes with it. A
+    // zero-width mark after them marks the character before them, so it
+    // ends the run and keeps them on this row.
     var sequences_start: ?usize = null;
     while (index < text.len) {
         const byte = text[index];
@@ -2269,13 +2303,12 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             const sequence_end = display_width.ansiSequenceEnd(text, index);
             if (sequence_end <= index) return .{ .end = index, .next = index + 1 };
             const sequence = text[index..sequence_end];
-            const was_linked = link != null;
             updateNoticeHyperlinkState(sequence, &link);
             space_run = null;
             // An end starts no run, so one right after the text stays with
-            // it; after an opener it is part of that opener's run.
-            const ends = (was_linked and link == null) or sgrEndsStyles(sequence);
-            if (!ends and sequences_start == null) sequences_start = index;
+            // it; after an opener it is part of that opener's run. A close
+            // with no link open ends nothing, and stays too.
+            if (!sequenceEndsStyles(sequence) and sequences_start == null) sequences_start = index;
             index = sequence_end;
             continue;
         }
@@ -2314,9 +2347,11 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             if (last_wrap_end) |end| {
                 if (end > start) return .{ .end = end, .next = last_wrap_next };
             }
-            // A row with nothing on it yet takes the character anyway, with
-            // the sequences before it, so the scan always moves on.
-            if (cut == start) {
+            // A row with nothing drawn on it yet takes the character anyway,
+            // with the sequences before it, so the scan always moves on and
+            // no row is blank, even one that starts with an end, which
+            // starts no run.
+            if (width == 0) {
                 return .{ .end = index + unit.byte_len, .next = index + unit.byte_len };
             }
             return .{ .end = cut, .next = cut };
@@ -2373,7 +2408,15 @@ fn appendNoticeRow(
     active_hyperlink: *?[]const u8,
 ) !void {
     try out.appendNTimes(alloc, ' ', indent);
-    if (active_hyperlink.*) |opener| try out.appendSlice(alloc, opener);
+    if (active_hyperlink.*) |opener| {
+        // The link opens again only when the sequences at the row's start,
+        // which the cut above left to it, keep it: ones that close it or
+        // open another write that themselves, so the row holds no link with
+        // no text.
+        var after_lead: ?[]const u8 = opener;
+        updateNoticeHyperlinkState(logical[start..leadingSequencesEnd(logical, start, end)], &after_lead);
+        if (after_lead != null and after_lead.?.ptr == opener.ptr) try out.appendSlice(alloc, opener);
+    }
     if (start < @min(end, label_end)) {
         try out.appendSlice(alloc, noticeLabelStyle(styles, tone));
         try out.appendSlice(alloc, logical[start..@min(end, label_end)]);
@@ -4434,9 +4477,17 @@ test "a link close or a style reset right before a notice row cut stays on the r
     try std.testing.expectEqual(@as(usize, 1), linked_rows);
 
     // A reset right before the cut, in the body and in the detail: the next
-    // row's text keeps the notice's color, or the detail's dim.
-    const text = "aaaa\x1b[1mbbbb\x1b[0mcccc";
-    for ([_]bool{ false, true }) |in_detail| {
+    // row's text keeps the notice's color, or the detail's dim. From #4748's
+    // review: a reset in another form the terminal reads the same way, and a
+    // close with no link open before a reset, stay on the row too.
+    for ([_][]const u8{
+        "aaaa\x1b[1mbbbb\x1b[0mcccc",
+        "aaaa\x1b[1mbbbb\x1b[00mcccc",
+        "aaaa\x1b[1mbbbb\x1b[38;0mcccc",
+        "aaaa\x1b[1mbbbb\x1b[38;mcccc",
+        "aaaa\x1b[1mbbbb\x1b]8;;\x1b\\\x1b[0mcccc",
+    }) |text| for ([_]bool{ false, true }) |in_detail| {
+        errdefer std.debug.print("text {s} in_detail {}\n", .{ text, in_detail });
         const notice: types.SemanticNotice = if (in_detail)
             .{ .topic = "", .tone = .neutral, .body = "x", .detail = text }
         else
@@ -4458,12 +4509,95 @@ test "a link close or a style reset right before a notice row cut stays on the r
             }
         }
         try std.testing.expectEqual(@as(usize, 4), checked);
+    };
+}
+
+test "a notice row opens its link again only when the sequences it starts with keep it" {
+    // From #4778's ship gate: a style that opens and then the link's close
+    // before the cut go to the next row together, which opened the link
+    // again only to close it at once.
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" };
+    const opener = "\x1b]8;;https://x.example\x1b\\";
+    const body = "see " ++ opener ++ "abcdefghijklmnop\x1b[1m" ++ notice_osc8_close ++ "QRSTUVWXYZ";
+    var cols: u16 = 4;
+    while (cols <= 40) : (cols += 1) {
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = body }, styles, cols);
+        defer alloc.free(rendered);
+        errdefer std.debug.print("cols {d}: {s}\n", .{ cols, rendered });
+        var rows = std.mem.splitScalar(u8, rendered, '\n');
+        var linked: usize = 0;
+        while (rows.next()) |row| {
+            var at: usize = 0;
+            while (std.mem.findPos(u8, row, at, opener)) |open| {
+                const inside = open + opener.len;
+                const close = std.mem.findPos(u8, row, inside, notice_osc8_close) orelse row.len;
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row[inside..close]) > 0);
+                at = inside;
+            }
+            var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+            defer grid.deinit();
+            try grid.feed(row);
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = grid.cellAt(1, col).?;
+                if (cell.style.hyperlink_id == 0) continue;
+                linked += 1;
+                try std.testing.expect(cell.codepoint >= 'a' and cell.codepoint <= 'p');
+            }
+        }
+        // Every linked letter is linked, and nothing after the close.
+        try std.testing.expectEqual(@as(usize, 16), linked);
     }
 }
 
+test "a notice row that starts with an end before a character too wide for it is not blank" {
+    // From #4748's review: an end starts no run, so at one column a row that
+    // starts with one before a wide character was cut right after it, and
+    // drew a blank row.
+    const reset_first = scanNoticeLine("\x1b[0m\u{6f22}x", 0, 1, false);
+    try std.testing.expectEqual(("\x1b[0m\u{6f22}").len, reset_first.end);
+
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" };
+    const opener = "\x1b]8;;https://x.example\x1b\\";
+    for ([_][]const u8{
+        "\x1b[0m\u{6f22}",
+        "a\x1b[0m\u{6f22}",
+        notice_osc8_close ++ "\u{6f22}",
+        opener ++ "a" ++ notice_osc8_close ++ "\u{6f22}",
+        "a\u{0301}\x1b[0m\u{6f22}b",
+    }) |body| for ([_]u16{ 1, 2 }) |cols| {
+        errdefer std.debug.print("body {s} at {d} columns\n", .{ body, cols });
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = body }, styles, cols);
+        defer alloc.free(rendered);
+        var rows = std.mem.splitScalar(u8, rendered, '\n');
+        while (rows.next()) |row| {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) > 0);
+            // No row opens the link with no text after it.
+            const last = std.mem.findLast(u8, row, opener) orelse continue;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row[last + opener.len ..]) > 0);
+        }
+    };
+}
+
 test "an SGR ends styles when it resets them or only turns them off" {
-    for ([_][]const u8{ "\x1b[0m", "\x1b[m", "\x1b[1;0m", "\x1b[0;22m", "\x1b[22m", "\x1b[24;39m", "\x1b[49m" }) |sequence| {
+    for ([_][]const u8{ "\x1b[0m", "\x1b[m", "\x1b[1;0m", "\x1b[0;22m", "\x1b[22m", "\x1b[24;39m", "\x1b[49m", "\x1b[59m", "\x1b[0;59m" }) |sequence| {
         try std.testing.expect(sgrEndsStyles(sequence));
+    }
+    // From #4748's review: the terminal engine reads parameters by value, an
+    // empty one as 0, and a 38 with no `5` or `2` after it alone, so each of
+    // these resets.
+    for ([_][]const u8{ "\x1b[00m", "\x1b[022m", "\x1b[;m", "\x1b[38;0m", "\x1b[38;m", "\x1b[48;0;0m", "\x1b[38;5;1;0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(sgrEndsStyles(sequence));
+    }
+    // A private marker makes it no SGR, and a color with too few parameters,
+    // a color in the colon form, or a parameter fx does not know starts
+    // something.
+    for ([_][]const u8{ "\x1b[>4;0m", "\x1b[?0m", "\x1b[38;5m", "\x1b[38;2;0;0m", "\x1b[38:5:0m", "\x1b[99999m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(!sgrEndsStyles(sequence));
     }
     // A style after the reset starts again, and a color's own 0, as in
     // black, is no reset.
@@ -4871,6 +5005,22 @@ test "wrapped tool status rows open no empty link and close no link they do not 
         const preview = try formatToolStatusPreview(alloc, case.text, cols);
         defer alloc.free(preview);
         for ([_][]const u8{ full, wrapped, preview }) |rendered| try expectRowsLinkTheirOwnText(rendered);
+        // The preview links each linked character it draws.
+        {
+            const fed = try std.mem.replaceOwned(u8, alloc, preview, "\n", "\r\n");
+            defer alloc.free(fed);
+            var grid = try vt_emulator.Grid.init(alloc, cols, 4);
+            defer grid.deinit();
+            try grid.feed(fed);
+            var row: u16 = 1;
+            while (row <= 4) : (row += 1) {
+                var col: u16 = 1;
+                while (col <= cols) : (col += 1) {
+                    const cell = grid.cellAt(row, col).?;
+                    if (cell.codepoint == 'b') try std.testing.expect(cell.style.hyperlink_id != 0);
+                }
+            }
+        }
         // The whole text, wrapped, links each of its linked characters.
         for ([_][]const u8{ full, wrapped }) |rendered| {
             const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
@@ -5215,8 +5365,10 @@ test "a notice line cut at a run of spaces ends at its last word" {
         .{ .text = "aa  bbbbbb", .width = 7, .first = "aa", .rest = "bbbbbb" },
         // A tab in the run stays off the line too.
         .{ .text = "aa \t bbbbbb", .width = 8, .first = "aa", .rest = "bbbbbb" },
-        // An escape ends the run, so the space before it stays.
-        .{ .text = "aa \x1b[1m bbbbbb", .width = 7, .first = "aa \x1b[1m", .rest = "bbbbbb" },
+        // An escape ends the run, so the space before it stays. A style that
+        // opens before the break goes to the next row with the word after
+        // it, which takes back the state it sets.
+        .{ .text = "aa \x1b[1m bbbbbb", .width = 7, .first = "aa ", .rest = "bbbbbb" },
         // A line of only spaces keeps them.
         .{ .text = "   bbbb", .width = 2, .first = "  ", .rest = "bbbb" },
         // A line that ends at a line break, not at a cut, keeps its spaces.
