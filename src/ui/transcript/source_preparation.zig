@@ -1172,12 +1172,17 @@ fn prepareTranscriptSourceInternal(
             summary_entry_ids[index] = block.summary_entry_id;
         }
 
-        // A focused or omitted entry changes the projection for this one
-        // preparation; it neither uses nor replaces the shared prefix.
-        const plan: PrefixPlan = if (focused_entry_id == null and omitted_entry_id == null)
-            planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols)
+        // A focused or omitted entry changes how this one preparation shows
+        // that entry. One inside the prefix would change the prefix, so the
+        // preparation then neither uses nor replaces it. One after it, such
+        // as the running tool's row, leaves the prefix as it is, and the
+        // key's actions catch a projection that differs before it.
+        const limit = frozen_prefix.boundary(self.notebook.entries.items);
+        const plan: PrefixPlan = if (entryBefore(self.notebook.entries.items, focused_entry_id, limit) or
+            entryBefore(self.notebook.entries.items, omitted_entry_id, limit))
+            .{}
         else
-            .{};
+            planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols);
         prefix_store = plan.store;
         if (plan.resume_from != null) prefix_lines = plan.store.?.lines(.prepared);
         captured_key = plan.capture_key;
@@ -1440,6 +1445,15 @@ pub const PrefixPlan = struct {
     capture_at: ?usize = null,
     capture_key: u64 = 0,
 };
+
+/// Whether the entry `id` names is one of `entries[0..limit]`.
+fn entryBefore(entries: []const transcript_blocks.TranscriptEntry, id: ?u32, limit: usize) bool {
+    const wanted = id orelse return false;
+    for (entries[0..@min(limit, entries.len)]) |entry| {
+        if (entry.id() == wanted) return true;
+    }
+    return false;
+}
 
 pub fn planFrozenPrefix(
     self: anytype,

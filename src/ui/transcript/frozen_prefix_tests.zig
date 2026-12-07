@@ -125,6 +125,42 @@ test "a runtime resuming after its frozen prefix prepares what a full render pre
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
+test "a long running turn freezes its finished steps, so a preparation renders only the newest step" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const text = try alloc.dupe(u8, "Run the long job");
+    defer alloc.free(text);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, false, &.{});
+    const steps = 40;
+    for (0..steps) |step| {
+        var buffer: [96]u8 = undefined;
+        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&buffer, "Step {d} reads one more **file** and goes on.", .{step}));
+        _ = try expectSameAsFull(alloc, &runtime);
+        // Tool rows stay pinned until the turn ends, as the app keeps them.
+        _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, try std.mem.print(&buffer, "● Read file{d}.txt\n", .{step}));
+        _ = try expectSameAsFull(alloc, &runtime);
+    }
+
+    // No turn summary has come, but the steps before the newest one are
+    // final: the prefix covers them, and the next preparation resumes.
+    const slot = runtime.frozen_prefix.slots[@backingInt(frozen_prefix.Mode.prepared)] orelse return error.NoPrefix;
+    try std.testing.expect(slot.state.entry_count + 2 >= runtime.notebook.entries.items.len);
+    const hits = runtime.frozen_prefix.hits;
+    _ = try expectSameAsFull(alloc, &runtime);
+    try std.testing.expect(runtime.frozen_prefix.hits >= hits + 2);
+
+    // A frame focuses the running tool's row, which comes after the prefix,
+    // so it resumes too; the oracle checks it against a full render.
+    const running = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Running make\n");
+    const before_frame = runtime.frozen_prefix.hits;
+    var frame = try runtime.prepareTranscriptSourceForFrameInterruptible(alloc, running, null, null);
+    defer frame.deinit(alloc);
+    try std.testing.expect(runtime.frozen_prefix.hits > before_frame);
+}
+
 /// Drives `runtime` through up to 60 operations `draws` chooses and checks
 /// every step against a full render.
 fn driveRuntime(alloc: Allocator, draws: anytype) !void {
