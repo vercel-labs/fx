@@ -17,6 +17,7 @@ const configured_provider = @import("../core/config/configured_provider.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -519,7 +520,8 @@ const Stop = struct {
 
 const Failure = struct {
     kind: stream_provider.FailureKind,
-    /// Owned: the error event or failed interaction payload as sent.
+    /// Owned: the error event or failed interaction payload as sent. It can
+    /// quote the key, and only the caller masks it, so a drop wipes it.
     detail: []u8,
 };
 
@@ -577,7 +579,7 @@ const Reducer = struct {
         self.thoughts.deinit(self.alloc);
         self.content.deinit(self.alloc);
         if (self.generation_id) |id| self.alloc.free(id);
-        if (self.failure) |failure| self.alloc.free(failure.detail);
+        if (self.failure) |failure| secret.zeroAndFree(self.alloc, failure.detail);
         self.* = undefined;
     }
 
@@ -596,7 +598,10 @@ const Reducer = struct {
             return .{};
         }
         try check_json_depth(data);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
+        // The parse decodes every string, escapes too, before the event type
+        // says it is an error that can quote the key, so its blocks go back wiped.
+        var wiping: secret.Wiping = .init(self.alloc);
+        var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.DuplicateField => return error.InvalidEvent,
             else => return error.MalformedInteractionsEvent,
@@ -1076,13 +1081,17 @@ pub fn consume_stream(
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     var reducer = try Reducer.init(alloc, request, limits);
     defer reducer.deinit();
+    // An error event can quote the key, and its lines grow in the framing's
+    // buffers before any parse, so every block they give back is wiped.
+    var framing_wiping: secret.Wiping = .init(alloc);
+    const framing_alloc = framing_wiping.allocator();
     var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress };
-    defer framing.deinit(alloc);
+    defer framing.deinit(framing_alloc);
     while (true) {
         const remaining = limits.total_wire_bytes - framing.total_bytes;
         const event_limited = limits.event_bytes < remaining;
         framing.max_total_bytes = framing.total_bytes + @min(limits.event_bytes, remaining);
-        const data = framing.next(alloc, source, cancel_flag) catch |err| switch (err) {
+        const data = framing.next(framing_alloc, source, cancel_flag) catch |err| switch (err) {
             error.StreamTooLarge => return if (event_limited) error.EventTooLarge else error.StreamTooLarge,
             else => return err,
         };
@@ -1821,6 +1830,44 @@ test "gemini interactions consume_stream fails on error event or failed status w
         try std.testing.expect(result == .failed);
         try std.testing.expectEqual(case.kind, result.failed.kind);
         try std.testing.expectEqualStrings(case.event, result.failed.detail.?);
+    }
+}
+
+test "gemini interactions consume_stream wipes the frame and parse of an error event that quotes the key, read in small pieces" {
+    // Read a few bytes at a time, the event's lines grow in the framing's
+    // buffers, and each block a growth gives back holds part of the key.
+    const quoting_error = "event: error\ndata: {\"event_type\":\"error\",\"error\":{\"message\":\"refused SECRET_MARK\",\ndata: \"code\":\"unauthenticated\"}}\n\n";
+    const wire = comptime sse_wire(&.{test_created}) ++ quoting_error;
+    for ([_]usize{ 1, 7, 64 }) |size| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        const cancelled = std.atomic.Value(bool).init(false);
+        var result = try consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null);
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        // The caller masks the detail and gives it back wiped (`google_gemini.zig` finishConsumedStream).
+        secret.zeroAndFree(scan.allocator(), result.failed.detail.?);
+        result.failed.detail = null;
+        result.deinit(scan.allocator());
+        try scan.expectWiped();
+    }
+}
+
+test "gemini interactions reducer wipes the unmasked detail of an error that a late cancel drops" {
+    // A cancel between the failing event and `finish` leaves the detail,
+    // the event as sent, for `deinit` to give back.
+    for ([_][]const u8{
+        "{\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused SECRET_MARK\"}}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"message\":\"refused SECRET_MARK\"}}}",
+    }) |event| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
+        try test_accept(&reducer, test_created);
+        try test_accept(&reducer, event);
+        try std.testing.expectError(error.Cancelled, reducer.finish(true));
+        reducer.deinit();
+        try scan.expectWiped();
     }
 }
 
