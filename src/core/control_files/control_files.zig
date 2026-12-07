@@ -290,17 +290,9 @@ pub fn classifyPath(alloc: std.mem.Allocator, target: []const u8) !PathClass {
     const home = io_mod.homeDir() orelse return .free;
     const raw_root = (try profile_paths.activeRoot(alloc, home)) orelse return .free;
     defer alloc.free(raw_root);
-    // Out of memory is returned: an unresolved folder would not name the file a target resolves to through a
-    // symlink, so the write would pass as free.
-    const root = io_mod.realpathAlloc(alloc, raw_root) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => try alloc.dupe(u8, raw_root),
-    };
+    const root = try resolveThroughExisting(alloc, raw_root);
     defer alloc.free(root);
-    const real_home = io_mod.realpathAlloc(alloc, home) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => try alloc.dupe(u8, home),
-    };
+    const real_home = try resolveThroughExisting(alloc, home);
     defer alloc.free(real_home);
     for (items.all) |item| {
         const path = try items.path(alloc, item, root, real_home);
@@ -313,6 +305,26 @@ pub fn classifyPath(alloc: std.mem.Allocator, target: []const u8) !PathClass {
         return if (item == .hooks_trust) .refused else .person_only;
     }
     return .free;
+}
+
+/// `path` resolved the way the file tools resolve a new file's target: its nearest folder that exists, through any
+/// symlink, then the rest as written, so a symlinked home names a control file before its folder exists. Out of memory
+/// is returned: an unresolved folder would not name the file a target resolves to, so the write would pass as free.
+/// The caller owns the result.
+fn resolveThroughExisting(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var head = path;
+    while (true) {
+        if (io_mod.realpathAlloc(alloc, head)) |real| {
+            if (head.len == path.len) return real;
+            defer alloc.free(real);
+            const rest_start = if (std.mem.endsWith(u8, head, "/")) head.len else head.len + 1;
+            return std.Io.Dir.path.join(alloc, &.{ real, path[rest_start..] });
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+        head = std.Io.Dir.path.dirname(head) orelse return alloc.dupe(u8, path);
+    }
 }
 
 /// The tool error for a file tool on control file `target` where no person can answer, as in `fx ask`. The caller

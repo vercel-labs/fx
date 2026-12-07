@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, supportsJspi } from "../node.js";
 import { retryAfterSeconds } from "../fetch-cleanup.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const backend = process.argv[2] || "native";
 if (!new Set(["native", "wasm"]).has(backend)) {
@@ -251,3 +252,53 @@ try {
   await waitCancelAgent.close();
 }
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Agent cancel during a retry wait ended the turn at once`);
+
+// A Gateway request carries the API key in Authorization, and a 307 would send
+// the request's body, the prompt, on to the new address. It never follows a
+// redirect: the redirect's origin hears nothing. The host fetch is the
+// platform's own, which follows redirects by default.
+for (const redirected of ["POST", "GET"]) {
+  const issuer = await redirectingIssuer({ object: "list", data: [{ id: "transport-retry/model", type: "language" }] });
+  const keysSeen = [];
+  const shown = [];
+  let turn;
+  let result;
+  try {
+    const engine = await createFxEngine({
+      backend,
+      nativeAddon: resolve(scriptDir, "../../zig-out/lib/libfx.node"),
+      ...(backend === "wasm"
+        ? { wasm: await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) }
+        : {}),
+      fetch: async (url, init) => {
+        if (init.method !== redirected) return init.method === "GET" ? catalogResponse() : finalAnswer("not redirected");
+        keysSeen.push(new Headers(init.headers).get("authorization"));
+        const response = await issuer.send(url, init);
+        // A followed redirect's answer is no Gateway stream, and fx would
+        // retry it as a lost connection; end the turn so the test fails fast.
+        if (issuer.reached.length > 0) turn?.cancel();
+        return response;
+      },
+      apiKey: "transport-redirect-key",
+      model: "transport-retry/model",
+      onEvent: (event) => shown.push(event),
+    });
+    try {
+      turn = engine.prompt("never follow a redirect");
+      for await (const event of turn) shown.push(event);
+      result = await turn.result;
+      shown.push(result);
+    } finally {
+      await engine.close();
+    }
+  } finally {
+    await issuer.close();
+  }
+  assert.deepEqual(issuer.reached, [], `the redirect's origin must get no ${redirected} request, and so no key`);
+  assert.deepEqual(keysSeen, ["Bearer transport-redirect-key"], `the ${redirected} reached only the endpoint the engine chose`);
+  if (redirected === "POST") {
+    assert.equal(result.stopReason, "refused");
+    assert.match(JSON.stringify(shown), /HTTP 307/, "the turn names the redirect it refused");
+  }
+  console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Agent ${redirected} refused a redirect: ${result.stopReason}`);
+}

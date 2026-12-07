@@ -439,6 +439,9 @@ const App = struct {
     pub const input_limits = paste_framing.default_input_limits;
     pub const build_update_channel = compiled_update_channel;
     pub const build_revision = build_options.git_commit;
+    /// fx's own AI Gateway model, for a resume that picks its model as a new
+    /// run does (`config_runtime.settingsModelFor`).
+    pub const default_gateway_model = builtin_gateway.default_model;
     const Self = @This();
     const AgentAppRuntime = app_agent_runtime.Runtime(Self);
     const AuthAppRuntime = app_auth_runtime.Runtime(Self);

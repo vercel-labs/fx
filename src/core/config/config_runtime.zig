@@ -451,12 +451,45 @@ pub fn selectProviderModel(
     run_model: ?[]const u8,
 ) ModelSelectionError!model_provider.ProviderSelection {
     const provider = provider_override orelse settings.provider orelse .gateway;
-    const model = settings.models.get(provider) orelse switch (provider) {
+    return .{ .provider = provider, .model = try settingsModelFor(default_model, &settings.models, provider, run_model) };
+}
+
+/// The model a run on `provider` takes from `models`, the settings' model
+/// for each provider: its entry, else fx's own default for it (`default_model`
+/// for AI Gateway), else `run_model` for a provider with no default of fx's
+/// own, else the not-selected error that names the provider. A new run
+/// (`selectProviderModel`) and the resume of a session that saved no model
+/// (`model_provider.no_model`) both choose with it, so a session keeps its
+/// provider and takes the model a new run would for it.
+pub fn settingsModelFor(
+    default_model: []const u8,
+    models: *const model_preferences.Preferences,
+    provider: model_provider.ProviderId,
+    run_model: ?[]const u8,
+) ModelSelectionError![]const u8 {
+    return models.get(provider) orelse switch (provider) {
         .gateway => default_model,
         .google => run_model orelse google_gemini_models.default_model,
         .codex, .grok, .configured => run_model orelse return modelNotSelectedError(provider).?,
     };
-    return .{ .provider = provider, .model = model };
+}
+
+test "a run's model for a provider is its settings entry, else fx's default for it, else the run's, else the not-selected error" {
+    const alloc = std.testing.allocator;
+    var models: model_preferences.Preferences = .{};
+    defer models.deinit(alloc);
+    // fx's own default for a provider that has one, before the run's model.
+    try std.testing.expectEqualStrings("gateway/default", try settingsModelFor("gateway/default", &models, .gateway, "run/model"));
+    try std.testing.expectEqualStrings(google_gemini_models.default_model, try settingsModelFor("gateway/default", &models, .google, null));
+    // A provider with no default of fx's own takes the run's model, or none.
+    try std.testing.expectEqualStrings("run/model", try settingsModelFor("gateway/default", &models, .codex, "run/model"));
+    try std.testing.expectError(error.CodexModelNotSelected, settingsModelFor("gateway/default", &models, .codex, null));
+    try std.testing.expectError(error.GrokModelNotSelected, settingsModelFor("gateway/default", &models, .grok, null));
+    // The settings' entry wins over both.
+    try models.putCopy(alloc, .gateway, "settings/gateway");
+    try models.putCopy(alloc, .codex, "settings-codex");
+    try std.testing.expectEqualStrings("settings/gateway", try settingsModelFor("gateway/default", &models, .gateway, "run/model"));
+    try std.testing.expectEqualStrings("settings-codex", try settingsModelFor("gateway/default", &models, .codex, "run/model"));
 }
 
 /// Why a run on `provider` has no model when nothing names one, or null when

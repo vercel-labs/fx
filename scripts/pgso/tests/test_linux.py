@@ -77,6 +77,17 @@ class LinuxPlatformTests(unittest.TestCase):
             linux.record_control_build(self.toolchain(), result, self.paths)
         return argv
 
+    def test_an_os_release_that_is_not_utf_8_is_a_pgso_error(self) -> None:
+        # The deep review of #4661: UnicodeDecodeError was not caught, so a
+        # bad /etc/os-release ended the run in a traceback.
+        def undecodable(*_args: object, **_kwargs: object) -> str:
+            return b"PRETTY_NAME=\xff".decode("utf-8")
+
+        with mock.patch.object(linux.pathlib.Path, "read_text", undecodable):
+            with self.assertRaises(PgsoError) as raised:
+                linux.os_versions(None)
+        self.assertEqual("could not read /etc/os-release", str(raised.exception))
+
     def test_the_registry_selects_each_linux_architecture(self) -> None:
         self.assertIs(linux.ARM64, platforms.for_target("aarch64-linux"))
         self.assertIs(linux.X86_64, platforms.for_target("x86_64-linux"))
