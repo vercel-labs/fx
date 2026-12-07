@@ -556,7 +556,7 @@ Options:
   --config <key=value>           Override a setting for this request, with the keys fx config set takes; repeatable
   --no-save                      Do not save the session; incompatible with --resume
   --no-color                     Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off
-  --resume <last|<id>|<folder>>  Continue the last session, a session by id, or a session's folder
+  --resume <last|<id>|<folder>>  Continue the last session, a session by id, or a session's folder, in the folder that session last worked in
   --                             Treat every following argument as prompt text
 
 The prompt may be passed as arguments or piped on stdin when no prompt args are given.
@@ -5996,6 +5996,82 @@ describe("cli: status", () => {
         rmSync(root, { recursive: true, force: true });
       }
     },
+    TIMEOUT,
+  );
+});
+
+describe("cli: fx ask --resume works in the session's folder", () => {
+  const replyText = (text: string) =>
+    fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 1 } } },
+    ]);
+
+  type Run = (cwd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+  async function withProject(run: (paths: { first: string; other: string; ask: Run; fx: Run }) => Promise<void>, replies: Response[]) {
+    const home = createIsolatedTestHome();
+    const first = join(home, "first-project");
+    const other = join(home, "other-project");
+    mkdirSync(first);
+    mkdirSync(other);
+    const gateway = startFakeGateway(replies, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    const env = fxChildEnv({
+      HOME: home,
+      AI_GATEWAY_API_KEY: "resume-folder-key",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    });
+    const fx: Run = async (cwd, args) => {
+      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      expect(await proc.exited, stderr).toBe(0);
+      return { stdout, stderr };
+    };
+    const ask: Run = (cwd, args) => fx(cwd, ["ask", "--json", "--full-access", ...args]);
+    try {
+      await run({ first: realpathSync(first), other: realpathSync(other), ask, fx });
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "a resume from another folder runs in the session's folder, keeps it saved there, and says so",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stdout).toContain(first);
+          expect(resumed.stdout).not.toContain(other);
+          expect(resumed.stderr).toContain(`fx ask: working in ${first}, this session's folder`);
+          const listed = JSON.parse((await fx(other, ["sessions", "--all", "--json"])).stdout) as { sessions: Array<{ id: string; workspace_root: string }> };
+          expect(listed.sessions.map((session) => [session.id, session.workspace_root])).toEqual([[created.session_id, first]]);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a resume whose folder is gone opens in this folder and warns with both folders",
+    () =>
+      withProject(
+        async ({ first, other, ask }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stdout).toContain(other);
+          expect(resumed.stderr).toContain(`fx ask: ${first} no longer exists · this session now works in ${other}`);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
     TIMEOUT,
   );
 });

@@ -71,6 +71,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const resume_folder = @import("../session/resume_folder.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
@@ -1704,6 +1705,49 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     };
 }
 
+/// Makes the session `id` last worked in this process's folder, before the
+/// run reads its settings, instructions, and tools from the folder, and says
+/// so on stderr. A folder that is gone leaves the run here with a warning
+/// (`resume_folder.zig`). No terminal can answer a question here (R5.2), so
+/// the run takes the default the terminal app offers: the session's folder.
+fn enterSessionFolder(alloc: Allocator, id: []const u8, deps: RunDeps) !void {
+    const home = io_mod.homeDir() orelse return;
+    const saved = session_adapter.sessionFolderInProfile(alloc, home, id) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            // The resume itself reports a session it cannot read.
+            debug_trace.logf("session", "event=resume_folder_unread err={s}", .{@errorName(err)});
+            return;
+        },
+    };
+    defer if (saved) |folder| alloc.free(folder);
+    const here = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(here);
+    const saved_is_folder = if (saved) |folder| io_mod.isDirectory(folder) else false;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    switch (resume_folder.choose(saved, saved_is_folder, here)) {
+        .here => return,
+        .elsewhere => |folder| {
+            std.process.setCurrentPath(io_mod.getIo(), folder) catch |err| {
+                debug_trace.logf("session", "event=resume_folder_enter_failed err={s}", .{@errorName(err)});
+                try line.writer.writeAll("fx ask: ");
+                try resume_folder.writeGone(&line.writer, folder, here);
+                try line.writer.writeByte('\n');
+                return deps.write_stderr(deps.stderr_ctx, line.written());
+            };
+            try line.writer.writeAll("fx ask: ");
+            try resume_folder.writeWentBack(&line.writer, folder);
+        },
+        .gone => |folder| {
+            try line.writer.writeAll("fx ask: ");
+            try resume_folder.writeGone(&line.writer, folder, here);
+        },
+    }
+    try line.writer.writeByte('\n');
+    try deps.write_stderr(deps.stderr_ctx, line.written());
+}
+
 fn runWithParsedOptions(
     alloc: Allocator,
     options: *AskOptions,
@@ -1717,6 +1761,11 @@ fn runWithParsedOptions(
         defer alloc.free(workspace_root);
         if (!try preflightAskImages(alloc, workspace_root, options, deps)) return 1;
     }
+    if (options.resume_target) |target| switch (target) {
+        .id => |id| try enterSessionFolder(alloc, id, deps),
+        // The newest session of this folder already works here.
+        .last => {},
+    };
     if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
 
     var effective_cfg = cfg;
