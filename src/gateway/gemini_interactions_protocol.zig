@@ -1570,7 +1570,7 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
     }
 }
 
-test "gemini interactions usage counts thought tokens in the output for every shape Google sends" {
+test "gemini interactions usage counts thought tokens once in the output, across step.stop and the final count" {
     const alloc = std.testing.allocator;
     const Case = struct { stop: []const u8, completed: []const u8, output: ?u64, reasoning: ?u64 };
     const cases = [_]Case{
@@ -1624,6 +1624,34 @@ test "gemini interactions usage counts thought tokens in the output for every sh
             ,
             .output = 12,
             .reasoning = 5,
+        },
+        .{
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":5}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_output_tokens":3,"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":null}}}
+            ,
+            .output = 7,
+            .reasoning = null,
         },
     };
     for (cases) |case| {
