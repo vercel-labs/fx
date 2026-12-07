@@ -1303,6 +1303,12 @@ pub fn Runtime(comptime App: type) type {
             }
             const dropped = agent.session_persistence.switch_dropped_unstarted_prompts;
             agent.session_persistence.switch_dropped_unstarted_prompts = 0;
+            noteUnsentPrompts(app, dropped);
+        }
+
+        /// Says on the screen that `dropped` prompts had not started and were not sent: the worker never had
+        /// them, so no session keeps them (R3.8).
+        pub fn noteUnsentPrompts(app: *App, dropped: usize) void {
             if (dropped == 0) return;
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             var body_buf: [128]u8 = undefined;

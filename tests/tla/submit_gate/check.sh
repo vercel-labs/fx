@@ -10,14 +10,17 @@
 # that does nothing while another waits. Each mutant-*.cfg plants one bug in
 # the design that its rule must catch: the held prompts sent after the
 # turn-start hold is let go, or before the pending prompt, are out of order;
-# held prompts dropped on Ctrl+C are lost; and a list with no cap passes it.
+# held prompts dropped on Ctrl+C are lost; a list with no cap passes it; and a
+# close that frees the waiting prompts with no notice drops them silently.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
 # the prompt was not sent", "a prompt sent while another waits for a skill
-# refresh shows as queued and reaches the model after it", and "Ctrl+C on a
-# prompt that waits for a skill refresh lets the prompt held behind it go" in
-# tests/e2e/mods.test.ts run the real binary through the adopted phase.
+# refresh shows as queued and reaches the model after it", "Ctrl+C on a
+# prompt that waits for a skill refresh lets the prompt held behind it go", and
+# "/close on an instance whose prompts wait for a skill refresh says on the
+# instance left that they were not sent" in tests/e2e/mods.test.ts run the
+# real binary through the adopted phase.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -39,4 +42,5 @@ SubmitGate mutant-flush-after-release InOrder
 SubmitGate mutant-flush-before-finalize InOrder
 SubmitGate mutant-drop-held-on-cancel PromptKept
 SubmitGate mutant-no-cap HeldCapped
+SubmitGate mutant-close-silently NoSilentDrop
 CHECKS
