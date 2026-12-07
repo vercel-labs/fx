@@ -22,6 +22,7 @@ const text_utils = @import("shared").text_utils;
 const shared_theme = @import("shared").theme;
 const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
+const tui_messages = @import("tui_messages.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const worker_runtime = @import("../../libfx/lib.zig").worker_runtime;
 const assistant_presentation = @import("../../host/agent/assistant_presentation.zig");
@@ -1576,6 +1577,9 @@ pub fn Runtime(comptime App: type) type {
                         }
                         if (comptime agents.hasAgentField(App, "child_run")) {
                             app_agents_runtime.Runtime(App).noteChildToolLifecycle(app, agent, lifecycle);
+                        }
+                        if (comptime @hasField(App, "main_agent")) {
+                            if (agent == &app.main_agent) tui_messages.testRow(lifecycle);
                         }
                         try applyToolLifecycle(app, agent, handlers.tool_lifecycle, lifecycle);
                     },

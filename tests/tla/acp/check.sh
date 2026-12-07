@@ -76,7 +76,16 @@
 # AcpJoin-early-answer rows plant a live update before the answer: early-resume breaks
 # AnswerFirst alone (its -others config holds), early-answer also breaks LoadSeesAll,
 # since a load's notice must be followed by its answer. AcpJoin-witness-listed shows
-# that the window is reached.
+# that the window is reached. Those rows keep Outbox FALSE: the join as fx acp writes it
+# today, its replay and answer written in the audience hold, which AcpJoin-held-replay
+# shows breaks NoWriteUnderHold. MCAcpJoin has Outbox TRUE, the outbox join that replaces
+# it: a hold only appends to memory, a member is listed as pending before its replay,
+# and each connection's drain writes its FIFO with no lock held (NoWriteUnderHold,
+# EachFrameOnceInOrder, OutboxBounded). Planted: write-under-hold (also breaks
+# EachFrameOnceInOrder, so its -others leaves that out), listed-after-replay, and
+# outbox-no-cap, each with an -others config. Each joiner gets the copy and the live
+# updates in its own connection's version (Listing, OwnVersion); planted
+# joiner-shared-filter gives every joiner one connection's version, with an -others config.
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
@@ -190,6 +199,7 @@
 #   bun ../drivers/acp/leader/check-spec.ts
 #   bun ../drivers/acp/leader/driver.ts   # the real fx acp against AcpLeader
 #   bun ../drivers/acp/tui_leader/check-spec.ts   # AcpTuiLeader: the design, today, planted bugs, witnesses
+#   bun ../drivers/acp/tui_leader/publish.ts   # the real TUI: each published change in a later session/load answer
 #   bun ../drivers/acp/tui_client/driver.ts   # the real TUI and fx acp, the same turn messages; accepted by --model rules, rejected by --model today (X150)
 #   bun ../drivers/acp/takeover/check-spec.ts   # AcpTakeover: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/takeover/driver.ts   # the real fx acp through the takeover plans, against AcpTakeoverTrace
@@ -201,6 +211,7 @@
 #   bun ../drivers/acp/subagents/check-spec.ts
 #   bun ../drivers/acp/fork_rewind/check-spec.ts
 #   bun ../drivers/acp/session_readers/check-spec.ts
+#   bun ../drivers/acp/catalog_load/check-spec.ts   # AcpCatalogLoad: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/shared_input/check-spec.ts
 #   bun ../drivers/acp/shared_input/driver.ts   # the real fx acp with a follower's input, against AcpSharedInputTrace
 #   bun ../drivers/acp/approvals/check-spec.ts
@@ -208,26 +219,56 @@
 #   bun ../drivers/acp/shared_session/driver.ts   # the real fx acp with the clients of one session, against AcpSharedSessionTrace
 #   bun ../drivers/acp/compaction_audience/driver.ts   # the real fx acp with the clients of one compaction, against AcpCompactionAudienceTrace; --model rules (the default) fails on today's code until the fix lands, --model today is fx acp before it, --self-check plants faults
 #
-# With --ci it also runs every ../drivers/acp/*/driver.ts against
+# With --ci it also runs every ../drivers/acp/*/driver.ts, and the TUI leader's
+# join.ts and publish.ts, against
 # zig-out/bin/fx, as CI does; the planted bugs stay local, since they measure
 # the checks, not the code. Name configs to check only those.
+#
+# CI runs --ci in two jobs side by side: --ci --shard K/2 runs only shard K of
+# the configs and of the drivers, as ci-shards.txt assigns them. A spec or
+# driver that ci-shards.txt does not name runs in its default shard, so nothing
+# is left out. --list prints what would run, one config or driver a line, and
+# --list-shards prints every --ci config and driver with its shard;
+# scripts/tests/test_tla_acp_shards.py checks that the shards cover --ci once.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes, and Bun and a
 # built fx for --ci.
 set -eu
 
 ci=false
-if [ "${1:-}" = "--ci" ]; then
-    ci=true
+shard=""
+sharded=false
+list=false
+list_shards=false
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+    --ci) ci=true ;;
+    --shard)
+        [ "$#" -ge 2 ] || { echo "check.sh: --shard needs K/N" >&2; exit 2; }
+        shard=$2
+        sharded=true
+        shift
+        ;;
+    --shard=*) shard=${1#--shard=} sharded=true ;;
+    --list) list=true ;;
+    --list-shards) list_shards=true ;;
+    -*) echo "check.sh: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+    esac
     shift
+done
+if [ "$ci" = false ] && { [ "$sharded" = true ] || [ "$list" = true ] || [ "$list_shards" = true ]; }; then
+    echo "check.sh: --shard, --list and --list-shards need --ci" >&2
+    exit 2
 fi
 
 cd "$(dirname "$0")"
 # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
-status=0
-{
+# Every config this run checks: spec, config, expected verdict, TLC flags. The
+# list holds comment lines, which tlc_verdicts skips; configs() drops them.
+config_lines() {
 cat <<'EOF'
 MCAcpPermissionModes MCAcpPermissionModes -
 # permission-modes-mutant-turn-start plants a turn that enforces its actions with the mode it started
@@ -352,9 +393,40 @@ MCAcpTuiLeader AcpTuiLeader-joiner-dup LoadSeesAll
 MCAcpTuiLeader AcpTuiLeader-joiner-dup-others -
 MCAcpTuiLeader AcpTuiLeader-copy-outside-lock LoadSeesAll
 MCAcpTuiLeader AcpTuiLeader-copy-outside-lock-others -
+MCAcpTuiLeader AcpTuiLeader-release-before-commit CopyHoldsUntilCommit
+MCAcpTuiLeader AcpTuiLeader-release-before-commit-others -
+MCAcpTuiLeader AcpTuiLeader-release-outside-hold CommitAndReleaseTogether
+MCAcpTuiLeader AcpTuiLeader-release-outside-hold-others -
+MCAcpTuiLeader AcpTuiLeader-delivery-skips-copy DropIsNoted
+MCAcpTuiLeader AcpTuiLeader-delivery-skips-copy-others -
+MCAcpTuiLeader AcpTuiLeader-copy-one-kind OwnKind
+MCAcpTuiLeader AcpTuiLeader-copy-one-kind-others -
+MCAcpTuiLeader AcpTuiLeader-prompt-not-in-copy LoadSeesAll
+MCAcpTuiLeader AcpTuiLeader-prompt-not-in-copy-others -
+MCAcpTuiLeader AcpTuiLeader-command-not-held HeldWhileRunning
+MCAcpTuiLeader AcpTuiLeader-command-not-held-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
+AcpCatalogLoad AcpCatalogLoad -
+AcpCatalogLoad AcpCatalogLoadToday NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-wait-under-lock NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-wait-under-lock-others -
+AcpCatalogLoad AcpCatalogLoad-switch-under-lock NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-switch-under-lock-others -
+AcpCatalogLoad AcpCatalogLoad-install-stale NoStaleInstall
+AcpCatalogLoad AcpCatalogLoad-install-stale-others -
+AcpCatalogLoad AcpCatalogLoad-refresh-waits NoJoinWhenLoaded
+AcpCatalogLoad AcpCatalogLoad-refresh-waits-others -
+AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once NoEarlyCold
+AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once-others -
+AcpCatalogLoad AcpCatalogLoad-witness-overlap WitnessOverlap
+AcpCatalogLoad AcpCatalogLoad-witness-joiner WitnessJoinerWaits
+AcpCatalogLoad AcpCatalogLoad-host-fetch -
+AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load NoInheritedCancel
+AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load-others -
+AcpCatalogLoad AcpCatalogLoad-witness-joins-kept WitnessJoinsKept
+AcpCatalogLoad AcpCatalogLoad-witness-load-after-cancel WitnessLoadAfterCancel
 MCAcpTuiClient MCAcpTuiClient -
 MCAcpTuiClient AcpTuiClient-protocol -
 MCAcpTuiClient AcpTuiClientToday SameMessages
@@ -399,6 +471,15 @@ MCAcpJoin AcpJoin-early-answer-resume AnswerFirst
 MCAcpJoin AcpJoin-early-answer-resume-others -
 MCAcpJoin AcpJoin-early-answer-notice LoadSeesAll
 MCAcpJoin AcpJoin-witness-listed WitnessListed
+MCAcpJoin AcpJoin-held-replay NoWriteUnderHold
+MCAcpJoin AcpJoin-write-under-hold NoWriteUnderHold
+MCAcpJoin AcpJoin-write-under-hold-others -
+MCAcpJoin AcpJoin-listed-after-replay EachFrameOnceInOrder
+MCAcpJoin AcpJoin-listed-after-replay-others -
+MCAcpJoin AcpJoin-outbox-no-cap OutboxBounded
+MCAcpJoin AcpJoin-outbox-no-cap-others -
+MCAcpJoin AcpJoin-joiner-shared-filter OwnVersion
+MCAcpJoin AcpJoin-joiner-shared-filter-others -
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
 MCAcpSessionReaders AcpSessionReaders-mutant-free-at-conn-end NoProviderListReadAfterFree
@@ -489,10 +570,121 @@ MCAcpCompactionAudience AcpCompactionAudience-mutant-failover-resend OnlyListing
 MCAcpCompactionAudience AcpCompactionAudience-mutant-no-replay-after-end JoinerSeesSameAsPresent
 EOF
 fi
-} | tlc_verdicts "$@" || status=1
+}
+
+configs() {
+    config_lines | awk 'NF && $1 !~ /^#/'
+}
+
+# The --ci drivers: each driver.ts in ../drivers/acp/, by its folder's name, and the TUI
+# leader's join.ts and publish.ts, by their path without .ts, so a joiner of a TUI-led
+# session is checked on every ACP change too (R-later-carry (b)).
+drivers() {
+    for driver in ../drivers/acp/*/driver.ts; do
+        name=${driver#../drivers/acp/}
+        echo "${name%/driver.ts}"
+    done
+    echo tui_leader/join
+    echo tui_leader/publish
+}
+
+# The file a driver name runs: <name>/driver.ts, or <name>.ts for a name with a folder.
+driver_path() {
+    case "$1" in
+    */*) echo "../drivers/acp/$1.ts" ;;
+    *) echo "../drivers/acp/$1/driver.ts" ;;
+    esac
+}
+
+# Prints "<shard> config <spec> <config> <expect> [flags]" for each config and
+# "<shard> driver <name>" for each driver, from ci-shards.txt. Exits 2 when a
+# name has two shards, names nothing that --ci runs, or has no such shard.
+assign() {
+    work=$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-acp-shards.XXXXXX")
+    configs >"$work/configs"
+    drivers >"$work/drivers"
+    awk '
+        FILENAME == ARGV[1] {
+            sub(/#.*/, "")
+            if (NF == 0) next
+            if ($1 == "shards") { count = $2; next }
+            if ($1 == "default") { fallback = $2; next }
+            key = $2 " " $3
+            if (key in shard) {
+                printf "check.sh: ci-shards.txt names %s in shard %s and in shard %s\n", key, shard[key], $1 > "/dev/stderr"
+                bad = 1
+            }
+            shard[key] = $1
+            next
+        }
+        FILENAME == ARGV[2] { key = "spec " $1; line = $0; kind = "config" }
+        FILENAME == ARGV[3] { key = "driver " $1; line = $1; kind = "driver" }
+        {
+            used[key] = 1
+            print ((key in shard) ? shard[key] : fallback), kind, line
+        }
+        END {
+            if (count !~ /^[1-9][0-9]*$/ || fallback !~ /^[1-9][0-9]*$/ || fallback > count) {
+                print "check.sh: ci-shards.txt needs \"shards N\" and \"default K\" with 1 <= K <= N" > "/dev/stderr"
+                bad = 1
+            }
+            for (key in shard) {
+                if (!(key in used)) {
+                    printf "check.sh: ci-shards.txt names %s, which --ci does not run\n", key > "/dev/stderr"
+                    bad = 1
+                }
+                if (shard[key] !~ /^[1-9][0-9]*$/ || shard[key] > count) {
+                    printf "check.sh: ci-shards.txt puts %s in shard %s, but there are %s\n", key, shard[key], count > "/dev/stderr"
+                    bad = 1
+                }
+            }
+            exit bad ? 2 : 0
+        }
+    ' ci-shards.txt "$work/configs" "$work/drivers" >"$work/assigned" || {
+        rm -rf "$work"
+        exit 2
+    }
+    cat "$work/assigned"
+    rm -rf "$work"
+}
+
+if [ "$list_shards" = true ]; then
+    assigned=$(assign) || exit 2
+    printf '%s\n' "$assigned" | awk '{ print $1, $2, ($2 == "config" ? $3 " " $4 : $3) }'
+    exit 0
+fi
+
+want=""
+if [ "$sharded" = true ]; then
+    count=$(awk '$1 == "shards" { print $2 }' ci-shards.txt)
+    case "$shard" in
+    */*) want=${shard%%/*} total=${shard#*/} ;;
+    *) want="" total="" ;;
+    esac
+    case "$want$total" in
+    '' | *[!0-9]*) want=0 ;;
+    esac
+    if [ "${total:-}" != "$count" ] || [ "$want" -lt 1 ] || [ "$want" -gt "$count" ]; then
+        echo "check.sh: --shard $shard: ci-shards.txt has $count shards, so give K/$count with 1 <= K <= $count" >&2
+        exit 2
+    fi
+    selected=$(assign) || exit 2
+    selected=$(printf '%s\n' "$selected" | awk -v k="$want" '$1 == k { $1 = ""; sub(/^ /, ""); print }')
+else
+    selected=$( (configs | sed 's/^/config /'; [ "$ci" = false ] || drivers | sed 's/^/driver /') )
+fi
+
+if [ "$list" = true ]; then
+    printf '%s\n' "$selected" | awk 'NF { print $1, ($1 == "config" ? $2 " " $3 : $2) }'
+    exit 0
+fi
+
+status=0
+printf '%s\n' "$selected" | awk '$1 == "config" { $1 = ""; sub(/^ /, ""); print }' | tlc_verdicts "$@" || status=1
 
 if [ "$ci" = true ]; then
-    for driver in ../drivers/acp/*/driver.ts; do
+    for name in $(printf '%s\n' "$selected" | awk '$1 == "driver" { print $2 }'); do
+        driver=$(driver_path "$name")
         echo "driver ${driver#../drivers/acp/}"
         if ! bun "$driver"; then
             echo "FAIL  ${driver#../drivers/acp/}"

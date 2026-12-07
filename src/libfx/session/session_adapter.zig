@@ -4432,6 +4432,23 @@ pub const Session = struct {
         try replay(self.source(), alloc, alloc, .start, null, ReplaySink.init(&sink));
     }
 
+    /// The count of records in the log now, the position `visitHistoryUpTo` stops at. A join
+    /// reads it in the audience hold that every commit also runs in, so it falls between turns
+    /// that hold saved, never inside one (s14a3 part 4, the join order).
+    pub fn recordCount(self: *Session) u64 {
+        return self.handle.lastSeq();
+    }
+
+    /// `visitHistory` of the log as it was at record `last_seq` (`recordCount`): no line appended
+    /// after it is read, so a turn saved while the walk runs is not handed over, and the joiner
+    /// gets it live or from the running copy instead.
+    pub fn visitHistoryUpTo(self: *Session, alloc: Allocator, last_seq: u64, visitor: anytype) !void {
+        var src = self.source();
+        src.stop_after_seq = last_seq;
+        var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
+        try replay(src, alloc, alloc, .start, null, ReplaySink.init(&sink));
+    }
+
     /// What a `visitHistory` reader does at a compaction summary. The
     /// transcript shows turns only, as v1's does, so a summary is never handed
     /// to the visitor.
@@ -5066,9 +5083,21 @@ const Source = struct {
     host: ?*BlobHost = null,
     /// Where that session kept its side files before the move.
     files_path: ?[]const u8 = null,
+    /// The last record a forward read returns (`Session.visitHistoryUpTo`); null reads to the end.
+    stop_after_seq: ?u64 = null,
 
     fn read(src: Source, sa: Allocator, from: sm.From, limit: usize) !sm.Page {
-        return src.readTo(sa, from, .forward, limit);
+        var page = try src.readTo(sa, from, .forward, limit);
+        const stop = src.stop_after_seq orelse return page;
+        var kept: usize = 0;
+        while (kept < page.entries.len and page.entries[kept].seq <= stop) kept += 1;
+        const reached = kept < page.entries.len or (kept > 0 and page.entries[kept - 1].seq == stop);
+        if (!reached) return page;
+        // The read ends at the stop: what follows it, damaged or not, is not read.
+        page.entries = page.entries[0..kept];
+        page.next = null;
+        page.damaged = false;
+        return page;
     }
 
     fn readTo(src: Source, sa: Allocator, from: sm.From, direction: sm.Direction, limit: usize) !sm.Page {
@@ -13299,6 +13328,109 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
     try visitor.expectPrompts(&.{"first"});
     try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, compaction, &visitor));
     try visitor.expectPrompts(&.{ "split", "after" });
+}
+
+/// Keeps each visited turn's prompt; `grow` commits one more turn into `session` at the first
+/// visit, so the log grows while the walk runs.
+const PromptVisitor = struct {
+    prompts: std.ArrayList([]u8) = .empty,
+    grow: ?*Session = null,
+    grown: bool = false,
+
+    pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+        try self.prompts.append(testing.allocator, try testing.allocator.dupe(u8, turn.assistant.user.text));
+        if (self.grow) |session| if (!self.grown) {
+            self.grown = true;
+            try session.commitTurn(assistantTurn("grown", "g"), types.ConversationLanguage.default());
+        };
+    }
+
+    fn expectPrompts(self: *@This(), want: []const []const u8) !void {
+        defer self.reset();
+        try testing.expectEqual(want.len, self.prompts.items.len);
+        for (self.prompts.items, want) |got, expected| try testing.expectEqualStrings(expected, got);
+    }
+
+    fn reset(self: *@This()) void {
+        for (self.prompts.items) |prompt| testing.allocator.free(prompt);
+        self.prompts.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *@This()) void {
+        self.reset();
+        self.prompts.deinit(testing.allocator);
+    }
+};
+
+test "the history visit up to a record count stops exactly at that record" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    try s.commitTurn(assistantTurn("one", "a"), language);
+    const after_one = s.recordCount();
+    try s.commitTurn(assistantTurn("two", "b"), language);
+    const after_two = s.recordCount();
+    try testing.expect(after_one < after_two);
+
+    var visitor: PromptVisitor = .{};
+    defer visitor.deinit();
+    try s.visitHistoryUpTo(testing.allocator, after_one, &visitor);
+    try visitor.expectPrompts(&.{"one"});
+    try s.visitHistoryUpTo(testing.allocator, after_two, &visitor);
+    try visitor.expectPrompts(&.{ "one", "two" });
+
+    // The record that finishes the second turn is the first stop that hands it over: the stop
+    // reads its own record, and not the one after it.
+    var finishing: u64 = after_one + 1;
+    while (finishing <= after_two) : (finishing += 1) {
+        try s.visitHistoryUpTo(testing.allocator, finishing, &visitor);
+        const handed = visitor.prompts.items.len;
+        visitor.reset();
+        if (handed == 2) break;
+    }
+    try testing.expect(finishing <= after_two);
+    try s.visitHistoryUpTo(testing.allocator, finishing - 1, &visitor);
+    try visitor.expectPrompts(&.{"one"});
+    var page = try s.handle.read(testing.allocator, .start, .forward, replay_page_lines);
+    defer page.deinit();
+    const last_read = for (page.entries) |entry| {
+        if (entry.seq == finishing) break entry;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(last_read.body.? == .item);
+    try s.visitHistoryUpTo(testing.allocator, 0, &visitor);
+    try visitor.expectPrompts(&.{});
+}
+
+test "the history visit up to a record count reads a log that grows during the walk only up to it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    // Enough turns for several pages, so the walk reads the log again after it grew.
+    const saved_turns = 2 * replay_page_lines;
+    for (0..saved_turns) |_| try s.commitTurn(assistantTurn("saved", "a"), language);
+
+    // A turn saved while the walk runs is past the recorded position, so the walk leaves it.
+    var bounded: PromptVisitor = .{ .grow = s };
+    defer bounded.deinit();
+    try s.visitHistoryUpTo(testing.allocator, s.recordCount(), &bounded);
+    try testing.expect(bounded.grown);
+    try testing.expectEqual(saved_turns, bounded.prompts.items.len);
+    for (bounded.prompts.items) |prompt| try testing.expectEqualStrings("saved", prompt);
+
+    // Without a stop, the same walk reads the turn that was saved during it.
+    var unbounded: PromptVisitor = .{ .grow = s };
+    defer unbounded.deinit();
+    try s.visitHistory(testing.allocator, &unbounded);
+    try testing.expectEqual(saved_turns + 2, unbounded.prompts.items.len);
+    try testing.expectEqualStrings("grown", unbounded.prompts.items[saved_turns + 1]);
 }
 
 test "the history visit shows every turn, even those a compaction summarized" {

@@ -872,7 +872,7 @@ pub fn Runtime(comptime App: type) type {
             arena: Allocator,
             call: ToolCall,
             display_target: ?[]const u8,
-            advertised_dynamic_tool_names: []const []const u8,
+            mcp_tool_available: bool,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
             max_read_file_bytes: usize,
@@ -882,8 +882,30 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) ![]const u8 {
+            const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            return formatToolAction(ctx, arena, call, display_target, .active, null, mcp_tool_available);
+        }
+
+        /// Whether `name` is a dynamic tool the step offered that this agent's
+        /// MCP host has now: the test `formatToolAction` words an MCP row by,
+        /// which core asks at a call's start and end for the card's facts.
+        pub fn dynamicToolAvailable(
+            app: *App,
+            agent: *AppAgent,
+            name: []const u8,
+            advertised_dynamic_tool_names: []const []const u8,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) bool {
             const ctx = tool_runtime.withAdvertisedDynamicToolNames(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .active, null);
+            if (ctx.tool_registry.lookup(name) != null) return false;
+            return mcpToolAvailable(ctx, name);
         }
 
         pub fn describeToolActionCompleted(
@@ -892,7 +914,7 @@ pub fn Runtime(comptime App: type) type {
             arena: Allocator,
             call: ToolCall,
             display_target: ?[]const u8,
-            advertised_dynamic_tool_names: []const []const u8,
+            mcp_tool_available: bool,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
             max_read_file_bytes: usize,
@@ -902,8 +924,8 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) ![]const u8 {
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .completed, null);
+            const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            return formatToolAction(ctx, arena, call, display_target, .completed, null, mcp_tool_available);
         }
 
         pub fn describeToolActionDenied(
@@ -913,7 +935,7 @@ pub fn Runtime(comptime App: type) type {
             call: ToolCall,
             display_target: ?[]const u8,
             label: []const u8,
-            advertised_dynamic_tool_names: []const []const u8,
+            mcp_tool_available: bool,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
             max_read_file_bytes: usize,
@@ -923,8 +945,8 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) ![]const u8 {
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .denied, label);
+            const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            return formatToolAction(ctx, arena, call, display_target, .denied, label, mcp_tool_available);
         }
 
         pub fn requestToolPermissionSync(
@@ -1465,6 +1487,7 @@ pub fn Runtime(comptime App: type) type {
                 // admitted with `vision` is not offered it.
                 if (!admittedTool(run, "vision")) config.provider_capabilities.vision_fallback = false;
             }
+            app_callbacks.Bindings(App).announcePrompt(agent, job.author, job.prompt, job.images);
             const process_result = agent_runtime.processAgentPrompt(&agent.session.agent, &deps, semantic_presentation, lifecycleContext(app, agent), config, job);
             try process_result;
         }
@@ -1961,6 +1984,9 @@ pub fn Runtime(comptime App: type) type {
 
 const ToolActionState = enum { active, completed, denied };
 
+/// A call's row, from the call, its display target, and whether its tool is a
+/// dynamic tool the step offered that the MCP host had (`mcp_tool_available`),
+/// the fact a card carries; no MCP state is read here.
 fn formatToolAction(
     ctx: tool_runtime.Context,
     arena: Allocator,
@@ -1968,6 +1994,7 @@ fn formatToolAction(
     display_target: ?[]const u8,
     state: ToolActionState,
     denied_label: ?[]const u8,
+    mcp_tool_available: bool,
 ) ![]const u8 {
     // A toolbox run of a built-in tool reads as a direct call of that tool,
     // as a saved call does on resume and the call fx runs for it does live.
@@ -1977,7 +2004,7 @@ fn formatToolAction(
     }
     const spec = ctx.tool_registry.lookup(call.name) orelse {
         if (dynamicMcpActionLabel(state)) |label| {
-            if (mcpToolAvailable(ctx, call.name)) {
+            if (mcp_tool_available) {
                 return formatToolActionValue(arena, label, call.name);
             }
         }
@@ -2581,27 +2608,27 @@ const FakeApp = struct {
     }
 
     pub fn describeToolAction(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) ![]const u8 {
-        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, &.{}, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, false, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
-    pub fn describeToolActionWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    pub fn describeToolActionWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, mcp_tool_available, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionCompleted(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, null, &.{}, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, null, false, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
-    pub fn describeToolActionCompletedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, display_target, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    pub fn describeToolActionCompletedWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
+        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, display_target, mcp_tool_available, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionDenied(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, label: []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, null, label, &.{}, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, null, label, false, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
-    pub fn describeToolActionDeniedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, display_target, label, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    pub fn describeToolActionDeniedWithFacts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
+        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, display_target, label, mcp_tool_available, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn permissionTargetForCall(self: *FakeApp, arena: Allocator, call: ToolCall) ![]const u8 {
@@ -3301,34 +3328,181 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     try std.testing.expect(std.mem.find(u8, mcp_action, "mcp_lookup") != null);
 
     const advertised = [_][]const u8{"mcp_lookup"};
-    const advertised_mcp_active = try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, mcp_call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    const advertised_mcp_active = try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, mcp_call, null, Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), mcp_call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     try std.testing.expectEqualStrings(
         "● Running MCP\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
         advertised_mcp_active,
     );
-    const advertised_mcp_action = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, mcp_call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    const advertised_mcp_action = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, mcp_call, null, Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), mcp_call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     try std.testing.expectEqualStrings(
         "● Ran MCP\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
         advertised_mcp_action,
     );
-    app.mcp_has_tool_calls = 0;
-    const advertised_mcp_denied = try Runtime(FakeApp).describeToolActionDenied(&app, (&app).agent(), arena, mcp_call, null, "Denied", &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
-    try std.testing.expectEqualStrings(
-        "● Denied\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
-        advertised_mcp_denied,
-    );
-    try std.testing.expectEqual(@as(usize, 0), app.mcp_has_tool_calls);
+    for ([_]bool{ true, false }) |mcp_tool_available| {
+        const advertised_mcp_denied = try Runtime(FakeApp).describeToolActionDenied(&app, (&app).agent(), arena, mcp_call, null, "Denied", mcp_tool_available, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        try std.testing.expectEqualStrings(
+            "● Denied\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
+            advertised_mcp_denied,
+        );
+    }
 
     app.mcp_name = "mcp_other";
     app.mcp_has_tool_calls = 0;
-    const unavailable_mcp_action = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, mcp_call, null, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    const unavailable_mcp_action = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, mcp_call, null, Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), mcp_call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     try std.testing.expect(std.mem.find(u8, unavailable_mcp_action, "MCP") == null);
     try std.testing.expectEqual(@as(usize, 1), app.mcp_has_tool_calls);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
-    _ = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, run_call, null, &builtin_advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    _ = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, run_call, null, Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), run_call.name, &builtin_advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     try std.testing.expectEqual(@as(usize, 0), app.mcp_has_tool_calls);
+}
+
+/// Text that came from outside fx and holds a window title, a color, a link,
+/// a clipboard write, a C1 byte, and DEL. It is valid UTF-8, so it can go
+/// into a call's JSON arguments.
+const hostile_outside_text = "a\x1b]2;T\x07b\x1b[31mc\x1b]8;;http://x.example/\x1b\\L\x1b]8;;\x1b\\d\x1b]52;c;QQ==\x07e\u{9b}f\x7fg";
+/// The same text with broken UTF-8 after it, for values that are no JSON.
+const hostile_outside_bytes = hostile_outside_text ++ "h\xffi\xc3";
+
+/// Fails when `row` holds a control byte other than fx's own SGR styling:
+/// a C0 byte, DEL, a C1 code point, an escape that is no `ESC [ … m`, or
+/// broken UTF-8.
+fn expectOnlyOwnStyling(row: []const u8) !void {
+    if (!std.unicode.utf8ValidateSlice(row)) return error.TestBrokenUtf8;
+    var index: usize = 0;
+    while (index < row.len) {
+        const byte = row[index];
+        if (byte == 0x1b) {
+            var end = index + 1;
+            if (end >= row.len or row[end] != '[') return error.TestUnexpectedEscape;
+            end += 1;
+            while (end < row.len and (std.ascii.isDigit(row[end]) or row[end] == ';' or row[end] == ':')) end += 1;
+            if (end >= row.len or row[end] != 'm') return error.TestUnexpectedEscape;
+            index = end + 1;
+            continue;
+        }
+        if (byte < 0x20 or byte == 0x7f) return error.TestUnexpectedControlByte;
+        // U+0080 to U+009F, the C1 controls, are 0xC2 then 0x80 to 0x9F.
+        if (byte == 0xc2 and index + 1 < row.len and row[index + 1] >= 0x80 and row[index + 1] <= 0x9f) {
+            return error.TestUnexpectedControlByte;
+        }
+        index += 1;
+    }
+}
+
+/// `row` without fx's own `ESC [ … m` styling, which the command highlighter
+/// also puts between the words of a value. The caller owns the result.
+fn withoutOwnStyling(arena: Allocator, row: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < row.len) {
+        if (row[index] == 0x1b and index + 1 < row.len and row[index + 1] == '[') {
+            var end = index + 2;
+            while (end < row.len and row[end] != 'm') end += 1;
+            index = end + 1;
+            continue;
+        }
+        try out.append(arena, row[index]);
+        index += 1;
+    }
+    return out.items;
+}
+
+// Every value a TUI row names comes from outside fx: the model's arguments,
+// a resolved target, a tool name an MCP server or the model chose. Once core
+// draws these rows, a raw escape in one would reach the terminal (R4.6), so
+// each branch writes the value with visible escapes and keeps fx's own SGR.
+test "the TUI's tool rows escape every value from outside fx in every state" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    app.tool_registry = test_builtin_tools.registry;
+
+    const hostile_json = try arena.print("{f}", .{std.json.fmt(hostile_outside_text, .{})});
+    const Case = struct {
+        call: ToolCall,
+        display_target: ?[]const u8 = null,
+        advertised: []const []const u8 = &.{},
+        shows_value: bool = true,
+    };
+    const advertised_hostile = [_][]const u8{hostile_outside_bytes};
+    const cases = [_]Case{
+        // The decoded argument value.
+        .{ .call = .{ .id = "args", .name = "read_file", .arguments_json = try arena.print("{{\"path\":{s}}}", .{hostile_json}) } },
+        // The display target core resolved, and the one a call carries.
+        .{ .call = .{ .id = "target", .name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}" }, .display_target = hostile_outside_bytes },
+        .{ .call = .{ .id = "resolved", .name = "read_file", .arguments_json = "{\"path\":\"notes.txt\"}", .resolved_display_target = hostile_outside_bytes } },
+        // A write's path from its arguments, and from its display target.
+        .{ .call = .{ .id = "write", .name = "write_file", .arguments_json = try arena.print("{{\"path\":{s},\"content\":\"x\"}}", .{hostile_json}) } },
+        .{ .call = .{ .id = "write_target", .name = "write_file", .arguments_json = "{\"path\":\"n.txt\",\"content\":\"x\"}" }, .display_target = hostile_outside_bytes },
+        // An MCP tool's name, and a name no spec knows.
+        .{ .call = .{ .id = "mcp", .name = hostile_outside_bytes, .arguments_json = "{}" }, .advertised = &advertised_hostile },
+        .{ .call = .{ .id = "missing", .name = hostile_outside_bytes, .arguments_json = "{}" } },
+        // A subagent's name and message, a web search, a command, and a
+        // toolbox run of a builtin tool.
+        .{ .call = .{ .id = "subagent", .name = "subagent", .arguments_json = try arena.print("{{\"request\":{{\"action\":\"message\",\"agent\":{s},\"message\":{s}}}}}", .{ hostile_json, hostile_json }) }, .shows_value = false },
+        .{ .call = .{ .id = "search", .name = "web_search", .arguments_json = try arena.print("{{\"query\":{s},\"allowed_domains\":[{s}]}}", .{ hostile_json, hostile_json }) } },
+        .{ .call = .{ .id = "command", .name = "shell", .arguments_json = try arena.print("{{\"action\":\"run\",\"command\":{s}}}", .{hostile_json}) } },
+        .{ .call = .{ .id = "toolbox", .name = "toolbox", .arguments_json = try arena.print("{{\"run\":\"read_file\",\"arguments\":{{\"path\":{s}}}}}", .{hostile_json}) } },
+    };
+    app.mcp_name = hostile_outside_bytes;
+    for (cases) |case| {
+        const mcp_tool_available = Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), case.call.name, case.advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+        const rows = [_][]const u8{
+            try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, case.call, case.display_target, mcp_tool_available, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+            try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, case.call, case.display_target, mcp_tool_available, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+            try Runtime(FakeApp).describeToolActionDenied(&app, (&app).agent(), arena, case.call, case.display_target, "Failed", mcp_tool_available, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+        };
+        for (rows) |row| {
+            expectOnlyOwnStyling(row) catch |err| {
+                std.debug.print("case {s}: row {f}\n", .{ case.call.id, std.json.fmt(row, .{}) });
+                return err;
+            };
+            if (case.shows_value and std.mem.find(u8, try withoutOwnStyling(arena, row), "\\x1b]2;T\\x07") == null) {
+                std.debug.print("case {s}: value missing in row {f}\n", .{ case.call.id, std.json.fmt(row, .{}) });
+                return error.TestExpectedVisibleValue;
+            }
+        }
+    }
+}
+
+// The TUI words a dynamic tool's row by whether the step offered it and its
+// MCP host has it: "Running MCP" while it is there, and a plain "Completed"
+// once it has gone. Its answer to core's question is that same test, so the
+// card's facts and the TUI's rows agree.
+test "the TUI's rows and its answer for a dynamic tool there at the start and gone at the end" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const advertised = [_][]const u8{"mcp_lookup"};
+    const call: ToolCall = .{ .id = "mcp", .name = "mcp_lookup", .arguments_json = "{}" };
+
+    app.mcp_name = "mcp_lookup";
+    try std.testing.expectEqualStrings(
+        "● Running MCP\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
+        try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, call, null, Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+    );
+    try std.testing.expect(Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url));
+
+    app.mcp_name = "mcp_other";
+    try std.testing.expectEqualStrings(
+        "● Completed\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m",
+        try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, call, null, Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url),
+    );
+    try std.testing.expect(!Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), call.name, &advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url));
+
+    // A name the tool registry knows is no dynamic tool, even when offered.
+    app.mcp_name = "shell";
+    const shell_advertised = [_][]const u8{"shell"};
+    try std.testing.expect(!Runtime(FakeApp).dynamicToolAvailable(&app, (&app).agent(), "shell", &shell_advertised, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url));
 }
 
 test "app agent runtime formats registered tool labels from context registry" {

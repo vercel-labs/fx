@@ -3488,6 +3488,7 @@ const LateTargetResolution = enum {
 const NotExecutedReason = struct {
     result_kind: []const u8,
     model_output: []const u8,
+    cause: types.NotExecutedCause,
 };
 
 fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedReason {
@@ -3496,28 +3497,63 @@ fn lateTargetNotExecutedReason(resolution: LateTargetResolution) ?NotExecutedRea
         .scoped_instructions_pending => .{
             .result_kind = "scoped_instructions_pending",
             .model_output = types.scoped_instructions_pending_tool_result_output,
+            .cause = .scoped_instructions_pending,
         },
         .target_changed => .{
             .result_kind = "applicable_targets_changed",
             .model_output = types.target_changed_tool_result_output,
+            .cause = .target_changed,
         },
         .target_unavailable => .{
             .result_kind = "applicable_targets_unavailable",
             .model_output = types.target_unavailable_tool_result_output,
+            .cause = .target_unavailable,
         },
         .file_mutation_target_changed => .{
             .result_kind = "file_mutation_target_changed",
             .model_output = types.file_mutation_target_changed_tool_result_output,
+            .cause = .file_mutation_target_changed,
         },
         .non_file_mutation => .{
             .result_kind = "not_file_mutation",
             .model_output = types.non_file_mutation_tool_result_output,
+            .cause = .not_file_mutation,
         },
         .file_mutation_decode_failed => .{
             .result_kind = "file_mutation_decode_failed",
             .model_output = types.deferred_tool_result_output,
+            .cause = .file_mutation_decode_failed,
         },
     };
+}
+
+/// Why a subagent's call does not run when its current permissions deny it
+/// or cannot be read (`liveAuthorityRejectsExecution`).
+fn liveAuthorityNotExecutedReason(decision: runtime_deps.LiveToolAuthorityDecision) NotExecutedReason {
+    return .{
+        .result_kind = if (decision == .deny) "live_authority_denied" else "live_authority_unavailable",
+        .model_output = types.deferred_tool_result_output,
+        .cause = if (decision == .deny) .live_authority_denied else .live_authority_unavailable,
+    };
+}
+
+test "each reason fx does not run a prepared call names its cause" {
+    const late = [_]struct { resolution: LateTargetResolution, cause: types.NotExecutedCause }{
+        .{ .resolution = .scoped_instructions_pending, .cause = .scoped_instructions_pending },
+        .{ .resolution = .target_changed, .cause = .target_changed },
+        .{ .resolution = .target_unavailable, .cause = .target_unavailable },
+        .{ .resolution = .file_mutation_target_changed, .cause = .file_mutation_target_changed },
+        .{ .resolution = .non_file_mutation, .cause = .not_file_mutation },
+        .{ .resolution = .file_mutation_decode_failed, .cause = .file_mutation_decode_failed },
+    };
+    try std.testing.expectEqual(std.enums.values(LateTargetResolution).len - 1, late.len);
+    try std.testing.expect(lateTargetNotExecutedReason(.may_run) == null);
+    for (late) |case| {
+        const reason = lateTargetNotExecutedReason(case.resolution).?;
+        try std.testing.expectEqual(@as(?types.NotExecutedCause, case.cause), reason.cause);
+    }
+    try std.testing.expectEqual(@as(?types.NotExecutedCause, .live_authority_denied), liveAuthorityNotExecutedReason(.deny).cause);
+    try std.testing.expectEqual(@as(?types.NotExecutedCause, .live_authority_unavailable), liveAuthorityNotExecutedReason(.unavailable).cause);
 }
 
 fn staleLateTargetResolution(freshness: PreparedCallFreshness) LateTargetResolution {
@@ -3641,7 +3677,7 @@ fn settleFailedContextGate(
             settlement_arena,
             turn_id,
             call,
-            "Failed",
+            .failed,
             advertised_dynamic_tool_names,
         ) catch |settlement_error| {
             debug_trace.logf(
@@ -3908,16 +3944,16 @@ fn appendNotExecutedToolResult(
     within_turn_suffix: *std.ArrayList(ChatMessage),
     completed_tool_names: *std.ArrayList([]u8),
     batch: *runtime_tool_batch.StepBatchState,
-    result_kind: []const u8,
-    model_output: []const u8,
+    not_executed: NotExecutedReason,
 ) !void {
-    _ = try provisional_statuses.settleAdmittedCall(
+    const model_output = not_executed.model_output;
+    _ = try provisional_statuses.settleNotExecutedCall(
         deps,
         provisional_alloc,
         arena,
         turn_id,
         call,
-        types.deferred_tool_result_output,
+        not_executed.cause,
         advertised_dynamic_tool_names,
     );
     debug_trace.eventf(
@@ -3925,7 +3961,7 @@ fn appendNotExecutedToolResult(
         "execution_result",
         step_ctx,
         "call_id={s} name={s} result_kind={s} model_output_bytes={d}",
-        .{ call.id, call.name, result_kind, model_output.len },
+        .{ call.id, call.name, not_executed.result_kind, model_output.len },
     );
     try runtime_tool_batch.appendToolResultContent(
         arena,
@@ -4309,7 +4345,7 @@ fn finishPendingParallelCancelled(
             call,
             started,
             null,
-            "Cancelled",
+            .cancelled,
             advertised_dynamic_tool_names,
         );
     }
@@ -4420,7 +4456,7 @@ fn finishPendingCancelledCalls(
             call,
             false,
             null,
-            "Cancelled",
+            .cancelled,
             advertised_dynamic_tool_names,
         );
     }
@@ -13388,7 +13424,7 @@ fn processQueuedPromptLoop(
                             reason,
                             permission_outcome,
                         );
-                        parallel_status_terminalized[group_index] = try stream_ctx.provisional_statuses.finishDeniedCall(
+                        parallel_status_terminalized[group_index] = try stream_ctx.provisional_statuses.finishPermissionDeniedCall(
                             deps,
                             stream_ctx.alloc,
                             arena,
@@ -13396,7 +13432,7 @@ fn processQueuedPromptLoop(
                             parallel_call,
                             parallel_status_started[group_index],
                             null,
-                            runtime_tool_admission.permissionDeniedStatusLabel(reason),
+                            reason,
                             advertised_dynamic_tool_names,
                         );
                         tool_dispatch.traceDeniedWebSearch(step_ctx, parallel_call, reason);
@@ -14210,8 +14246,7 @@ fn processQueuedPromptLoop(
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
-                    not_executed.result_kind,
-                    not_executed.model_output,
+                    not_executed,
                 );
                 continue;
             }
@@ -14278,11 +14313,7 @@ fn processQueuedPromptLoop(
                         &within_turn_suffix,
                         &completed_tool_names,
                         &step_batch,
-                        if (decided.decision == .deny)
-                            "live_authority_denied"
-                        else
-                            "live_authority_unavailable",
-                        types.deferred_tool_result_output,
+                        liveAuthorityNotExecutedReason(decided.decision),
                     );
                     continue;
                 }
@@ -14435,7 +14466,7 @@ fn processQueuedPromptLoop(
                     execution_call,
                     status_started,
                     tool_display_target,
-                    "Cancelled",
+                    .cancelled,
                     advertised_dynamic_tool_names,
                 );
                 try finishPendingCancelledCalls(
@@ -14537,7 +14568,7 @@ fn processQueuedPromptLoop(
                         execution_call,
                         status_started,
                         tool_display_target,
-                        "Cancelled",
+                        .cancelled,
                         advertised_dynamic_tool_names,
                     );
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
@@ -14665,7 +14696,7 @@ fn processQueuedPromptLoop(
                         advertised_dynamic_tool_names,
                     );
                 }
-                _ = try stream_ctx.provisional_statuses.finishDeniedCall(
+                _ = try stream_ctx.provisional_statuses.finishPermissionDeniedCall(
                     deps,
                     stream_ctx.alloc,
                     call_allocator,
@@ -14673,7 +14704,7 @@ fn processQueuedPromptLoop(
                     execution_call,
                     status_started,
                     tool_display_target,
-                    runtime_tool_admission.permissionDeniedStatusLabel(reason),
+                    reason,
                     advertised_dynamic_tool_names,
                 );
                 tool_dispatch.traceDeniedWebSearch(step_ctx, tool_call, reason);
@@ -14849,7 +14880,7 @@ fn processQueuedPromptLoop(
                     execution_call,
                     status_started,
                     tool_display_target,
-                    "Cancelled",
+                    .cancelled,
                     advertised_dynamic_tool_names,
                 );
                 try finishPendingCancelledCalls(

@@ -22,6 +22,7 @@ const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const model_cache_runtime = @import("model_cache_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const types = @import("shared").types;
@@ -428,7 +429,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             );
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) {
-                    projection.models = render_input.modelMenuProjection(&app.model_cache);
+                    projection.models = render_input.modelMenuProjection(model_cache_runtime.heldBy(app));
                     _ = app.model_cache.menu.moveVisibleItems(
                         delta,
                         @max(
@@ -477,7 +478,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             _ = app.model_cache.menu.moveVisibleItems(
                 delta,
                 model_menu_presentation.visibleNavigationItemsForBudget(
-                    render_input.modelMenuProjection(&app.model_cache),
+                    render_input.modelMenuProjection(model_cache_runtime.heldBy(app)),
                     try inlineMenuRowBudget(app, agent, model_menu_presentation.max_inline_rows),
                 ),
             );

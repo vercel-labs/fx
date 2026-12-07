@@ -5,6 +5,7 @@ const profile_shortcuts = @import("../config/profile_shortcuts.zig");
 const debug_trace = @import("shared").debug_trace;
 const io_mod = @import("shared").io;
 const provider_runtime = @import("provider_runtime.zig");
+const model_cache_runtime = @import("model_cache_runtime.zig");
 const session_commands = @import("session_commands.zig");
 
 /// The personal shortcut map held by the app, and the profile stamp it was
@@ -163,7 +164,7 @@ pub fn Runtime(comptime App: type) type {
         /// check. Without a loaded catalog, no model is known to exist.
         fn modelInCatalog(app: *App, model: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
-            if (comptime !@hasDecl(@TypeOf(app.model_cache), "catalogModelCompletion")) return false;
+            if (comptime !@hasDecl(model_cache_runtime.HeldType(@FieldType(App, "model_cache")), "catalogModelCompletion")) return false;
             return app.model_cache.catalogModelCompletion(model) != null;
         }
 

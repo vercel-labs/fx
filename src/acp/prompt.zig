@@ -43,6 +43,7 @@ const frame_writer = @import("../protocol/libfx/writer.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const turn_updates = @import("../protocol/libfx/turn_updates.zig");
+const turn_sink = @import("../protocol/libfx/sink.zig");
 const turn_messages = @import("../protocol/libfx/turn_messages.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
@@ -3021,6 +3022,7 @@ fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
             .describe_tool_action = describeToolAction,
             .describe_tool_action_completed = describeToolActionCompleted,
             .describe_tool_action_denied = describeToolActionDenied,
+            .dynamic_tool_available = dynamicToolAvailableHook,
             // Bound on every turn: a member that does not list session.compaction still gets the done line.
             .compaction_activity = .{
                 .begin = compactionBegin,
@@ -3263,10 +3265,10 @@ fn resolveModelCapabilities(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
-    server.lockCatalog(ctx.host);
-    defer server.unlockCatalog(ctx.host);
-    return ctx.host.capability_resolver.resolveWithin(
+    // The load's wait holds no lock: the catalog lock covers only the catalog's reads and changes.
+    return ctx.host.capability_resolver.resolveWithinLocked(
         ctx.host.alloc,
+        &ctx.host.catalog_mutex,
         bundle.model_catalog orelse return bundle.fallbackModelCapabilities(model),
         .{
             .access = credentials.catalogAccessForCredentialAndAccount(
@@ -3297,10 +3299,9 @@ fn resolveModelOverride(
     const bundle = ctx.turn.providerSet(ctx.host).select(ctx.turn.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
-    server.lockCatalog(ctx.host);
-    defer server.unlockCatalog(ctx.host);
-    _ = ctx.host.capability_resolver.resolveWithin(
+    _ = ctx.host.capability_resolver.resolveWithinLocked(
         ctx.host.alloc,
+        &ctx.host.catalog_mutex,
         catalog_provider,
         .{
             .access = credentials.catalogAccessForCredentialAndAccount(
@@ -3316,6 +3317,8 @@ fn resolveModelOverride(
         bundle.fallbackModelCapabilities(raw_model),
         gateway_provider.catalog_connect_wait_ms,
     ) catch return .no_catalog;
+    server.lockCatalog(ctx.host);
+    defer server.unlockCatalog(ctx.host);
     const entries = ctx.host.capability_resolver.catalogEntries() orelse return .no_catalog;
     var ids = try gateway_model_catalog.projectModelIds(alloc, entries);
     defer {
@@ -3684,19 +3687,32 @@ fn writePermissionOption(
     try writer.writeByte('}');
 }
 
-fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .is_available_dynamic_mcp_tool = mcp_tool_available,
         .command_placement = call.command_placement,
     });
 }
 
 fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // A wait, or a status that names no agent, concerns every subagent this
+    // session runs, so its row names them as its host lists them now, as the
+    // TUI's does: `waiting for reviewer, builder`.
+    if (try tool_presentation.subagentRoster(call)) |roster| {
+        const subagent_host = ctx.session.subagent_host orelse return null;
+        return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => blk: {
+                debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={s}", .{ call.id, @errorName(err) });
+                break :blk null;
+            },
+        };
+    }
     const main_record = server.holdMain(ctx.session);
     defer main_record.drop();
     return tool_presentation.resolveTerminalDisplayTarget(
@@ -3717,29 +3733,35 @@ fn resolveCommandPlacement(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall
     return tool_admission.runCommandPlacement(tool_ctx.admissionInput(), arena, call);
 }
 
-fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, mcp_tool_available: bool) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .is_available_dynamic_mcp_tool = mcp_tool_available,
         .command_placement = call.command_placement,
     });
 }
 
-fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, mcp_tool_available: bool) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .{ .stopped = label })) |line| return line;
     const action = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .is_available_dynamic_mcp_tool = mcp_tool_available,
         .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+/// Core's question for a card's facts: the same test the describe hooks word an MCP row by.
+fn dynamicToolAvailableHook(raw_ctx: *anyopaque, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return lifecycleDynamicMcpToolAvailable(ctx, name, advertised_dynamic_tool_names);
 }
 
 fn lifecycleDynamicMcpToolAvailable(ctx: *AcpContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
@@ -3897,7 +3919,7 @@ fn publishCommittedFileHandoff(
         .path = handoff.tracker.raw_path,
         .old_text = handoff.tracker.previous_content,
         .new_text = view.after_content,
-    })) return .{ .diff = .skipped, .tracker = .skipped };
+    }, handoff.display_source_path)) return .{ .diff = .skipped, .tracker = .skipped };
     return .{ .diff = .published, .tracker = .skipped };
 }
 
@@ -3937,24 +3959,7 @@ fn recordToolCallRejected(
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    // A card gets one final update. A call named like a provider search is
-    // finished from the terminal lifecycle event, under the id it streamed
-    // with, before this hook runs.
-    if (ctx.updates.finalUpdateSent(call.id)) return;
-    if (call.provisional_id) |provisional_id| {
-        if (ctx.updates.finalUpdateSent(provisional_id)) return;
-    }
-    const acp_id = try pendingToolCallId(ctx, arena, call);
-    ctx.updates.sendToolCallErrorWithCommandResult(
-        acp_id,
-        toolUpdateContentText(.{
-            .status = .failure,
-            .model_output = model_output,
-            .display_output = display_output,
-        }),
-        command_result_json,
-    ) catch {};
+    try recordUnrunCall(raw_ctx, arena, .rejected, call, model_output, display_output, command_result_json);
 }
 
 fn recordToolCallFailed(
@@ -3965,17 +3970,30 @@ fn recordToolCallFailed(
     display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
+    try recordUnrunCall(raw_ctx, arena, .failed, call, model_output, display_output, command_result_json);
+}
+
+/// A call that never ran: its card's failed update (`turn_messages.finishUnrunCall`). A call
+/// named like a provider search is finished from the terminal lifecycle event, under the id it
+/// streamed with, before a rejection's hook runs.
+fn recordUnrunCall(
+    raw_ctx: *anyopaque,
+    arena: Allocator,
+    how: turn_messages.UnrunCall,
+    call: ToolCall,
+    model_output: []const u8,
+    display_output: ?[]const u8,
+    command_result_json: ?[]const u8,
+) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const acp_id = try pendingToolCallId(ctx, arena, call);
-    ctx.updates.sendToolCallErrorWithCommandResult(
-        acp_id,
-        toolUpdateContentText(.{
-            .status = .failure,
-            .model_output = model_output,
-            .display_output = display_output,
-        }),
-        command_result_json,
-    ) catch {};
+    if (how == .rejected) {
+        if (ctx.updates.finalUpdateSent(call.id)) return;
+        if (call.provisional_id) |provisional_id| {
+            if (ctx.updates.finalUpdateSent(provisional_id)) return;
+        }
+    }
+    if (ctx.cardIsNew(call.id)) try ctx.rememberCardIdentity(arena, call);
+    try turn_messages.finishUnrunCall(&ctx.updates, ctx.messageHost(), arena, how, call, model_output, display_output, command_result_json);
 }
 
 fn propagateHistoryTurn(raw_ctx: *anyopaque, turn: HistoryTurn) !void {
@@ -5594,6 +5612,68 @@ test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
     try std.testing.expectEqualStrings("call_unknown", try pendingToolCallId(&ctx, alloc, call));
+}
+
+/// Changes a session's permission mode as `session/set_mode` does, under
+/// `subagent_authority_mutex`, back and forth until told to stop.
+const PermissionModeChanger = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    changes: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *PermissionModeChanger) void {
+        var ask = true;
+        while (!self.stop.load(.seq_cst)) : (ask = !ask) {
+            {
+                self.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer self.host.subagent_authority_mutex.unlock(io_mod.getIo());
+                self.session.permission_mode = if (ask) .ask else .auto;
+            }
+            _ = self.changes.fetchAdd(1, .seq_cst);
+        }
+    }
+};
+
+test "a turn with no captured permission mode reads the session's mode under the lock that session/set_mode writes it under" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    // With no mode captured at the turn's start, permissionMode() reads the
+    // session's mode now, while session/set_mode can change it on another thread.
+    try std.testing.expectEqual(@as(?PermissionMode, null), ctx.captured_permission_mode);
+
+    var changer = PermissionModeChanger{ .host = state.host, .session = session };
+    const thread = try std.Thread.spawn(.{}, PermissionModeChanger.run, .{&changer});
+    defer {
+        changer.stop.store(true, .seq_cst);
+        thread.join();
+    }
+    while (changer.changes.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    // The reads overlap the changes until both modes were seen. Without the lock,
+    // TSan reports the race between them (c3a2abe796).
+    var saw_ask = false;
+    var saw_auto = false;
+    const deadline = io_mod.milliTimestamp() + 5_000;
+    while (!(saw_ask and saw_auto) and io_mod.milliTimestamp() < deadline) {
+        switch (ctx.permissionMode()) {
+            .ask => saw_ask = true,
+            .auto => saw_auto = true,
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expect(saw_ask and saw_auto);
 }
 
 test "FXC-2586: ResumeRerun passes OutOfMemory up when its card cannot be announced" {
@@ -7259,7 +7339,7 @@ test "another client's initialize starts the catalog's first load under the cata
     const thread = try std.Thread.spawn(.{}, ConnectLoop.run, .{&loop});
     while (loop.done.load(.seq_cst) < states.len and !loop.failed.load(.seq_cst)) {
         // Each refresh is due, so each one adopts a new catalog under the catalog lock.
-        try server.refreshModelCatalogForOptions(&first, session);
+        try server.loadCatalogForSession(&first, session);
     }
     thread.join();
     defer loop.deinit();
@@ -7351,6 +7431,694 @@ test "a turn keeps the custom providers it started with while session/set_config
     try std.testing.expect(!reader.failed.load(.seq_cst));
 }
 
+/// Blocks until `flag` is set or `limit_ms` passes, and says which.
+fn awaitFlagForCatalogTest(flag: *const std.atomic.Value(bool), limit_ms: i64) bool {
+    const started_ms = gateway_model_catalog.clockMs();
+    while (!flag.load(.seq_cst)) {
+        if (gateway_model_catalog.clockMs() - started_ms >= limit_ms) return false;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Joins `thread` once `done` is set. A thread still running at `limit_ms` ends
+/// the test process with a message, so no test waits without a deadline.
+fn joinCatalogThreadWithin(thread: std.Thread, done: *const std.atomic.Value(bool), limit_ms: i64) void {
+    if (!awaitFlagForCatalogTest(done, limit_ms)) {
+        std.debug.panic("a catalog test thread still ran after {d} ms", .{limit_ms});
+    }
+    thread.join();
+}
+
+/// A Gateway catalog for the catalog-wait tests. Once `armed`, its load connects
+/// at once and holds its answer until `release` is set. Every load is due,
+/// because the refresh interval is 0.
+const GatedCatalogForTest = struct {
+    armed: std.atomic.Value(bool) = .init(false),
+    connected: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
+
+    fn fetch(raw: ?*anyopaque, alloc: Allocator, input: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+        const self: *GatedCatalogForTest = @ptrCast(@alignCast(raw.?));
+        if (self.armed.load(.seq_cst)) {
+            if (input.connected) |connected| connected.store(true, .release);
+            self.connected.store(true, .seq_cst);
+            while (!self.release.load(.seq_cst)) {
+                if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+        }
+        var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+        errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+        const id = try alloc.dupe(u8, "openai/gpt-5.5");
+        errdefer alloc.free(id);
+        const model_type = try alloc.dupe(u8, "language");
+        errdefer alloc.free(model_type);
+        try entries.append(alloc, .{ .id = id, .model_type = model_type });
+        return .{ .catalog = entries };
+    }
+};
+
+/// Sends `session/new` on one connection, on its own thread.
+const NewSessionForCatalogTest = struct {
+    state: *server.ServerState,
+    cwd: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *NewSessionForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{self.cwd}) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/new", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// Sends `session/set_config_option` for `provider` on one session, on its own thread.
+const SwitchProviderForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SwitchProviderForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"local\"}}", .{self.session_id}) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// Keeps the frames one connection writes, for a test to print on failure.
+const FrameCaptureForCatalogTest = struct {
+    alloc: Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) !void {
+        const self: *FrameCaptureForCatalogTest = @ptrCast(@alignCast(raw.?));
+        try self.buf.appendSlice(self.alloc, frame);
+    }
+};
+
+/// The configured provider the catalog-wait tests switch to: its catalog answers
+/// with a model name no gated load returns.
+const ConfiguredCatalogForTest = struct {
+    fn bundle(_: ?*anyopaque, _: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
+        return .{ .model_catalog = .{ .fetch_fn = fresh, .reports_connection = true, .refresh_interval_ms = 0 } };
+    }
+
+    fn fresh(_: ?*anyopaque, alloc: Allocator, _: gateway_model_catalog.FetchInput) Allocator.Error!gateway_model_catalog.ProviderResult {
+        var entries: std.ArrayList(gateway_model_catalog.ModelCatalogEntry) = .empty;
+        errdefer gateway_model_catalog.freeModelCatalog(alloc, &entries);
+        const id = try alloc.dupe(u8, "openai/fresh");
+        errdefer alloc.free(id);
+        const model_type = try alloc.dupe(u8, "language");
+        errdefer alloc.free(model_type);
+        try entries.append(alloc, .{ .id = id, .model_type = model_type });
+        return .{ .catalog = entries };
+    }
+};
+
+/// The configured provider whose catalog fetch is gated, so a switch to it waits on the fetch.
+const GatedConfiguredForTest = struct {
+    fn bundle(raw: ?*anyopaque, _: *const @import("../libfx/model/model.zig").configured_provider.Definition) provider_set.Bundle {
+        return .{ .model_catalog = .{ .context = raw, .fetch_fn = GatedCatalogForTest.fetch, .reports_connection = true, .refresh_interval_ms = 0 } };
+    }
+};
+
+/// Sends `session/set_config_option` for `provider` on a session, on its own thread,
+/// with the value the session already has: it takes the session's settings and answers.
+const SameProviderForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    value: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *SameProviderForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"provider\",\"value\":\"{s}\"}}", .{ self.session_id, self.value }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "an unrelated request on another connection does not wait for a catalog load in flight" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    // The second connection's session is opened before the gate closes.
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The first connection's load for the Gateway key is gated.
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    // An unrelated request on the second connection, for another session, must answer at once.
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_load = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_load) return error.UnrelatedRequestWaitedForLoad;
+    if (first_new.failed.load(.seq_cst) or unrelated.failed.load(.seq_cst)) return error.SessionNewFailed;
+}
+
+/// Runs `ProviderProfileFixture.connect`, which sends `initialize`, on its own thread.
+const ConnectForCatalogTest = struct {
+    fixture: *ProviderProfileFixture,
+    state: *server.ServerState,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConnectForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        self.fixture.connect(std.testing.allocator, self.state) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// A session/set_config_option for any config id, as the catalog-wait tests drive it.
+const ConfigForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    config_id: []const u8,
+    value: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *ConfigForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"configId\":\"{s}\",\"value\":\"{s}\"}}", .{ self.session_id, self.config_id, self.value }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/set_config_option", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+/// A turn's model capability lookup, as the turn makes it, on its own thread.
+const TurnCapabilitiesForCatalogTest = struct {
+    host: *server.Host,
+    session: *server.ActiveSessionState,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *TurnCapabilitiesForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var turn_settings = TurnSettings.capture(alloc, self.session) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer turn_settings.deinit(alloc);
+        var ctx = AcpContext{
+            .alloc = alloc,
+            .host = self.host,
+            .session = self.session,
+            .turn = &turn_settings,
+            .session_id = "session_1",
+            .updates = turnUpdates(alloc, self.session, "session_1"),
+        };
+        defer ctx.deinitPublishedToolCalls();
+        _ = resolveModelCapabilities(&ctx, alloc, "openai/gpt-5.5") catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "a catalog load whose thread cannot start is fetched by its own request, and an unrelated request answers during that fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The first connection's load is the first load, and its thread cannot start.
+    gateway_provider.test_load_spawn_fails = true;
+    defer gateway_provider.test_load_spawn_fails = false;
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_fetch = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_fetch) return error.UnrelatedRequestWaitedForFetch;
+    if (first_new.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const entries = fixture.host.capability_resolver.catalogEntries() orelse return error.ListNotLoaded;
+    if (entries.len != 1 or !std.mem.eql(u8, entries[0].id, "openai/gpt-5.5")) return error.ListNotLoaded;
+}
+
+test "a config change joins a cold catalog load in flight and lists its models" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold: its list is dropped, so the first connection's load is the first load.
+    fixture.host.capability_resolver.state = .idle;
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    second.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+    var config = ConfigForCatalogTest{ .state = &second, .session_id = second_session.session_id, .config_id = "fast", .value = "false" };
+    const config_thread = try std.Thread.spawn(.{}, ConfigForCatalogTest.run, .{&config});
+    const answered_during_load = awaitFlagForCatalogTest(&config.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(config_thread, &config.done, 5_000);
+    if (answered_during_load) return error.ConfigChangeDidNotJoinColdLoad;
+    if (config.failed.load(.seq_cst)) return error.ConfigChangeFailed;
+    if (std.mem.find(u8, reply.buf.items, "openai/gpt-5.5") == null) return error.ConfigReplyMissingModels;
+}
+
+test "an unrelated request answers while initialize waits for the first catalog load" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+    var opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold, and the start override makes initialize read it, so initialize waits for the first load.
+    fixture.host.capability_resolver.state = .idle;
+    fixture.host.cfg.effort_override = "high";
+    gated.armed.store(true, .seq_cst);
+    var first: server.ServerState = undefined;
+    var connect = ConnectForCatalogTest{ .fixture = &fixture, .state = &first };
+    const connect_thread = try std.Thread.spawn(.{}, ConnectForCatalogTest.run, .{&connect});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(connect_thread, &connect.done, 5_000);
+        return error.InitializeNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_wait = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    const initialize_still_waiting = !connect.done.load(.seq_cst);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(connect_thread, &connect.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!initialize_still_waiting) return error.InitializeDidNotWait;
+    if (!answered_during_wait) return error.UnrelatedRequestWaitedForInitialize;
+    first.deinit();
+}
+
+test "an unrelated request answers while a turn waits for its model capabilities from a cold catalog" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    var opened = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&opened});
+    joinCatalogThreadWithin(opened_thread, &opened.done, 5_000);
+    if (opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const first_session = server.firstSession(&first) orelse return error.SessionNewFailed;
+    var second_opened = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const second_opened_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&second_opened});
+    joinCatalogThreadWithin(second_opened_thread, &second_opened.done, 5_000);
+    if (second_opened.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const second_session = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    // The catalog is cold: the turn's lookup makes the first load, and it waits for it.
+    fixture.host.capability_resolver.state = .idle;
+    gated.armed.store(true, .seq_cst);
+    var turn = TurnCapabilitiesForCatalogTest{ .host = &fixture.host, .session = first_session };
+    const turn_thread = try std.Thread.spawn(.{}, TurnCapabilitiesForCatalogTest.run, .{&turn});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(turn_thread, &turn.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var unrelated = SameProviderForCatalogTest{ .state = &second, .session_id = second_session.session_id, .value = "gateway" };
+    const unrelated_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&unrelated});
+    const answered_during_wait = awaitFlagForCatalogTest(&unrelated.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(turn_thread, &turn.done, 5_000);
+    joinCatalogThreadWithin(unrelated_thread, &unrelated.done, 5_000);
+    if (!answered_during_wait) return error.UnrelatedRequestWaitedForTurn;
+    if (turn.failed.load(.seq_cst)) return error.TurnCapabilitiesFailed;
+}
+
+test "a provider switch during a catalog load neither waits for the load nor is overwritten by it" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // The configured provider needs a saved model; a default provider stays the Gateway.
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = ConfiguredCatalogForTest.bundle;
+    fixture.host.cfg.provider_set = catalog_set;
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var second: server.ServerState = undefined;
+    try fixture.connect(alloc, &second);
+    defer second.deinit();
+
+    // The session that switches its provider is opened before the gate closes.
+    var second_new = NewSessionForCatalogTest{ .state = &second, .cwd = fixture.workspace };
+    const second_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&second_new});
+    joinCatalogThreadWithin(second_thread, &second_new.done, 5_000);
+    if (second_new.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const switching = server.firstSession(&second) orelse return error.SessionNewFailed;
+
+    gated.armed.store(true, .seq_cst);
+    var first_new = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const first_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&first_new});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+        return error.FirstLoadNeverConnected;
+    }
+
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    second.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &second, .session_id = switching.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    // The switch must finish while the first load still waits.
+    const switched_during_load = awaitFlagForCatalogTest(&switch_answer.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(first_thread, &first_new.done, 5_000);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    if (!switched_during_load) return error.ProviderSwitchWaitedForLoad;
+    if (switch_answer.failed.load(.seq_cst)) return error.ProviderSwitchFailed;
+    if (switching.provider != .configured) {
+        std.debug.print("switch reply: {s}\n", .{reply.buf.items});
+        return error.ProviderSwitchDidNotApply;
+    }
+    // The first load's gateway answer must not replace the switched provider's catalog.
+    const installed = fixture.host.capability_resolver.catalogEntries() orelse return error.StaleLoadOverwroteSwitchedCatalog;
+    if (!std.mem.eql(u8, installed[0].id, "openai/fresh")) return error.StaleLoadOverwroteSwitchedCatalog;
+    // The switch's own answer lists the new provider's models, not the gated load's.
+    if (std.mem.find(u8, reply.buf.items, "openai/fresh") == null) {
+        std.debug.print("switch reply: {s}\n", .{reply.buf.items});
+        return error.SwitchAnswerMissingNewModels;
+    }
+}
+
+test "a provider switch that fetches its catalog does not hold its session's settings through the fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = GatedConfiguredForTest.bundle;
+    catalog_set.configured_context = &gated;
+    fixture.host.cfg.provider_set = catalog_set;
+    var first: server.ServerState = undefined;
+    try fixture.connect(alloc, &first);
+    defer first.deinit();
+    var created = NewSessionForCatalogTest{ .state = &first, .cwd = fixture.workspace };
+    const created_thread = try std.Thread.spawn(.{}, NewSessionForCatalogTest.run, .{&created});
+    joinCatalogThreadWithin(created_thread, &created.done, 5_000);
+    if (created.failed.load(.seq_cst)) return error.SessionNewFailed;
+    const session = server.firstSession(&first) orelse return error.SessionNewFailed;
+
+    // The switch's catalog fetch is the next one, and it waits on the gate.
+    gated.armed.store(true, .seq_cst);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &first, .session_id = session.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+        return error.SwitchFetchNeverConnected;
+    }
+
+    // Another request on the same session reads its settings while the fetch waits.
+    var same = SameProviderForCatalogTest{ .state = &first, .session_id = session.session_id, .value = "gateway" };
+    const same_thread = try std.Thread.spawn(.{}, SameProviderForCatalogTest.run, .{&same});
+    const answered_during_fetch = awaitFlagForCatalogTest(&same.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    joinCatalogThreadWithin(same_thread, &same.done, 5_000);
+    if (!answered_during_fetch) return error.SameSessionRequestWaitedForFetch;
+    if (switch_answer.failed.load(.seq_cst) or same.failed.load(.seq_cst)) return error.SwitchOrSameRequestFailed;
+}
+
+/// Opens a Gateway session on `state` that another connection can load.
+fn openSharedGatewaySessionForCatalogTest(state: *server.ServerState, alloc: Allocator) !*server.ActiveSessionState {
+    const session_id = try alloc.dupe(u8, "session_shared");
+    errdefer alloc.free(session_id);
+    const model = try alloc.dupe(u8, "openai/gpt-5.5");
+    errdefer alloc.free(model);
+    return server.openSession(state, .{
+        .session_id = session_id,
+        .model = model,
+        .mode = "normal",
+        .workspace_root = &.{},
+        .api_key = &.{},
+        .agent_step_limit = 4,
+        .max_tool_result_bytes = 1024 * 1024,
+        .fast_mode = false,
+        .ultrafast_mode = true,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 8 },
+    }, null);
+}
+
+/// Sends `session/load` for a session another connection has open, on its own thread.
+const FollowForCatalogTest = struct {
+    state: *server.ServerState,
+    session_id: []const u8,
+    cwd: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *FollowForCatalogTest) void {
+        defer self.done.store(true, .seq_cst);
+        const alloc = std.testing.allocator;
+        const params = alloc.print("{{\"sessionId\":\"{s}\",\"cwd\":\"{s}\",\"mcpServers\":[]}}", .{ self.session_id, self.cwd }) catch {
+            self.failed.store(true, .seq_cst);
+            return;
+        };
+        defer alloc.free(params);
+        var msg = jsonrpc.Message{ .id = .{ .integer = 5 }, .method = "session/load", .params_raw = params };
+        server.dispatch(self.state, alloc, &msg) catch self.failed.store(true, .seq_cst);
+    }
+};
+
+test "a follower connection's session/load does not wait for a provider switch's catalog fetch" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: ProviderProfileFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
+        \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
+    });
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    var gated = GatedCatalogForTest{};
+    var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
+        .context = &gated,
+        .fetch_fn = GatedCatalogForTest.fetch,
+        .reports_connection = true,
+        .refresh_interval_ms = 0,
+    } });
+    catalog_set.configured_fn = GatedConfiguredForTest.bundle;
+    catalog_set.configured_context = &gated;
+    fixture.host.cfg.provider_set = catalog_set;
+    var owner: server.ServerState = undefined;
+    try fixture.connect(alloc, &owner);
+    defer owner.deinit();
+    owner.connection_id = 1;
+    var follower: server.ServerState = undefined;
+    try fixture.connect(alloc, &follower);
+    defer follower.deinit();
+    follower.connection_id = 2;
+    var reply = FrameCaptureForCatalogTest{ .alloc = alloc };
+    defer reply.buf.deinit(alloc);
+    follower.writer = frame_writer.Writer.initCallback(&reply, FrameCaptureForCatalogTest.write);
+
+    // The owner opens the session the way a shared session is opened, so a follower can load it.
+    const session = try openSharedGatewaySessionForCatalogTest(&owner, alloc);
+
+    // The owner's switch fetches the configured catalog, and the fetch waits on the gate.
+    gated.armed.store(true, .seq_cst);
+    var switch_answer = SwitchProviderForCatalogTest{ .state = &owner, .session_id = session.session_id };
+    const switch_thread = try std.Thread.spawn(.{}, SwitchProviderForCatalogTest.run, .{&switch_answer});
+    if (!awaitFlagForCatalogTest(&gated.connected, 5_000)) {
+        gated.release.store(true, .seq_cst);
+        joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+        return error.SwitchFetchNeverConnected;
+    }
+
+    // The follower connection loads the same session while the fetch waits.
+    var follow = FollowForCatalogTest{ .state = &follower, .session_id = session.session_id, .cwd = fixture.workspace };
+    const follow_thread = try std.Thread.spawn(.{}, FollowForCatalogTest.run, .{&follow});
+    const answered_during_fetch = awaitFlagForCatalogTest(&follow.done, 2_000);
+    gated.release.store(true, .seq_cst);
+    joinCatalogThreadWithin(switch_thread, &switch_answer.done, 5_000);
+    joinCatalogThreadWithin(follow_thread, &follow.done, 5_000);
+    if (!answered_during_fetch) return error.FollowerLoadWaitedForFetch;
+    if (follow.failed.load(.seq_cst) or std.mem.find(u8, reply.buf.items, "\"error\"") != null) {
+        std.debug.print("follow reply: {s}\n", .{reply.buf.items});
+        return error.FollowerLoadRefused;
+    }
+}
+
 /// Sends `initialize` on each connection in `states`, and then `then` on one
 /// that initialized, one connection after another on its own thread. It
 /// ignores the answers: a start override that the catalog rejects fails
@@ -7388,7 +8156,7 @@ const InitializeLoop = struct {
         const thread = try std.Thread.spawn(.{}, InitializeLoop.run, .{self});
         defer thread.join();
         while (self.done.load(.seq_cst) < self.states.len) {
-            try server.refreshModelCatalogForOptions(first, session);
+            try server.loadCatalogForSession(first, session);
         }
     }
 };
@@ -8405,6 +9173,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
+        .dynamic_tool_available = dynamicToolAvailableHook,
         .permission_target_for_call = permissionTargetForCall,
         .resolve_call_targets = permission_targets.resolveCallTargets,
         .describe_target_failure = tool_admission.describeTargetFailure,
@@ -9683,6 +10452,2515 @@ test "four clients of a session get the same bytes for a restarted reply, and on
     }
 }
 
+// Pins the bytes each client of a shared session gets for a tool card's
+// start and end: one client lists `sh.fx/toolCall` and
+// `sh.fx/toolPresentation`, one lists only `sh.fx/toolCall`, as fx-desktop
+// does, and one lists neither. Only the first gets the card's presentation:
+// its activity, group, the provisional row it replaces, its target and
+// path, where a command ran, and how the call ended, as facts: no summary
+// text, no ANSI. The others get the bytes fx sent before the capability.
+test "three clients of a session get the same bytes for a tool card, and only the client that lists sh.fx/toolPresentation gets its presentation" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const group: types.ToolPresentationGroupId = .{ .turn_id = 7, .anchor_step_id = 2 };
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = "stream_1",
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+        .resolved_display_target = "/tmp/workspace/a.txt",
+        .target = "a.txt",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .outcome = .{ .kind = .completed, .summary = "Read a.txt" },
+        .resolved_path = "/tmp/workspace/a.txt",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"sh build.sh\"}}",
+        .command_placement = .remote,
+        .target = "sh build.sh",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .outcome = .{ .kind = .failed, .summary = "Exited 2 sh build.sh \x1b[38;5;245m\xc2\xb7 Expected 1 arguments, but got 3.\x1b[0m" },
+        .facts = .{ .exit_code = 2, .message = "Expected 1 arguments, but got 3." },
+    } } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","replaces":"stream_1","target":"a.txt","path":"/tmp/workspace/a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"},"path":"/tmp/workspace/a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running on remote","kind":"execute","status":"pending","rawInput":{"request":{"action":"run","command":"sh build.sh"}},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","group":"7-2","target":"sh build.sh","placement":"remote"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","exitCode":2,"message":"Expected 1 arguments, but got 3."}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins where a `shell` call saved its whole output: only the client that
+// lists `sh.fx/toolPresentation` gets, in the card's outcome, the saved
+// output's name in the session's store, the same name as
+// `sh.fx/commandResult`'s `outputFile`, and its size, so a reader can check
+// the file as fx's terminal does (`command_replay_store.Reader`). A call
+// whose output fx could not save names none (R-S14c2-draw G2).
+test "three clients of a session get the same bytes for a shell call's end, and only the client that lists sh.fx/toolPresentation gets where its output was saved" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const replays = [_]types.CommandOutputReplay{ .{ .available = .{ .handle = "fx-command-replay-0123abcd-4567.bin", .framed_bytes = 64 } }, .unavailable };
+    for (replays, [_][]const u8{ "call_1", "call_2" }) |replay, call_id| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = call_id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"make\"}",
+            .target = "make",
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = call_id },
+            .outcome = .{ .kind = .completed, .summary = "Ran make" },
+            .result_memory = .{ .command_output_replay = replay },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"make"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","outputFile":"fx-command-replay-0123abcd-4567.bin","outputFramedBytes":64}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"make"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"make"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","outputUnavailable":true}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins what a call's row reads beyond its result, from fx's store and its
+// records (R-S14c2-draw G8 to G12): only the client that lists
+// `sh.fx/toolPresentation` gets, in the card's outcome, the name of a large
+// result fx saved (`resultFile`), the name of a denied or cancelled command's
+// saved output (`artifactFile`), that a subagent call started its subagent
+// (`subagent.started`), the saved call a `read_tool_result` call reopened
+// (`openedRecord`, its target masked as `content.text` is), and that fx could
+// not save a shell call's output (`outputUnavailable`). A name is a name in
+// the store, never a path, so one that holds a path separator is left out.
+// The other clients get no outcome.
+test "only the client that lists sh.fx/toolPresentation gets the saved names and records a call's row reads" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // A reopened command whose arguments hold a secret.
+    const token = "sk-" ++ "abcdefghijklmnopqrstuvwxyz0123456789";
+    const raw_target = "deploy --token " ++ token;
+    const masked_target = try text_utils.maskSecrets(arena, raw_target);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, masked_target, token));
+    const make = "{\"action\":\"run\",\"command\":\"make\"}";
+    const Ending = struct {
+        id: []const u8,
+        tool: []const u8,
+        activity: types.ToolActivityKind,
+        arguments: []const u8,
+        kind: types.ToolOutcomeKind = .completed,
+        facts: types.ToolOutcomeFacts = .{},
+        memory: ?types.ToolResultMemory = null,
+        artifact: ?[]const u8 = null,
+    };
+    const endings = [_]Ending{
+        .{ .id = "call_1", .tool = "read_file", .activity = .read, .arguments = "{\"path\":\"big.log\"}", .memory = .{ .output_handle = "result-read_file-0123abcd-4567.txt" } },
+        .{ .id = "call_2", .tool = "shell", .activity = .command, .arguments = make, .kind = .denied, .facts = .{ .reason = .user_denied }, .artifact = "fx-command-0123abcd.log" },
+        .{ .id = "call_3", .tool = "shell", .activity = .command, .arguments = make, .kind = .cancelled, .artifact = "fx-command-89ef4567.log" },
+        .{ .id = "call_4", .tool = "subagent", .activity = .subagent, .arguments = "{\"request\":{\"action\":\"message\",\"agent\":\"helper\",\"message\":\"go\"}}", .memory = .{ .subagent_started = true } },
+        .{ .id = "call_5", .tool = "read_tool_result", .activity = .read, .arguments = "{\"handle\":\"call-7\"}", .memory = .{ .opened_record = .{ .kind = .run, .target = raw_target } } },
+        .{ .id = "call_6", .tool = "shell", .activity = .command, .arguments = make, .memory = .{ .command_output_replay = .unavailable } },
+        // Names that hold a path separator, which no store gives.
+        .{ .id = "call_7", .tool = "read_file", .activity = .read, .arguments = "{\"path\":\"big.log\"}", .memory = .{ .output_handle = "notes/result-read_file-1.txt" } },
+        .{ .id = "call_8", .tool = "shell", .activity = .command, .arguments = make, .kind = .denied, .facts = .{ .reason = .user_denied }, .artifact = "/tmp/fx-command-1.log" },
+    };
+    for (endings) |ending| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = ending.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = ending.tool,
+            .activity_kind = ending.activity,
+            .arguments_json = ending.arguments,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = ending.id },
+            .outcome = .{ .kind = ending.kind, .summary = "row" },
+            .facts = ending.facts,
+            .result_memory = ending.memory,
+            .command_artifact_handle = ending.artifact,
+        } } } });
+    }
+
+    // The clients that do not list sh.fx/toolPresentation get no outcome.
+    for (&wires) |*wire| {
+        for ([_][]const u8{ "\"outcome\"", "resultFile", "artifactFile", "openedRecord", "outputUnavailable", "\"started\"" }) |key| {
+            try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, wire.bytes.items, key));
+        }
+    }
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, owner, token));
+    var outcomes: std.ArrayList(u8) = .empty;
+    defer outcomes.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, owner, '\n');
+    while (lines.next()) |line| if (std.mem.find(u8, line, "\"outcome\"") != null) {
+        try outcomes.appendSlice(alloc, line);
+        try outcomes.append(alloc, '\n');
+    };
+    const update = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"session_1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":";
+    const expected = try std.mem.concat(arena, u8, &.{
+        update ++ "\"call_1\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"resultFile\":\"result-read_file-0123abcd-4567.txt\"}}}}}}\n",
+        update ++ "\"call_2\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"denied\",\"reason\":\"userDenied\",\"artifactFile\":\"fx-command-0123abcd.log\"}}}}}}\n",
+        update ++ "\"call_3\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"cancelled\",\"artifactFile\":\"fx-command-89ef4567.log\"}}}}}}\n",
+        update ++ "\"call_4\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"subagent\":{\"started\":true}}}}}}}\n",
+        update ++ "\"call_5\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"openedRecord\":{\"kind\":\"run\",\"target\":\"",
+        masked_target,
+        "\"}}}}}}}\n",
+        update ++ "\"call_6\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\",\"outputUnavailable\":true}}}}}}\n",
+        update ++ "\"call_7\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"completed\"}}}}}}\n",
+        update ++ "\"call_8\",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":\"denied\",\"reason\":\"userDenied\"}}}}}}\n",
+    });
+    try std.testing.expectEqualStrings(expected, outcomes.items);
+}
+
+// Pins whether a call's arguments were valid on its card: only the client
+// that lists `sh.fx/toolPresentation` gets `argumentIntegrity` on the card of a
+// call whose arguments were not JSON or not an object, so it draws no start
+// row, as fx's terminal does not. A valid call's card leaves it out, and the
+// other clients' bytes do not change.
+test "only the client that lists sh.fx/toolPresentation gets a card's argument integrity, when the arguments are not valid" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = libfx.agent_tool_presentation;
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    // A blocked call keeps its integrity, and its arguments become "{}".
+    const calls = [_]ToolCall{
+        .{ .id = "call_1", .name = "read_file", .arguments_json = "{}", .argument_integrity = .malformed_json },
+        .{ .id = "call_2", .name = "read_file", .arguments_json = "{}", .argument_integrity = .non_object_json },
+        .{ .id = "call_3", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" },
+    };
+    for (calls) |call| {
+        _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena_state.allocator(), 7, null, call, null, &.{});
+    }
+
+    const owner = owner_wire.bytes.items;
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, owner, "\"sessionUpdate\":\"tool_call\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "\"toolCallId\":\"call_1\",\"name\":\"read_file\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "\"argumentIntegrity\":\"malformedJson\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "\"argumentIntegrity\":\"nonObjectJson\""));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, owner, "argumentIntegrity"));
+    // The valid call's card has none.
+    const valid_card = owner[std.mem.find(u8, owner, "\"toolCallId\":\"call_3\"") orelse return error.TestExpectedCard ..];
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, valid_card[0 .. std.mem.findScalar(u8, valid_card, '\n') orelse valid_card.len], "argumentIntegrity"));
+    for (&wires) |*wire| {
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, wire.bytes.items, "\"sessionUpdate\":\"tool_call\""));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, wire.bytes.items, "argumentIntegrity"));
+    }
+}
+
+// Pins that a reopened record's target and a card's target mask a command
+// the same way, with `maskSecrets`, for the owner and in the followers'
+// `rawInput`: an assignment such as `--token=v` and a key with a known prefix
+// are masked, and a value given apart from its flag, `--token v`, is not.
+// That last one is a known limit: a rule for it changes both places in one
+// commit.
+test "a reopened record's target and a card's target mask a command the same way" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = libfx.agent_tool_presentation;
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const key = "sk-" ++ "abcdefghijklmnopqrstuvwxyz123456";
+    const Case = struct { command: []const u8, shown: []const u8, hidden: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .command = "deploy --token=abc111", .shown = "deploy --token=[redacted]", .hidden = "abc111" },
+        .{ .command = "deploy --token " ++ key, .shown = "deploy --token [redacted]", .hidden = key },
+        // The known limit: a value apart from its flag.
+        .{ .command = "deploy --token abc333", .shown = "deploy --token abc333", .hidden = null },
+    };
+    for (cases, 0..) |case, index| {
+        const run_id = try arena.print("run_{d}", .{index});
+        const reopen_id = try arena.print("reopen_{d}", .{index});
+        var arguments: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(.{ .action = "run", .command = case.command }, .{}, &arguments.writer);
+        _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena, 7, null, .{ .id = run_id, .name = "shell", .arguments_json = arguments.written() }, null, &.{});
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = reopen_id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_tool_result",
+            .activity_kind = .read,
+            .arguments_json = "{\"handle\":\"call-7\"}",
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = reopen_id },
+            .outcome = .{ .kind = .completed, .summary = "row" },
+            .result_memory = .{ .opened_record = .{ .kind = .run, .target = case.command } },
+        } } } });
+    }
+
+    const owner = owner_wire.bytes.items;
+    for (cases) |case| {
+        var shown: std.Io.Writer.Allocating = .init(arena);
+        try std.json.Stringify.value(case.shown, .{}, &shown.writer);
+        const target = try std.mem.concat(arena, u8, &.{ "\"activity\":\"command\",\"target\":", shown.written(), "}}" });
+        const record = try std.mem.concat(arena, u8, &.{ "\"openedRecord\":{\"kind\":\"run\",\"target\":", shown.written(), "}" });
+        const raw_input = try std.mem.concat(arena, u8, &.{ "\"rawInput\":{\"action\":\"run\",\"command\":", shown.written(), "}" });
+        // The owner: the card's target and the reopened record's target.
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, target));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, record));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, raw_input));
+        // The followers: the card's arguments.
+        for (&wires) |*wire| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire.bytes.items, raw_input));
+        if (case.hidden) |value| {
+            try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, owner, value));
+            for (&wires) |*wire| try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, wire.bytes.items, value));
+        }
+    }
+}
+
+// Pins the result text a card's outcome carries: only the client that lists
+// `sh.fx/toolPresentation` gets, in `outcome.resultText`, the call's result
+// exactly as fx's terminal keeps it for Ctrl+O and the row's reason line,
+// which `content.text` cuts at 200 bytes. A call whose kept result is empty,
+// such as an edit, carries none (R-S14c2-draw G3).
+test "three clients of a session get the same bytes for a call's end, and only the client that lists sh.fx/toolPresentation gets its result text" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const Call = struct { id: []const u8, tool: []const u8, activity: types.ToolActivityKind, result: ?[]const u8 };
+    const calls = [_]Call{
+        .{ .id = "call_1", .tool = "read_file", .activity = .read, .result = "<path>a.txt</path>\n\"quoted\" line\tone" },
+        .{ .id = "call_2", .tool = "edit_file", .activity = .edit, .result = "" },
+        .{ .id = "call_3", .tool = "write_file", .activity = .write, .result = null },
+    };
+    for (calls) |call| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = call.tool,
+            .activity_kind = call.activity,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .outcome = .{ .kind = .completed, .summary = "Done" },
+            .result = call.result,
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","resultText":"<path>a.txt</path>\n\"quoted\" line\tone"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"edit"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins a shell call's notice lines, such as the line that says a rule moved
+// the command to this machine, which fx's terminal shows under the card's
+// row: only the client that lists `sh.fx/toolPresentation` gets them in
+// `outcome.notice`, as core keeps them for a person (`visibleNotice` in
+// src/core/tooling/shell_result_notice.zig), without the startup-files line.
+// The others keep their bytes (R-S14c2-draw D10).
+test "three clients of a session get the same bytes for a shell call with a notice, and only the client that lists sh.fx/toolPresentation gets the notice" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\",\"runner\":\"remote\"}",
+        .target = "echo hi",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .outcome = .{ .kind = .completed, .summary = "Ran echo hi" },
+        .result_memory = .{ .notice = "fx: ran on local because of your rule for echo*" },
+    } } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"echo hi","runner":"remote"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"echo hi","runner":"remote"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"echo hi","runner":"remote"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"echo hi"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","notice":"fx: ran on local because of your rule for echo*"}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins what a subagent call's result says, which fx's terminal words the
+// call's row from (`subagentStatusLine`): only the client that lists
+// `sh.fx/toolPresentation` gets it in `outcome.subagent`, with the subagent's
+// status when its turn ended; the others keep their bytes (R-S14c2-draw, row
+// text A).
+test "three clients of a session get the same bytes for subagent calls, and only the client that lists sh.fx/toolPresentation gets what their results say" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const roster = [_][]const u8{ "reviewer", "builder" };
+    const ends = [_]struct { id: []const u8, arguments: []const u8, kind: types.ToolOutcomeKind, subagent: types.SubagentOutcomeFacts }{
+        .{ .id = "call_1", .arguments = "{\"action\":\"wait\"}", .kind = .completed, .subagent = .{
+            .ok = true,
+            .roster = &roster,
+            .status = .{ .session_title = "reviewer", .model = "openai/gpt-5.5", .effort = types.ReasoningEffort.literal("high"), .input_tokens = 12_000, .context_window = 100_000 },
+        } },
+        .{ .id = "call_2", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Look again\"}", .kind = .failed, .subagent = .{ .ok = false, .delivery = .not_applied } },
+        .{ .id = "call_3", .arguments = "{\"action\":\"message\",\"agent\":\"builder\",\"message\":\"Build it\"}", .kind = .completed, .subagent = .{
+            .ok = true,
+            .pending = true,
+            .status = .{ .model = "openai/gpt-5.5", .effort = .auto, .input_tokens = 0, .context_window = null },
+        } },
+    };
+    for (ends) |end| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "subagent",
+            .activity_kind = .subagent,
+            .arguments_json = end.arguments,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .outcome = .{ .kind = end.kind, .summary = "subagent" },
+            .facts = .{ .subagent = end.subagent },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","subagent":{"ok":true,"roster":["reviewer","builder"],"status":{"title":"reviewer","model":"openai/gpt-5.5","effort":"high","inputTokens":12000,"contextWindow":100000}}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","subagent":{"ok":false,"delivery":"notApplied"}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","subagent":{"ok":true,"pending":true,"status":{"model":"openai/gpt-5.5","effort":"auto","inputTokens":0}}}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins whether a dynamic tool was there when fx described its call, at the
+// start and at the end, which fx's terminal words the row by ("Running MCP"
+// or "Working"): only the client that lists `sh.fx/toolPresentation` gets it,
+// as `mcpToolAvailable` on the card and on the outcome, and the tool can go away
+// between the two. The others keep their bytes (R-S14c2-draw, row text A).
+test "three clients of a session get the same bytes for dynamic tool calls, and only the client that lists sh.fx/toolPresentation learns whether each tool was there" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // There at the start and gone at the end; then there at both.
+    const calls = [_]struct { id: []const u8, at_end: bool }{ .{ .id = "call_1", .at_end = false }, .{ .id = "call_2", .at_end = true } };
+    for (calls) |call| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "mcp_lookup",
+            .activity_kind = .mcp,
+            .arguments_json = "{}",
+            .target = "mcp_lookup",
+            .mcp_tool_available = true,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = call.id },
+            .outcome = .{ .kind = .completed, .summary = "Ran MCP mcp_lookup" },
+            .facts = .{ .mcp_tool_available = call.at_end },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpToolAvailable":true}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"mcp_lookup","title":"mcp_lookup","kind":"other","status":"pending","rawInput":{},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"mcp","target":"mcp_lookup","mcpToolAvailable":true}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"completed","mcpToolAvailable":true}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins the reason and cause of a call fx did not run: a check just before it
+// ran stopped it, and its row reads "Not executed". Only the client that
+// lists `sh.fx/toolPresentation` gets them in `outcome`; the others keep
+// their bytes.
+test "three clients of a session get the same bytes for calls fx did not run, and only the client that lists sh.fx/toolPresentation gets why" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const ends = [_]struct { id: []const u8, cause: types.NotExecutedCause }{
+        .{ .id = "call_1", .cause = .scoped_instructions_pending },
+        .{ .id = "call_2", .cause = .target_changed },
+        .{ .id = "call_3", .cause = .target_unavailable },
+        .{ .id = "call_4", .cause = .file_mutation_target_changed },
+        .{ .id = "call_5", .cause = .not_file_mutation },
+        .{ .id = "call_6", .cause = .file_mutation_decode_failed },
+        .{ .id = "call_7", .cause = .live_authority_denied },
+        .{ .id = "call_8", .cause = .live_authority_unavailable },
+    };
+    try std.testing.expectEqual(std.enums.values(types.NotExecutedCause).len, ends.len);
+    for (ends) |end| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+            .arguments_json = "{\"path\":\"a.txt\"}",
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .outcome = .{ .kind = .denied, .summary = "Not executed read_file" },
+            .facts = .{ .reason = .not_executed, .not_executed_cause = end.cause },
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_5","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_6","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_7","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_8","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_5","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_6","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_7","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_8","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"scopedInstructionsPending"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"targetChanged"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"targetUnavailable"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_4","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"fileMutationTargetChanged"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_5","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_5","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"notFileMutation"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_6","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_6","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"fileMutationDecodeFailed"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_7","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_7","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"liveAuthorityDenied"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_8","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_8","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"notExecuted","cause":"liveAuthorityUnavailable"}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins the facts a streamed row is worded from beyond its target: the label
+// the model's provider gave the call when its arguments ended, which can come
+// after the row already named the same target, and the tool the model invoked
+// for a toolbox run that the row shows as the tool it runs. Only a client that
+// lists `sh.fx/toolPresentation` gets streamed rows at all.
+test "a streamed row's provider label and invoked tool reach only the client that lists sh.fx/toolPresentation" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+    session.members.items[session.members.items.len - 1].extensions = sh_fx.Set.initMany(&.{.tool_call});
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // The row names the file once the arguments stream it in, then the
+    // provider's label for the same file arrives with the whole call.
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .provisional = .{
+        .id = .{ .turn_id = 7, .call_id = "read_1" },
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .target = "notes.md",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .provisional = .{
+        .id = .{ .turn_id = 7, .call_id = "read_1" },
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .target = "notes.md",
+        .label_value = "notes.md",
+        .local_label_value = "notes.md",
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .provisional = .{
+        .id = .{ .turn_id = 7, .call_id = "box_1" },
+        .tool_name = "glob_files",
+        .activity_kind = .list,
+        .target = "*.md",
+        .invoked_tool = "toolbox",
+    } } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings("", follower_wire.bytes.items);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"read_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"notes.md"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"read_1","_meta":{"sh.fx/toolCall":{"activity":"read","target":"notes.md","providerLabel":"notes.md"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"box_1","name":"glob_files","title":"Matching","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"list","target":"*.md","invokedTool":"toolbox"}}}}}
+    ++ "\n", owner);
+}
+
+// Pins what a finished subagent call's result says when fx's terminal shows it
+// before fx settles the call's end: only the client that lists
+// `sh.fx/toolPresentation` gets it in `preview`, with the result's error code
+// as the result writes it; the other client keeps its bytes.
+test "a subagent call's preview reaches only the client that lists sh.fx/toolPresentation" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+    session.members.items[session.members.items.len - 1].extensions = sh_fx.Set.initMany(&.{.tool_call});
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const previews = [_]struct { id: []const u8, arguments: []const u8, preview: types.SubagentPreview }{
+        .{ .id = "call_1", .arguments = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Look again\"}", .preview = .{ .kind = .failed, .error_code = "child_busy", .subagent = .{ .ok = false } } },
+        .{ .id = "call_2", .arguments = "{\"action\":\"message\",\"agent\":\"builder\",\"message\":\"Build it\"}", .preview = .{ .kind = .completed, .subagent = .{
+            .ok = true,
+            .pending = true,
+            .status = .{ .model = "openai/gpt-5.5", .effort = .auto, .input_tokens = 0, .context_window = null },
+        } } },
+    };
+    for (previews) |end| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "subagent",
+            .activity_kind = .subagent,
+            .arguments_json = end.arguments,
+        } } } });
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .progress = .{
+            .id = .{ .turn_id = 7, .call_id = end.id },
+            .text = "subagent",
+            .subagent_preview = end.preview,
+        } } } });
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"subagent","title":"reviewer · Look again","kind":"other","status":"pending","rawInput":{"action":"message","agent":"reviewer","message":"Look again"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"preview":{"kind":"failed","errorCode":"child_busy","subagent":{"ok":false}}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"subagent","title":"builder · Build it","kind":"other","status":"pending","rawInput":{"action":"message","agent":"builder","message":"Build it"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"preview":{"kind":"completed","subagent":{"ok":true,"pending":true,"status":{"model":"openai/gpt-5.5","effort":"auto","inputTokens":0}}}}}}}}
+    ++ "\n", owner);
+}
+
+/// What a client that joins a card's result text in order reads in `wire` for `call_id`: the
+/// parts' frames, the text they hold (owned), and whether the last part ended the text. No
+/// frame passes the 8 MiB of fx's own reader (`frame_resource_byte_limit` in src/acp/transport.zig).
+const JoinedResultText = struct {
+    frames: std.ArrayList([]const u8) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    ended: bool = false,
+
+    fn read(alloc: Allocator, wire: []const u8, call_id: []const u8) !JoinedResultText {
+        var joined: JoinedResultText = .{};
+        errdefer joined.deinit(alloc);
+        var lines = std.mem.splitScalar(u8, wire, '\n');
+        while (lines.next()) |frame| {
+            try std.testing.expect(frame.len < 8 * 1024 * 1024);
+            if (std.mem.find(u8, frame, "\"resultText") == null) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+            defer parsed.deinit();
+            const update = parsed.value.object.get("params").?.object.get("update").?.object;
+            if (!std.mem.eql(u8, update.get("toolCallId").?.string, call_id)) continue;
+            const card = update.get("_meta").?.object.get("sh.fx/toolCall").?.object;
+            const part = if (card.get("outcome")) |outcome| first: {
+                // The outcome comes first, once.
+                try std.testing.expectEqual(@as(usize, 0), joined.frames.items.len);
+                break :first outcome.object.get("resultText").?.string;
+            } else later: {
+                // A later part comes only after a part that said the text continues.
+                try std.testing.expect(joined.frames.items.len > 0 and !joined.ended);
+                break :later card.get("resultTextPart").?.string;
+            };
+            try joined.text.appendSlice(alloc, part);
+            if (card.get("resultTextContinues")) |continues| try std.testing.expect(continues.bool);
+            joined.ended = card.get("resultTextContinues") == null;
+            try joined.frames.append(alloc, frame);
+        }
+        return joined;
+    }
+
+    fn deinit(self: *JoinedResultText, alloc: Allocator) void {
+        self.frames.deinit(alloc);
+        self.text.deinit(alloc);
+    }
+};
+
+// A result text that one update cannot hold under the wire budget goes on in
+// later updates of its own, cut between characters, as a file change's review
+// does, since `max_tool_result_bytes` has no maximum. A joiner gets the same
+// parts from the turn's copy (R-S14c2-draw G3).
+test "a result text past one update's budget arrives whole in parts, cut between characters, and a joiner gets the same parts" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Two-byte characters and quotes, which JSON writes twice as long: about 9 MiB on the wire.
+    var result: std.Io.Writer.Allocating = .init(alloc);
+    defer result.deinit();
+    while (result.written().len < 6 << 20) try result.writer.writeAll("é \"quoted\" ");
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_long" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } } } });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_long" },
+        .outcome = .{ .kind = .completed, .summary = "Read" },
+        .result = result.written(),
+    } } } });
+
+    var live = try JoinedResultText.read(alloc, owner_wire.bytes.items, "call_long");
+    defer live.deinit(alloc);
+    try std.testing.expect(live.frames.items.len >= 2);
+    try std.testing.expect(live.ended);
+    try std.testing.expectEqualStrings(result.written(), live.text.items);
+
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write),
+        .connection_id = 2,
+        .extensions = state.extensions,
+    };
+    defer joiner.deinit();
+    try joinRunningTurn(alloc, session, &joiner);
+    var joined = try JoinedResultText.read(alloc, joiner_wire.bytes.items, "call_long");
+    defer joined.deinit(alloc);
+    try std.testing.expectEqual(live.frames.items.len, joined.frames.items.len);
+    for (live.frames.items, joined.frames.items) |sent, got| try std.testing.expectEqualStrings(sent, got);
+    server.releaseRunningCopy(session, .turn_ended);
+}
+
+// Pins the bytes each client of a shared session gets while a call streams
+// and runs: a provisional card for a row that streams, the facts that name
+// its target, the authoritative card that replaces it, a web fetch's
+// progress as facts, a denial's reason, and a streamed row that never ran.
+// Only the client that lists `sh.fx/toolPresentation` gets the new
+// messages; the others get the bytes fx sent before the capability.
+test "three clients of a session get the same bytes while a call streams, and only the client that lists sh.fx/toolPresentation gets its provisional card and progress" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const group: types.ToolPresentationGroupId = .{ .turn_id = 7, .anchor_step_id = 2 };
+    const emit = struct {
+        fn lifecycle(context: *AcpContext, event: types.ToolLifecycleEvent) !void {
+            try turn_messages.emit(&context.updates, context.messageHost(), .{ .worker = .{ .tool_lifecycle = event } });
+        }
+    }.lifecycle;
+    try emit(&ctx, .{ .provisional = .{ .id = .{ .turn_id = 7, .call_id = "stream_1" }, .presentation_group_id = group, .tool_name = "read_file", .activity_kind = .read } });
+    try emit(&ctx, .{ .provisional = .{ .id = .{ .turn_id = 7, .call_id = "stream_1" }, .presentation_group_id = group, .tool_name = "read_file", .activity_kind = .read, .arguments_json = "{\"path\":\"a.txt\"}", .target = "a.txt" } });
+    try emit(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = "stream_1",
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+        .target = "a.txt",
+    } });
+    try emit(&ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "web_fetch",
+        .activity_kind = .read,
+        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
+        .target = "https://example.com/docs",
+    } });
+    try ctx.updates.sendWebFetchProgress("call_2", .{ .fetching = "https://example.com/docs" });
+    try emit(&ctx, .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_2" },
+        .outcome = .{ .kind = .denied, .summary = "Denied web_fetch" },
+        .facts = .{ .reason = .user_denied },
+    } });
+    try emit(&ctx, .{ .provisional = .{ .id = .{ .turn_id = 7, .call_id = "stream_3" }, .presentation_group_id = group, .tool_name = "glob_files", .activity_kind = .list, .target = "*.md" } });
+    try emit(&ctx, .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "stream_3" },
+        .outcome = .{ .kind = .failed, .summary = "Cut off at the output limit before *.md ran" },
+        .facts = .{ .reason = .cut_off },
+    } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"web_fetch","title":"Fetching","kind":"fetch","status":"pending","rawInput":{"url":"https://example.com/docs"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}}}
+    ++ "\n", neither);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"web_fetch","title":"Fetching","kind":"fetch","status":"pending","rawInput":{"url":"https://example.com/docs"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","group":"7-2"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"stream_1","_meta":{"sh.fx/toolCall":{"activity":"read","target":"a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","replaces":"stream_1","target":"a.txt"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"web_fetch","title":"Fetching","kind":"fetch","status":"pending","rawInput":{"url":"https://example.com/docs"},"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"read","group":"7-2","target":"https://example.com/docs"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"Fetching https://example.com/docs"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"progress":{"phase":"fetching","url":"https://example.com/docs"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"denied","reason":"userDenied"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_3","name":"glob_files","title":"Matching","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"list","group":"7-2","target":"*.md"}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"stream_3","_meta":{"sh.fx/toolCall":{"outcome":{"kind":"failed","reason":"cutOff"}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins the bytes six clients of a shared session get for a context notice
+// and a session notice with a topic: each mix of showing notices, listing
+// `sh.fx/contextNotice` and listing `sh.fx/fxText`. Only a client that
+// lists `sh.fx/fxText` gets the notice's kind, and the session notice's
+// topic; the older `sh.fx/contextNotice` mark stays as it was.
+test "six clients of a session get the same bytes for a context notice and a session notice, and only the clients that list sh.fx/fxText get their kind and topic" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{.fx_text});
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    session.members.items[0].client_notices = true;
+
+    var wires: [5]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [5]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Shows notices and lists nothing; then four that show none: both marks, only
+    // sh.fx/contextNotice, only sh.fx/fxText, and nothing.
+    const shows_notices = [_]bool{ true, false, false, false, false };
+    const lists = [_]sh_fx.Set{
+        sh_fx.Set.initMany(&.{}),
+        sh_fx.Set.initMany(&.{ .context_notice, .fx_text }),
+        sh_fx.Set.initMany(&.{.context_notice}),
+        sh_fx.Set.initMany(&.{.fx_text}),
+        sh_fx.Set.initMany(&.{}),
+    };
+    for (&followers, shows_notices, lists) |*follower, notices, listed| {
+        try server.joinMemberForTest(session, follower);
+        const last = session.members.items.len - 1;
+        session.members.items[last].client_notices = notices;
+        session.members.items[last].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .context_notice = "[context] skill descriptions shortened: 2" });
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .session_notice = .{ .topic = "served model", .text = "Served by openai/gpt-5 in place of openai/gpt-5.5" } });
+
+    const head =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":
+    ;
+    const context_notice = head ++
+        \\{"sessionUpdate":"notice","severity":"info","title":"skill descriptions shortened: 2"}}}
+    ;
+    const session_notice = head ++
+        \\{"sessionUpdate":"notice","severity":"info","title":"Served by openai/gpt-5 in place of openai/gpt-5.5"}}}
+    ;
+    const context_chunk = head ++
+        \\{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"[context] skill descriptions shortened: 2"}
+    ;
+    const session_chunk = head ++
+        \\{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Served by openai/gpt-5 in place of openai/gpt-5.5"}
+    ;
+    const old_mark =
+        \\,"_meta":{"sh.fx/contextNotice":{}}}}}
+    ;
+    const expected = [_][]const u8{
+        // Shows notices, lists nothing: today's bytes.
+        context_notice ++ "\n" ++ session_notice ++ "\n",
+        // Shows none, lists both: the old mark, and the kind beside it.
+        context_chunk ++
+            \\,"_meta":{"sh.fx/contextNotice":{},"sh.fx/fxText":{"kind":"contextNotice"}}}}}
+        ++ "\n" ++ session_chunk ++
+            \\,"_meta":{"sh.fx/contextNotice":{},"sh.fx/fxText":{"kind":"sessionNotice","topic":"served model"}}}}}
+        ++ "\n",
+        // Shows none, lists only sh.fx/contextNotice: today's bytes.
+        context_chunk ++ old_mark ++ "\n" ++ session_chunk ++ old_mark ++ "\n",
+        // Shows none, lists only sh.fx/fxText: the kind alone.
+        context_chunk ++
+            \\,"_meta":{"sh.fx/fxText":{"kind":"contextNotice"}}}}}
+        ++ "\n" ++ session_chunk ++
+            \\,"_meta":{"sh.fx/fxText":{"kind":"sessionNotice","topic":"served model"}}}}}
+        ++ "\n",
+        // Shows none, lists nothing: today's bytes.
+        context_chunk ++ "}}}\n" ++ session_chunk ++ "}}}\n",
+    };
+    // The clients that list no sh.fx/fxText first: their bytes must not change.
+    for ([_]usize{ 0, 2, 4, 1, 3 }) |index| {
+        const got = try withMessageIdsHidden(alloc, wires[index].bytes.items);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(expected[index], got);
+    }
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings(context_notice[0 .. context_notice.len - 3] ++
+        \\,"_meta":{"sh.fx/fxText":{"kind":"contextNotice"}}}}}
+    ++ "\n" ++ session_notice[0 .. session_notice.len - 3] ++
+        \\,"_meta":{"sh.fx/fxText":{"kind":"sessionNotice","topic":"served model"}}}}}
+    ++ "\n", owner);
+}
+
+// Pins the bytes each client of a shared session gets for an edit's
+// completion: only the client that lists `sh.fx/toolPresentation` gets the
+// file change as facts, its counts, preview and review rows, with the path
+// fx's terminal shows beside the absolute one. It comes when the file is
+// committed, where fx's terminal draws the change, before the completed
+// update every client gets as before (R-S14c2-draw G5).
+test "three clients of a session get the same bytes for an edit's completion, and only the client that lists sh.fx/toolPresentation gets its file change" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "edit_file",
+        .activity_kind = .edit,
+        .arguments_json = "{\"path\":\"main.ts\",\"old_string\":\"b\",\"new_string\":\"c\"}",
+        .target = "main.ts",
+    } } } });
+    try std.testing.expect(turn_messages.keepCommittedDiff(&ctx.updates, "call_1", .{ .path = "/tmp/workspace/main.ts", .old_text = "a\nb\nd\n", .new_text = "a\nc\nd\n" }, "main.ts"));
+    try std.testing.expectEqual(agent_runtime.TransportPublicationOutcome.published, turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = "call_1", .content_text = "Edited main.ts" }));
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const card =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{"path":"main.ts","old_string":"b","new_string":"c"}
+    ;
+    const completed =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"diff","path":"/tmp/workspace/main.ts","oldText":"a\nb\nd\n","newText":"a\nc\nd\n"},{"type":"content","content":{"type":"text","text":"Edited main.ts"}}]}}}
+    ;
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(card ++ "}}}\n" ++ completed ++ "\n", neither);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n" ++ completed ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"edit","target":"main.ts"}}}}}
+    ++ "\n" ++
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"diff":{"path":"/tmp/workspace/main.ts","displayPath":"main.ts","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}],"review":[{"op":"context","oldLine":1,"newLine":1,"text":"a"},{"op":"remove","oldLine":2,"text":"b"},{"op":"add","newLine":2,"text":"c"},{"op":"context","oldLine":3,"newLine":3,"text":"d"}]}}}}}}
+    ++ "\n" ++ completed ++ "\n", owner);
+}
+
+// fx's terminal words a new empty file's change as "empty file" and an
+// unchanged file's as "no content changes", so a file change says when the
+// file did not exist before (R-S14c2-draw D-a).
+test "a file change says created only for a file that did not exist before" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const Case = struct { call: []const u8, file: []const u8, old_text: ?[]const u8, new_text: []const u8 };
+    const cases = [_]Case{
+        .{ .call = "new_empty", .file = "empty.txt", .old_text = null, .new_text = "" },
+        .{ .call = "new_file", .file = "new.txt", .old_text = null, .new_text = "x\n" },
+        .{ .call = "emptied", .file = "was.txt", .old_text = "", .new_text = "" },
+        .{ .call = "edited", .file = "main.ts", .old_text = "a\n", .new_text = "b\n" },
+    };
+    for (cases) |case| {
+        try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+            .id = .{ .turn_id = 7, .call_id = case.call },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "write_file",
+            .activity_kind = .edit,
+            .arguments_json = "{}",
+            .target = case.file,
+        } } } });
+        const path = try alloc.print("/tmp/workspace/{s}", .{case.file});
+        defer alloc.free(path);
+        _ = turn_messages.keepCommittedDiff(&ctx.updates, case.call, .{ .path = path, .old_text = case.old_text, .new_text = case.new_text }, case.file);
+    }
+
+    var diffs: std.ArrayList(u8) = .empty;
+    defer diffs.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, owner_wire.bytes.items, '\n');
+    while (lines.next()) |line| {
+        const start = std.mem.find(u8, line, "\"diff\":") orelse continue;
+        try diffs.appendSlice(alloc, line[start..]);
+        try diffs.append(alloc, '\n');
+    }
+    try std.testing.expectEqualStrings(
+        \\"diff":{"path":"/tmp/workspace/empty.txt","displayPath":"empty.txt","created":true,"additions":0,"deletions":0,"truncated":false,"preview":[],"review":[]}}}}}}
+        \\"diff":{"path":"/tmp/workspace/new.txt","displayPath":"new.txt","created":true,"additions":1,"deletions":0,"truncated":false,"preview":[{"op":"add","newLine":1,"text":"x"}],"review":[{"op":"add","newLine":1,"text":"x"}]}}}}}}
+        \\"diff":{"path":"/tmp/workspace/was.txt","displayPath":"was.txt","additions":0,"deletions":0,"truncated":false,"preview":[],"review":[]}}}}}}
+        \\"diff":{"path":"/tmp/workspace/main.ts","displayPath":"main.ts","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"remove","oldLine":1,"text":"a"},{"op":"add","newLine":1,"text":"b"}],"review":[{"op":"remove","oldLine":1,"text":"a"},{"op":"add","newLine":1,"text":"b"}]}}}}}}
+        \\
+    , diffs.items);
+}
+
+// A file outside the project, named by a path through a folder link, resolves
+// to the folder's real name, and that name can hold a byte that is not UTF-8.
+// Every frame stays valid UTF-8: such a byte is the text `\xNN`, as fx's
+// terminal shows it, and a client that lists sh.fx/toolPresentation also gets
+// the path's bytes in base64, so it can open and group the file as fx's
+// terminal does (R-S14c2-draw X180).
+test "a file change and an outcome whose path is not UTF-8 send valid UTF-8 and the path's bytes in base64" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    var plain_wire = WireCapture{ .alloc = alloc };
+    defer plain_wire.deinit();
+    var plain: server.ServerState = .{ .alloc = alloc, .host = &test_host, .writer = frame_writer.Writer.initCallback(&plain_wire, WireCapture.write), .connection_id = 2 };
+    defer plain.deinit();
+    try server.joinMemberForTest(session, &plain);
+    session.members.items[session.members.items.len - 1].extensions = sh_fx.Set.initMany(&.{});
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const real = "/tmp/o/d\xffr/x.txt";
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "edit_file",
+        .activity_kind = .edit,
+        .arguments_json = "{\"path\":\"/tmp/o/away/x.txt\",\"old_string\":\"old\",\"new_string\":\"new\"}",
+        .target = "/tmp/o/away/x.txt",
+    } } } });
+    try std.testing.expect(turn_messages.keepCommittedDiff(&ctx.updates, "call_1", .{ .path = real, .old_text = "old\n", .new_text = "new\n" }, real));
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .outcome = .{ .kind = .completed, .summary = "Edited x.txt" },
+        .resolved_path = real,
+    } } } });
+    try std.testing.expectEqual(agent_runtime.TransportPublicationOutcome.published, turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = "call_1", .content_text = "Edited x.txt" }));
+
+    for ([_][]const u8{ owner_wire.bytes.items, plain_wire.bytes.items }) |wire| {
+        var frames = std.mem.splitScalar(u8, wire, '\n');
+        while (frames.next()) |frame| try std.testing.expect(std.unicode.utf8ValidateSlice(frame));
+    }
+    var owner: std.ArrayList(u8) = .empty;
+    defer owner.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, owner_wire.bytes.items, '\n');
+    while (lines.next()) |line| {
+        const start = std.mem.find(u8, line, "\"diff\":{") orelse std.mem.find(u8, line, "{\"outcome\":") orelse std.mem.find(u8, line, "\"content\":[") orelse continue;
+        try owner.appendSlice(alloc, line[start..]);
+        try owner.append(alloc, '\n');
+    }
+    try std.testing.expectEqualStrings(
+        \\"diff":{"path":"/tmp/o/d\\xffr/x.txt","pathBase64":"L3RtcC9vL2T/ci94LnR4dA==","displayPath":"/tmp/o/d\\xffr/x.txt","displayPathBase64":"L3RtcC9vL2T/ci94LnR4dA==","additions":1,"deletions":1,"truncated":false,"preview":[{"op":"remove","oldLine":1,"text":"old"},{"op":"add","newLine":1,"text":"new"}],"review":[{"op":"remove","oldLine":1,"text":"old"},{"op":"add","newLine":1,"text":"new"}]}}}}}}
+        \\{"outcome":{"kind":"completed"},"path":"/tmp/o/d\\xffr/x.txt","pathBase64":"L3RtcC9vL2T/ci94LnR4dA=="}}}}}
+        \\"content":[{"type":"diff","path":"/tmp/o/d\\xffr/x.txt","oldText":"old\n","newText":"new\n"},{"type":"content","content":{"type":"text","text":"Edited x.txt"}}]}}}
+        \\
+    , owner.items);
+    // A client that lists nothing gets the text form of ACP's own diff path, and no copy.
+    try std.testing.expect(std.mem.find(u8, plain_wire.bytes.items, "\"path\":\"/tmp/o/d\\\\xffr/x.txt\",\"oldText\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, plain_wire.bytes.items, "Base64"));
+}
+
+// ACP's own `diff` content takes each side of an edit up to 1 MiB, but JSON
+// writes a control byte six times longer, so two such sides would make the
+// completed update about 12 MiB, past the 8 MiB of fx's own reader
+// (`frame_resource_byte_limit` in src/acp/transport.zig). Such a diff is left
+// out, as a bigger file's is, and the call keeps its text (X165).
+test "an edit whose diff of control bytes would pass the reader's limit completes with its text alone" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Each side is just under ACP's 1 MiB, in lines of control bytes.
+    const line: [127]u8 = @splat(0x01);
+    var old_text: std.Io.Writer.Allocating = .init(alloc);
+    defer old_text.deinit();
+    var new_text: std.Io.Writer.Allocating = .init(alloc);
+    defer new_text.deinit();
+    while (old_text.written().len + line.len + 1 < 1 << 20) {
+        try old_text.writer.print("{s}\n", .{&line});
+        try new_text.writer.print("{s}\n", .{&line});
+    }
+    try new_text.writer.writeAll("added\n");
+    try std.testing.expect(new_text.written().len <= 1 << 20);
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_wide" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+    } } } });
+    const kept = turn_messages.keepCommittedDiff(&ctx.updates, "call_wide", .{ .path = "/tmp/workspace/wide.txt", .old_text = old_text.written(), .new_text = new_text.written() }, "wide.txt");
+    try std.testing.expectEqual(agent_runtime.TransportPublicationOutcome.published, turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = "call_wide", .content_text = "Wrote wide.txt" }));
+
+    var frames = std.mem.splitScalar(u8, owner_wire.bytes.items, '\n');
+    var completed: ?[]const u8 = null;
+    while (frames.next()) |frame| {
+        if (frame.len >= 8 * 1024 * 1024) {
+            std.debug.print("a frame of {d} bytes passes the reader's limit\n", .{frame.len});
+            return error.TestFramePastReaderLimit;
+        }
+        if (std.mem.find(u8, frame, "\"status\":\"completed\"") != null) completed = frame;
+    }
+    const frame = completed orelse return error.TestExpectedCompletedUpdate;
+    try std.testing.expect(std.mem.find(u8, frame, "\"type\":\"diff\"") == null);
+    try std.testing.expect(std.mem.find(u8, frame, "Wrote wide.txt") != null);
+    try std.testing.expect(!kept);
+}
+
+/// An old and a new text of `lines` lines that each change, so a file change's review holds one
+/// row for each old line and one for each new line, each with `line` after the line's number.
+const ChangedLines = struct {
+    old: std.Io.Writer.Allocating,
+    new: std.Io.Writer.Allocating,
+
+    fn init(alloc: Allocator, line: []const u8, lines: usize) !ChangedLines {
+        var self: ChangedLines = .{ .old = .init(alloc), .new = .init(alloc) };
+        errdefer self.deinit();
+        for (0..lines) |index| {
+            try self.old.writer.print("{d} old {s}\n", .{ index, line });
+            try self.new.writer.print("{d} new {s}\n", .{ index, line });
+        }
+        return self;
+    }
+
+    fn deinit(self: *ChangedLines) void {
+        self.old.deinit();
+        self.new.deinit();
+    }
+};
+
+/// Starts `call_id`'s write card and completes it with the change from `old_text` to `new_text`.
+fn completeTestWrite(ctx: *AcpContext, call_id: []const u8, old_text: []const u8, new_text: []const u8) !void {
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = call_id },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+    } } } });
+    _ = turn_messages.keepCommittedDiff(&ctx.updates, call_id, .{ .path = "/tmp/workspace/big.txt", .old_text = old_text, .new_text = new_text }, "big.txt");
+    _ = turn_messages.publishDeferredCompletion(&ctx.updates, .{ .transport_id = call_id, .content_text = "Wrote big.txt" });
+}
+
+/// What a client that joins a file change's parts in order reads in `wire` for `call_id`: the
+/// parts' frames as it got them, the review rows they hold, the bytes the row limit counts for
+/// those rows (`diff.max_review_bytes`: each row's text and one byte more), the first part's
+/// `reviewOmittedRows`, and whether the last part ended the review. No frame passes the 8 MiB of
+/// fx's own reader (`frame_resource_byte_limit` in src/acp/transport.zig). The caller frees `frames`.
+const JoinedFileChange = struct {
+    frames: std.ArrayList([]const u8) = .empty,
+    rows: usize = 0,
+    row_bytes: usize = 0,
+    omitted: ?i64 = null,
+    ended: bool = false,
+
+    fn read(alloc: Allocator, wire: []const u8, call_id: []const u8) !JoinedFileChange {
+        var joined: JoinedFileChange = .{};
+        errdefer joined.frames.deinit(alloc);
+        var lines = std.mem.splitScalar(u8, wire, '\n');
+        while (lines.next()) |frame| {
+            try std.testing.expect(frame.len < 8 * 1024 * 1024);
+            if (std.mem.find(u8, frame, "\"diff\":{\"path\"") == null and std.mem.find(u8, frame, "\"reviewRows\"") == null) continue;
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, frame, .{});
+            defer parsed.deinit();
+            const update = parsed.value.object.get("params").?.object.get("update").?.object;
+            if (!std.mem.eql(u8, update.get("toolCallId").?.string, call_id)) continue;
+            const card = update.get("_meta").?.object.get("sh.fx/toolCall").?.object;
+            const rows = if (card.get("diff")) |diff| first: {
+                // The file change comes first, once.
+                try std.testing.expectEqual(@as(usize, 0), joined.frames.items.len);
+                if (diff.object.get("reviewOmittedRows")) |omitted| joined.omitted = omitted.integer;
+                break :first diff.object.get("review").?.array.items;
+            } else later: {
+                // A later part comes only after a part that said the review continues.
+                try std.testing.expect(joined.frames.items.len > 0 and !joined.ended);
+                break :later card.get("reviewRows").?.array.items;
+            };
+            for (rows) |row| {
+                joined.rows += 1;
+                joined.row_bytes += row.object.get("text").?.string.len + 1;
+            }
+            if (card.get("reviewContinues")) |continues| try std.testing.expect(continues.bool);
+            joined.ended = card.get("reviewContinues") == null;
+            try joined.frames.append(alloc, frame);
+        }
+        return joined;
+    }
+};
+
+/// Lists `joiner` in `session` and replays the running turn's copy to it, as a client that opens
+/// the session while the turn runs gets it.
+fn joinRunningTurn(alloc: Allocator, session: *server.ActiveSessionState, joiner: *server.ServerState) !void {
+    try server.joinMemberForTest(session, joiner);
+    session.members.items[session.members.items.len - 1].extensions = joiner.extensions;
+    var audience = server.lockAudience(session);
+    defer audience.unlock();
+    try server.replayRunningCopy(server.findMemberLocked(session, joiner.connection_id).?, alloc, session);
+}
+
+// A file change's review goes whole within its row limit. When one update
+// cannot hold its rows under the wire budget, the rest go in later updates,
+// so no frame passes the limit of fx's own reader; only the row limit cuts the
+// review (R-S14c2-draw G1).
+test "a file change's review arrives whole in parts under the reader's limit, and only its row limit cuts it" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Short lines: under the row limit, but their JSON is more than one update's budget.
+    var short = try ChangedLines.init(alloc, "short line of a review", 60_000);
+    defer short.deinit();
+    try completeTestWrite(&ctx, "call_short", short.old.written(), short.new.written());
+    {
+        var joined = try JoinedFileChange.read(alloc, owner_wire.bytes.items, "call_short");
+        defer joined.frames.deinit(alloc);
+        try std.testing.expect(joined.frames.items.len >= 2 and joined.frames.items.len <= 3);
+        try std.testing.expect(joined.ended);
+        try std.testing.expectEqual(@as(usize, 2 * 60_000), joined.rows);
+        try std.testing.expect(joined.omitted == null);
+    }
+
+    // Control bytes, which JSON writes six times longer: the row limit is the only cut.
+    owner_wire.bytes.clearRetainingCapacity();
+    const control_line: [120]u8 = @splat(0x01);
+    var control = try ChangedLines.init(alloc, &control_line, 30_000);
+    defer control.deinit();
+    try completeTestWrite(&ctx, "call_control", control.old.written(), control.new.written());
+    var joined = try JoinedFileChange.read(alloc, owner_wire.bytes.items, "call_control");
+    defer joined.frames.deinit(alloc);
+    try std.testing.expect(joined.frames.items.len >= 2);
+    try std.testing.expect(joined.ended);
+    try std.testing.expectEqual(@as(i64, @intCast(2 * 30_000 - joined.rows)), joined.omitted.?);
+    // The rows fill the row limit: one more row, of the same size, would pass it.
+    try std.testing.expect(joined.row_bytes <= diff_mod.max_review_bytes);
+    try std.testing.expect(joined.row_bytes + control_line.len + 16 > diff_mod.max_review_bytes);
+}
+
+/// A turn's sink that lists `joiner` in the session right after the first update that says a file
+/// change's review continues, so the joiner arrives between two of its parts. Everything else goes
+/// to the session's own sink.
+const JoinBetweenParts = struct {
+    inner: turn_sink.Sink,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+    joiner: *server.ServerState,
+    joiner_wire: *WireCapture,
+    part_sent: bool = false,
+    /// How the join ended, and how many of the change's parts the joiner's replay held.
+    joined: ?anyerror!usize = null,
+
+    const vtable: turn_sink.Sink.VTable = .{
+        .hold = hold,
+        .release = release,
+        .deliver = deliver,
+        .write_each = writeEach,
+        .deliver_user_chunk = deliverUserChunk,
+        .keep_progress = keepProgress,
+        .any_lists = anyLists,
+        .lacks = lacks,
+        .reached_nobody = reachedNobody,
+    };
+
+    fn sink(self: *JoinBetweenParts) turn_sink.Sink {
+        return .{ .context = self, .vtable = &vtable };
+    }
+
+    fn of(context: *anyopaque) *JoinBetweenParts {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn hold(context: *anyopaque) void {
+        of(context).inner.vtable.hold(of(context).inner.context);
+    }
+
+    fn release(context: *anyopaque) void {
+        const self = of(context);
+        self.inner.vtable.release(self.inner.context);
+        if (!self.part_sent or self.joined != null) return;
+        self.joined = self.join();
+    }
+
+    fn join(self: *JoinBetweenParts) !usize {
+        try joinRunningTurn(self.alloc, self.session, self.joiner);
+        var replayed = try JoinedFileChange.read(self.alloc, self.joiner_wire.bytes.items, "call_parts");
+        defer replayed.frames.deinit(self.alloc);
+        return replayed.frames.items.len;
+    }
+
+    fn deliver(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
+        const self = of(context);
+        try self.inner.vtable.deliver(self.inner.context, alloc, method, need, with, without);
+        if (std.mem.find(u8, with, "\"reviewContinues\":true") != null) self.part_sent = true;
+    }
+
+    fn writeEach(context: *anyopaque, alloc: Allocator, method: []const u8, need: turn_sink.Need, with: []const u8, without: ?[]const u8) anyerror!void {
+        return of(context).inner.vtable.write_each(of(context).inner.context, alloc, method, need, with, without);
+    }
+
+    fn deliverUserChunk(context: *anyopaque, alloc: Allocator, session_id: []const u8, chunk: turn_sink.UserChunk) anyerror!usize {
+        return of(context).inner.vtable.deliver_user_chunk(of(context).inner.context, alloc, session_id, chunk);
+    }
+
+    fn keepProgress(context: *anyopaque, params: []const u8) void {
+        of(context).inner.vtable.keep_progress(of(context).inner.context, params);
+    }
+
+    fn anyLists(context: *anyopaque, extension: sh_fx.Extension) bool {
+        return of(context).inner.vtable.any_lists(of(context).inner.context, extension);
+    }
+
+    fn lacks(context: *anyopaque, need: turn_sink.Need) bool {
+        return of(context).inner.vtable.lacks(of(context).inner.context, need);
+    }
+
+    fn reachedNobody(context: *anyopaque) bool {
+        return of(context).inner.vtable.reached_nobody(of(context).inner.context);
+    }
+};
+
+// Each part of a file change is an update of its own in the turn's copy, so a
+// client that opens the session between two parts gets the earlier parts in
+// its replay and the later ones live, in order, in the live client's bytes.
+test "a client that joins between a file change's parts gets every part in order, as the live client does" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write),
+        .connection_id = 2,
+        .extensions = state.extensions,
+    };
+    defer joiner.deinit();
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    var between = JoinBetweenParts{ .inner = ctx.updates.sink, .alloc = alloc, .session = session, .joiner = &joiner, .joiner_wire = &joiner_wire };
+    ctx.updates.sink = between.sink();
+
+    // Under the row limit and the turn's copy bound, and more than one update's budget. Each
+    // side is more than ACP's diff content takes (`max_tool_diff_side_bytes`), so the completed
+    // update carries only its text.
+    const control_line: [120]u8 = @splat(0x01);
+    var change = try ChangedLines.init(alloc, &control_line, 9_000);
+    defer change.deinit();
+    try completeTestWrite(&ctx, "call_parts", change.old.written(), change.new.written());
+
+    // The joiner came after the first part, so its replay held that part alone.
+    const replayed = between.joined orelse return error.TestExpectedJoinBetweenParts;
+    try std.testing.expectEqual(@as(usize, 1), try replayed);
+    var live = try JoinedFileChange.read(alloc, owner_wire.bytes.items, "call_parts");
+    defer live.frames.deinit(alloc);
+    var joined = try JoinedFileChange.read(alloc, joiner_wire.bytes.items, "call_parts");
+    defer joined.frames.deinit(alloc);
+    try std.testing.expect(live.frames.items.len >= 2);
+    try std.testing.expect(live.ended and live.omitted == null);
+    try std.testing.expectEqual(@as(usize, 2 * 9_000), live.rows);
+    try std.testing.expectEqual(live.frames.items.len, joined.frames.items.len);
+    for (live.frames.items, joined.frames.items) |sent, got| try std.testing.expectEqualStrings(sent, got);
+    try std.testing.expect(session.turn.running_copy.dropped == 0);
+    server.releaseRunningCopy(session, .turn_ended);
+}
+
+// The turn's copy keeps its one bound (`RunningCopy.limit_bytes`), and a file
+// change's parts count against it like any update: the live client gets every
+// part, and a client that joins later gets the parts the copy kept and the
+// partial-copy notice (R-S14c2-draw G1 amendment).
+test "a file change whose parts pass the turn's copy bound reaches the live client whole, and a joiner gets the partial-copy notice" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // Under the row limit, and its parts' JSON is more than the copy's 16 MiB.
+    const control_line: [120]u8 = @splat(0x01);
+    var change = try ChangedLines.init(alloc, &control_line, 12_000);
+    defer change.deinit();
+    try completeTestWrite(&ctx, "call_bound", change.old.written(), change.new.written());
+
+    var live = try JoinedFileChange.read(alloc, owner_wire.bytes.items, "call_bound");
+    defer live.frames.deinit(alloc);
+    try std.testing.expect(live.ended and live.omitted == null);
+    try std.testing.expectEqual(@as(usize, 2 * 12_000), live.rows);
+    try std.testing.expect(session.turn.running_copy.dropped > 0);
+    try std.testing.expect(session.turn.running_copy.bytes <= server.RunningCopy.limit_bytes);
+
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write),
+        .connection_id = 2,
+        .extensions = state.extensions,
+    };
+    defer joiner.deinit();
+    try joinRunningTurn(alloc, session, &joiner);
+    var joined = try JoinedFileChange.read(alloc, joiner_wire.bytes.items, "call_bound");
+    defer joined.frames.deinit(alloc);
+    try std.testing.expect(!joined.ended and joined.frames.items.len < live.frames.items.len);
+    for (joined.frames.items, live.frames.items[0..joined.frames.items.len]) |got, sent| try std.testing.expectEqualStrings(sent, got);
+    // The frames are slices of the joiner's wire, so the notice is looked for after the last part.
+    const last_part = @intFromPtr(joined.frames.items[joined.frames.items.len - 1].ptr) - @intFromPtr(joiner_wire.bytes.items.ptr);
+    try std.testing.expect(std.mem.findPos(u8, joiner_wire.bytes.items, last_part, "fx kept only the start of this turn's output") != null);
+    server.releaseRunningCopy(session, .turn_ended);
+}
+
+// A row whose own JSON passes one update's budget cannot go in any part
+// under the reader's limit, so the review ends before it; the first part
+// counts that row and every row after it as left out (R-S14c2-draw G1
+// amendment). A joiner gets the same part from the turn's copy.
+test "a review row too long for any part ends the review there, marked on the first part, and a joiner gets the same part" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    // The review's rows: the kept line, the long added line, and the line after it.
+    const long_line = try alloc.alloc(u8, (1 << 20) + (1 << 17));
+    defer alloc.free(long_line);
+    @memset(long_line, 0x01);
+    const new_text = try std.mem.concat(alloc, u8, &.{ "kept\n", long_line, "\nafter\n" });
+    defer alloc.free(new_text);
+    try completeTestWrite(&ctx, "call_long", "kept\n", new_text);
+
+    var live = try JoinedFileChange.read(alloc, owner_wire.bytes.items, "call_long");
+    defer live.frames.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), live.frames.items.len);
+    try std.testing.expect(live.ended);
+    try std.testing.expectEqual(@as(usize, 1), live.rows);
+    try std.testing.expectEqual(@as(i64, 2), live.omitted.?);
+    try std.testing.expect(std.mem.find(u8, live.frames.items[0], "\"reviewTruncated\":true") != null);
+
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write),
+        .connection_id = 2,
+        .extensions = state.extensions,
+    };
+    defer joiner.deinit();
+    try joinRunningTurn(alloc, session, &joiner);
+    var joined = try JoinedFileChange.read(alloc, joiner_wire.bytes.items, "call_long");
+    defer joined.frames.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), joined.frames.items.len);
+    try std.testing.expectEqualStrings(live.frames.items[0], joined.frames.items[0]);
+    server.releaseRunningCopy(session, .turn_ended);
+}
+
+// Pins the bytes each client of a shared session gets for a command's
+// output: a colored chunk, a byte that is not UTF-8, a character split
+// across two chunks, and a chunk on stderr. Only the client that lists
+// `sh.fx/toolPresentation` gets each chunk's stream, and the command's exact
+// bytes in base64 when the chunk's text differs from them; joined in order,
+// those bytes are the command's own.
+test "three clients of a session get the same bytes for a command's output, and only the client that lists sh.fx/toolPresentation gets its stream and raw bytes" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh out.sh\"}",
+        .target = "sh out.sh",
+    } } } });
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "\x1b[31mred\x1b[0m\n");
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "bad \xff byte\n");
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "caf\xc3");
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "\xa9 ok\n");
+    try ctx.updates.sendCommandOutput("call_1", .stderr, "warn\n");
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const head =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":
+    ;
+    const card = head ++
+        \\{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"sh out.sh"}
+    ;
+    const red = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"red\n"}}]
+    ;
+    const bad = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"bad \\xff byte\n"}}]
+    ;
+    const caf = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"caf"}}]
+    ;
+    const ok = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"é ok\n"}}]
+    ;
+    const warn = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"warn\n"}}]
+    ;
+    const updates = red ++ "}}}\n" ++ bad ++ "}}}\n" ++ caf ++ "}}}\n" ++ ok ++ "}}}\n" ++ warn ++ "}}}\n";
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(card ++ "}}}\n" ++ updates, neither);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n" ++ updates, only_tool_call);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"sh out.sh"}}}}}
+    ++ "\n" ++ red ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout","rawBase64":"G1szMW1yZWQbWzBtCg=="}}}}}}
+    ++ "\n" ++ bad ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout","rawBase64":"YmFkIP8gYnl0ZQo="}}}}}}
+    ++ "\n" ++ caf ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout"}}}}}}
+    ++ "\n" ++ ok ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout"}}}}}}
+    ++ "\n" ++ warn ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stderr"}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins the end of a command's output, at the hook where fx's terminal ends
+// the call's output block (`command_output_complete`): what the output held
+// back goes to every client, and then only the client that lists
+// `sh.fx/toolPresentation` gets an update that says the call's output ended
+// (R-S14c2-draw G4).
+test "three clients of a session get the same bytes for a command's output end, and only the client that lists sh.fx/toolPresentation gets its complete mark" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 7, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh out.sh\"}",
+        .target = "sh out.sh",
+    } } } });
+    // The output ends partway through a character, which fx holds until the output's end.
+    try ctx.updates.sendCommandOutput("call_1", .stdout, "caf\xc3");
+    try turn_messages.emit(&ctx.updates, ctx.messageHost(), .{ .worker = .{ .command_output_complete = .{ .turn_id = 7, .call_id = "call_1" } } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const head =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":
+    ;
+    const card = head ++
+        \\{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"sh out.sh"}
+    ;
+    const caf = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"caf"}}]
+    ;
+    const held = head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"\\xc3"}}]
+    ;
+    const updates = caf ++ "}}}\n" ++ held ++ "}}}\n";
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(card ++ "}}}\n" ++ updates, neither);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n" ++ updates, only_tool_call);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"sh out.sh"}}}}}
+    ++ "\n" ++ caf ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout"}}}}}}
+    ++ "\n" ++ held ++
+        \\,"_meta":{"sh.fx/toolCall":{"output":{"stream":"stdout","rawBase64":"ww=="}}}}}}
+    ++ "\n" ++ head ++
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"call_1","_meta":{"sh.fx/toolCall":{"output":{"complete":true}}}}}}
+    ++ "\n", owner);
+}
+
+// Pins the display target a front end words a card's row with, as fx's
+// terminal does: the client that lists `sh.fx/toolPresentation` gets it in
+// `displayTarget` whenever fx has one, with its secrets masked, even where it
+// equals `target`, and gets none when fx has none. A file change denied before
+// it was prepared has none, and its row names the path from its arguments; once
+// prepared, it has its display path. A terminal session has its command once fx
+// finds it. A subagent call that concerns every subagent names no target, and
+// its display target is the roster. The others keep their bytes.
+test "three clients of a session get the same bytes for calls with and without a display target, and only the client that lists sh.fx/toolPresentation gets it" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = libfx.agent_tool_presentation;
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const starts = [_]struct { call: ToolCall, display_target: ?[]const u8 }{
+        // A file change denied before it was prepared, then one prepared.
+        .{ .call = .{ .id = "call_1", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" }, .display_target = null },
+        .{ .call = .{ .id = "call_2", .name = "write_file", .arguments_json = "{\"path\":\"a.txt\",\"content\":\"x\"}" }, .display_target = "src/a.txt" },
+        // A terminal session whose command fx does not know, then one whose command it found.
+        .{ .call = .{ .id = "call_3", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }, .display_target = null },
+        .{ .call = .{ .id = "call_4", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }, .display_target = "deploy --token sk-abcdefghijklmnopqrstuvwxyz123456" },
+        // A subagent call that concerns every subagent.
+        .{ .call = .{ .id = "call_5", .name = "subagent", .arguments_json = "{\"action\":\"wait\"}" }, .display_target = "reviewer, builder" },
+    };
+    for (starts) |start| {
+        _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena_state.allocator(), 7, null, start.call, start.display_target, &.{});
+    }
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const cards = [_][]const u8{
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{"path":"a.txt","content":"x"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"write_file","title":"Writing","kind":"edit","status":"pending","rawInput":{"path":"a.txt","content":"x"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"shell","title":"Waiting for","kind":"execute","status":"pending","rawInput":{"action":"interact","session_id":"shell-1"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"shell","title":"Waiting for","kind":"execute","status":"pending","rawInput":{"action":"interact","session_id":"shell-1"}
+        ,
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_5","name":"subagent","title":"waited for subagents","kind":"other","status":"pending","rawInput":{"action":"wait"}
+        ,
+    };
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(cards[0] ++ "}}}\n" ++ cards[1] ++ "}}}\n" ++ cards[2] ++ "}}}\n" ++ cards[3] ++ "}}}\n" ++ cards[4] ++ "}}}\n", neither);
+    const listed = ",\"_meta\":{\"sh.fx/toolCall\":{\"internal\":false}}}}}\n";
+    try std.testing.expectEqualStrings(cards[0] ++ listed ++ cards[1] ++ listed ++ cards[2] ++ listed ++ cards[3] ++ listed ++ cards[4] ++ listed, only_tool_call);
+    try std.testing.expectEqualStrings(cards[0] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write","target":"file"}}}}}
+    ++ "\n" ++ cards[1] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"write","target":"src/a.txt","displayTarget":"src/a.txt"}}}}}
+    ++ "\n" ++ cards[2] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"shell-1"}}}}}
+    ++ "\n" ++ cards[3] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"deploy --token [redacted]","displayTarget":"deploy --token [redacted]"}}}}}
+    ++ "\n" ++ cards[4] ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"subagent","displayTarget":"reviewer, builder"}}}}}
+    ++ "\n", owner);
+}
+
+// A card's target is a fact every client that lists sh.fx/toolPresentation
+// gets, so a secret in a command or a streamed path is masked in it, as it
+// is in the card's arguments (X161). The bytes come from core's own start
+// and streamed row, so the test covers where the target is named.
+test "three clients of a session get a card's target with its secrets masked, as its arguments are" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+
+    var wires: [2]WireCapture = .{ .{ .alloc = alloc }, .{ .alloc = alloc } };
+    defer for (&wires) |*wire| wire.deinit();
+    var followers: [2]server.ServerState = undefined;
+    for (&followers, &wires, 0..) |*follower, *wire, index| {
+        follower.* = .{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(wire, WireCapture.write),
+            .connection_id = @intCast(index + 2),
+        };
+    }
+    defer for (&followers) |*follower| follower.deinit();
+    // Lists only sh.fx/toolCall; lists nothing.
+    const lists = [_]sh_fx.Set{ sh_fx.Set.initMany(&.{.tool_call}), sh_fx.Set.initMany(&.{}) };
+    for (&followers, lists) |*follower, listed| {
+        try server.joinMemberForTest(session, follower);
+        session.members.items[session.members.items.len - 1].extensions = listed;
+    }
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+
+    const runtime_tool_presentation = libfx.agent_tool_presentation;
+    var deps = agentRuntimeDeps(&ctx);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var statuses: runtime_tool_presentation.ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+    try statuses.publish(&deps, alloc, 7, "stream_1", "read_file", .read, "Reading", "keys/sk-abcdefghijklmnopqrstuvwxyz123456.txt", null);
+    const call: ToolCall = .{
+        .id = "call_1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"curl -H 'key: sk-abcdefghijklmnopqrstuvwxyz123456' https://example.com\"}",
+    };
+    _ = try runtime_tool_presentation.startToolVisibleLifecycle(&deps, arena_state.allocator(), 7, null, call, null, &.{});
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const only_tool_call = try withMessageIdsHidden(alloc, wires[0].bytes.items);
+    defer alloc.free(only_tool_call);
+    const neither = try withMessageIdsHidden(alloc, wires[1].bytes.items);
+    defer alloc.free(neither);
+    const card =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"curl -H 'key: [redacted]' https://example.com"}
+    ;
+    // The clients that do not list sh.fx/toolPresentation first: their bytes must not change.
+    try std.testing.expectEqualStrings(card ++ "}}}\n", neither);
+    try std.testing.expectEqualStrings(card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", only_tool_call);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"stream_1","name":"read_file","title":"Reading","kind":"read","status":"pending","_meta":{"sh.fx/toolCall":{"internal":false,"provisional":true,"activity":"read","target":"keys/[redacted]","providerLabel":"keys/[redacted]"}}}}}
+    ++ "\n" ++ card ++
+        \\,"_meta":{"sh.fx/toolCall":{"internal":false,"activity":"command","target":"curl -H 'key: [redacted]' https://example.com"}}}}}
+    ++ "\n", owner);
+
+    // A client that joins now gets the turn's copy. No client's bytes, and no
+    // joiner's, hold the secret or the leader's local target.
+    var joiner_wire = WireCapture{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    var joiner: server.ServerState = .{ .alloc = alloc, .host = &test_host, .writer = frame_writer.Writer.initCallback(&joiner_wire, WireCapture.write), .connection_id = 9 };
+    defer joiner.deinit();
+    try server.joinMemberForTest(session, &joiner);
+    const member = session.members.items[session.members.items.len - 1];
+    member.extensions = sh_fx.Set.initMany(&.{ .tool_call, .tool_presentation });
+    try server.replayRunningCopy(member, alloc, session);
+    try std.testing.expect(std.mem.find(u8, joiner_wire.bytes.items, "keys/[redacted]") != null);
+    for ([_][]const u8{ owner_wire.bytes.items, wires[0].bytes.items, wires[1].bytes.items, joiner_wire.bytes.items }) |bytes| {
+        for ([_][]const u8{ "sk-abcdefghijklmnopqrstuvwxyz123456", "local_target", "localTarget", "local_arguments", "localArguments", "local_display", "localDisplay" }) |needle| {
+            try std.testing.expect(std.mem.find(u8, bytes, needle) == null);
+        }
+    }
+}
+
 /// The 32-character id that follows the first `key` at or after `from` in `bytes`.
 fn idAfter(bytes: []const u8, key: []const u8, from: usize) ?[]const u8 {
     const at = std.mem.findPos(u8, bytes, from, key) orelse return null;
@@ -10192,6 +13470,61 @@ test "a turn's save empties its running copy, a later update waits for the turn'
 
     server.releaseRunningCopy(session, .turn_ended);
     try std.testing.expectEqual(@as(usize, 0), session.turn.running_copy.entries.items.len);
+}
+
+// A wait, or a status that names no agent, concerns every subagent, so the
+// display target of its call names them as the host lists them now. fx acp
+// reads its own subagent host for that, as the TUI does, so the card's
+// displayTarget is the same in every host.
+test "fx acp names the subagents a call that concerns them all works on, as the TUI does" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, workspace, .auto);
+    defer state.deinit();
+    const session = server.firstSession(&state).?;
+    session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    // A subagent's lines go only into a session that is on disk, with a turn.
+    try session.v2.?.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("delegate") }, .assistant = @constCast("delegated") } }, types.ConversationLanguage.default());
+    server.enableSubagentHost(session);
+    const subagents = session.subagent_host.?;
+    const child_state = libfx.subagent_child_state;
+    var registry = try subagents.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-lander"), .message = try alloc.dupe(u8, "Land block B."), .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendPersistent(alloc, "1786460757753-lander", "lander", "", work);
+    try subagents.managed.state_store.save(alloc, registry);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all: ToolCall = .{ .id = "status_all", .name = "subagent", .arguments_json = "{\"action\":\"status\"}" };
+    try std.testing.expectEqualStrings("lander", (try resolveToolActionDisplayTarget(&ctx, arena, all)) orelse "");
+    // A call about one subagent names it itself.
+    const one: ToolCall = .{ .id = "status_one", .name = "subagent", .arguments_json = "{\"action\":\"status\",\"agent\":\"lander\"}" };
+    try std.testing.expect((try resolveToolActionDisplayTarget(&ctx, arena, one)) == null);
 }
 
 test "a report turn that yields stops as yielded and leaves its journal turn open" {

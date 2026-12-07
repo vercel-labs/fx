@@ -84,14 +84,17 @@
 # the helpers those drivers load: tests/e2e/tmux-helpers.ts and
 # tests/evals/eval-helpers.ts.
 #
-# acp: the TLA+ ACP models and drivers job model-checks tests/tla/acp/ and
-# drives the built fx acp along those models. A pull request runs it only when
+# acp: the two TLA+ ACP models and drivers jobs model-check tests/tla/acp/ and
+# drive the built fx acp along those models. A pull request runs them only when
 # it touches src/acp/, src/protocol/, those models, their drivers in
 # tests/tla/drivers/acp/, the code they share: tests/tla/drivers/lib/ and
 # tests/tla/lib/, the helpers the drivers load: the fake Gateway in
 # tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts, or the TUI's
 # message shadow that the TUI-client driver runs:
-# src/core/app/app_callbacks.zig and src/core/app/tui_messages.zig.
+# src/core/app/app_callbacks.zig and src/core/app/tui_messages.zig. It also runs
+# when it touches the TUI's leader socket (src/core/app/tui_leader_connection.zig,
+# tui_served_session.zig, app_session_leader_runtime.zig), which the TUI leader
+# drivers run.
 #
 # turns: the turn event driver, tests/tla/drivers/agent_runtime/turn_events.ts,
 # runs on every pull request on fx acp, fx ask, and the TUI. It also runs on
@@ -109,14 +112,22 @@
 # src/core/config/startup_state.zig, src/core/hosts/js_host_permission.zig)
 # also starts.
 #
-# All seven run when the change touches build.zig, build.zig.zon,
+# tui_leader: the TUI leader drivers job runs tests/tla/drivers/acp/tui_leader/join.ts
+# and publish.ts against the built TUI. A pull request runs it only when it touches
+# the TUI's leader socket (src/core/app/tui_leader_connection.zig,
+# tui_served_session.zig, app_session_leader_runtime.zig), the places that publish to
+# it (src/core/app/app_session_runtime.zig, src/main.zig), those drivers, the shared
+# driver code in tests/tla/drivers/lib/, or the helpers they load: the fake Gateway in
+# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts.
+#
+# All eight run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
 # the base it diffs against. A change to shared code the checks also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
-# Writes libfx, mcp, transcript_window, subagent, managed_execution, acp, and
-# turns, each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
+# Writes libfx, mcp, transcript_window, subagent, managed_execution, acp,
+# turns, and tui_leader, each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
 # when those files are set. Exits non-zero when either revision cannot be read,
 # so the checks fail instead of passing without having looked at the change.
 set -euo pipefail
@@ -136,6 +147,7 @@ subagent=false
 managed_execution=false
 acp=false
 turns=false
+tui_leader=false
 libfx_reasons=()
 mcp_reasons=()
 transcript_window_reasons=()
@@ -143,6 +155,7 @@ subagent_reasons=()
 managed_execution_reasons=()
 acp_reasons=()
 turns_reasons=()
+tui_leader_reasons=()
 
 require_libfx() {
   libfx=true
@@ -179,6 +192,11 @@ require_turns() {
   turns_reasons+=("$1")
 }
 
+require_tui_leader() {
+  tui_leader=true
+  tui_leader_reasons+=("$1")
+}
+
 require_all() {
   require_libfx "$1"
   require_mcp "$1"
@@ -187,6 +205,7 @@ require_all() {
   require_managed_execution "$1"
   require_acp "$1"
   require_turns "$1"
+  require_tui_leader "$1"
 }
 
 for revision in "$base" "$head"; do
@@ -254,6 +273,8 @@ while IFS= read -r -d '' path; do
     src/acp/* | src/protocol/*)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
+    src/core/app/tui_leader_connection.zig | src/core/app/tui_served_session.zig | src/core/app/app_session_leader_runtime.zig)
+      require_acp "$path: the TUI leader socket, which the TUI leader drivers run, changed" ;;
     # Before the src/core/hosts/* arm below, which would match this file and stop there.
     src/core/hosts/native_keychain.zig)
       require_libfx "$path: code libfx owns changed"
@@ -332,6 +353,15 @@ while IFS= read -r -d '' path; do
     tests/tla/libfx/* | tests/tla/drivers/libfx/* | src/host/tools/host_tool_runtime.zig | src/host/tools/tool_admission.zig | src/core/config/startup_state.zig | src/core/hosts/js_host_permission.zig)
       require_turns "$path: libfx's socket model, its driver, or the rules it checks changed" ;;
   esac
+  # The TUI leader drivers, tests/tla/drivers/acp/tui_leader/join.ts and publish.ts: the TUI's
+  # leader socket and the places that publish its session and settings to it. Many of these
+  # paths start other checks in the arms above, so they are checked here on their own.
+  case "$path" in
+    src/core/app/tui_leader_connection.zig | src/core/app/tui_served_session.zig | src/core/app/app_session_leader_runtime.zig | src/core/app/app_session_runtime.zig | src/main.zig)
+      require_tui_leader "$path: the TUI's leader socket or a place that publishes to it changed" ;;
+    tests/tla/drivers/acp/tui_leader/* | tests/tla/drivers/lib/* | tests/e2e/tmux-helpers.ts | tests/evals/eval-helpers.ts)
+      require_tui_leader "$path: a TUI leader driver or a file it loads changed" ;;
+  esac
 done < "$tmp"
 
 # Prints whether one check runs, and why. The reasons follow the name and
@@ -366,6 +396,7 @@ report "subagent and session-write" "$subagent" ${subagent_reasons[@]+"${subagen
 report "shell quiet notice" "$managed_execution" ${managed_execution_reasons[@]+"${managed_execution_reasons[@]}"}
 report ACP "$acp" ${acp_reasons[@]+"${acp_reasons[@]}"}
 report "turn events on libfx" "$turns" ${turns_reasons[@]+"${turns_reasons[@]}"}
+report "TUI leader" "$tui_leader" ${tui_leader_reasons[@]+"${tui_leader_reasons[@]}"}
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
@@ -376,5 +407,6 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'managed_execution=%s\n' "$managed_execution"
     printf 'acp=%s\n' "$acp"
     printf 'turns=%s\n' "$turns"
+    printf 'tui_leader=%s\n' "$tui_leader"
   } >>"$GITHUB_OUTPUT"
 fi

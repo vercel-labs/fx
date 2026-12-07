@@ -410,6 +410,12 @@ pub const Member = struct {
     /// Set on the opener of a session until its answer is written, so its list of clients
     /// goes out after the answer. Under `audience_mutex`.
     list_held: bool = false,
+    /// Set when a list went out while `list_held` kept it from this member, so the member gets
+    /// the current list once the hold ends. Under `audience_mutex`.
+    list_missed: bool = false,
+    /// Set while its join replays: the session's frames for it wait here until its answer is
+    /// written (`session_join.PendingFrames`). Under `audience_mutex`.
+    pending: ?session_join.PendingFrames = null,
     /// The connection default credential, copied when the client joined. A turn that changes it
     /// changes this copy, never the connection's.
     gateway_source_preference: ?types.CredentialSource = null,
@@ -458,6 +464,7 @@ pub const Member = struct {
     /// Frees the record and what it holds. `drop` calls it with the last holder, and a record that
     /// was never listed is freed here directly.
     pub fn destroy(self: *Member) void {
+        if (self.pending) |*frames| frames.deinit();
         self.host_tools.deinit();
         if (self.host.cfg.allowsNativeTools()) self.terminal_client.deinit();
         if (self.client_info) |*info| info.deinit();
@@ -1436,11 +1443,15 @@ pub const Audience = struct {
         write_failed: anyerror,
         /// The member's writer has stopped writing: its client closed.
         client_gone,
+        /// Its pending frames, or its connection's queue, passed `RunningCopy.outbox_limit_bytes`.
+        outbox_full,
     };
 
-    /// Writes one notification to `member`, with the params that `need` picks for it. A follower
-    /// whose write fails, or whose writer has stopped (its client closed), is dropped from the
-    /// audience: it loses this update, and the turn goes on. When the main client's write fails,
+    /// Writes one notification to `member`, with the params that `need` picks for it, without
+    /// waiting on a leader-socket client (`session_join.offerNotificationToMember`); fx acp's own
+    /// standard output keeps blocking writes. A follower past its limit, whose write fails, or
+    /// whose writer has stopped (its client closed), is dropped from the audience: it loses this
+    /// update, and the turn goes on. When the main client's write fails,
     /// the main client leaves, the oldest remaining member becomes the main, and the update is
     /// sent to it with the params that `need` picks for it. With no member left, the error
     /// reaches the turn.
@@ -1454,12 +1465,12 @@ pub const Audience = struct {
         without: ?[]const u8,
     ) !void {
         const params = if (memberTakes(member, need)) with else (without orelse return);
-        member.writer.writeNotification(alloc, method, params) catch |err| {
+        session_join.offerNotificationToMember(&member.pending, member.writer, alloc, method, params) catch |err| {
             if (member == mainLocked(self.session).?) {
                 if (removeMemberLocked(self.session, member.connection_id)) return self.writeNotification(mainLocked(self.session).?, alloc, method, need, with, without);
                 return err;
             }
-            self.dropMember(member, method, .{ .write_failed = err });
+            self.dropMember(member, method, dropReasonFor(err));
             return;
         };
         // A writer that has stopped after a broken pipe returns no error for a notification,
@@ -1511,13 +1522,9 @@ pub const Audience = struct {
         self.session.turn.running_copy.setProgress(mainLocked(self.session).?.alloc, params);
     }
 
-    /// Whether `member`'s writer has stopped writing. `writeFrame` sets
-    /// `dropping` under the writer's own lock, so it is read under that lock too.
+    /// Whether `member`'s writer has stopped writing: its client closed, or its queue was cut.
     fn memberStopped(member: *Member) bool {
-        const io = io_mod.getIo();
-        member.writer.mutex.lockUncancelable(io);
-        defer member.writer.mutex.unlock(io);
-        return member.writer.dropping;
+        return member.writer.stopped();
     }
 
     /// Whether every member's writer has stopped, the main's included: each client closed its
@@ -1537,6 +1544,8 @@ pub const Audience = struct {
     /// `next` has already passed `member`, so the cursor moves back one place
     /// when the removed entry sat before it.
     fn dropMember(self: *Audience, member: *Member, method: []const u8, reason: DropReason) void {
+        // Traced first: the removal frees the record that says what it held.
+        if (reason == .outbox_full) session_join.traceOutboxFull(self.session.session_id, member.connection_id, member.pending, member.writer);
         for (self.session.members.items, 0..) |listed, index| {
             if (listed != member) continue;
             if (index < self.next_member) self.next_member -= 1;
@@ -1556,7 +1565,40 @@ pub const Audience = struct {
                 "event=follower_dropped session={s} method={s} reason=client_gone",
                 .{ self.session.session_id, method },
             ),
+            .outbox_full => {},
         }
+    }
+
+    fn dropReasonFor(err: anyerror) DropReason {
+        if (err == error.OutboxFull) return .outbox_full;
+        return .{ .write_failed = err };
+    }
+
+    /// Makes a pending member live after its join's answer: its pending frames move into its
+    /// connection's queue. False when it is no longer listed, or was dropped because the queue
+    /// refused a frame or its client is gone. The caller holds `audience_mutex`.
+    pub fn goLive(self: *Audience, connection_id: ConnectionId) bool {
+        const member = findMemberLocked(self.session, connection_id) orelse return false;
+        session_join.movePendingToQueue(&member.pending, member.writer) catch |err| {
+            self.dropMember(member, "session/load", dropReasonFor(err));
+            return false;
+        };
+        // Its first list went out before its answer; a list that changed since then goes out now.
+        member.list_held = false;
+        if (member.list_missed) {
+            member.list_missed = false;
+            self.session.list_dirty = true;
+        }
+        return true;
+    }
+
+    /// The list a joiner that lists `sh.fx/sessionClients` gets after its replay and before its
+    /// answer, built in the join's first hold, where it is listed as pending with its list held.
+    /// The caller frees the bytes with `alloc`.
+    pub fn captureJoinerList(self: *Audience, member: *Member, alloc: Allocator) !?[]u8 {
+        if (!member.extensions.contains(.session_clients)) return null;
+        member.list_missed = false;
+        return try buildClientsUpdate(self.session, alloc);
     }
 
     /// Sends the list of clients when a membership change is pending, then releases the audience.
@@ -1669,7 +1711,11 @@ pub fn flushClientsListLocked(session: *ActiveSessionState) void {
         defer alloc.free(params);
         audience.next_member = 0;
         while (audience.next()) |member| {
-            if (!member.extensions.contains(.session_clients) or member.list_held) continue;
+            if (!member.extensions.contains(.session_clients)) continue;
+            if (member.list_held) {
+                member.list_missed = true;
+                continue;
+            }
             sendClientsUpdate(&audience, member, alloc, params);
         }
     }
@@ -1681,13 +1727,13 @@ pub fn flushClientsListLocked(session: *ActiveSessionState) void {
 fn sendClientsUpdate(audience: *Audience, member: *Member, alloc: Allocator, params: []const u8) void {
     const method = sh_fx.method.session_clients_update;
     const is_main = member == audience.session.members.items[0];
-    member.writer.writeNotification(alloc, method, params) catch |err| {
+    session_join.offerNotificationToMember(&member.pending, member.writer, alloc, method, params) catch |err| {
         if (is_main) {
             _ = removeMemberLocked(audience.session, member.connection_id);
             audience.next_member -= 1;
             debug_trace.logf("acp", "event=clients_update_main_dropped session={s} err={s}", .{ audience.session.session_id, @errorName(err) });
         } else {
-            audience.dropMember(member, method, .{ .write_failed = err });
+            audience.dropMember(member, method, Audience.dropReasonFor(err));
         }
         return;
     };
@@ -3658,14 +3704,14 @@ pub fn writePermissionQuestion(
     while (audience.next()) |member| {
         const target = questionTarget(session, question.id, member.connection_id) orelse continue;
         const params = if (target.may_always) sender_params else other_params;
-        member.writer.writeRequest(alloc, .{ .integer = @intCast(target.request.id) }, "session/request_permission", params) catch |err| {
+        session_join.offerRequestToMember(&member.pending, member.writer, alloc, .{ .integer = @intCast(target.request.id) }, "session/request_permission", params) catch |err| {
             debug_trace.logf("acp", "event=permission_question_write_failed session={s} err={s}", .{ session.session_id, @errorName(err) });
             if (member == mainLocked(session).?) {
                 _ = removeMemberLocked(session, member.connection_id);
                 // The main sits first in the list, so the cursor moves back over its removal.
                 audience.next_member -= 1;
             } else {
-                audience.dropMember(member, "session/request_permission", .{ .write_failed = err });
+                audience.dropMember(member, "session/request_permission", Audience.dropReasonFor(err));
             }
             continue;
         };
@@ -3705,20 +3751,33 @@ fn hasQuestionEntry(session: *ActiveSessionState, question_id: u64, owner: Conne
     return questionTarget(session, question_id, owner) != null;
 }
 
-/// Gives a client that joins while a question waits its own copy of that question. The caller holds
-/// `audience_mutex` and lists the client after this call; the audience lock keeps the question from changing
-/// until then. A join calls this after the replay and before the load answer.
-pub fn offerOpenPermissionQuestion(session: *ActiveSessionState, joiner: *Member, alloc: Allocator) !void {
+/// Claims a copy of the waiting question for a client that joins, in the join's first hold of
+/// `audience_mutex`, which also lists the client as pending: a question that opens after the hold
+/// reaches it through its pending frames, and this one is written before its answer
+/// (`writeClaimedPermissionQuestion`). The params are copied into `alloc`, since the question can
+/// end once the hold does.
+pub fn claimOpenPermissionQuestion(session: *ActiveSessionState, joiner: *Member, alloc: Allocator) !?session_join.ClaimedQuestion {
     const io = io_mod.getIo();
     session.turn.outbound.mutex.lockUncancelable(io);
     const open = session.turn.outbound.open_question;
     session.turn.outbound.mutex.unlock(io);
-    const copy = open orelse return;
+    const copy = open orelse return null;
     const sender = promptSender(session);
     const question: PermissionQuestion = .{ .id = copy.id };
-    const request = (try putQuestionRequest(session, joiner, question, sender)) orelse return;
+    const request = (try putQuestionRequest(session, joiner, question, sender)) orelse return null;
     const params = if (joiner.connection_id == sender) copy.sender_params else copy.other_params;
-    joiner.writer.writeRequest(alloc, .{ .integer = @intCast(request.id) }, "session/request_permission", params) catch |err| {
+    const owned = alloc.dupe(u8, params) catch |err| {
+        forgetRequest(session, request);
+        return err;
+    };
+    return .{ .request_id = request.id, .params = owned };
+}
+
+/// Writes the question `claimOpenPermissionQuestion` claimed to the joiner, before its answer and
+/// with no audience lock held. A failed write gives up the claim.
+pub fn writeClaimedPermissionQuestion(session: *ActiveSessionState, joiner: *Member, alloc: Allocator, question: session_join.ClaimedQuestion) !void {
+    const request: OutboundRequest = .{ .connection = joiner.connection_id, .id = question.request_id };
+    joiner.writer.writeRequest(alloc, .{ .integer = @intCast(question.request_id) }, "session/request_permission", question.params) catch |err| {
         forgetRequest(session, request);
         return err;
     };
@@ -5934,6 +5993,64 @@ test "ACP initialize gives a client id only to a client that lists sh.fx/session
     try std.testing.expectEqual(@as(?u64, connection.clientNumber(id)), answerClientId(.initMany(&.{.session_clients}), id));
 }
 
+test "ACP initialize answers fixed bytes with a leader and without one" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        alloc: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    const OneSession = struct {
+        fn copyIds(_: ?*anyopaque, ids_alloc: Allocator) error{OutOfMemory}![][]u8 {
+            const ids = try ids_alloc.alloc([]u8, 1);
+            ids[0] = try ids_alloc.dupe(u8, "s1");
+            return ids;
+        }
+    };
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+
+    var without: Capture = .{ .alloc = alloc };
+    defer without.buf.deinit(alloc);
+    var plain = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&without, Capture.write),
+    };
+    defer plain.deinit();
+    try writeInitializeAnswer(&plain, alloc, .{ .integer = 1 });
+    const golden_without =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{},"sh.fx/toolPresentation":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[]}}
+        \\
+    ;
+    const expected_without = try std.mem.replaceOwned(u8, alloc, golden_without, "@VERSION@", build_options.app_version);
+    defer alloc.free(expected_without);
+    try std.testing.expectEqualStrings(expected_without, without.buf.items);
+
+    var with: Capture = .{ .alloc = alloc };
+    defer with.buf.deinit(alloc);
+    var led = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&with, Capture.write),
+        .leader_info = .{ .pid = 4242, .sessions = .{ .context = null, .copy_ids = OneSession.copyIds } },
+    };
+    defer led.deinit();
+    try writeInitializeAnswer(&led, alloc, .{ .integer = 1 });
+    const golden_with =
+        \\{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false,"acp":false},"sessionCapabilities":{"list":{},"resume":{},"close":{},"systemPrompt":{},"status":{}},"_meta":{"sh.fx/promptDelivery":{"steer":{},"queue":{}},"sh.fx/hooks":{},"sh.fx/toolCall":{},"sh.fx/permissionMode":{},"sh.fx/modelResponseRecovery":{},"sh.fx/turnProgress":{},"sh.fx/modelCalls":{},"sh.fx/usage":{},"sh.fx/commandResult":{},"sh.fx/keepTurnOnDisconnect":{},"sh.fx/sessionClients":{},"sh.fx/sessionState":{},"sh.fx/listChanges":{},"sh.fx/contextNotice":{},"sh.fx/fxText":{},"sh.fx/rawText":{},"sh.fx/toolPresentation":{}}},"agentInfo":{"name":"fx","title":"fx","version":"@VERSION@"},"authMethods":[],"_meta":{"sh.fx/leader":{"pid":4242,"sessions":["s1"]}}}}
+        \\
+    ;
+    const expected_with = try std.mem.replaceOwned(u8, alloc, golden_with, "@VERSION@", build_options.app_version);
+    defer alloc.free(expected_with);
+    try std.testing.expectEqualStrings(expected_with, with.buf.items);
+}
+
 test "ACP initialize keeps the clientInfo the client sent, and keeps nothing when it sent none" {
     const alloc = std.testing.allocator;
     var sent = try parseInitializeRequest(
@@ -6777,11 +6894,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // Pass marks can change, so a check that reads the catalog takes its
         // first load and the answer first.
         if (startupChecksReadCatalog(state)) {
-            {
-                lockCatalog(state.host);
-                defer unlockCatalog(state.host);
-                _ = try resolveSelectedModelCapabilities(state, startup_catalog);
-            }
+            try loadOverrideCatalog(state);
             if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
         }
     }
@@ -6832,16 +6945,13 @@ fn writeInitializeAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Req
     // Only a socket connection has leader info, and a socket exists only where `follow_supported` holds.
     if (comptime follow_supported) {
         if (state.leader_info) |info| {
-            const ids = info.sessions.copy_ids(info.sessions.context, arena.allocator()) catch {
+            capabilities.leader = (try leader_start.leaderMeta(arena.allocator(), info)) orelse {
                 debug_trace.logf("acp", "event=leader_sessions_unlisted", .{});
                 return state.writer.writeError(alloc, id, .{
                     .code = ErrorCode.internal_error,
                     .message = "Could not list the sessions this process leads",
                 });
             };
-            const view = try arena.allocator().alloc([]const u8, ids.len);
-            for (ids, view) |listed, *slot| slot.* = listed;
-            capabilities.leader = .{ .pid = info.pid, .sessions = view };
         }
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -6862,20 +6972,22 @@ fn answerClientId(extensions: sh_fx.Set, id: connection.ConnectionId) ?u64 {
 /// so the two always agree. It reads `cfg`, and the client's listed extensions
 /// for the client id, which `handleInitialize` sets before the answer.
 fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
-    return .{
+    return acp_types.answerCapabilities(.{
         .image_prompts = !host_target.is_wasm,
+        .prompt_object = true,
+        .mcp_object = true,
         .mcp_servers = state.host.cfg.allowsAcpMcp(),
-        .extensions = agentExtensions(state.host.cfg.minimalKernel()),
-        .session_delete = host_target.is_wasm,
-        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
-        .session_status = !host_target.is_wasm,
-        .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
         // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
-        .client_id = answerClientId(state.extensions, state.connection_id),
-    };
+        .session_object = true,
+        .system_prompt = !host_target.is_wasm and !state.host.cfg.minimalKernel(),
+        // The web core holds one session and keeps no store, so it doesn't answer `session/status`.
+        .session_delete = host_target.is_wasm,
+        .session_status = !host_target.is_wasm,
+        .extensions = agentExtensions(state.host.cfg.minimalKernel()),
+    }, null, answerClientId(state.extensions, state.connection_id));
 }
 
 /// The extensions fx lists at `initialize`. `fx acp` steers through
@@ -6884,7 +6996,7 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// model recovery, turn events, the kind of fx's own text, and a reply's raw
 /// text to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice, .fx_text, .raw_text, .tool_presentation });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {
@@ -6894,24 +7006,24 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
     return set;
 }
 
-/// The selected model's capabilities from `provider`'s catalog, loading it
-/// first if needed. A first load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
-/// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
-/// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
-/// The caller holds the catalog lock: other connections' sessions load and
-/// read the catalog meanwhile.
-fn resolveSelectedModelCapabilities(
-    state: *ServerState,
-    provider: model_catalog.Provider,
-) model_capabilities.ResolveError!model_capabilities.Capabilities {
+/// Waits for the selected model's catalog first load when none has run, as a
+/// start override's check needs it. The wait holds no lock. A first load whose
+/// request cannot connect gives up after `gateway_provider.catalog_connect_wait_ms`,
+/// as `fx ask`'s does, so a dead network doesn't hold up the reply for the 20
+/// to 30 seconds its DNS lookup or connect takes to fail. The check that
+/// follows reads the catalog as it stands, under the catalog lock.
+fn loadOverrideCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+    const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
+    lockCatalog(state.host);
+    const idle = state.host.capability_resolver.state == .idle;
+    unlockCatalog(state.host);
+    if (!idle) return;
     var cancel_flag = std.atomic.Value(bool).init(false);
-    return state.host.capability_resolver.resolveWithin(
+    try state.host.capability_resolver.refreshWithinLocked(
         state.alloc,
+        &state.host.catalog_mutex,
         provider,
         serverCatalogInput(state, &cancel_flag),
-        state.selected_model,
-        state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
 }
@@ -6944,40 +7056,38 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 
 /// Takes the catalog's first load once it ends, or loads the catalog when
 /// none ran, for the connection's own provider and credential, as `initialize`
-/// did before it stopped waiting. Bounded as
-/// `resolveSelectedModelCapabilities` says. Replies that list models wait on
-/// the same load through `refreshModelCatalogForOptions`. A libfx core loads
-/// no catalog at start.
+/// did before it stopped waiting. Bounded as `loadOverrideCatalog` says. The
+/// wait holds no lock. Replies that list models wait on the same load through
+/// `loadCatalogForSession`. A libfx core loads no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
     const input = serverCatalogInput(state, null);
     lockCatalog(state.host);
-    defer unlockCatalog(state.host);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the connection's own.
-    if (state.host.capability_resolver.holdsCatalogFor(provider, input.access)) return;
-    try state.host.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+    const held = state.host.capability_resolver.holdsCatalogFor(provider, input.access);
+    unlockCatalog(state.host);
+    if (held) return;
+    try state.host.capability_resolver.refreshWithinLocked(
+        state.alloc,
+        &state.host.catalog_mutex,
+        provider,
+        input,
+        gateway_provider.catalog_connect_wait_ms,
+    );
 }
 
 /// The selected model's capabilities for a start override's check, or null
 /// when the catalog cannot say: there is no catalog for its first load, or the
 /// lookup failed, and the turn-time check is the backstop. The caller holds
 /// the catalog lock, and reads the borrowed effort list under it.
-fn overrideCapabilitiesLocked(state: *ServerState) model_capabilities.ResolveError!?model_capabilities.Capabilities {
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return null;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    if (state.host.capability_resolver.state == .failed) return null;
-    return capabilities;
+fn overrideCapabilitiesLocked(state: *ServerState) ?model_capabilities.Capabilities {
+    // `loadOverrideCatalog` has waited for the first load before this runs, so
+    // a catalog still idle or failed cannot name the supported set.
+    if (state.host.capability_resolver.state != .ready) return null;
+    const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
+    return state.host.capability_resolver.available(state.selected_model, fallback);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -6989,11 +7099,12 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
+    try loadOverrideCatalog(state);
     const checked: Allocator.Error!?[]u8 = checked: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
         // A failed catalog lookup cannot name the supported set.
-        const capabilities = (try overrideCapabilitiesLocked(state)) orelse return true;
+        const capabilities = overrideCapabilitiesLocked(state) orelse return true;
         break :checked effortOverrideRejection(alloc, capabilities, effort, state.selected_model);
     };
     const rejection = checked catch {
@@ -7089,13 +7200,15 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
 
     // Shares the effort override's one-shot catalog resolve: creation is
     // the only point that can reject before any turn runs.
-    const capabilities = capabilities: {
+    try loadOverrideCatalog(state);
+    const checked: Allocator.Error!?[]u8 = checked: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
         // A failed catalog lookup cannot confirm a fast path.
-        break :capabilities (try overrideCapabilitiesLocked(state)) orelse return true;
+        const capabilities = overrideCapabilitiesLocked(state) orelse return true;
+        break :checked fastOverrideRejection(alloc, capabilities, state.selected_model);
     };
-    const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
+    const rejection = checked catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate fast mode",
@@ -7155,15 +7268,18 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     if (state.provider != .gateway) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     }
-    const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse
+    if (catalogProviderFor(state.providerSet(), state.provider) == null) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
+    }
+    try loadOverrideCatalog(state);
     var verified = true;
     const rejection = rejection: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
-        const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-        verified = state.host.capability_resolver.state != .failed;
-        if (!verified) break :rejection null;
+        const capabilities = overrideCapabilitiesLocked(state) orelse {
+            verified = false;
+            break :rejection null;
+        };
         break :rejection try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
     };
     if (!verified) {
@@ -7327,18 +7443,19 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     });
     var active: ActiveSessionState = undefined;
     active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
+    active.settings_mutex = .init;
     active.provider = .gateway;
     active.providers = null;
     active.subagent_host = null;
 
-    try refreshModelCatalogForOptions(&state, &active);
+    try loadCatalogForSession(&state, &active);
     try std.testing.expectEqual(@as(usize, 1), state.host.capability_resolver.catalogEntries().?.len);
 
     // The refresh interval passes while the network is down.
     state.host.capability_resolver.last_attempt_ms -= 60_000;
     catalog.answers.store(false, .seq_cst);
     const started_ms = model_catalog.clockMs();
-    try refreshModelCatalogForOptions(&state, &active);
+    try loadCatalogForSession(&state, &active);
     const elapsed_ms = model_catalog.clockMs() - started_ms;
 
     // The refresh fails as on any catalog outage, after the wait for its
@@ -7396,10 +7513,21 @@ pub fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// Begins a close (AcpSessionReaders BeginClose), under the line lock. From here
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
+///
+/// In the same hold it ends each joiner that is still in its walk, as a slow-client cut
+/// does: a client that reads slowly could keep that walk, and the use it holds, going for
+/// as long as it likes, and the close waits for the use. The walk's next write fails, so the
+/// join unlists itself and lets go (sessions.zig test "a close ends a joiner that is still in
+/// its walk, and waits no longer than the cut bound"). No join is listed after this hold.
 fn markCloseDecided(session: *ActiveSessionState) void {
     var audience = lockAudience(session);
     defer audience.unlock();
     session.close_decided = true;
+    for (session.members.items) |member| {
+        if (member.pending == null) continue;
+        debug_trace.logf("acp", "event=follower_dropped session={s} connection={d} reason=session_closing", .{ session.session_id, connection.clientNumber(member.connection_id) });
+        member.writer.cut("session_closing");
+    }
 }
 
 /// Whether the session's close was decided, so a join is refused. Takes `audience_mutex`.
@@ -7632,6 +7760,167 @@ pub fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     try state.writer.writeResponse(alloc, msg.id, "{}");
 }
 
+/// A provider switch's credential and model catalog, fetched by
+/// `prepareProviderSwitch` before the session's settings lock is taken.
+const ProviderFetch = struct {
+    credential: ?credentials.Credential,
+    catalog_provider: model_catalog.Provider,
+    access: credentials.CatalogAccess,
+    catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
+};
+
+/// What `session/set_config_option` for `provider` carries from before the
+/// settings lock to the switch under it. `fetched` is null when the session
+/// already runs `target`.
+const ProviderPrep = struct {
+    target: model_provider.ProviderId,
+    fetched: ?ProviderFetch,
+
+    fn deinit(self: *ProviderPrep, alloc: Allocator) void {
+        if (self.fetched) |*fetched| {
+            if (fetched.credential) |*credential| credential.deinit(alloc);
+            model_catalog.freeModelCatalog(alloc, &fetched.catalog);
+        }
+        self.fetched = null;
+    }
+};
+
+/// Parses a provider switch and fetches the target's credential and model
+/// catalog, with no lock held, so that no other request on the session waits
+/// for the network. Writes the error answer and returns null when the request
+/// is rejected.
+fn prepareProviderSwitch(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+    value: []const u8,
+) !?ProviderPrep {
+    const parsed_provider = model_provider.parse(value) orelse {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid provider" });
+        return null;
+    };
+    const target = model_provider.bind(parsed_provider, state.configuredProviders()) catch {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
+        return null;
+    };
+    const current = blk: {
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
+        break :blk session.provider;
+    };
+    if (target.eql(current)) return ProviderPrep{ .target = target, .fetched = null };
+    if (host_target.is_wasm and !hostManagesRoute(state.host.cfg, target)) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Subscription provider switching is unavailable in this WASM runtime",
+        });
+        return null;
+    }
+    const own_member = ownMember(state, session);
+    var staged_credential: ?credentials.Credential = if (state.host.cfg.auth_mode == .host_managed)
+        null
+    else if (hostManagesRoute(state.host.cfg, target))
+        hostManagedCredential()
+    else if (target == .gateway and state.host.cfg.credential_override != null)
+        credentials.Credential{
+            .token = try alloc.dupe(u8, state.host.cfg.credential_override.?),
+            .source = .ai_gateway_api_key,
+        }
+    else credential: {
+        const prepared = auth_runtime.prepareCredential(
+            alloc,
+            state.host.cfg.gateway_provider.oauth_transport,
+            state.host.cfg.secret_store,
+            target,
+            if (target == .gateway) own_member.gateway_source_preference else null,
+        ) catch |err| switch (err) {
+            error.GoogleSignInRequired => {
+                try state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = credentials.google_sign_in_required_message,
+                });
+                return null;
+            },
+            error.GoogleSessionDamaged => {
+                try state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = credentials.google_session_damaged_message,
+                });
+                return null;
+            },
+            else => return err,
+        };
+        break :credential prepared orelse {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = missingCredentialMessage(target),
+            });
+            return null;
+        };
+    };
+    defer if (staged_credential) |*credential| credential.deinit(alloc);
+    if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Credential cannot authorize the selected provider",
+        });
+        return null;
+    };
+    const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Selected provider is unavailable in this host",
+        });
+        return null;
+    };
+    const access: credentials.CatalogAccess = if (state.host.cfg.auth_mode == .host_managed)
+        .host_managed
+    else
+        credentials.catalogAccessForCredentialAndAccount(
+            staged_credential.?.source,
+            staged_credential.?.token,
+            staged_credential.?.gatewayTeam(),
+            staged_credential.?.accountId(),
+        );
+    // Provider selection is independent of earlier prompt cancellation.
+    var catalog_cancel_flag = std.atomic.Value(bool).init(false);
+    const fetched = try catalog_provider.fetch(alloc, .{
+        .access = access,
+        .endpoint = state.host.cfg.gateway_models_path,
+        .cancel_flag = &catalog_cancel_flag,
+        .view = .picker,
+    });
+    var catalog = switch (fetched) {
+        .catalog => |catalog| catalog,
+        .failure => {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = "Failed to load provider model catalog",
+            });
+            return null;
+        },
+    };
+    defer model_catalog.freeModelCatalog(alloc, &catalog);
+    if (target != .configured and catalog.items.len == 0) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Provider returned no supported models",
+        });
+        return null;
+    }
+    const owned_credential = staged_credential;
+    staged_credential = null;
+    const owned_catalog = catalog;
+    catalog = .empty;
+    return ProviderPrep{ .target = target, .fetched = .{
+        .credential = owned_credential,
+        .catalog_provider = catalog_provider,
+        .access = access,
+        .catalog = owned_catalog,
+    } };
+}
+
 /// Handles `session/set_config_option`. The `mode` option is modeled in
 /// `tests/tla/acp/AcpPermissionModes.tla`, and `fast` and `ultrafast` in
 /// `tests/tla/acp/AcpSpeed.tla`.
@@ -7649,11 +7938,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     if (root != .object) return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Params must be object" });
     const target_session = (try requireParsedSessionTarget(state, alloc, msg.id, root)) orelse return;
     const own_member = ownMember(state, target_session);
-    // Held for every branch and the response, so a turn that publishes a
-    // renewed credential sees the settings either before or after this change.
-    target_session.settings_mutex.lockUncancelable(io_mod.getIo());
-    defer target_session.settings_mutex.unlock(io_mod.getIo());
-
     const config_id = blk: {
         if (root.object.get("configId")) |v| {
             if (v == .string) break :blk v.string;
@@ -7667,6 +7951,19 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         }
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing value" });
     };
+
+    try loadDueCatalogForConfig(state, target_session, config_id);
+    // A provider switch's network work runs before the settings lock, so no
+    // other request on the session waits for it.
+    var provider_prep: ?ProviderPrep = null;
+    defer if (provider_prep) |*prep| prep.deinit(alloc);
+    if (std.mem.eql(u8, config_id, "provider")) {
+        provider_prep = (try prepareProviderSwitch(state, alloc, msg, target_session, value)) orelse return;
+    }
+    // Held for every branch and the response, so a turn that publishes a
+    // renewed credential sees the settings either before or after this change.
+    target_session.settings_mutex.lockUncancelable(io_mod.getIo());
+    defer target_session.settings_mutex.unlock(io_mod.getIo());
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = target_session;
@@ -7683,7 +7980,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     const model_available = available: {
                         lockCatalog(state.host);
                         defer unlockCatalog(state.host);
-                        try refreshModelCatalogForOptionsLocked(state, session);
+                        try startModelCatalogRefreshLocked(state, session);
                         const entries = state.host.capability_resolver.catalogEntries() orelse break :available false;
                         for (entries) |entry| {
                             if (std.mem.eql(u8, entry.id, value)) break :available true;
@@ -7771,97 +8068,25 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
         if (!try speeds_kept) return;
     } else if (std.mem.eql(u8, config_id, "provider")) {
-        const parsed_provider = model_provider.parse(value) orelse
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_params,
-                .message = "Invalid provider",
-            });
-        const target = model_provider.bind(parsed_provider, state.configuredProviders()) catch
-            return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
-        if (!target.eql(session.provider)) {
-            if (host_target.is_wasm and !hostManagesRoute(state.host.cfg, target)) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Subscription provider switching is unavailable in this WASM runtime",
-                });
-            }
-            var staged_credential: ?credentials.Credential = if (state.host.cfg.auth_mode == .host_managed)
-                null
-            else if (hostManagesRoute(state.host.cfg, target))
-                hostManagedCredential()
-            else if (target == .gateway and state.host.cfg.credential_override != null)
-                credentials.Credential{
-                    .token = try alloc.dupe(u8, state.host.cfg.credential_override.?),
-                    .source = .ai_gateway_api_key,
-                }
-            else credential: {
-                const prepared = auth_runtime.prepareCredential(
-                    alloc,
-                    state.host.cfg.gateway_provider.oauth_transport,
-                    state.host.cfg.secret_store,
-                    target,
-                    if (target == .gateway) own_member.gateway_source_preference else null,
-                ) catch |err| switch (err) {
-                    error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_sign_in_required_message,
-                    }),
-                    error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_session_damaged_message,
-                    }),
-                    else => return err,
-                };
-                break :credential prepared orelse
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = missingCredentialMessage(target),
-                    });
-            };
-            defer if (staged_credential) |*credential| credential.deinit(alloc);
-            if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Credential cannot authorize the selected provider",
-                });
-            };
-            const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Selected provider is unavailable in this host",
-                });
-            const access: credentials.CatalogAccess = if (state.host.cfg.auth_mode == .host_managed)
-                .host_managed
-            else
-                credentials.catalogAccessForCredentialAndAccount(
-                    staged_credential.?.source,
-                    staged_credential.?.token,
-                    staged_credential.?.gatewayTeam(),
-                    staged_credential.?.accountId(),
-                );
-            // Provider selection is independent of earlier prompt cancellation.
-            var catalog_cancel_flag = std.atomic.Value(bool).init(false);
-            const fetched = try catalog_provider.fetch(alloc, .{
-                .access = access,
-                .endpoint = state.host.cfg.gateway_models_path,
-                .cancel_flag = &catalog_cancel_flag,
-                .view = .picker,
+        const prep = &provider_prep.?;
+        if (!prep.target.eql(session.provider)) {
+            // The switch fetched for this target before the lock. A request
+            // that changed the provider meanwhile leaves no fetch to adopt.
+            var fetched = prep.fetched orelse return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = "Session provider changed during the request; send it again",
             });
-            var catalog = switch (fetched) {
-                .catalog => |catalog| catalog,
-                .failure => return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Failed to load provider model catalog",
-                }),
-            };
+            prep.fetched = null;
+            const target = prep.target;
+            var staged_credential = fetched.credential;
+            fetched.credential = null;
+            defer if (staged_credential) |*credential| credential.deinit(alloc);
+            const catalog_provider = fetched.catalog_provider;
+            const access = fetched.access;
+            var catalog = fetched.catalog;
+            fetched.catalog = .empty;
             defer model_catalog.freeModelCatalog(alloc, &catalog);
-            if (target != .configured and catalog.items.len == 0) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Provider returned no supported models",
-                });
-            }
             var settings = if (state.host.cfg.home_override) |home|
                 try config_runtime.loadMergedSettingsFromHome(alloc, home, session.workspace_root)
             else
@@ -7978,7 +8203,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     const mode_id = liveSessionModeId(state.host, target_session);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
-    try refreshModelCatalogForOptionsLocked(state, target_session);
+    // A provider change needs the new provider's list refreshed; any other change
+    // already waited for its due refresh before the settings lock.
+    if (std.mem.eql(u8, config_id, "provider")) try startModelCatalogRefreshLocked(state, target_session);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -8014,39 +8241,54 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
 
-/// Loads the catalog when it is due, before a reply that lists its models. A
-/// due load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx
-/// already has (`CapabilityResolver.refreshWithin`), so a dead network does
-/// not hold up the reply, or the prompt sent after it, for the 20 to 30
-/// seconds its DNS lookup or connect takes to fail.
-pub fn refreshModelCatalogForOptions(state: *ServerState, active: *const ActiveSessionState) !void {
-    lockCatalog(state.host);
-    defer unlockCatalog(state.host);
-    return refreshModelCatalogForOptionsLocked(state, active);
+/// Logs that a session's catalog refresh is skipped while its subagents work.
+/// Every refresh path that skips calls this, so each skip is logged once.
+fn traceRefreshSkipped(active: *const ActiveSessionState) void {
+    debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
 }
 
-/// `refreshModelCatalogForOptions` with `catalog_mutex` held.
-pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const ActiveSessionState) !void {
+/// The wait a config change makes before its settings lock: a due refresh of a
+/// list already loaded, which the reply then lists. A provider switch needs no
+/// list of the key it leaves, and a cold load is not joined: with no list yet,
+/// the reply answers from the catalog as it stands.
+fn loadDueCatalogForConfig(state: *ServerState, active: *ActiveSessionState, config_id: []const u8) model_capabilities.ResolveError!void {
+    if (std.mem.eql(u8, config_id, "provider")) return;
+    try loadCatalogForSession(state, active);
+}
+
+/// Loads the catalog when it is due, before a reply that lists its models. A
+/// due load whose request cannot connect gives up after
+/// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx already
+/// has. The wait runs with no lock held, so call this before a request takes
+/// the session's settings lock.
+pub fn loadCatalogForSession(state: *ServerState, active: *ActiveSessionState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
-    // A refresh replaces the catalog's entries. A working subagent reads its
-    // own copy of the catalog (`ModelRoute` in prompt.zig), so a refresh frees
-    // nothing it reads. The refresh is skipped while the session's subagents
-    // work, so that a reload and a model option leave the catalog as it is for
-    // their run. It is not run again when they end: a refresh that was due
-    // stays due, and the next call that finds no subagent of its session
-    // working makes it. A switch of the provider, which must replace the
-    // catalog, does it under `subagent_authority_mutex` in
-    // `handleSetConfigOption`.
     if (active.subagent_host) |subagents| if (!subagents.quiet()) {
-        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+        traceRefreshSkipped(active);
         return;
     };
-    // Restoring the same session can leave its previous cancellation flag set.
     var cancel_flag = std.atomic.Value(bool).init(false);
-    try state.host.capability_resolver.refreshWithin(state.alloc, provider, .{
+    var ticket = blk: {
+        active.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer active.settings_mutex.unlock(io_mod.getIo());
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        break :blk (try state.host.capability_resolver.beginRefresh(
+            state.alloc,
+            null,
+            provider,
+            catalogFetchInput(state, active, &cancel_flag),
+            gateway_provider.catalog_connect_wait_ms,
+            true,
+        )) orelse return;
+    };
+    try state.host.capability_resolver.completeRefresh(state.alloc, &state.host.catalog_mutex, &ticket);
+}
+
+fn catalogFetchInput(state: *const ServerState, active: *const ActiveSessionState, cancel_flag: *std.atomic.Value(bool)) model_catalog.FetchInput {
+    return .{
         .access = if (state.host.cfg.auth_mode == .host_managed)
             .host_managed
         else
@@ -8057,8 +8299,26 @@ pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const A
                 active.account_id,
             ),
         .endpoint = state.host.cfg.gateway_models_path,
-        .cancel_flag = &cancel_flag,
-    }, gateway_provider.catalog_connect_wait_ms);
+        .cancel_flag = cancel_flag,
+    };
+}
+
+/// Starts the due catalog load for `active` without waiting for it. The caller
+/// holds `catalog_mutex`. A reply made from the catalog as it stands uses this;
+/// `loadCatalogForSession` before it has already waited for the load.
+pub fn startModelCatalogRefreshLocked(state: *ServerState, active: *const ActiveSessionState) !void {
+    if (comptime host_target.is_wasm) return;
+    if (state.host.cfg.minimalKernel()) return;
+    const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
+    // A working subagent reads its own copy of the catalog (`ModelRoute` in
+    // prompt.zig), so a refresh frees nothing it reads. The refresh is skipped
+    // while the session's subagents work, and it is due again when they end.
+    if (active.subagent_host) |subagents| if (!subagents.quiet()) {
+        traceRefreshSkipped(active);
+        return;
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try state.host.capability_resolver.startDueRefresh(state.alloc, provider, catalogFetchInput(state, active, &cancel_flag));
 }
 
 /// Takes `catalog_mutex`, which every use of the shared capability resolver
@@ -9723,11 +9983,13 @@ test "a joiner gets its own request for the open question, with its own id" {
     const question = beginPermissionQuestion(session) orelse return error.TestExpectedEqual;
     try writePermissionQuestion(session, question, alloc, "{}", "{}");
     try joinMemberForTest(session, &joiner);
-    {
+    const claimed = claimed: {
         var audience = lockAudience(session);
         defer audience.unlock();
-        try offerOpenPermissionQuestion(session, session.members.items[1], alloc);
-    }
+        break :claimed (try claimOpenPermissionQuestion(session, session.members.items[1], alloc)) orelse return error.TestExpectedEqual;
+    };
+    defer alloc.free(claimed.params);
+    try writeClaimedPermissionQuestion(session, session.members.items[1], alloc, claimed);
 
     try std.testing.expectEqual(@as(usize, 1), joiner_frames.count);
     const entry = session.turn.outbound.pending.get(.{ .connection = 2, .id = 1 }) orelse return error.TestExpectedEqual;

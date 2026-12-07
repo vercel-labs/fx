@@ -1,0 +1,45 @@
+𝒇x vX.Y.Z · Run /help for commands
+
+  HH:MM:SS · session: provider: gateway · model: openai/gpt-5 · effort: auto
+    system prompt: ready · N bytes
+    tools: 12 advertised (read_file, glob_files, grep_files, edit_file, write_file, shell, monitor,
+    subagent, +4 more)
+    skills: ...
+    mcp: none
+
+┃ Write the notes and empty the window file.
+  HH:MM:SS
+
+  I will write the notes.
+  HH:MM:SS · gpt-5 · N s · no gen ID returned
+
+● Wrote notes/new.md +4
+    HH:MM:SS
+
+  │ 1 + # Notes
+  │ 2 +
+  │ 3 + - first
+  │ 4 + - second
+
+  I will empty the window file.
+  HH:MM:SS · gpt-5 · N s · no gen ID returned
+
+● Wrote desktop/src/window.ts -9
+    HH:MM:SS
+
+  │ 1 - export interface WindowOptions {
+  │ 2 -   url: string;
+  │ 3 -   width: number;
+  │ 4 -   height: number;
+  │ 5 - }
+  │ 6 -
+  │ 7 - export function createWindow(options: WindowOptions) {
+  │ 8 -   return { ...options };
+  │ 9 - }
+
+  PIN_REVIEW_DONE
+  HH:MM:SS · gpt-5 · N s · in 3 · out 5 · no gen ID returned
+
+  Turn · HH:MM:SS · Ns (↑N ↓N)
+
+  esc close · pgup/pgdn scroll

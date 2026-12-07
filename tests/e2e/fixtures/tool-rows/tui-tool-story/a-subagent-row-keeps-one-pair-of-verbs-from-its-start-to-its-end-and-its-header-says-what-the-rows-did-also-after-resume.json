@@ -1,0 +1,25 @@
+[
+  {
+    "again_check": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m check.sh status\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252msh\u001b[39m\u001b[38;5;245m check.sh status\u001b[0m"
+    ],
+    "again_scout": [
+      "progress ● Managing\u001b[0m",
+      "progress ● Managing\u001b[0m \u001b[38;5;245mscout\u001b[0m",
+      "progress ● scout working\u001b[0m \u001b[38;5;245m· [story-child] Map the tray code too.\u001b[0m",
+      "end completed ● sent to scout\u001b[0m \u001b[38;5;245m· [story-child] Map the tray code too.\u001b[0m"
+    ],
+    "again_wait": [
+      "progress ● waiting for scout\u001b[0m \u001b[38;5;245m\u001b[0m",
+      "end completed waited for scout"
+    ],
+    "start_scout": [
+      "progress ● Managing\u001b[0m",
+      "progress ● Managing\u001b[0m \u001b[38;5;245mscout\u001b[0m",
+      "progress ● scout working\u001b[0m \u001b[38;5;245m· [story-child] Map the window code.\u001b[0m",
+      "end completed ● sent to scout\u001b[0m \u001b[38;5;245m· [story-child] Map the window code.\u001b[0m"
+    ]
+  },
+  {}
+]

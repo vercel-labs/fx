@@ -158,16 +158,41 @@ pub fn writeContextNoticeChunk(w: *std.Io.Writer, message_id: []const u8, text: 
 /// message whose text the restart drops, when there is one.
 pub const FxTextMeta = struct {
     kind: sh_fx.FxTextKind,
+    /// A session notice's topic, such as `served model`.
+    topic: ?[]const u8 = null,
     replaces_message_id: ?[]const u8 = null,
 };
 
 fn writeFxTextMeta(w: *std.Io.Writer, meta: FxTextMeta) !void {
-    try w.writeAll("\"_meta\":{\"sh.fx/fxText\":{\"kind\":");
+    try w.writeAll("\"_meta\":{");
+    try writeFxTextEntry(w, meta);
+    try w.writeByte('}');
+}
+
+/// The `"sh.fx/fxText":{...}` entry of a `_meta` object.
+fn writeFxTextEntry(w: *std.Io.Writer, meta: FxTextMeta) !void {
+    try w.writeAll("\"sh.fx/fxText\":{\"kind\":");
     try writeJsonStr(meta.kind.jsonName(), w);
+    if (meta.topic) |topic| {
+        try w.writeAll(",\"topic\":");
+        try writeJsonStr(topic, w);
+    }
     if (meta.replaces_message_id) |id| {
         try w.writeAll(",\"replacesMessageId\":");
         try writeJsonStr(id, w);
     }
+    try w.writeByte('}');
+}
+
+/// A context notice's agent text chunk for a client that lists both `sh.fx/contextNotice` and
+/// `sh.fx/fxText`: the older mark, and the notice's kind beside it.
+pub fn writeContextNoticeFxTextChunk(w: *std.Io.Writer, message_id: []const u8, text: []const u8, meta: FxTextMeta) !void {
+    try w.writeAll("{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":");
+    try writeJsonStr(message_id, w);
+    try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeAll("},\"_meta\":{\"sh.fx/contextNotice\":{},");
+    try writeFxTextEntry(w, meta);
     try w.writeAll("}}");
 }
 
@@ -287,7 +312,387 @@ pub const ToolCallMeta = struct {
     internal: bool = false,
     /// The MCP server and its own tool name, for MCP tool calls.
     mcp: ?struct { server: []const u8, tool: []const u8 } = null,
+    /// What a front end needs to draw the card as fx's terminal does, for a
+    /// client that also lists `sh.fx/toolPresentation`.
+    presentation: ?ToolPresentation = null,
 };
+
+/// A tool card's presentation in `sh.fx/toolCall`, for a client that lists
+/// `sh.fx/toolPresentation`. Each field is left out when it is null.
+pub const ToolPresentation = struct {
+    /// A card for a call whose arguments still stream, before the call
+    /// starts; the authoritative card that `replaces` it follows.
+    provisional: bool = false,
+    /// What the call does, as fx's terminal names it, such as `read` or `command`.
+    activity: ?[]const u8 = null,
+    /// The cards one step started after its text, under one header.
+    group: ?[]const u8 = null,
+    /// The `toolCallId` of the provisional card this card takes the place of.
+    replaces: ?[]const u8 = null,
+    /// What the call works on, such as a file, a command, or a search.
+    target: ?[]const u8 = null,
+    /// The file the call reads or changes, or its target, as fx resolved it.
+    path: ?[]const u8 = null,
+    /// Where an admitted shell command runs: `local`, `remote` or `isolated`.
+    placement: ?[]const u8 = null,
+    /// The call's tool is a dynamic tool fx offered that its MCP host had when fx described the call.
+    mcp_tool_available: bool = false,
+    /// The display target fx resolved for the call, with its secrets masked, whenever it has one.
+    display_target: ?[]const u8 = null,
+    /// On a provisional card: the tool the model invoked, when the card shows the call as
+    /// another one, such as `toolbox` for a toolbox run shown as the tool it runs.
+    invoked_tool: ?[]const u8 = null,
+    /// On a provisional card: the label the model's provider gave the call when its arguments
+    /// ended, with its secrets masked. It can hold control bytes.
+    provider_label: ?[]const u8 = null,
+    /// `malformedJson` or `nonObjectJson` when the call's arguments were not JSON or not an
+    /// object; left out when they were valid.
+    argument_integrity: ?[]const u8 = null,
+};
+
+/// Writes `presentation`'s fields, each after a comma unless `first` and nothing came before it.
+fn writeToolPresentation(w: *std.Io.Writer, presentation: ToolPresentation, first: bool) !void {
+    var wrote_any = !first;
+    if (presentation.provisional) {
+        try w.writeAll(if (wrote_any) ",\"provisional\":true" else "\"provisional\":true");
+        wrote_any = true;
+    }
+    inline for (.{ "activity", "group", "replaces", "target", "path", "placement" }) |field| {
+        if (@field(presentation, field)) |value| {
+            if (wrote_any) try w.writeByte(',');
+            wrote_any = true;
+            try w.writeAll("\"" ++ field ++ "\":");
+            try writeJsonStr(value, w);
+        }
+    }
+    inline for (.{ .{ "invoked_tool", "invokedTool" }, .{ "provider_label", "providerLabel" }, .{ "display_target", "displayTarget" }, .{ "argument_integrity", "argumentIntegrity" } }) |field| {
+        if (@field(presentation, field[0])) |value| {
+            if (wrote_any) try w.writeByte(',');
+            wrote_any = true;
+            try w.writeAll("\"" ++ field[1] ++ "\":");
+            try writeJsonStr(value, w);
+        }
+    }
+    if (presentation.mcp_tool_available) try w.writeAll(if (wrote_any) ",\"mcpToolAvailable\":true" else "\"mcpToolAvailable\":true");
+}
+
+/// The update that gives a card new facts of its presentation, such as the
+/// target a provisional card's arguments name once they stream in, for a
+/// client that lists `sh.fx/toolPresentation`.
+pub fn writeToolPresentationUpdate(w: *std.Io.Writer, tool_call_id: []const u8, presentation: ToolPresentation) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{");
+    try writeToolPresentation(w, presentation, true);
+    try w.writeAll("}}}");
+}
+
+/// One row of a file change's `preview` or `review` in `sh.fx/toolCall`'s `diff`: `op` is
+/// `context`, `add`, `remove`, or `elision`, and an elision's `count` says how many lines it
+/// leaves out, when fx knows.
+/// Writes `"<name>":` and a text from the system, such as a resolved path, which can hold
+/// bytes that are not UTF-8. `writeJsonStr` keeps the text valid UTF-8, and when the bytes are
+/// not UTF-8, `"<name>Base64":` also carries the bytes themselves, so a client can open or
+/// group the file as fx's terminal does (R-S14c2-draw X180).
+pub fn writeSystemTextField(w: *std.Io.Writer, comptime name: []const u8, bytes: []const u8) !void {
+    try w.writeAll("\"" ++ name ++ "\":");
+    try writeJsonStr(bytes, w);
+    if (std.unicode.utf8ValidateSlice(bytes)) return;
+    try w.writeAll(",\"" ++ name ++ "Base64\":\"");
+    try std.base64.standard.Encoder.encodeWriter(w, bytes);
+    try w.writeByte('"');
+}
+
+test "a system text is valid UTF-8 JSON, and only bytes that are not UTF-8 get a copy" {
+    const Case = struct { bytes: []const u8, json: []const u8 };
+    const cases = [_]Case{
+        .{ .bytes = "/w/plain.txt", .json = "\"p\":\"/w/plain.txt\"" },
+        .{ .bytes = "/w/caf\xc3\xa9", .json = "\"p\":\"/w/caf\xc3\xa9\"" },
+        .{ .bytes = "a\xc3", .json = "\"p\":\"a\\\\xc3\",\"pBase64\":\"YcM=\"" },
+        .{ .bytes = "\xed\xa0\x80", .json = "\"p\":\"\\\\xed\\\\xa0\\\\x80\",\"pBase64\":\"7aCA\"" },
+        .{ .bytes = "\x1b\"\xff\xc3\xa9", .json = "\"p\":\"\\u001b\\\"\\\\xff\xc3\xa9\",\"pBase64\":\"GyL/w6k=\"" },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try writeSystemTextField(&out.writer, "p", case.bytes);
+        try std.testing.expectEqualStrings(case.json, out.written());
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out.written()));
+    }
+}
+
+pub fn writeDiffRow(w: *std.Io.Writer, op: []const u8, old_line: ?u32, new_line: ?u32, text: []const u8, count: ?usize) !void {
+    try w.writeAll("{\"op\":");
+    try writeJsonStr(op, w);
+    if (old_line) |line| try w.print(",\"oldLine\":{d}", .{line});
+    if (new_line) |line| try w.print(",\"newLine\":{d}", .{line});
+    if (count) |lines| try w.print(",\"count\":{d}", .{lines});
+    try w.writeAll(",\"text\":");
+    try writeJsonStr(text, w);
+    try w.writeByte('}');
+}
+
+/// A running call's progress, as facts, for a client that lists
+/// `sh.fx/toolPresentation`: a web fetch's phase and URL, or a web search's
+/// query and how many results it got.
+pub const ToolProgress = struct {
+    /// `fetching`, `converting`, `searching`, or `resultsReceived`.
+    phase: []const u8,
+    url: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+    results: ?usize = null,
+};
+
+/// The update that gives a running card its progress, as facts.
+pub fn writeToolProgressUpdate(w: *std.Io.Writer, tool_call_id: []const u8, progress: ToolProgress) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"progress\":{\"phase\":");
+    try writeJsonStr(progress.phase, w);
+    inline for (.{ "url", "query" }) |field| {
+        if (@field(progress, field)) |value| {
+            try w.writeAll(",\"" ++ field ++ "\":");
+            try writeJsonStr(value, w);
+        }
+    }
+    if (progress.results) |count| try w.print(",\"results\":{d}", .{count});
+    try w.writeAll("}}}}");
+}
+
+/// How a tool call ended, as facts, for a client that lists
+/// `sh.fx/toolPresentation`: the client words the row itself. Each field is
+/// left out when it is null or false.
+pub const ToolOutcome = struct {
+    /// `completed`, `denied`, `cancelled`, `failed`, or `deferred`.
+    kind: []const u8,
+    /// A fact beyond the kind, such as `timedOut` or `autoDenied`.
+    reason: ?[]const u8 = null,
+    /// Why fx did not run the call, beside the reason `notExecuted`, such as `targetChanged`.
+    cause: ?[]const u8 = null,
+    exit_code: ?i64 = null,
+    signal: ?u32 = null,
+    /// The tool's own text about the end, such as why it failed.
+    message: ?[]const u8 = null,
+    /// A shell call's notice lines, joined by newlines, as core keeps them for a person
+    /// (`shell_result_notice.visibleNotice`).
+    notice: ?[]const u8 = null,
+    invalid_fields: ?usize = null,
+    /// A shell check found its command ended.
+    command_ended: bool = false,
+    fetch: ?ToolFetch = null,
+    search: ?ToolSearch = null,
+    subagent: ?ToolSubagent = null,
+    /// The call's tool is a dynamic tool fx offered that its MCP host had when fx described the call's end.
+    mcp_tool_available: bool = false,
+    /// The name under which fx saved a `shell` call's whole output in the session's store, as
+    /// `sh.fx/commandResult`'s `outputFile` names it, and the saved file's size.
+    output_file: ?[]const u8 = null,
+    output_framed_bytes: ?usize = null,
+    /// fx could not save a `shell` call's whole output, so no `output_file` names it.
+    output_unavailable: bool = false,
+    /// The name under which fx saved a large result whole in the session's store.
+    result_file: ?[]const u8 = null,
+    /// The name under which fx saved a denied or cancelled command's output in the session's store.
+    artifact_file: ?[]const u8 = null,
+    /// The saved call a `read_tool_result` call reopened.
+    opened_record: ?ToolOpenedRecord = null,
+    /// The call's result as fx's terminal keeps it for its row and Ctrl+O, or its first part
+    /// when the rest follows in updates of their own. Null when that result is empty.
+    result_text: ?[]const u8 = null,
+};
+
+/// What a finished `subagent` call's result says when fx's terminal shows it before fx
+/// settles the call's end, for a client that lists `sh.fx/toolPresentation`.
+pub const ToolPreview = struct {
+    /// `completed` or `failed`.
+    kind: []const u8,
+    /// The result's `error_code`, as the result writes it.
+    error_code: ?[]const u8 = null,
+    subagent: ?ToolSubagent = null,
+};
+
+/// The update that carries a card's `preview`.
+pub fn writeToolPreviewUpdate(w: *std.Io.Writer, tool_call_id: []const u8, preview: ToolPreview) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"preview\":{\"kind\":");
+    try writeJsonStr(preview.kind, w);
+    if (preview.error_code) |code| {
+        try w.writeAll(",\"errorCode\":");
+        try writeJsonStr(code, w);
+    }
+    if (preview.subagent) |subagent| try writeToolSubagent(w, subagent);
+    try w.writeAll("}}}}");
+}
+
+/// The saved call a `read_tool_result` call reopened: what the call did (`read`, `search`,
+/// `run`, `fetch`, `edit`, `write`, or `mcp`) and the one argument that names it, with its
+/// secrets masked.
+pub const ToolOpenedRecord = struct {
+    kind: []const u8,
+    target: []const u8,
+};
+
+/// What a web fetch got.
+pub const ToolFetch = struct {
+    url: []const u8,
+    bytes: u64,
+    http_status: u16,
+    duration_ms: u64,
+    cache_hit: bool,
+    /// `stored` or `unavailable`, or null when fx kept no artifact.
+    artifact: ?[]const u8 = null,
+};
+
+/// How many searches a web search ran, and for how long.
+pub const ToolSearch = struct {
+    searches: u32,
+    duration_ms: u64,
+};
+
+/// What a `subagent` call's result says, as the facts fx's terminal words the
+/// call's row from. Each field is left out when the result does not say it.
+pub const ToolSubagent = struct {
+    ok: ?bool = null,
+    /// The subagents a successful result lists.
+    roster: ?[]const []const u8 = null,
+    /// Where a message went: `queued`, `applied`, or `notApplied`.
+    delivery: ?[]const u8 = null,
+    /// The subagent still runs.
+    pending: bool = false,
+    /// The call started its subagent.
+    started: bool = false,
+    status: ?ToolSubagentStatus = null,
+};
+
+/// The subagent's session title, model, effort and context use when its turn ended.
+pub const ToolSubagentStatus = struct {
+    title: ?[]const u8 = null,
+    model: []const u8,
+    effort: []const u8,
+    input_tokens: u64,
+    context_window: ?u32 = null,
+};
+
+fn writeToolSubagent(w: *std.Io.Writer, subagent: ToolSubagent) !void {
+    try w.writeAll(",\"subagent\":{");
+    var comma = false;
+    if (subagent.ok) |ok| {
+        try w.writeAll(if (ok) "\"ok\":true" else "\"ok\":false");
+        comma = true;
+    }
+    if (subagent.roster) |names| {
+        try w.writeAll(if (comma) ",\"roster\":[" else "\"roster\":[");
+        for (names, 0..) |name, index| {
+            if (index > 0) try w.writeByte(',');
+            try writeJsonStr(name, w);
+        }
+        try w.writeByte(']');
+        comma = true;
+    }
+    if (subagent.delivery) |delivery| {
+        try w.writeAll(if (comma) ",\"delivery\":" else "\"delivery\":");
+        try writeJsonStr(delivery, w);
+        comma = true;
+    }
+    if (subagent.pending) {
+        try w.writeAll(if (comma) ",\"pending\":true" else "\"pending\":true");
+        comma = true;
+    }
+    if (subagent.started) {
+        try w.writeAll(if (comma) ",\"started\":true" else "\"started\":true");
+        comma = true;
+    }
+    if (subagent.status) |status| {
+        try w.writeAll(if (comma) ",\"status\":{" else "\"status\":{");
+        if (status.title) |title| {
+            try w.writeAll("\"title\":");
+            try writeJsonStr(title, w);
+            try w.writeByte(',');
+        }
+        try w.writeAll("\"model\":");
+        try writeJsonStr(status.model, w);
+        try w.writeAll(",\"effort\":");
+        try writeJsonStr(status.effort, w);
+        try w.print(",\"inputTokens\":{d}", .{status.input_tokens});
+        if (status.context_window) |window| try w.print(",\"contextWindow\":{d}", .{window});
+        try w.writeByte('}');
+    }
+    try w.writeByte('}');
+}
+
+/// The update that gives a tool card its outcome, for a client that lists
+/// `sh.fx/toolPresentation`: how the call ended, as facts, and the path fx
+/// resolved for it.
+pub fn writeToolOutcomeUpdate(w: *std.Io.Writer, tool_call_id: []const u8, outcome: ToolOutcome, path: ?[]const u8, result_text_continues: bool) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"outcome\":{\"kind\":");
+    try writeJsonStr(outcome.kind, w);
+    if (outcome.reason) |reason| {
+        try w.writeAll(",\"reason\":");
+        try writeJsonStr(reason, w);
+    }
+    if (outcome.cause) |cause| {
+        try w.writeAll(",\"cause\":");
+        try writeJsonStr(cause, w);
+    }
+    if (outcome.exit_code) |code| try w.print(",\"exitCode\":{d}", .{code});
+    if (outcome.signal) |signal| try w.print(",\"signal\":{d}", .{signal});
+    if (outcome.message) |message| {
+        try w.writeAll(",\"message\":");
+        try writeJsonStr(message, w);
+    }
+    if (outcome.notice) |notice| {
+        try w.writeAll(",\"notice\":");
+        try writeJsonStr(notice, w);
+    }
+    if (outcome.invalid_fields) |count| try w.print(",\"invalidFields\":{d}", .{count});
+    if (outcome.command_ended) try w.writeAll(",\"commandEnded\":true");
+    if (outcome.fetch) |fetch| {
+        try w.writeAll(",\"fetch\":{\"url\":");
+        try writeJsonStr(fetch.url, w);
+        try w.print(",\"bytes\":{d},\"httpStatus\":{d},\"durationMs\":{d},\"cacheHit\":{s}", .{ fetch.bytes, fetch.http_status, fetch.duration_ms, if (fetch.cache_hit) "true" else "false" });
+        if (fetch.artifact) |artifact| {
+            try w.writeAll(",\"artifact\":");
+            try writeJsonStr(artifact, w);
+        }
+        try w.writeByte('}');
+    }
+    if (outcome.search) |search| try w.print(",\"search\":{{\"searches\":{d},\"durationMs\":{d}}}", .{ search.searches, search.duration_ms });
+    if (outcome.subagent) |subagent| try writeToolSubagent(w, subagent);
+    if (outcome.mcp_tool_available) try w.writeAll(",\"mcpToolAvailable\":true");
+    if (outcome.output_file) |name| {
+        try w.writeAll(",\"outputFile\":");
+        try writeJsonStr(name, w);
+    }
+    if (outcome.output_framed_bytes) |bytes| try w.print(",\"outputFramedBytes\":{d}", .{bytes});
+    if (outcome.output_unavailable) try w.writeAll(",\"outputUnavailable\":true");
+    inline for (.{ .{ "result_file", "resultFile" }, .{ "artifact_file", "artifactFile" } }) |field| {
+        if (@field(outcome, field[0])) |name| {
+            try w.writeAll(",\"" ++ field[1] ++ "\":");
+            try writeJsonStr(name, w);
+        }
+    }
+    if (outcome.opened_record) |record| {
+        try w.writeAll(",\"openedRecord\":{\"kind\":");
+        try writeJsonStr(record.kind, w);
+        try w.writeAll(",\"target\":");
+        try writeJsonStr(record.target, w);
+        try w.writeByte('}');
+    }
+    if (outcome.result_text) |text| {
+        try w.writeAll(",\"resultText\":");
+        try writeJsonStr(text, w);
+    }
+    try w.writeByte('}');
+    if (path) |value| {
+        try w.writeByte(',');
+        try writeSystemTextField(w, "path", value);
+    }
+    if (result_text_continues) try w.writeAll(",\"resultTextContinues\":true");
+    try w.writeAll("}}}");
+}
 
 fn writeToolCallMeta(w: *std.Io.Writer, meta: ToolCallMeta) !void {
     try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"internal\":");
@@ -299,6 +704,7 @@ fn writeToolCallMeta(w: *std.Io.Writer, meta: ToolCallMeta) !void {
         try writeJsonStr(mcp.tool, w);
         try w.writeByte('}');
     }
+    if (meta.presentation) |presentation| try writeToolPresentation(w, presentation, false);
     try w.writeAll("}}");
 }
 
@@ -413,15 +819,25 @@ pub const ToolDiff = struct {
 };
 
 /// The most bytes each side of a diff may hold. A bigger file's call keeps
-/// only its text, so each message stays well under the 8 MiB frame limit.
+/// only its text.
 pub const max_tool_diff_side_bytes = 1 << 20;
+
+/// The most bytes a diff may take as JSON writes it. JSON can write a
+/// control byte six times longer than it is, and fx's own reader drops a
+/// frame over 8 MiB, so a diff past this budget is left out too, and the
+/// call keeps only its text (X165).
+pub const max_tool_diff_wire_bytes = 6 << 20;
 
 /// Whether `diff` can go to the client: each side within the limit, and
 /// UTF-8, as JSON text must be.
 pub fn toolDiffFits(diff: ToolDiff) bool {
     if (diff.new_text.len > max_tool_diff_side_bytes or !std.unicode.utf8ValidateSlice(diff.new_text)) return false;
-    const old = diff.old_text orelse return true;
-    return old.len <= max_tool_diff_side_bytes and std.unicode.utf8ValidateSlice(old);
+    if (diff.old_text) |old| {
+        if (old.len > max_tool_diff_side_bytes or !std.unicode.utf8ValidateSlice(old)) return false;
+    }
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    writeDiffContent(&counter.writer, diff) catch return false;
+    return counter.fullCount() <= max_tool_diff_wire_bytes;
 }
 
 pub fn writeDiffContent(w: *std.Io.Writer, diff: ToolDiff) !void {
@@ -473,6 +889,31 @@ pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, c
     try w.writeAll("}}]}");
 }
 
+/// A command output's update for a client that lists `sh.fx/toolPresentation`: the content
+/// every client gets, and in `sh.fx/toolCall` the stream the chunk came on and, when its text
+/// differs from the command's bytes, those bytes in base64.
+pub fn writeToolCallOutputUpdate(w: *std.Io.Writer, tool_call_id: []const u8, content_text: []const u8, stream: []const u8, raw_base64: ?[]const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonStr(content_text, w);
+    try w.writeAll("}}],\"_meta\":{\"sh.fx/toolCall\":{\"output\":{\"stream\":");
+    try writeJsonStr(stream, w);
+    if (raw_base64) |raw| {
+        try w.writeAll(",\"rawBase64\":");
+        try writeJsonStr(raw, w);
+    }
+    try w.writeAll("}}}}");
+}
+
+/// The update that says a call's command output ended, for a client that lists
+/// `sh.fx/toolPresentation`: no content, and `complete` in `sh.fx/toolCall`'s `output`.
+pub fn writeToolOutputCompleteUpdate(w: *std.Io.Writer, tool_call_id: []const u8) !void {
+    try w.writeAll("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":");
+    try writeJsonStr(tool_call_id, w);
+    try w.writeAll(",\"_meta\":{\"sh.fx/toolCall\":{\"output\":{\"complete\":true}}}}");
+}
+
 /// The leader socket's answer, written as `_meta["sh.fx/leader"]`: this
 /// process's pid and the sessions it leads.
 pub const LeaderMeta = struct {
@@ -482,6 +923,10 @@ pub const LeaderMeta = struct {
 
 pub const AgentCapabilities = struct {
     image_prompts: bool,
+    /// Writes `promptCapabilities`, and `mcpCapabilities` and `sessionCapabilities` below.
+    prompt_object: bool = true,
+    mcp_object: bool = true,
+    session_object: bool = true,
     /// Accepts client `mcpServers` on session setup.
     mcp_servers: bool = true,
     /// The extensions fx lists in `agentCapabilities._meta`.
@@ -504,24 +949,68 @@ pub const AgentCapabilities = struct {
     client_id: ?u64 = null,
 };
 
+/// What a host serves over `initialize`. `answerCapabilities` turns it into the values an answer
+/// writes, so a host names only what it serves: an unserved capability is left out, and its ACP
+/// default (no image, no MCP server, no session list) applies.
+pub const Served = struct {
+    image_prompts: bool = false,
+    /// The `promptCapabilities` object is written. A host that serves no prompt leaves it out.
+    prompt_object: bool = false,
+    /// The `mcpCapabilities` object is written.
+    mcp_object: bool = false,
+    mcp_servers: bool = false,
+    mcp_sse: bool = false,
+    mcp_over_acp: bool = false,
+    /// The `sessionCapabilities` object is written (list, resume, and close with it).
+    session_object: bool = false,
+    system_prompt: bool = false,
+    session_delete: bool = false,
+    session_status: bool = false,
+    extensions: sh_fx.Set = .empty,
+};
+
+/// The capability values a host with `served` answers `initialize` with. The leader entry and the
+/// caller's client id are per connection, so the caller gives them.
+pub fn answerCapabilities(served: Served, leader: ?LeaderMeta, client_id: ?u64) AgentCapabilities {
+    return .{
+        .image_prompts = served.image_prompts,
+        .prompt_object = served.prompt_object,
+        .mcp_object = served.mcp_object,
+        .mcp_servers = served.mcp_servers,
+        .mcp_sse = served.mcp_sse,
+        .mcp_over_acp = served.mcp_over_acp,
+        .session_object = served.session_object,
+        .system_prompt = served.system_prompt,
+        .session_delete = served.session_delete,
+        .session_status = served.session_status,
+        .extensions = served.extensions,
+        .leader = leader,
+        .client_id = client_id,
+    };
+}
+
 /// The answer to `initialize`. `agent_version` is fx's version, sent in `agentInfo`.
 pub fn writeInitializeResponse(w: *std.Io.Writer, agent_version: []const u8, capabilities: AgentCapabilities) !void {
-    const mcp_servers = if (capabilities.mcp_servers) "true" else "false";
     try w.writeAll("{\"protocolVersion\":");
     try w.print("{d}", .{protocol_version});
-    try w.writeAll(",\"agentCapabilities\":{");
-    try w.writeAll("\"loadSession\":true,");
-    try w.print("\"promptCapabilities\":{{\"image\":{s},\"audio\":false,\"embeddedContext\":true}},", .{if (capabilities.image_prompts) "true" else "false"});
-    try w.print("\"mcpCapabilities\":{{\"http\":{s},\"sse\":{s},\"acp\":{s}}},", .{
-        mcp_servers,
-        if (capabilities.mcp_servers and capabilities.mcp_sse) "true" else "false",
-        if (capabilities.mcp_over_acp) "true" else "false",
-    });
-    try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
-    if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
-    if (capabilities.session_delete) try w.writeAll(",\"delete\":{}");
-    if (capabilities.session_status) try w.writeAll(",\"status\":{}");
-    try w.writeByte('}');
+    try w.writeAll(",\"agentCapabilities\":{\"loadSession\":true");
+    if (capabilities.prompt_object) {
+        try w.print(",\"promptCapabilities\":{{\"image\":{s},\"audio\":false,\"embeddedContext\":true}}", .{if (capabilities.image_prompts) "true" else "false"});
+    }
+    if (capabilities.mcp_object) {
+        try w.print(",\"mcpCapabilities\":{{\"http\":{s},\"sse\":{s},\"acp\":{s}}}", .{
+            if (capabilities.mcp_servers) "true" else "false",
+            if (capabilities.mcp_servers and capabilities.mcp_sse) "true" else "false",
+            if (capabilities.mcp_over_acp) "true" else "false",
+        });
+    }
+    if (capabilities.session_object) {
+        try w.writeAll(",\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
+        if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
+        if (capabilities.session_delete) try w.writeAll(",\"delete\":{}");
+        if (capabilities.session_status) try w.writeAll(",\"status\":{}");
+        try w.writeByte('}');
+    }
     try writeExtensionList(w, capabilities.extensions);
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
     try writeJsonStr(agent_version, w);
@@ -1088,7 +1577,7 @@ test "writeToolCallUpdateWithDiff puts the diff before the text, and null oldTex
     );
 }
 
-test "toolDiffFits takes each side up to the limit, in UTF-8 only" {
+test "toolDiffFits takes each side up to the limit, in UTF-8 only, within the wire budget" {
     const alloc = std.testing.allocator;
     const big = try alloc.alloc(u8, max_tool_diff_side_bytes + 1);
     defer alloc.free(big);
@@ -1097,6 +1586,11 @@ test "toolDiffFits takes each side up to the limit, in UTF-8 only" {
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = null, .new_text = big }));
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = big, .new_text = "x" }));
     try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = "\xff\xfe", .new_text = "x" }));
+    // Control bytes, which JSON writes six times longer: within each side's limit, a diff can
+    // still pass the wire budget.
+    @memset(big, 0x01);
+    try std.testing.expect(toolDiffFits(.{ .path = "/a", .old_text = null, .new_text = big[0 .. max_tool_diff_side_bytes / 2] }));
+    try std.testing.expect(!toolDiffFits(.{ .path = "/a", .old_text = big[0..max_tool_diff_side_bytes], .new_text = big[0..max_tool_diff_side_bytes] }));
 }
 
 test "the initialize answer names the caller's client id as c and its connection number" {

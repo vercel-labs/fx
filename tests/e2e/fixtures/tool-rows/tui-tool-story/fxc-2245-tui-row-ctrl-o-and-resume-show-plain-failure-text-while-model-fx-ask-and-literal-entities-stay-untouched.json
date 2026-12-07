@@ -1,0 +1,18 @@
+[
+  {
+    "call_edit_entity": [
+      "progress ● Editing\u001b[0m \u001b[38;5;245msample.txt\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245msample.txt\u001b[0m: old_string not found in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit."
+    ],
+    "call_fetch_quote": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mhttps://example.com\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mhttps://example.com\u001b[0m"
+    ],
+    "call_read_quote": [
+      "progress ● Reading\u001b[0m \u001b[38;5;245mnowhere\"dir\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mnowhere\"dir\u001b[0m: Path not found: nowhere\"dir"
+    ]
+  },
+  {},
+  {}
+]

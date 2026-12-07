@@ -1,0 +1,12 @@
+[
+  {
+    "fx-mcp-call-+0": [
+      "progress ● Running MCP\u001b[0m \u001b[38;5;245mmcp_fixture_echo\u001b[0m",
+      "end completed ● Ran MCP\u001b[0m \u001b[38;5;245mmcp_fixture_echo\u001b[0m"
+    ],
+    "story_call_+0": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mfx\u001b[39m\u001b[38;5;245m mcp call mcp_fixture_echo \u001b[38;5;250m'{\"text\":\"hello\"}'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m>\u001b[39m\u001b[38;5;245m mcp-out.txt \u001b[38;5;250m2\u001b[39m\u001b[38;5;245m\u001b[38;5;252m>\u001b[39m\u001b[38;5;245m mcp-err.txt\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m\"exit=\u001b[39m\u001b[38;5;245m\u001b[38;5;252m$?\u001b[39m\u001b[38;5;245m\u001b[38;5;250m\"\u001b[39m\u001b[38;5;245m\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mfx\u001b[39m\u001b[38;5;245m mcp call mcp_fixture_echo \u001b[38;5;250m'{\"text\":\"hello\"}'\u001b[39m\u001b[38;5;245m \u001b[38;5;252m>\u001b[39m\u001b[38;5;245m mcp-out.txt \u001b[38;5;250m2\u001b[39m\u001b[38;5;245m\u001b[38;5;252m>\u001b[39m\u001b[38;5;245m mcp-err.txt\u001b[38;5;252m;\u001b[39m\u001b[38;5;245m \u001b[38;5;252mecho\u001b[39m\u001b[38;5;245m \u001b[38;5;250m\"exit=\u001b[39m\u001b[38;5;245m\u001b[38;5;252m$?\u001b[39m\u001b[38;5;245m\u001b[38;5;250m\"\u001b[39m\u001b[38;5;245m\u001b[0m"
+    ]
+  }
+]

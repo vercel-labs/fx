@@ -901,12 +901,12 @@ pub fn Runtime(comptime App: type) type {
                         app.input_runtime.edit_state.input.items,
                     );
                     if (comptime @hasField(App, "model_cache")) {
-                        projection.models = render_input.modelMenuProjection(&app.model_cache);
+                        projection.models = render_input.modelMenuProjection(model_cache_runtime.heldBy(app));
                     }
                     break :blk projection;
                 },
                 .model_menu = if (comptime @hasField(App, "model_cache"))
-                    render_input.modelMenuProjection(&app.model_cache)
+                    render_input.modelMenuProjection(model_cache_runtime.heldBy(app))
                 else
                     .{},
                 .session_menu = if (comptime agents.hasAgentField(App, "session_persistence")) .{

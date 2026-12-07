@@ -13,10 +13,14 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
+  shellQuote,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { onlySessionId } from "./saved-sessions";
+import { ToolRows } from "./tool-rows";
+import { FX_BIN } from "../evals/eval-helpers";
 
 const TIMEOUT = 90_000;
 const GOLDEN_DIR = join(import.meta.dir, "fixtures", "tui-turn-screen");
@@ -117,8 +121,25 @@ function startPinGateway() {
   });
 }
 
+/** The running test's card rows (`tool-rows.ts`), which it compares with its golden once it passes. */
+let toolRows = new ToolRows();
+
+/** A terminal test whose sessions' card rows are pinned too. */
+function pinnedTest(name: string, body: () => Promise<void>, timeout?: number) {
+  test.skipIf(!tmuxAvailable())(
+    name,
+    async () => {
+      toolRows = new ToolRows();
+      await body();
+      toolRows.expectGolden("tui-turn-screen", name);
+    },
+    timeout,
+  );
+}
+
 function pinEnv(root: StoryRoot, gateway: { baseUrl: string; chatUrl: string }) {
   return {
+    FX_TEST_TUI_ROWS: toolRows.file(root.root),
     HOME: root.home,
     AI_GATEWAY_API_KEY: "fake-turn-screen-key",
     VERCEL_OIDC_TOKEN: undefined,
@@ -188,7 +209,7 @@ async function fullTranscript(session: TmuxSession): Promise<string> {
   return pages.join("\n");
 }
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "the TUI draws a turn's text, tools, diff, output limit and failure the same way",
   async () => {
     const root = createStoryRoot();
@@ -213,12 +234,125 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// Ctrl+O's review rows for a file a write creates and for one a write
+// empties, every line removed (no fx tool deletes a file with a diff). The
+// pin is the full transcript; the small edit's rows are in the turn pin above.
+const REVIEW_DONE = "PIN_REVIEW_DONE";
+const NEW_FILE = ["# Notes", "", "- first", "- second"].join("\n") + "\n";
+
+pinnedTest(
+  "the TUI draws Ctrl+O's review rows for a new file and an emptied file the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    const gateway = startDynamicFakeGateway((body) => {
+      const { toolResults } = lastUserTurn(body);
+      if (toolResults === 0) return storyReply({ text: "I will write the notes.", calls: [{ name: "write_file", input: { path: "notes/new.md", content: NEW_FILE } }] });
+      if (toolResults === 1) return storyReply({ text: "I will empty the window file.", calls: [{ name: "write_file", input: { path: "desktop/src/window.ts", content: "" } }] });
+      return storyReply({ text: REVIEW_DONE });
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 120 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Write the notes and empty the window file.");
+    await session.waitForReplyAndTurnEnd(REVIEW_DONE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expectGolden("review-full-transcript", normalizeScreen(await fullTranscript(session), root.root));
+  },
+  TIMEOUT * 2,
+);
+
+// A new empty file, which the host's preview words as "empty file", and a new
+// file whose path is long enough, once its control bytes are written as text,
+// for the host to cut it at its start. The pins are the screen and Ctrl+O.
+const EMPTY_DONE = "PIN_EMPTY_DONE";
+// Six folders of 200 control bytes each: 1,200 bytes on disk, about 4,800 as text.
+const CUT_FOLDERS = Array.from({ length: 6 }, () => "\u0001".repeat(200));
+const CUT_PATH = [...CUT_FOLDERS, "cut.txt"].join("/");
+
+pinnedTest(
+  "the TUI draws a new empty file and a file whose path the host cuts the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    mkdirSync(join(root.workspace, ...CUT_FOLDERS), { recursive: true });
+    const gateway = startDynamicFakeGateway((body) => {
+      const { toolResults } = lastUserTurn(body);
+      if (toolResults === 0) return storyReply({ text: "I will add the empty notes file.", calls: [{ name: "write_file", input: { path: "notes/empty.md", content: "" } }] });
+      if (toolResults === 1) return storyReply({ text: "I will write the deep file.", calls: [{ name: "write_file", input: { path: CUT_PATH, content: "deep\n" } }] });
+      return storyReply({ text: EMPTY_DONE });
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 120 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Add the empty notes file and the deep file.");
+    await session.waitForReplyAndTurnEnd(EMPTY_DONE, TIMEOUT);
+    const screen = await session.waitForComposer(TIMEOUT);
+    expectGolden("empty-and-cut-screen", normalizeScreen(screen, root.root));
+    expectGolden("empty-and-cut-full-transcript", normalizeScreen(await fullTranscript(session), root.root));
+  },
+  TIMEOUT * 2,
+);
+
+// A file of 60,000 lines, about 4.8 MB, written over with one line, so its
+// review rows, every old line removed, pass the 4 MiB that a file change
+// carries, while the call's arguments stay small enough for Ctrl+O's page. The
+// pin is Ctrl+O's last page, where the full transcript opens: the rows the
+// file change carries, then the same cut notice as the resumed session's.
+const LARGE_DONE = "PIN_LARGE_DONE";
+const LARGE_OLD = Array.from({ length: 60_000 }, (_, index) => `old ${String(index + 1).padStart(5, "0")} ${"x".repeat(68)}`).join("\n") + "\n";
+
+pinnedTest(
+  "the TUI draws Ctrl+O's last page for a change past the review limit the same way",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    mkdirSync(join(root.workspace, "data"), { recursive: true });
+    writeFileSync(join(root.workspace, "data", "large.txt"), LARGE_OLD);
+    const gateway = startDynamicFakeGateway((body) => {
+      const { toolResults } = lastUserTurn(body);
+      if (toolResults === 0) return storyReply({ text: "I will write the large file.", calls: [{ name: "write_file", input: { path: "data/large.txt", content: "new\n" } }] });
+      return storyReply({ text: LARGE_DONE });
+    });
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 40 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("Write the large file.");
+    await session.waitForReplyAndTurnEnd(LARGE_DONE, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendKeys("C-o");
+    await session.waitForText("esc close", TIMEOUT);
+    await Bun.sleep(500);
+    const last = await session.capturePane();
+    await session.sendKeys("C-o");
+    await session.waitForComposer(TIMEOUT);
+    expectGolden("large-change-last-page", normalizeScreen(last, root.root));
+
+    // The resumed session's Ctrl+O ends with the same review rows and notice.
+    await session.kill();
+    const resumed = await TmuxSession.create({ cmd: [FX_BIN, "--resume", onlySessionId(root.home)].map(shellQuote).join(" "), cwd: root.workspace, env: pinEnv(root, gateway), width: 100, height: 40 });
+    sessions.push(resumed);
+    await resumed.waitForComposer(TIMEOUT);
+    await resumed.sendKeys("C-o");
+    await resumed.waitForText("esc close", TIMEOUT);
+    await Bun.sleep(500);
+    const resumedLast = await resumed.capturePane();
+    const reviewEnd = (page: string) => page.split("\n").map((line) => line.trimEnd()).filter((line) => line.includes("│")).slice(-12);
+    expect(reviewEnd(resumedLast)).toEqual(reviewEnd(last));
+    expect(reviewEnd(last).at(-1)).toContain("more rows not saved ⋯");
+  },
+  TIMEOUT * 2,
+);
+
 // A long reply gives the manual compaction work to do; the pin is what the
 // screen shows after the reply.
 const SEED_DONE = "PIN_SEED_DONE";
 const HANDOFF = "Facts:\nF1: PIN_HANDOFF: the desktop build passes; follow the latest user request.";
 
-test.skipIf(!tmuxAvailable())(
+pinnedTest(
   "the TUI draws a manual compaction the same way",
   async () => {
     const root = createStoryRoot();
