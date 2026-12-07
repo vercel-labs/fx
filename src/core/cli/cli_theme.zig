@@ -5,32 +5,43 @@ const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
+const settings_messages = @import("settings_messages.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Verb = enum { list, show };
+pub const Verb = enum { list, show, check };
 
 pub const Options = struct {
     verb: Verb = .list,
     format: output_contracts.OutputFormat = .text,
+    /// The name or path `check` reads.
+    target: []const u8 = "",
 };
 
 pub fn parseArgs(args: []const [:0]const u8) error{InvalidThemeArgs}!Options {
     var options: Options = .{};
-    var verb_word: ?[]const u8 = null;
+    var words: [2][]const u8 = undefined;
+    var word_count: usize = 0;
     var parser: cli_flags.Parser = .init(builtin_commands.json_only_options, args);
     // `--json` is the only flag.
     while (parser.next() catch return error.InvalidThemeArgs) |item| switch (item) {
         .option => options.format = .json,
         .positional => |word| {
-            if (verb_word != null) return error.InvalidThemeArgs;
-            verb_word = word;
+            if (word_count == words.len) return error.InvalidThemeArgs;
+            words[word_count] = word;
+            word_count += 1;
         },
     };
-    const word = verb_word orelse return options;
-    options.verb = verbFor(word) orelse return error.InvalidThemeArgs;
+    if (word_count == 0) return options;
+    options.verb = verbFor(words[0]) orelse return error.InvalidThemeArgs;
+    const wants_target = options.verb == .check;
+    if (wants_target != (word_count == 2)) return error.InvalidThemeArgs;
+    if (wants_target) {
+        if (words[1].len == 0) return error.InvalidThemeArgs;
+        options.target = words[1];
+    }
     return options;
 }
 
@@ -42,15 +53,138 @@ fn verbFor(word: []const u8) ?Verb {
 }
 
 /// The output of `options.verb` for a run whose `theme` setting is
-/// `setting`, in `arena`.
-pub fn render(arena: Allocator, options: Options, setting: ?[]const u8) ![]u8 {
+/// `setting`, in `arena`, and whether the verb failed.
+pub fn render(arena: Allocator, options: Options, setting: ?[]const u8) !Output {
+    if (options.verb == .check) {
+        const snapshot = try checkSnapshot(arena, options.target);
+        return .{ .text = try snapshot.render(arena, options.format), .failed = !std.mem.eql(u8, snapshot.outcome, "loads") and !std.mem.eql(u8, snapshot.outcome, "shipped") };
+    }
     var catalog = try themes.scanProfile(arena);
     defer catalog.deinit();
     const configured = themes.configured(setting);
-    return switch (options.verb) {
-        .list => (try listSnapshot(arena, &catalog, configured.value)).render(arena, options.format),
-        .show => (try showSnapshot(arena, &catalog, configured, themes.terminalModeFromEnv())).render(arena, options.format),
+    return .{ .text = switch (options.verb) {
+        .list => try (try listSnapshot(arena, &catalog, configured.value)).render(arena, options.format),
+        .show => try (try showSnapshot(arena, &catalog, configured, themes.terminalModeFromEnv())).render(arena, options.format),
+        .check => unreachable,
+    } };
+}
+
+pub const Output = struct {
+    text: []u8,
+    failed: bool = false,
+};
+
+/// A target that names a file, not a theme: it has a slash or ends in `.json`.
+fn isPath(target: []const u8) bool {
+    return std.mem.findScalar(u8, target, '/') != null or std.mem.endsWith(u8, target, ".json");
+}
+
+fn checkSnapshot(arena: Allocator, target: []const u8) !output_contracts.ThemeCheckSnapshot {
+    var snapshot: output_contracts.ThemeCheckSnapshot = .{ .target = target, .outcome = "loads", .summary = "" };
+    var file_checks: []const themes.FileCheck = undefined;
+    if (isPath(target)) {
+        const one = try arena.alloc(themes.FileCheck, 1);
+        one[0] = try themes.checkPath(arena, target);
+        file_checks = one;
+    } else switch (try themes.checkName(arena, target)) {
+        .files => |files| file_checks = files,
+        .shipped => {
+            snapshot.outcome = "shipped";
+            snapshot.summary = try arena.print("{s} is a theme fx ships, with no file to check", .{target});
+            return snapshot;
+        },
+        .in_two_mods => {
+            snapshot.outcome = "in_two_mods";
+            snapshot.summary = try arena.print("more than one enabled mod has {s}, so neither loads · disable or remove one of those mods", .{target});
+            return snapshot;
+        },
+        .missing => {
+            snapshot.outcome = "missing";
+            var text: std.Io.Writer.Allocating = .init(arena);
+            try text.writer.print("no theme is named {s} · themes: ", .{target});
+            var catalog = try themes.scanProfile(arena);
+            defer catalog.deinit();
+            try themes.writeChoices(&text.writer, &catalog);
+            snapshot.summary = text.written();
+            return snapshot;
+        },
+    }
+    const files = try arena.alloc(output_contracts.ThemeFileCheckSnapshot, file_checks.len);
+    var loads = true;
+    for (file_checks, files) |*checked, *file| {
+        file.* = try fileSnapshot(arena, checked);
+        if (!checked.loads()) loads = false;
+        if (checked.problem != null) snapshot.errors += 1;
+        for (file.findings) |finding| {
+            if (std.mem.eql(u8, finding.level, "error")) snapshot.errors += 1 else snapshot.warnings += 1;
+        }
+    }
+    snapshot.files = files;
+    if (!loads) snapshot.outcome = "broken";
+    snapshot.summary = try summaryText(arena, target, loads, snapshot.errors, snapshot.warnings);
+    return snapshot;
+}
+
+fn fileSnapshot(arena: Allocator, checked: *const themes.FileCheck) !output_contracts.ThemeFileCheckSnapshot {
+    const findings = try arena.alloc(output_contracts.ThemeFindingSnapshot, checked.report.findings.items.len);
+    for (checked.report.findings.items, findings) |finding, *row| {
+        const suggestion = nearestKey(finding);
+        row.* = .{
+            .path = finding.path,
+            .level = if (finding.issue.isError()) "error" else "warning",
+            .issue = @tagName(finding.issue),
+            .message = try findingMessage(arena, finding, suggestion),
+            .value = finding.value,
+            .suggestion = suggestion,
+        };
+    }
+    return .{
+        .file = checked.file,
+        .mode = if (checked.loads()) modeText(checked.light.?) else null,
+        .problem = if (checked.problem) |problem| try arena.print("the file {s}", .{problem.text()}) else null,
+        .findings = findings,
+        .left_out = checked.report.left_out,
     };
+}
+
+/// `colors.divider "red" is not a color: ...`, with the closest known key
+/// for one fx does not read.
+fn findingMessage(arena: Allocator, finding: themes.Finding, suggestion: ?[]const u8) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    try w.writeAll(if (finding.path.len == 0) "the file" else finding.path);
+    if (finding.value) |value| try w.print(" \"{s}\"", .{value});
+    try w.print(" {s}", .{finding.issue.text()});
+    if (suggestion) |name| try w.print("; did you mean {s}?", .{name});
+    return text.written();
+}
+
+/// The known key closest to an unknown one, among the keys its place takes.
+fn nearestKey(finding: themes.Finding) ?[]const u8 {
+    if (finding.issue != .unknown_key) return null;
+    const last_dot = std.mem.findScalarLast(u8, finding.path, '.');
+    const key = if (last_dot) |dot| finding.path[dot + 1 ..] else finding.path;
+    const parent = if (last_dot) |dot| finding.path[0..dot] else "";
+    const style_fields = [_][]const u8{ "fg", "bg", "bold", "italic" };
+    const known: []const []const u8 = if (parent.len == 0)
+        &themes.top_level_keys
+    else if (std.mem.eql(u8, parent, "colors"))
+        themes.color_slot_names
+    else if (std.mem.eql(u8, parent, "syntax"))
+        &themes.syntax_slot_names
+    else
+        &style_fields;
+    return settings_messages.closest(key, known);
+}
+
+fn summaryText(arena: Allocator, target: []const u8, loads: bool, errors: usize, warnings: usize) ![]const u8 {
+    if (!loads) return arena.print("{s} does not load: {d} {s}, {d} {s}", .{ target, errors, plural(errors, "error"), warnings, plural(warnings, "warning") });
+    if (warnings == 0) return arena.print("{s} loads", .{target});
+    return arena.print("{s} loads, with {d} {s} for keys fx ignores", .{ target, warnings, plural(warnings, "warning") });
+}
+
+fn plural(count: usize, comptime word: []const u8) []const u8 {
+    return if (count == 1) word else word ++ "s";
 }
 
 fn listSnapshot(arena: Allocator, catalog: *const themes.Catalog, current: themes.Value) !output_contracts.ThemeListSnapshot {
@@ -142,6 +276,12 @@ test "fx theme reads list as the default, ls as list, and show" {
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"current"}));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "show", "list" }));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"--jsno"}));
+    const check = try parseArgs(&.{ "check", "./mine.json" });
+    try std.testing.expectEqual(Verb.check, check.verb);
+    try std.testing.expectEqualStrings("./mine.json", check.target);
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"check"}));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "check", "a", "b" }));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "list", "geist" }));
 }
 
 test "fx theme show says which mode shows and how fx knows it" {

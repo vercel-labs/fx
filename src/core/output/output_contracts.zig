@@ -1830,6 +1830,116 @@ pub const ThemeListSnapshot = struct {
     }
 };
 
+/// One problem `fx theme check` found in a theme file.
+pub const ThemeFindingSnapshot = struct {
+    /// Where, as `colors.divider`; empty for the whole file.
+    path: []const u8,
+    /// `error` or `warning`.
+    level: []const u8,
+    issue: []const u8,
+    /// The whole sentence, as text output shows it.
+    message: []const u8,
+    value: ?[]const u8 = null,
+    suggestion: ?[]const u8 = null,
+};
+
+/// One file `fx theme check` read.
+pub const ThemeFileCheckSnapshot = struct {
+    file: []const u8,
+    /// `light` or `dark`; null when it does not load.
+    mode: ?[]const u8,
+    /// Why fx cannot read the file at all, when it cannot.
+    problem: ?[]const u8 = null,
+    findings: []const ThemeFindingSnapshot = &.{},
+    /// Problems past the report's limit, counted and not listed.
+    left_out: usize = 0,
+};
+
+pub const ThemeCheckSnapshot = struct {
+    /// The name or path checked.
+    target: []const u8,
+    /// `loads`, `broken`, `missing`, `shipped`, or `in_two_mods`.
+    outcome: []const u8,
+    /// The last line of text output, which says the outcome.
+    summary: []const u8,
+    files: []const ThemeFileCheckSnapshot = &.{},
+    errors: usize = 0,
+    warnings: usize = 0,
+
+    pub fn render(self: ThemeCheckSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeCheckSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const w = &out.writer;
+        for (self.files) |file| {
+            try writeSafeInline(w, arena, file.file, 1024);
+            if (file.mode) |mode| try w.print(", {s}", .{mode});
+            try w.writeByte('\n');
+            if (file.problem) |problem| {
+                try w.writeAll("  error    ");
+                try writeSafeInline(w, arena, problem, 1024);
+                try w.writeByte('\n');
+            }
+            for (file.findings) |finding| {
+                try w.writeAll(if (std.mem.eql(u8, finding.level, "error")) "  error    " else "  warning  ");
+                try writeSafeInline(w, arena, finding.message, 1024);
+                try w.writeByte('\n');
+            }
+            if (file.left_out > 0) try w.print("  and {d} more\n", .{file.left_out});
+        }
+        try writeSafeInline(w, arena, self.summary, 4096);
+        try w.writeByte('\n');
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeCheckSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{
+            .kind = strVal("theme_check"),
+            .target = self.target,
+            .outcome = self.outcome,
+            .summary = self.summary,
+            .errors = self.errors,
+            .warnings = self.warnings,
+        });
+        try j.beginArrayField("files");
+        for (self.files, 0..) |file, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try j.beginObj();
+            try j.fields(.{ .file = file.file, .mode = file.mode, .problem = file.problem, .left_out = file.left_out });
+            try j.beginArrayField("findings");
+            for (file.findings, 0..) |finding, k| {
+                if (k > 0) try j.w.writeByte(',');
+                try j.obj(.{
+                    .path = finding.path,
+                    .level = finding.level,
+                    .issue = finding.issue,
+                    .message = finding.message,
+                    .value = finding.value,
+                    .suggestion = finding.suggestion,
+                });
+            }
+            try j.endArray();
+            try j.endObj();
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
 /// The theme a run uses, as `fx theme show` reports it.
 pub const ThemeShowSnapshot = struct {
     /// The theme value: `fx`, `off`, `light`, `dark`, or a name.

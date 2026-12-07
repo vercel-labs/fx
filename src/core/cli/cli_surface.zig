@@ -6060,9 +6060,9 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const text = try cli_theme.render(arena_state.allocator(), opts, startup.theme);
-    try writeFormattedOutput(deps, text, opts.format);
-    return .handled_success;
+    const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme);
+    try writeFormattedOutput(deps, output.text, opts.format);
+    return if (output.failed) .handled_failure else .handled_success;
 }
 
 fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Options) !RunResult {
@@ -6220,6 +6220,10 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
     const text = try snapshot.render(alloc, opts.format);
     defer alloc.free(text);
     try writeFormattedOutput(deps, text, opts.format);
+    if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
+        defer alloc.free(warning);
+        try writeStderrLine(alloc, deps, "fx config: {s}\n", warning);
+    }
     return .handled_success;
 }
 

@@ -5001,7 +5001,7 @@ describe("cli: status", () => {
 
         const refusals: [string, string][] = [
           ["nope", "fx config: invalid value for theme: nope (use off, fx, light, dark, geist, breadbin, dotmatrix, beige, or mine)\n"],
-          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fix the file, or use another theme)\n"],
+          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fx theme check half says where, or use another theme)\n"],
         ];
         for (const [value, stderr] of refusals) {
           const result = await runFx(["config", "set", "theme", value], { cwd, env });

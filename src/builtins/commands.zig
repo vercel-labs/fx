@@ -121,6 +121,7 @@ const workspace_subcommands = [_]command_specs.SubcommandDoc{
 pub const theme_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the themes /theme offers, with why one does not load (default)", .options = &.{json_option}, .aliases = &.{"ls"} },
     .{ .usage = "show", .description = "Show the theme in use, where it comes from, and its light or dark mode", .options = &.{json_option} },
+    .{ .usage = "check <name|path>", .description = "Check a theme's files: every value fx can't use, and every key it ignores", .options = &.{json_option} },
 };
 
 const config_subcommands = [_]command_specs.SubcommandDoc{
@@ -622,13 +623,14 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .theme,
         .token = "theme",
-        .usage = "theme [list|show] [--json]",
+        .usage = "theme [list|show|check <name|path>] [--json]",
         .summary = "List fx's color themes and show the one in use",
         .subcommands = &theme_subcommands,
         .options = &json_only_option_docs,
         .details = &.{
             "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx config set theme <name>.",
             "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
+            "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
         },
     },
     command_specs.slack_install_spec,
