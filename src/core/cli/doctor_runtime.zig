@@ -118,6 +118,12 @@ pub const Check = struct {
     }
 };
 
+test "every area has a check, and every check has an area" {
+    var reached: std.EnumSet(Area) = .empty;
+    for (std.enums.values(CheckName)) |name| reached.insert(name.area());
+    try std.testing.expect(reached.eql(.full));
+}
+
 pub const Snapshot = struct {
     workspace_root: []u8,
     model: []const u8,
