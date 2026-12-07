@@ -12477,6 +12477,18 @@ const FillStepAt = struct {
     full_transcript: ?bool = null,
     /// The anchor is invalidated, as a rewrite that cannot keep it does.
     invalidate: bool = false,
+    /// A line that lands as the replaceable last row, as a status line does.
+    tail_append: ?[]const u8 = null,
+    /// The replaceable last row's new text, replaced in place.
+    tail: ?[]const u8 = null,
+    /// A model call's line, which shows only in the full transcript. When
+    /// true it is the stopped turn's, so it goes above the turn's
+    /// cancellation line, as fx writes it between "Cancelling…" and
+    /// "Cancelled".
+    full_notice: ?bool = null,
+    /// Nothing lands before this frame. fx's event loop waits for the next
+    /// event, so a frame that nothing asks for is idle here, not a stall.
+    wait: bool = false,
     cut: ?PartialFrameSink = null,
 };
 
@@ -12522,7 +12534,9 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
         if (frames > last_step and try fillWritten(&h)) break;
         // What lands before this frame asks for it as it does in fx.
         var cut: ?PartialFrameSink = null;
+        var waiting = false;
         for (steps) |step| if (step.frame == frames) {
+            waiting = waiting or step.wait;
             for (0..step.live_rows) |_| {
                 live += 1;
                 var line_buf: [48]u8 = undefined;
@@ -12546,6 +12560,17 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
+            if (step.tail_append) |text| _ = try h.shell.appendReplaceableTranscriptLine(alloc, &h.metrics, text);
+            if (step.tail) |text| {
+                if (try h.shell.replaceTrailingTranscriptLine(alloc, &h.metrics, text)) try h.shell.syncTranscriptWindow(alloc);
+            }
+            if (step.full_notice) |of_stopped_turn| try h.shell.writeNotice(alloc, &h.metrics, .{
+                .topic = "model call",
+                .tone = .neutral,
+                .body = "model call of the stopped turn",
+                .visibility = .full_only,
+                .of_stopped_turn = of_stopped_turn,
+            }, true);
             // A change while the full transcript is open keeps the rows owed
             // behind the view owed and takes no recovery, so the live view
             // shows again once it closes (`tests/tla/flow_ledger/FlowLedger.tla`
@@ -12554,6 +12579,10 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
             cut = step.cut;
         };
         if (!frame_due and !h.shell.render_requests.hasPending()) {
+            // Once every row is written, fx's event loop waits for the next
+            // event, so before the last step a frame nothing asks for is
+            // idle, not a stall.
+            if (waiting or (frames <= last_step and try fillWritten(&h))) continue;
             std.debug.print("fill steps: no frame asked for after frame {d}; {any}\n", .{ frames, h.shell.transcriptCommitDiagnostic() });
             return error.TestFillStalled;
         }
@@ -12774,7 +12803,161 @@ test "Esc's Cancelling row replaced in the middle of a resumed fill keeps every 
     });
 }
 
-test "the /trace report shows that a rewrite kept the rows owed behind the view" {
+test "Esc's Cancelled with no rows owed keeps every row when rows land before the next frame" {
+    // From #4724's review: with the history all written, the rewrite reset
+    // the anchor, which counted every row above the view as written, so the
+    // rows that left the top before the next frame never reached scrollback
+    // (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace, LedgerExact).
+    for ([_]usize{ 1, 2, 3 }) |rows| {
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 2, .live_rows = 1 },
+            .{ .frame = 3, .cancel = .cancelling },
+            .{ .frame = 4, .cancel = .cancelled },
+            .{ .frame = 4, .live_rows = rows },
+        });
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 2, .live_rows = 1 },
+            .{ .frame = 3, .cancel = .cancelling },
+            .{ .frame = 4, .cancel = .cancelled },
+            .{ .frame = 4, .raw_rows = rows },
+        });
+    }
+    // A full view of tool rows, so the rows that land scroll it at once.
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 2, .live_rows = 12 },
+        .{ .frame = 3, .cancel = .cancelling },
+        .{ .frame = 4, .cancel = .cancelled },
+        .{ .frame = 4, .live_rows = 3 },
+    });
+}
+
+test "Esc's Cancelled keeps every row when the stopped turn's full-only line lands before it" {
+    // From #4783's ship gate: fx writes the stopped turn's model call line,
+    // which shows only in the full transcript, between "Cancelling…" and
+    // "Cancelled". It goes above the cancellation line, and the rebase of
+    // that move took a recovery, so the keep refused "Cancelled" and the
+    // rows that landed after it never reached scrollback.
+    for ([_]usize{ 20, 400 }) |history| {
+        for ([_]bool{ true, false }) |of_stopped_turn| {
+            for ([_]usize{ 0, 2, 12 }) |rows| {
+                expectFillStepsOver(history, &.{
+                    .{ .frame = 2, .live_rows = 12 },
+                    .{ .frame = 3, .cancel = .cancelling },
+                    .{ .frame = 4, .full_notice = of_stopped_turn },
+                    .{ .frame = 4, .cancel = .cancelled },
+                    .{ .frame = 4, .live_rows = rows },
+                }) catch |err| {
+                    std.debug.print("full-only line between: history={d} of_stopped_turn={} rows={d}\n", .{ history, of_stopped_turn, rows });
+                    return err;
+                };
+                // All in one frame.
+                expectFillStepsOver(history, &.{
+                    .{ .frame = 2, .live_rows = 12 },
+                    .{ .frame = 3, .cancel = .cancelling },
+                    .{ .frame = 3, .full_notice = of_stopped_turn },
+                    .{ .frame = 3, .cancel = .cancelled },
+                    .{ .frame = 3, .live_rows = rows },
+                }) catch |err| {
+                    std.debug.print("full-only line in one frame: history={d} of_stopped_turn={} rows={d}\n", .{ history, of_stopped_turn, rows });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+test "a short tail rewritten taller than the view before a frame paints it: every row lands once" {
+    // From #4783's ship gate: a short last row that no frame painted yet,
+    // rewritten to a tail taller than the view, was kept as a rewrite of the
+    // view, and the frames after it spun on a recovery that moved nothing.
+    // The new flow starts with the anchor's, so the frame appends the tail.
+    // Its rows above the view wait for scrollback while it is the
+    // replaceable last row (the finality floor): the frame after it asks
+    // for no other frame, and once a row lands after it, they are written.
+    const alloc = std.testing.allocator;
+    var wide: [708]u8 = undefined;
+    for (wide[0..707], 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+    wide[707] = '\n';
+    var tall: std.ArrayList(u8) = .empty;
+    defer tall.deinit(alloc);
+    for (0..18) |index| try tall.print(alloc, "tall row {d:0>2}\n", .{index});
+    for ([_][]const u8{ &wide, tall.items }) |tail| {
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 6, .tail_append = "a4 short\n" },
+            .{ .frame = 6, .tail = tail },
+            .{ .frame = 7, .wait = true },
+            .{ .frame = 8, .live_rows = 1 },
+        });
+        try expectFillStepsOver(400, &.{
+            .{ .frame = 20, .tail_append = "a4 short\n" },
+            .{ .frame = 20, .tail = tail },
+            .{ .frame = 21, .wait = true },
+            .{ .frame = 22, .live_rows = 1 },
+        });
+        // After a frame the terminal took none or part of.
+        try expectFillStepsOver(60, &.{
+            .{ .frame = 3, .cut = .{ .file = undefined, .accept = 0 } },
+            .{ .frame = 6, .tail_append = "a4 short\n" },
+            .{ .frame = 6, .tail = tail },
+            .{ .frame = 7, .wait = true },
+            .{ .frame = 8, .live_rows = 1 },
+        });
+        try expectFillStepsOver(60, &.{
+            .{ .frame = 3, .cut = .{ .file = undefined, .leave = 16 } },
+            .{ .frame = 6, .tail_append = "a4 short\n" },
+            .{ .frame = 6, .tail = tail },
+            .{ .frame = 7, .wait = true },
+            .{ .frame = 8, .live_rows = 1 },
+        });
+        // With a full view of tool rows above it.
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 2, .live_rows = 12 },
+            .{ .frame = 5, .tail_append = "a4 short\n" },
+            .{ .frame = 5, .tail = tail },
+            .{ .frame = 6, .wait = true },
+            .{ .frame = 7, .live_rows = 1 },
+        });
+    }
+}
+
+test "a short tail that a frame painted, rewritten taller than the view: every row lands once" {
+    // The rewrite changes only the view's last row, so the anchor stays, and
+    // the next frame repaints the view. The new tail's rows above the view
+    // wait for scrollback while it is the replaceable last row: the frame
+    // after it asks for no other frame, and once a row lands after it, they
+    // are written.
+    const alloc = std.testing.allocator;
+    var wide: [708]u8 = undefined;
+    for (wide[0..707], 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+    wide[707] = '\n';
+    var tall: std.ArrayList(u8) = .empty;
+    defer tall.deinit(alloc);
+    for (0..18) |index| try tall.print(alloc, "tall row {d:0>2}\n", .{index});
+    for ([_][]const u8{ &wide, tall.items }) |tail| {
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 2, .live_rows = 12 },
+            .{ .frame = 3, .tail_append = "a4 short\n" },
+            .{ .frame = 5, .tail = tail },
+            .{ .frame = 6, .wait = true },
+            .{ .frame = 7, .live_rows = 1 },
+        });
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 2, .live_rows = 12 },
+            .{ .frame = 5, .tail_append = "a4 short\n" },
+            .{ .frame = 6, .tail = tail },
+            .{ .frame = 7, .wait = true },
+            .{ .frame = 8, .live_rows = 1 },
+        });
+        try expectFillStepsOver(400, &.{
+            .{ .frame = 20, .tail_append = "a4 short\n" },
+            .{ .frame = 22, .tail = tail },
+            .{ .frame = 23, .wait = true },
+            .{ .frame = 24, .live_rows = 1 },
+        });
+    }
+}
+
+test "the /trace report shows that a rewrite kept the anchor and the rows owed behind the view" {
     // From #4724's review: a preserve and a reset each left a breadcrumb in
     // the report, and the keep left none.
     diagnostics.resetForTest();
@@ -12787,7 +12970,7 @@ test "the /trace report shows that a rewrite kept the rows owed behind the view"
     const count = diagnostics.snapshotRenderEvents(&events);
     var kept: usize = 0;
     for (events[0..count]) |*event| {
-        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep ")) kept += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), kept);
 }
@@ -12815,7 +12998,7 @@ test "Esc's Cancelled while the full transcript is open keeps every owed row and
     var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
     var kept: usize = 0;
     for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
-        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep ")) kept += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), kept);
     // An invalidation the full transcript defers keeps them owed the same way.

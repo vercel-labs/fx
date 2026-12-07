@@ -52,6 +52,7 @@ const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
 const Metrics = types.Metrics;
 const transcript_blocks = render_engine.transcript_blocks;
+const transcript_measure = @import("../render_engine/transcript_measure.zig");
 const viewport_selection = render_engine.viewport_selection;
 
 pub const CommandOutputDisplayState = transcript_blocks.CommandOutputDisplayState;
@@ -499,6 +500,64 @@ fn committedProjectionVisualOffset(anchor: CommittedTranscriptAnchor) u32 {
         anchor.history_visual_offset
     else
         anchor.visual_offset;
+}
+
+/// Whether a rewrite of `anchor.flow` into `rendered_flow` at `cols` changes
+/// only rows on the live view: every row from the line where the two flows
+/// first differ to the end of the old flow is below the view's top, so no
+/// row in scrollback changes. A miscount by one row errs toward false.
+fn rewriteStaysInView(anchor: CommittedTranscriptAnchor, rendered_flow: []const u8, cols: u16) bool {
+    const first_change = std.mem.findDiff(u8, anchor.flow, rendered_flow) orelse return true;
+    const line_start = if (std.mem.findScalarLast(u8, anchor.flow[0..first_change], '\n')) |newline| newline + 1 else 0;
+    var changed_rows: u32 = 0;
+    var lines = std.mem.splitScalar(u8, anchor.flow[line_start..], '\n');
+    while (lines.next()) |line| changed_rows += transcript_measure.visualRowsForLine(line, cols);
+    return changed_rows < anchor.total_visual_rows -| anchor.visual_offset;
+}
+
+test "a rewrite stays in the view only when every row it changes is below the view's top" {
+    var flow = "one\ntwo\nthree\nCancelling...".*;
+    var anchor: CommittedTranscriptAnchor = .{
+        .selection = .{ .top_row = 1, .bottom_row = 2, .start_line = 2, .partial_skip_rows = 0, .line_count = 2 },
+        .visual_offset = 2,
+        .history_visual_offset = 2,
+        .total_visual_rows = 4,
+        .flow = &flow,
+        .cursor_row = 2,
+        .cursor_col = 14,
+        .occupied_last_row = 2,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+    };
+    const Case = struct { rendered: []const u8, visual_offset: u32 = 2, stays: bool };
+    for ([_]Case{
+        .{ .rendered = "one\ntwo\nthree\nCancelling...", .stays = true },
+        // Only the last row changes, and rows may land after it.
+        .{ .rendered = "one\ntwo\nthree\nCancelled", .stays = true },
+        .{ .rendered = "one\ntwo\nthree\nCancelled\nnext\nrows", .stays = true },
+        // A change on the view's top line resets: a miscount by one row
+        // would reach scrollback.
+        .{ .rendered = "one\ntwo\nTHREE\nCancelled", .stays = false },
+        // Rows in scrollback change.
+        .{ .rendered = "one\nTWO\nthree\nCancelled", .stays = false },
+        .{ .rendered = "ONE\ntwo\nthree\nCancelled", .stays = false },
+        // With nothing above the view, every row is on it.
+        .{ .rendered = "one\nTWO\nthree\nCancelled", .visual_offset = 0, .stays = true },
+    }) |case| {
+        anchor.visual_offset = case.visual_offset;
+        try std.testing.expectEqual(case.stays, rewriteStaysInView(anchor, case.rendered, 40));
+    }
+    // A last line that wraps onto three rows stays in a view of four rows,
+    // not in a view of three.
+    var wrapped = "one\nabcdefghijklmnopqrstuvwxy".*;
+    anchor.flow = &wrapped;
+    anchor.total_visual_rows = 4;
+    anchor.visual_offset = 0;
+    try std.testing.expect(rewriteStaysInView(anchor, "one\nabcdefghijklmnopqrstuvwxz", 10));
+    anchor.visual_offset = 1;
+    try std.testing.expect(!rewriteStaysInView(anchor, "one\nabcdefghijklmnopqrstuvwxz", 10));
 }
 
 /// The screen shows the live view while rows above it are still owed to
@@ -10189,31 +10248,45 @@ pub const TranscriptRuntime = struct {
                             return;
                         }
                     }
-                    if (force_rebase and historyOwedBehindView(anchor.*)) {
+                    // A rewrite of the live view keeps the anchor: rows owed
+                    // behind the view stay owed, and when none are owed, the
+                    // rows above the view stay counted as they are, so a row
+                    // that leaves the top before the next frame still
+                    // scrolls into scrollback (`tests/tla/flow_ledger/FlowLedger.tla`
+                    // LiveReplace, LedgerExact). A rewrite that reaches rows
+                    // already in scrollback, or one during a recovery, resets.
+                    if (force_rebase and (historyOwedBehindView(anchor.*) or
+                        (!anchor.normal_buffer_recovery_pending and
+                            !anchor.history_catchup_pending and
+                            rewriteStaysInView(anchor.*, rendered_flow, self.layout.cols))))
+                    {
                         if (self.owedRowsRewriteBlocker(anchor.*, rendered_flow)) |blocker| {
                             debug_trace.logf(
                                 "scroll",
-                                "transcript_anchor_rewrite_cannot_keep_owed_rows owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
-                                .{ anchor.visual_offset - anchor.history_visual_offset, anchor.history_visual_offset, blocker, reason },
+                                "transcript_anchor_rewrite_cannot_keep_anchor owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
+                                .{ anchor.visual_offset -| anchor.history_visual_offset, anchor.history_visual_offset, blocker, reason },
                             );
                         } else {
                             debug_trace.logf(
                                 "scroll",
-                                "transcript_anchor_live_rewrite_keeps_owed_rows stable_start={d} visual_offset={d} history_visual_offset={d} reason={s}",
-                                .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, reason },
+                                "transcript_anchor_live_rewrite_keeps_anchor stable_start={d} visual_offset={d} history_visual_offset={d} owed_rows={d} reason={s}",
+                                .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset -| anchor.history_visual_offset, reason },
                             );
                             // The `/trace` report shows each outcome of a
                             // rewrite: a preserve and a reset record theirs too.
                             diagnostics.recordRenderEvent(
                                 .source_rewrite,
-                                "action=keep_owed reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
-                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset - anchor.history_visual_offset, anchor.selection.start_line },
+                                "action=keep reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
+                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset -| anchor.history_visual_offset, anchor.selection.start_line },
                             );
-                            // The rewritten entry's bytes on screen are no
-                            // longer the flow's, even when the new flow
-                            // starts with the old one, so no frame appends to
-                            // them; the next painted frame sets this again.
-                            anchor.flow_materialized = false;
+                            // When the new flow starts with the anchor's, the
+                            // bytes on screen are still the start of the
+                            // flow, so the frame appends the rest, as for any
+                            // append, and rows that leave the view's top
+                            // scroll into scrollback. Otherwise they are no
+                            // longer the flow's, so no frame appends to them;
+                            // the next painted frame sets this again.
+                            if (!source_compatible) anchor.flow_materialized = false;
                             return;
                         }
                     }

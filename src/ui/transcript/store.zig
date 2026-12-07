@@ -1001,11 +1001,12 @@ fn appendFullOnlyNoticeAtomic(
         }
     }
     try pruneOrphanedCommandState(&shadow, alloc);
-    try rebuildTranscriptCacheFromEntries(
-        &shadow,
-        alloc,
-        "full-only notice append",
-    );
+    // The notice draws nothing inline, so the inline cache keeps its bytes.
+    // A rebuild from the entries draws them plain, a tool group's rows one
+    // by one, so a later replace of the last row, such as Esc's
+    // "Cancelled", would find the rows above it changed and reset the
+    // anchor.
+    refreshReplaceableStateAfterEntriesRebuild(&shadow);
     shadow.recomputeCursorFromTranscript();
     requestTranscriptPaint(&shadow);
 
