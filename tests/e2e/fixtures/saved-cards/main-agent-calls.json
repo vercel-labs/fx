@@ -61,7 +61,7 @@
         "created_at_ms": 0,
         "permission_feedback": [],
         "committed_file_presentation": null,
-        "command_replay_ref": "fx-command-replay-name5-name1.bin",
+        "command_replay_ref": "fx-command-replay-name3-name1.bin",
         "command_replay_bytes": 20,
         "command_process_presentation": null,
         "terminal_action_presentation": null
@@ -103,7 +103,7 @@
         "provenance": "fx_local"
       },
       "blobs": [
-        "name3"
+        "name4"
       ]
     },
     {
@@ -117,7 +117,7 @@
         "call_id": "saved_denied",
         "tool_name": "shell",
         "status": "failure",
-        "artifact_ref": "result-name3.txt",
+        "artifact_ref": "result-name4.txt",
         "tool_image_handle": null,
         "output_bytes": 288,
         "stored_bytes": 288,
@@ -169,7 +169,7 @@
         "provenance": "fx_local"
       },
       "blobs": [
-        "name4"
+        "name5"
       ]
     },
     {
@@ -183,7 +183,7 @@
         "call_id": "saved_edit",
         "tool_name": "edit_file",
         "status": "success",
-        "artifact_ref": "result-name4.txt",
+        "artifact_ref": "result-name5.txt",
         "tool_image_handle": null,
         "output_bytes": 38,
         "stored_bytes": 38,
@@ -393,7 +393,7 @@
   "blobs": {
     "name1": "FXRPLY01\u0000\u0003\u0000\u0000\u0000\u0000\u0000\u0000\u0000ok\n",
     "name2": "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":0,\"output_delta\":\"ok\\n\"}",
-    "name3": "{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":\"shell\",\"message\":\"Tool access was denied by configured policy\",\"reason\":\"policy_denied\",\"denied\":true,\"suggestion\":\"The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.\"}}",
-    "name4": "edited desktop/src/main.ts (362 bytes)"
+    "name4": "{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":\"shell\",\"message\":\"Tool access was denied by configured policy\",\"reason\":\"policy_denied\",\"denied\":true,\"suggestion\":\"The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.\"}}",
+    "name5": "edited desktop/src/main.ts (362 bytes)"
   }
 }

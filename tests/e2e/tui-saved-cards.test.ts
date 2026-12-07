@@ -41,7 +41,10 @@ const asListed: BlobOrder = (blobs) => blobs;
 const reversed: BlobOrder = (blobs) => [...blobs].reverse();
 
 /// The session's call records and the blobs they name, with its folders, times, durations
-/// and checksums taken out, and each blob and replay run as the order they are first named.
+/// and checksums taken out. Each blob and command replay run is numbered where it first
+/// appears: string by string in the log's order, and by position within a string. So the
+/// numbers depend neither on the order the blob folder is read in nor on the names, and a
+/// blob that no call record names gets no number.
 function savedCalls(home: string, root: string, order: BlobOrder = asListed): unknown {
   const dirs = readdirSync(storeRoot(home)).filter((name) => existsSync(join(storeRoot(home), name, "log.jsonl")));
   expect(dirs.length).toBe(1);
@@ -52,12 +55,11 @@ function savedCalls(home: string, root: string, order: BlobOrder = asListed): un
     return names.get(value)!;
   };
   const blobs = order(existsSync(join(dir, "blobs")) ? readdirSync(join(dir, "blobs")) : []);
+  const escaped = [...blobs].sort((a, b) => b.length - a.length).map((blob) => blob.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const numbered = new RegExp([...escaped, "(?<=fx-command-replay-)[0-9a-f]+(?=-)"].join("|"), "g");
   const text = (value: string) => {
-    let out = value.split(root).join("<root>").split(dirs[0]).join("<session>");
-    out = out.replace(/fx-command-replay-([0-9a-f]+)-/g, (_, run) => `fx-command-replay-${nameOf(run)}-`);
-    out = out.replace(/"duration_ms":\d+/g, "\"duration_ms\":0");
-    for (const blob of blobs) out = out.split(blob).join(nameOf(blob));
-    return out;
+    const out = value.split(root).join("<root>").split(dirs[0]).join("<session>").replace(/"duration_ms":\d+/g, "\"duration_ms\":0");
+    return out.replace(numbered, (match) => nameOf(match));
   };
   const walk = (value: any, key = ""): any => {
     if (Array.isArray(value)) return value.map((item) => walk(item, key));
@@ -77,8 +79,9 @@ function savedCalls(home: string, root: string, order: BlobOrder = asListed): un
       return record.kind === "turn_interrupted" || (record.kind === "item" && CALL_RECORDS.has(record.type));
     });
   const log = kept.map((line) => walk(JSON.parse(line)));
-  const named = blobs.filter((blob) => kept.some((line) => line.includes(blob)));
-  const saved = Object.fromEntries(named.map((blob) => [nameOf(blob), text(readFileSync(join(dir, "blobs", blob), "utf8"))]).sort(([a], [b]) => a.localeCompare(b)));
+  // The named blobs in the order of their numbers, which is the order the map took them in.
+  const named = [...names.keys()].filter((value) => blobs.includes(value));
+  const saved = Object.fromEntries(named.map((blob) => [names.get(blob)!, text(readFileSync(join(dir, "blobs", blob), "utf8"))]));
   return { log, blobs: saved };
 }
 
