@@ -1388,13 +1388,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether `agent`'s approval prompt no longer matches its worker: the
-        /// worker waits on a decision the prompt doesn't show, or the prompt
-        /// shows one the worker stopped waiting on. A waiting worker queues no
-        /// event, so a hidden agent is visited for this too. `lent` counts
-        /// its prompt as shown while main's screen holds it. A
-        /// `/permissions remember` prompt isn't the worker's, so it doesn't
-        /// count.
         /// Whether a command's `fx mcp call` of `agent` waits for the app to
         /// build its context, which a visit does (`serviceMcpCallBuilds`). A
         /// hidden agent whose turns have ended has no other work, and the call
@@ -1404,6 +1397,13 @@ pub fn Runtime(comptime App: type) type {
             return agent.mcp_call.hasPending();
         }
 
+        /// Whether `agent`'s approval prompt no longer matches its worker: the
+        /// worker waits on a decision the prompt doesn't show, or the prompt
+        /// shows one the worker stopped waiting on. A waiting worker queues no
+        /// event, so a hidden agent is visited for this too. `lent` counts
+        /// its prompt as shown while main's screen holds it. A
+        /// `/permissions remember` prompt isn't the worker's, so it doesn't
+        /// count.
         fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
             const prompt = &agent.approval_prompt;
             const shown = lent or (prompt.isActive() and prompt.rule_management == null);
@@ -1508,7 +1508,7 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(child)) {
+                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
@@ -1847,7 +1847,7 @@ pub fn Runtime(comptime App: type) type {
         /// own, or the subagent stops waiting (`keepLentApproval`). A request
         /// main answers is never lent: main's screen does not show it.
         fn lendApproval(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
-            if (parentRoutedApproval(child)) return;
+            if (parentRoutedApproval(app, child)) return;
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
             app.approval_lender = child;
             debug_trace.eventf("host", "approval_lent", .{}, "agent={s}", .{child.id});
@@ -2184,7 +2184,7 @@ pub fn Runtime(comptime App: type) type {
                 if (viewShows(app, child)) continue;
                 // A request main answers is not a wait for the person: the
                 // screen shows no prompt for it and the footer stays quiet.
-                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(child);
+                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(app, child);
                 const asks = child.agent.question_prompt.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
@@ -2626,7 +2626,7 @@ pub fn Runtime(comptime App: type) type {
         /// so the subagent still works rather than waiting on the person
         /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
         fn subagentWaitsOnApproval(app: *App, child: *ChildAgent) bool {
-            return subagentApproval(app, child).isActive() and !parentRoutedApproval(child);
+            return subagentApproval(app, child).isActive() and !parentRoutedApproval(app, child);
         }
 
         fn subagentWorking(app: *App, child: *ChildAgent) bool {
@@ -3396,11 +3396,11 @@ pub fn Runtime(comptime App: type) type {
         /// answers those, so no instance's screen lends one and the footer and
         /// the agent list never say the child needs the person
         /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
-        fn parentRoutedApproval(child: *const ChildAgent) bool {
+        fn parentRoutedApproval(app: *App, child: *ChildAgent) bool {
             const run = if (child.agent.child_run) |*value| value else return false;
             // A command's `fx mcp call` asks the person on the subagent's
-            // own worker, turn or not, and never main.
-            if (child.agent.approval_prompt.any_time) return false;
+            // own worker, turn or not, and never main. Its prompt may be lent.
+            if (subagentApproval(app, child).any_time) return false;
             return run.turn != null and run.startedByParent();
         }
 
@@ -3655,7 +3655,7 @@ pub fn Runtime(comptime App: type) type {
                 if (viewShows(app, child)) return .waiting;
                 // A request main answers is main's work, not a wait for the
                 // person, so the list says working, not "needs approval".
-                if (parentRoutedApproval(child) and child.agent.approval_prompt.isActive()) return .working;
+                if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
             const state = instanceState(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker);
