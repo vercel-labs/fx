@@ -12468,8 +12468,24 @@ const FillStepAt = struct {
     /// Esc's lines: "Cancelling…" lands as the replaceable last row, and
     /// "Cancelled" replaces it in place.
     cancel: enum { none, cancelling, cancelled } = .none,
+    /// Ctrl+O's full transcript opens (true) or closes (false) before the
+    /// step's cancel.
+    full_transcript: ?bool = null,
+    /// The anchor is invalidated, as a rewrite that cannot keep it does.
+    invalidate: bool = false,
     cut: ?PartialFrameSink = null,
 };
+
+/// Whether `h`'s stable anchor owes rows behind the live view that only the
+/// history replay writes.
+fn fillRowsOwedBehindView(h: *const Harness) bool {
+    return switch (h.shell.transcript_commit_state) {
+        .stable => |anchor| anchor.history_catchup_pending and
+            !anchor.normal_buffer_recovery_pending and
+            anchor.visual_offset > anchor.history_visual_offset,
+        .invalid, .recovering => false,
+    };
+}
 
 /// Runs a resumed fill with `steps`, frame by frame as fx's event loop does,
 /// and checks that it ends `.stable` with every row once, in order, and that
@@ -12518,11 +12534,19 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 try h.vt.resize(cols, 12);
                 try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, 12, 4), true);
             }
+            if (step.full_transcript) |open| h.shell.full_transcript.depth = if (open) .full else .inline_mode;
+            const owed_before = fillRowsOwedBehindView(&h);
             switch (step.cancel) {
                 .none => {},
                 .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics),
                 .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
             }
+            if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
+            // A change while the full transcript is open keeps the rows owed
+            // behind the view owed and takes no recovery, so the live view
+            // shows again once it closes (`tests/tla/flow_ledger/FlowLedger.tla`
+            // LiveShown, LiveReplace).
+            if (h.shell.fullTranscriptActive() and owed_before) try std.testing.expect(fillRowsOwedBehindView(&h));
             cut = step.cut;
         };
         if (!frame_due and !h.shell.render_requests.hasPending()) {
@@ -12790,6 +12814,39 @@ test "the /trace report shows that a rewrite kept the anchor and the rows owed b
         if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep ")) kept += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), kept);
+}
+
+test "Esc's Cancelled while the full transcript is open keeps every owed row and the live view" {
+    // From #4724's second review: with Ctrl+O open, the rewrite could not
+    // keep the anchor and deferred an invalidation that took a recovery, so
+    // after Ctrl+O closed, every frame of the fill painted old history over
+    // the live view.
+    // The rewrite keeps the anchor itself, as it does with the full
+    // transcript closed, and defers no invalidation.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .full_transcript = true, .cancel = .cancelled },
+        .{ .frame = 2, .full_transcript = false },
+    });
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cancel = .cancelling },
+        .{ .frame = 3, .full_transcript = true, .cancel = .cancelled },
+        .{ .frame = 3, .full_transcript = false, .live_rows = 1 },
+        .{ .frame = 4, .live_rows = 2 },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    var kept: usize = 0;
+    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), kept);
+    // An invalidation the full transcript defers keeps them owed the same way.
+    try expectFillSteps(&.{
+        .{ .frame = 2, .full_transcript = true, .invalidate = true },
+        .{ .frame = 2, .full_transcript = false },
+    });
 }
 
 test "a frame cut inside its history append keeps every owed row owed" {

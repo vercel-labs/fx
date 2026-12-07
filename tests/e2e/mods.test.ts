@@ -1920,6 +1920,103 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  // The same hold as the test above: a prompt sent now waits about 5 s for its
+  // skill refresh, in the adopted phase. Returns once the composer shows.
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+    const mods: Array<{ link: string; target: string; pin: string }> = [];
+    for (let i = 1; i <= 4; i++) {
+      const name = `locked-${i}`;
+      const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Locked" }, { [`skills/${name}/SKILL.md`]: skillMd(name, "A locked mod's skill") });
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+      const link = join(modsDir(f), name);
+      mods.push({ link, target: readlinkSync(link), pin: join(modsDir(f), ".locks", "pins", realpathSync(link).split("/").pop()!) });
+    }
+    mkdirSync(join(modsDir(f), ".locks", "pins"), { recursive: true, mode: 0o700 });
+    const locks = await holdExclusiveLocks(mods.map(mod => mod.pin));
+    let session: TmuxSession | null = null;
+    try {
+      for (const mod of mods) rmSync(mod.link);
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
+      for (const mod of mods) symlinkSync(mod.target, mod.link);
+    } catch (err) {
+      locks.release();
+      if (session) await session.kill();
+      throw err;
+    }
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      locks.release();
+    };
+    return { session, locks: { release } };
+  }
+
+  async function sendAndWaitForAdoption(session: TmuxSession, tracePath: string, prompt: string) {
+    await session.sendText(prompt);
+    expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_adopted turn_id="), TIMEOUT_MS)).toBe(true);
+  }
+
+  test.skipIf(!tmuxAvailable())("/trace runs while a prompt waits for a skill refresh that mod pin locks hold back", async () => {
+    // A local command typed while the prompt waits runs at once
+    // (`src/core/session/submission_state.zig` pendingEnter).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("/trace");
+      // macOS copies the report to the clipboard; Linux saves it in a file.
+      const traced = process.platform === "darwin" ? "Trace copied to clipboard" : "Trace saved at";
+      const pane = await waitForPane(held.session, p => p.includes(traced));
+      expect(pane).toContain(traced);
+      // The prompt still waits for its refresh, and the command left the composer.
+      expect(f.requests.length).toBe(first);
+      expect(pane).not.toMatch(/^┃ \/trace/m);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_local_command_routed turn_id=\d+ phase=adopted/);
+
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/new while a prompt waits for a skill refresh says the prompt was not sent", async () => {
+    // The worker does not have the waiting prompt yet, so no session log
+    // keeps it, and /new drops it with a notice (RULES.md R3.8).
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      await held.session.sendText("/new");
+      const notice = "Your last prompt had not started, so it was not sent.";
+      expect(await waitForPane(held.session, p => p.includes(notice))).toContain(notice);
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_cleared turn_id=\d+ reason=session_transition phase=adopted/);
+
+      held.locks.release();
+      await held.session.sendText("second in the new session");
+      await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      const sent = sentSince(f, first);
+      expect(sent).toContain("second in the new session");
+      expect(sent).not.toContain("first under locked pins");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {
