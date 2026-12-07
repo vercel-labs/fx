@@ -404,6 +404,9 @@ AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load NoInheritedCancel
 AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load-others -
 AcpCatalogLoad AcpCatalogLoad-witness-joins-kept WitnessJoinsKept
 AcpCatalogLoad AcpCatalogLoad-witness-load-after-cancel WitnessLoadAfterCancel
+AcpCatalogLoad AcpCatalogLoad-joiner-fetches-inline AtMostOneFetch
+AcpCatalogLoad AcpCatalogLoad-joiner-fetches-inline-others -
+AcpCatalogLoad AcpCatalogLoad-witness-inline-joiner WitnessInlineJoiner
 MCAcpTuiClient MCAcpTuiClient -
 MCAcpTuiClient AcpTuiClient-protocol -
 MCAcpTuiClient AcpTuiClientToday SameMessages

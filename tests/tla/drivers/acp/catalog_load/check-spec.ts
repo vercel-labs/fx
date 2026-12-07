@@ -10,7 +10,7 @@
 // The planted bugs are the model's `Planted` values, which check.sh also runs,
 // and text mutants that edit one step of the design: the text match must hit
 // exactly once, or the run throws. Every run here lets the model cancel one
-// request (MaxCancel = 1).
+// request (MaxCancel = 1), and lets a load's thread fail to start (SpawnFails).
 //
 //   bun tests/tla/drivers/acp/catalog_load/check-spec.ts
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,7 +19,7 @@ import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from ".
 
 const SPEC = "AcpCatalogLoad.tla";
 
-const RULES = ["TypeOK", "NoWaitUnderLock", "NoStaleInstall", "JoinsOwnKey", "NoJoinWhenLoaded", "NoEarlyCold", "NoInheritedCancel"];
+const RULES = ["TypeOK", "NoWaitUnderLock", "NoStaleInstall", "JoinsOwnKey", "NoJoinWhenLoaded", "NoEarlyCold", "NoInheritedCancel", "AtMostOneFetch"];
 
 type Constants = { holds?: "fixed" | "today"; reports: boolean; planted?: string };
 type Replacement = { from: string; to: string };
@@ -37,6 +37,7 @@ function cfg(constants: Constants, invariants: string[]): string {
     `    Holds = "${constants.holds ?? "fixed"}"`,
     `    Reports = ${constants.reports ? "TRUE" : "FALSE"}`,
     "    MaxCancel = 1",
+    "    SpawnFails = TRUE",
     `    Planted = "${constants.planted ?? "none"}"`,
     "CHECK_DEADLOCK FALSE",
     "INVARIANTS",
@@ -55,6 +56,7 @@ const WITNESSES: { id: string; constants: Constants; invariant: string }[] = [
   { id: "witness-joiner", constants: { reports: true }, invariant: "WitnessJoinerWaits" },
   { id: "witness-joins-kept", constants: { reports: true }, invariant: "WitnessJoinsKept" },
   { id: "witness-load-after-cancel", constants: { reports: false }, invariant: "WitnessLoadAfterCancel" },
+  { id: "witness-inline-joiner", constants: { reports: true }, invariant: "WitnessInlineJoiner" },
 ];
 
 // The host's cancel, as the design writes it: the Gateway's load is kept, the
@@ -76,6 +78,12 @@ const BUGS: Bug[] = [
     note: "6bff1c8c78: the host's aborted load is kept for the next call (the Planted value)",
     constants: { reports: false, planted: "keep-cancelled-load" },
     expect: "NoInheritedCancel",
+  },
+  {
+    id: "joiner-fetches-inline",
+    note: "X198: a request that joined a load whose thread did not start fetches it too (the Planted value)",
+    constants: { reports: true, planted: "joiner-fetches-inline" },
+    expect: "AtMostOneFetch",
   },
   {
     id: "cancel-keeps-every-load",

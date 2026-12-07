@@ -50,6 +50,15 @@
 (*   left running (must be violated with Reports, so X153 is reached).     *)
 (* - WitnessLoadAfterCancel: the cancelled session's next request loads    *)
 (*   and installs its list (must be violated for the host's fetch).        *)
+(*                                                                         *)
+(* A load's thread may fail to start (SpawnFails, X198). Then the request   *)
+(* that started the load runs its fetch on its own thread, and a request   *)
+(* that joins the load waits for that fetch. The model does not cancel a   *)
+(* request that runs such a fetch.                                         *)
+(* - AtMostOneFetch: each load is fetched at most once. Planted:           *)
+(*   joiner-fetches-inline lets a joiner of such a load fetch it too.      *)
+(* - WitnessInlineJoiner: a request waits on a load whose thread did not   *)
+(*   start (must be violated, so the joining is reached).                  *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -61,8 +70,10 @@ CONSTANTS
     Holds,      \* "fixed": a load waits with no lock held; "today": both locks held
     Reports,    \* TRUE: the provider reports its connection; FALSE: the host's fetch
     MaxCancel,  \* requests the model cancels, in all
+    SpawnFails, \* TRUE: a load's thread may fail to start, so its starter fetches it
     Planted     \* "none", "wait-under-lock", "install-stale", "switch-under-lock",
-                \* "refresh-waits", "cold-answers-at-once", or "keep-cancelled-load"
+                \* "refresh-waits", "cold-answers-at-once", "keep-cancelled-load",
+                \* or "joiner-fetches-inline"
 
 None == "none"
 Kept == "kept"   \* own[s] = Kept: the request waits on the load kept for the next call
@@ -92,7 +103,10 @@ VARIABLES
 vars == <<sphase, skey, sgen, rgen, shold, cHold, wanted, gen, load, installed,
           stale, joinedLoaded, earlyCold, provs, retries, own, kept, cancels, lastCancel, inherited>>
 
-NoLoad == [key |-> None, gen |-> 0, state |-> "none"]
+NoLoad == [key |-> None, gen |-> 0, state |-> "none", thread |-> TRUE, fetches |-> 0]
+
+\* Whether a new load's thread starts: always, or either way when SpawnFails.
+Threads == IF SpawnFails THEN {TRUE, FALSE} ELSE {TRUE}
 
 \* The load a request waits on: the one a session started, or the one kept for the next call.
 LoadOf(s) == IF own[s] = Kept THEN kept ELSE load[own[s]]
@@ -130,7 +144,7 @@ Init ==
     /\ cHold = None
     /\ wanted = None
     /\ gen = 0
-    /\ load = [s \in Sessions |-> [key |-> None, gen |-> 0, state |-> "none"]]
+    /\ load = [s \in Sessions |-> NoLoad]
     /\ installed = None
     /\ stale = FALSE
     /\ joinedLoaded = FALSE
@@ -154,8 +168,8 @@ Read(s) ==
 
 \* Under the catalog lock, the request answers at once from a refresh in flight
 \* (fixed), or joins the load kept for the next call, or a load in flight, or
-\* starts the load for its key.
-Begin(s) ==
+\* starts the load for its key, whose thread starts when `th`.
+BeginWith(s, th) ==
     /\ sphase[s] = "read" /\ shold[s]
     /\ cHold = None
     /\ IF (Planted /= "refresh-waits" /\ Refreshing(s))
@@ -178,22 +192,26 @@ Begin(s) ==
                ELSE LET newgen == IF wanted = skey[s] THEN gen ELSE gen + 1
                     IN /\ wanted' = skey[s]
                        /\ gen' = newgen
-                       /\ load' = [load EXCEPT ![s] = [key |-> skey[s], gen |-> newgen, state |-> "running"]]
+                       /\ load' = [load EXCEPT ![s] = [key |-> skey[s], gen |-> newgen, state |-> "running",
+                                                        thread |-> th, fetches |-> 0]]
                        /\ own' = [own EXCEPT ![s] = s]
                        /\ UNCHANGED <<joinedLoaded, earlyCold>>
     /\ UNCHANGED <<skey, sgen, rgen, installed, stale, provs, retries, kept, cancels, lastCancel, inherited>>
 
-\* The network answers. This is the wait's end; the request does not run it.
+Begin(s) == \E th \in Threads : BeginWith(s, th)
+
+\* The load's fetch answers: on the load's thread, or, when that thread did not
+\* start, on the thread of the request that started it.
 Finish(s) ==
     /\ sphase[s] = "loading" /\ own[s] = s /\ load[s].state = "running"
-    /\ load' = [load EXCEPT ![s].state = "finished"]
+    /\ load' = [load EXCEPT ![s].state = "finished", ![s].fetches = @ + 1]
     /\ UNCHANGED <<sphase, skey, sgen, rgen, shold, cHold, wanted, gen, installed,
                    stale, joinedLoaded, earlyCold, provs, retries, own, kept, cancels, lastCancel, inherited>>
 
 \* The network answers the load kept for the next call.
 FinishKept ==
     /\ kept.state = "running"
-    /\ kept' = [kept EXCEPT !.state = "finished"]
+    /\ kept' = [kept EXCEPT !.state = "finished", !.fetches = @ + 1]
     /\ UNCHANGED <<sphase, skey, sgen, rgen, shold, cHold, wanted, gen, load, installed,
                    stale, joinedLoaded, earlyCold, provs, retries, own, cancels, lastCancel, inherited>>
 
@@ -204,7 +222,7 @@ FinishKept ==
 \* the generation moves on (abandonPendingLoad). keep-cancelled-load keeps it.
 Cancel(s) ==
     /\ cancels < MaxCancel
-    /\ sphase[s] = "loading" /\ own[s] = s /\ load[s].state = "running"
+    /\ sphase[s] = "loading" /\ own[s] = s /\ load[s].state = "running" /\ load[s].thread
     /\ \A t \in Sessions : t = s \/ own[t] # s \/ sphase[t] # "loading"
     /\ kept' = IF Reports THEN load[s]
                ELSE IF Planted = "keep-cancelled-load" THEN [load[s] EXCEPT !.state = "aborted"]
@@ -218,6 +236,17 @@ Cancel(s) ==
     /\ cHold' = IF cHold = s THEN None ELSE cHold
     /\ UNCHANGED <<skey, sgen, rgen, wanted, installed, stale, joinedLoaded, earlyCold,
                    provs, retries, own, inherited>>
+
+\* Planted joiner-fetches-inline: a request that joined a load whose thread did
+\* not start runs the fetch too, beside the request that started it.
+JoinerFetch(t) ==
+    /\ Planted = "joiner-fetches-inline"
+    /\ sphase[t] = "loading" /\ own[t] \in Sessions /\ own[t] # t
+    /\ ~load[own[t]].thread /\ load[own[t]].fetches < 2
+    /\ load' = [load EXCEPT ![own[t]].fetches = @ + 1,
+                             ![own[t]].state = IF @ = "running" THEN "finished" ELSE @]
+    /\ UNCHANGED <<sphase, skey, sgen, rgen, shold, cHold, wanted, gen, installed,
+                   stale, joinedLoaded, earlyCold, provs, retries, own, kept, cancels, lastCancel, inherited>>
 
 \* The result is current: install it under the catalog lock. The result is
 \* stale when it was not current, or it is for a key other than the installer's.
@@ -297,7 +326,7 @@ SwitchCommit(s) ==
 Next ==
     \/ \E s \in Sessions :
         Read(s) \/ Begin(s) \/ Finish(s) \/ Adopt(s) \/ Discard(s) \/ Answer(s)
-        \/ SwitchBegin(s) \/ SwitchCommit(s) \/ Cancel(s)
+        \/ SwitchBegin(s) \/ SwitchCommit(s) \/ Cancel(s) \/ JoinerFetch(s)
     \/ FinishKept
 
 Spec == Init /\ [][Next]_vars
@@ -305,7 +334,8 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 GenMax == MaxProv + 2 * MaxCancel + 4
 
-LoadType == [key : Keys \cup {None}, gen : 0..GenMax, state : {"none", "running", "finished", "aborted"}]
+LoadType == [key : Keys \cup {None}, gen : 0..GenMax, state : {"none", "running", "finished", "aborted"},
+             thread : BOOLEAN, fetches : 0..2]
 
 \* Forbids a variable outside its type.
 TypeOK ==
@@ -349,6 +379,9 @@ NoJoinWhenLoaded == ~joinedLoaded
 \* A cold load is joined by every request that needs it: none answers early from another list.
 NoEarlyCold == ~earlyCold
 
+\* Each load is fetched at most once: a joiner never fetches the load it joined.
+AtMostOneFetch == (\A s \in Sessions : load[s].fetches <= 1) /\ kept.fetches <= 1
+
 \* A request that nobody cancelled never adopts the cancellation of an earlier
 \* request's load: the cancelled request is the only one that reads it.
 NoInheritedCancel == ~inherited
@@ -361,6 +394,11 @@ WitnessJoinerWaits ==
 WitnessOverlap ==
     ~(\E s, t \in Sessions :
         s # t /\ sphase[s] = "loading" /\ load[s].state = "running" /\ sphase[t] = "answered")
+
+\* Witness: a request waits on a load whose thread did not start.
+WitnessInlineJoiner ==
+    ~(\E t \in Sessions :
+        sphase[t] = "loading" /\ own[t] \in Sessions /\ own[t] # t /\ ~load[own[t]].thread)
 
 \* Witness: a request waits on a load that a cancelled request left running.
 WitnessJoinsKept == ~(\E s \in Sessions : own[s] = Kept /\ sphase[s] = "loading")
