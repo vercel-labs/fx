@@ -906,9 +906,9 @@ type TwoFolders = Awaited<ReturnType<typeof setupTwoFolders>>;
 
 /// Another session, saved by `fx ask` in `folder`: a second picker row.
 async function saveSessionIn(fixture: TwoFolders, folder: string, prompt: string): Promise<string> {
-  const created = Bun.spawn([FX_BIN, "ask", "--json", prompt], {
+  const created = bunSpawnFx(["ask", "--json", prompt], {
     cwd: folder,
-    env: fxChildEnv(fixture.env) as Record<string, string>,
+    env: fxChildEnv(fixture.env),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
