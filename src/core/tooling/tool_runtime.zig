@@ -57,7 +57,6 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const tool_specs = @import("tool_specs.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
-const compactor = @import("../compactor/compactor.zig");
 const file_mutation_execution = @import("file_mutation_execution.zig");
 const tool_mcp_registry = @import("tool_mcp_registry.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
@@ -154,9 +153,20 @@ pub const Context = struct {
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
-    max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
-    /// Passed to subagent turns. See `Config.auto_compact_percent`.
-    auto_compact_percent: u8 = compactor.default_percent,
+    /// The turn's settings. A tool call puts its job's here
+    /// (`ToolExecutionRequest.agent_settings`); until then they are the
+    /// host's settings for the turn, which its job copies. The tools read
+    /// from them the result limit, the effort and speed a new subagent starts
+    /// from, the permission reviewer's model (`review_model`; empty keeps the
+    /// reviewer provider's compiled default), and the borrowed AI Gateway
+    /// routing, whatever the provider: each request decides on its own
+    /// provider (`AgentTurnSettings.gatewayRouting`), a subagent's on the
+    /// child's. The safety review, the vision tool, and fx's own web search
+    /// worker send what `GatewayRouting.apply` gives a side request
+    /// (`gatewayRouting`), which is the list only when `provider_strict` is
+    /// set. The search backends (Exa, Parallel, Perplexity) are search
+    /// engines, not model providers, so the list does not cover them.
+    agent_settings: worker_runtime.AgentTurnSettings = .{},
     api_key: []const u8,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     gateway_team: ?[]const u8 = null,
@@ -170,9 +180,6 @@ pub const Context = struct {
     oauth_transport: oauth_transport.Provider = oauth_transport.unavailable_provider,
     secret_store: host_mod.SecretStore = host_mod.unavailable_secret_store,
     model: []const u8,
-    /// Resolved review-model override for automatic permission review. Empty
-    /// keeps the reviewer provider's compiled default.
-    reviewer_model: []const u8 = "",
     permission_review_turn: ?permission_auto_classifier.ReviewTurnContext = null,
     root_user_intent_context: []const u8 = "",
     root_user_messages: []const []const u8 = &.{},
@@ -182,20 +189,6 @@ pub const Context = struct {
     gateway_chat_url: []const u8,
     gateway_models_path: []const u8 = "/v1/models",
     agent_step_limit: usize,
-    fast_mode: bool = false,
-    ultrafast_mode: bool = false,
-    effort: types.ReasoningEffort = .auto,
-    /// The session's borrowed AI Gateway routing settings, whatever the
-    /// provider: each request decides on its own provider with
-    /// `GatewayRouting.on`, a subagent's on the child's. The safety review,
-    /// the vision tool, and fx's own web search worker send what
-    /// `GatewayRouting.apply` gives a side request (`gatewayRouting`), which
-    /// is the list only when `provider_strict` is set. The search backends
-    /// (Exa, Parallel, Perplexity) are search engines, not model providers,
-    /// so the list does not cover them.
-    provider_order: []const []const u8 = &.{},
-    provider_strict: bool = false,
-    first_call_tool_choice: types.ToolChoice = .auto,
     tool_registry: tool_dispatch.Registry = .{},
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
@@ -408,7 +401,7 @@ pub const Context = struct {
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.gateway_chat_url,
-            .reviewer_model = self.reviewer_model,
+            .reviewer_model = self.agent_settings.review_model,
             .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
@@ -416,7 +409,7 @@ pub const Context = struct {
 
     /// The session's AI Gateway routing, for the requests this context makes.
     pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
-        return .on(self.provider, self.provider_order, self.provider_strict);
+        return self.agent_settings.gatewayRouting(self.provider);
     }
 };
 
@@ -516,7 +509,7 @@ pub fn executeToolCallAuthorized(
         execution_ctx.advertised_dynamic_tool_names =
             request.advertised_dynamic_tool_names;
     }
-    execution_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    execution_ctx.agent_settings = request.agent_settings;
     execution_ctx.expected_mcp_runtime_generation = request.expected_mcp_runtime_generation;
     execution_ctx.expected_mcp_binding = request.expected_mcp_binding;
     execution_ctx.current_turn_messages = request.current_turn_messages;
@@ -761,7 +754,7 @@ pub fn executeHostToolCallAuthorized(
     if (request.permission_mode) |permission_mode| {
         execution_ctx.permission_mode = permission_mode;
     }
-    execution_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    execution_ctx.agent_settings = request.agent_settings;
     var dispatch_ctx = typedDispatchContextForCall(
         execution_ctx,
         request.result_allocator,
@@ -796,7 +789,7 @@ pub fn executeToolCall(
         .current_turn_messages = ctx.current_turn_messages,
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .agent_settings = ctx.agent_settings,
     });
 }
 
@@ -2373,7 +2366,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .max_read_file_bytes = ctx.max_read_file_bytes,
         .max_read_file_lines = ctx.max_read_file_lines,
         .max_read_file_line_len = ctx.max_read_file_line_len,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .max_tool_result_bytes = ctx.agent_settings.max_tool_result_bytes,
         .tool_result_dir = ctx.tool_result_dir,
         .session_child_capability = ctx.session_child_capability,
         .ephemeral_command_replay = ctx.ephemeral_command_replay,
@@ -3562,12 +3555,12 @@ fn executeSubagentProvider(
         .defaults = .{
             .provider = ctx.provider,
             .model = ctx.model,
-            .effort = ctx.effort,
-            .fast_mode = ctx.fast_mode,
-            .ultrafast_mode = ctx.ultrafast_mode,
+            .effort = ctx.agent_settings.effort,
+            .fast_mode = ctx.agent_settings.fast_mode,
+            .ultrafast_mode = ctx.agent_settings.ultrafast_mode,
             .conversation_language = ctx.session.languageSnapshot(),
         },
-        .max_result_bytes = ctx.max_tool_result_bytes,
+        .max_result_bytes = ctx.agent_settings.max_tool_result_bytes,
         .timestamp_ms = io_mod.milliTimestamp(),
         .identity_epoch = identity_epoch,
         .cancel_flag = runtimeCancelFlag(ctx),
@@ -3903,7 +3896,7 @@ const TestRuntime = struct {
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = self.max_command_output_bytes,
-            .max_tool_result_bytes = self.max_tool_result_bytes,
+            .agent_settings = .{ .max_tool_result_bytes = self.max_tool_result_bytes, .review_model = self.reviewer_model },
             .api_key = self.api_key,
             .agent_stream_provider = self.agent_stream_provider,
             .observer = self.observer,
@@ -3911,7 +3904,6 @@ const TestRuntime = struct {
             .provider = self.provider,
             .provider_capabilities = self.provider_capabilities,
             .model = self.model,
-            .reviewer_model = self.reviewer_model,
             .gateway_retry_count = self.gateway_retry_count,
             .gateway_chat_url = self.gateway_chat_url,
             .agent_step_limit = 0,
@@ -4010,7 +4002,7 @@ fn executeTestRunCommand(
         } } },
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .agent_settings = ctx.agent_settings,
     });
 }
 
@@ -4061,7 +4053,7 @@ test "registered terminal exec preserves invalid execution authority error" {
             .authority = .ordinary,
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
-            .max_tool_result_bytes = rt.max_tool_result_bytes,
+            .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
         }),
     );
     var metrics: [1]diagnostics.ToolCallMetric = undefined;
@@ -4644,7 +4636,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4658,7 +4650,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4672,7 +4664,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4686,7 +4678,7 @@ test "context-off dispatch hints shell for unknown bash and reports unknown foo 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
         .classification_complete = false,
         .toolbox_behind = &.{"install_skill"},
     });
@@ -4817,7 +4809,7 @@ const FullQuestionBatchExecution = struct {
             .authority = .ordinary,
             .session_grants = &.{},
             .advertised_dynamic_tool_names = &.{},
-            .max_tool_result_bytes = self.max_tool_result_bytes,
+            .agent_settings = .{ .max_tool_result_bytes = self.max_tool_result_bytes },
         }) catch |err| {
             self.err = err;
             return;
@@ -4940,7 +4932,7 @@ test "ask_user_question execution uses supplied registry entry and interactive h
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
@@ -4954,7 +4946,7 @@ test "ask_user_question execution uses supplied registry entry and interactive h
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     }));
 }
 
@@ -5040,7 +5032,7 @@ test "terminal exec execution uses supplied registry entry" {
         } } },
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
@@ -5495,7 +5487,7 @@ test "the startup-file check of a failed run leaves nothing in the call's alloca
         } } },
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .agent_settings = ctx.agent_settings,
     });
     defer if (result.command_replay_capture) |capture| capture.abort(result_arena);
     // The command ran and failed, so the check ran and found the user profile.
@@ -6227,7 +6219,7 @@ test "file mutation lifecycle decodes each call at most once" {
         .authority = .{ .file_mutation = committed_authorization },
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     });
     try std.testing.expectEqual(
         tool_contracts.ToolExecutionStatus.success,
@@ -7059,6 +7051,7 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
             .cancel_flag = &cancel,
             .ephemeral_command_replay = &store,
         },
+        tool_result_limits.default_max_tool_result_bytes,
         tool_call,
         result.model_output,
         capture,
@@ -7242,6 +7235,7 @@ test "run_command timeout returns model-visible failure" {
     var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
         arena,
         config,
+        tool_result_limits.default_max_tool_result_bytes,
         tool_call,
         result.model_output,
         capture,
@@ -7546,7 +7540,7 @@ test "run_command post-spawn cancellation returns structured evidence in every m
         } } },
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
     try std.testing.expect(headless_trigger.seen);
     try std.testing.expect(retry.cancelled);
@@ -8492,6 +8486,60 @@ test "a host tool that answers as the user cancels keeps its result" {
     try std.testing.expectEqual(false, result.cancelled);
 }
 
+test "a tool call reads the turn's settings its request brings, not the context's" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const RecordLimit = struct {
+        fn call(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            max_result_bytes: usize,
+            _: ?*std.atomic.Value(bool),
+        ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            const seen: *usize = @ptrCast(@alignCast(raw));
+            seen.* = max_result_bytes;
+            return .{ .success = try alloc.dupe(u8, "host ok") };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+
+    var seen: usize = 0;
+    var rt = TestRuntime{
+        .tool_registry = host_tools.toolSet().registry,
+        .host_tool_provider = .{ .context = @ptrCast(&seen), .call_fn = RecordLimit.call },
+        .permission_mode = .yolo,
+        .interactive = false,
+    };
+    defer rt.deinit(alloc);
+    const ctx = rt.context();
+    try std.testing.expectEqual(@as(usize, 64 * 1024), ctx.agent_settings.max_tool_result_bytes);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try executeToolCallAuthorized(ctx, .{
+        .call_allocator = arena_state.allocator(),
+        .result_allocator = arena_state.allocator(),
+        .call = .{ .id = "host", .name = "lookup", .arguments_json = "{}" },
+        .authority = .ordinary,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = 2048 },
+    });
+    try std.testing.expectEqualStrings("host ok", result.model_output);
+    try std.testing.expectEqual(@as(usize, 2048), seen);
+}
+
 test "a cancel that lands during a call still cancels a command, and keeps an MCP call" {
     try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "shell"));
     try std.testing.expect(tool_dispatch.cancelMakesCommandCancelled(test_tool_registry, "not_a_tool"));
@@ -8537,7 +8585,7 @@ test "MCP execution gives the transport the child's view and the expected genera
             .permission_mode = .auto,
         },
         .advertised_dynamic_tool_names = &integrations,
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
         .expected_mcp_runtime_generation = 73,
     });
     defer alloc.free(result.model_output);
@@ -9083,7 +9131,7 @@ fn executeVisionForTest(
         .authorized_image_catalog = catalog,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 }
 
@@ -9137,7 +9185,7 @@ fn executeVisionPathTargetsForTest(
         .authorized_image_catalog = &.{},
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = rt.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = rt.max_tool_result_bytes },
     });
 }
 
@@ -10017,7 +10065,7 @@ fn nestedBridgeStatus(rt: *TestRuntime, start_grants: []const PermissionGrant, c
             .authority = .{ .run_command = .{ .shell_allowed = .{ .fingerprint = .init(command_ctx), .source = .configured_rule } } },
             .session_grants = start_grants,
             .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-            .max_tool_result_bytes = ctx.max_tool_result_bytes,
+            .agent_settings = ctx.agent_settings,
         },
     };
     const thread = try std.Thread.spawn(.{}, HeldShellCall.run, .{&held});

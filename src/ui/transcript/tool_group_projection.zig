@@ -16578,8 +16578,12 @@ fn skipFileLink(text: []const u8, index: *usize) enum { none, open, close } {
     return .open;
 }
 
+/// The most bytes of an input that `fuzzStoryRows` reads. A saved input past it
+/// reads as empty.
+const tool_story_rows_buffer_bytes = 2048;
+
 fn fuzzStoryRows(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [tool_story_rows_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkStoryRows(buffer[0..len]);
 }
@@ -16594,8 +16598,8 @@ test "story rows fit the width and stay plain text for fuzzed arguments and outp
     });
 }
 
-test "every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_story_rows);
+test "every saved input of the tool_story_rows fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_story_rows, tool_story_rows_buffer_bytes);
 }
 
 test "a session's input joins the run that started it, though the run's record keeps no session id" {

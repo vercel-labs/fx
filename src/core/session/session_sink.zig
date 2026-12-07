@@ -9,15 +9,17 @@
 //! The sink has the native session log, the libfx journal, and a wasm host's
 //! snapshot store, and each keeps its own format
 //! (`tests/tla/session_manager/system-design.md` D63). `src/acp` reaches the
-//! session log only through here, and writes the facts below to a journal
-//! only through here (the tests at the end of this file). It never holds a
-//! store: what only a journal keeps, such as the turn a stop left, the
-//! turn's clock, image names, snapshots, and where inputs go, and the whole
-//! session a snapshot store saves, are reached through calls here too, and
-//! `scripts/check-session-store-boundary.sh` refuses a store's file, field,
-//! or case in `src/acp`.
+//! session log only through here (the tests at the end of this file). It
+//! never holds a store: what only a journal keeps, such as the turn a stop
+//! left, the turn's clock, image names, snapshots, and where inputs go, and
+//! the whole session a snapshot store saves, are reached through calls here
+//! too. The journal's and the snapshot store's cases are opaque handles that
+//! only this file opens, so code elsewhere that takes one can do nothing
+//! with it, and `scripts/check-session-store-boundary.sh` refuses an import
+//! of either store's file in `src/acp`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
 const session_adapter = @import("session_adapter.zig");
 const session_codec = @import("session_codec.zig");
@@ -30,6 +32,8 @@ const checkpoint_codec = @import("../agent/runtime/checkpoint.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const js_host_session_store = @import("js_host_session_store.zig");
 const model_provider = @import("../config/model_provider.zig");
+const runtime_profile = @import("../hosts/runtime_profile.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
@@ -76,13 +80,39 @@ pub const Unstored = union(enum) {
 };
 
 /// A libfx session's journal, with what its facts need from the session.
-pub const Journaled = struct {
-    /// Owned by the sink: `close` frees it.
-    log: *libfx_journal.Journal,
-    /// The session's allocator, which owns the journal and its state.
+/// Only this file names it: the sink's case holds a `JournalHandle`.
+const Journaled = struct {
+    log: libfx_journal.Journal,
+    /// The session's allocator, which owns this, the journal, and its state.
     alloc: Allocator,
     /// The session's id, which the session keeps as long as the journal.
     session_id: []const u8,
+};
+
+/// The sink's journal case: a pointer with no fields, whose methods only
+/// this file can call, so code elsewhere that takes the case can do nothing
+/// with it. A cast needs `Journaled` or the journal's type, and `src/acp`
+/// can import neither (`scripts/check-session-store-boundary.sh`).
+const JournalHandle = opaque {
+    fn journaled(self: *JournalHandle) *Journaled {
+        return @ptrCast(@alignCast(self));
+    }
+
+    fn log(self: *JournalHandle) *libfx_journal.Journal {
+        return &self.journaled().log;
+    }
+
+    fn alloc(self: *JournalHandle) Allocator {
+        return self.journaled().alloc;
+    }
+
+    fn sessionId(self: *JournalHandle) []const u8 {
+        return self.journaled().session_id;
+    }
+
+    fn of(journaled_value: *Journaled) *JournalHandle {
+        return @ptrCast(journaled_value);
+    }
 };
 
 /// An input's id in its store: the session log numbers the inputs it keeps,
@@ -132,14 +162,82 @@ pub const Fact = enum {
 
 /// A session that a wasm host keeps as one snapshot, with the revision its
 /// last save returned. Each save names that revision, so a host whose copy
-/// is newer refuses it.
-pub const SnapshotStored = struct {
+/// is newer refuses it. Only this file names it: the sink's case holds a
+/// `SnapshotHandle`.
+const SnapshotStored = struct {
     /// The session as its last save wrote it.
     state: session_codec.DurableSessionState,
     /// Null only before a test session's first save.
     revision: ?[]u8,
     /// Owns `state`, `revision`, and this struct.
     alloc: Allocator,
+    /// The host's store, which each save goes to.
+    door: *const SnapshotDoor,
+};
+
+/// The way to a wasm host's snapshot store, which the connection's edge
+/// gives (`src/wasm_core_main.zig`, as `snapshotDoor`), as `JournalWire`
+/// reaches a journal's host. It is opaque, as the cases are, and the wire's
+/// type is not exported here, so code that holds a door can only hand it to
+/// the sink, and no build but fx-core.wasm links the host's imports.
+pub const SnapshotDoor = opaque {
+    fn wire(self: *const SnapshotDoor) *const js_host_session_store.Wire {
+        return @ptrCast(@alignCast(self));
+    }
+};
+
+/// The door to the snapshot store `wire` reaches, for the connection's edge.
+pub fn snapshotDoor(wire: *const js_host_session_store.Wire) *const SnapshotDoor {
+    return @ptrCast(wire);
+}
+
+/// What a test's snapshot store does with a save (`snapshotDoorForTest`).
+pub const TestCommit = *const fn (alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8;
+
+var test_snapshot_wire: js_host_session_store.Wire = undefined;
+
+/// A door to a snapshot store whose saves go to `commit`, for the host
+/// connection's tests; it lasts until the next call. Its other calls fail.
+pub fn snapshotDoorForTest(commit: TestCommit) *const SnapshotDoor {
+    if (comptime !builtin.is_test) @compileError("snapshotDoorForTest is for tests only");
+    const Unavailable = struct {
+        fn load(_: Allocator, _: []const u8) anyerror!?js_host_session_store.Loaded {
+            return error.SessionStoreUnavailable;
+        }
+        fn list(_: Allocator) anyerror![]SnapshotListed {
+            return error.SessionStoreUnavailable;
+        }
+        fn remove(_: []const u8) anyerror!void {
+            return error.SessionStoreUnavailable;
+        }
+    };
+    test_snapshot_wire = .{ .load_fn = Unavailable.load, .commit_fn = commit, .list_fn = Unavailable.list, .remove_fn = Unavailable.remove };
+    return snapshotDoor(&test_snapshot_wire);
+}
+
+/// The native session log store, in `home` or the environment's fx home, or
+/// null when it does not open. A host with no session logs has none: the
+/// build target is chosen here, as in the sink's case types.
+pub fn openLogStore(alloc: Allocator, home: ?[]const u8) ?session_adapter.Store {
+    if (comptime !runtime_profile.host.durable_sessions) return null;
+    return (if (home) |path|
+        session_adapter.Store.open(alloc, path)
+    else
+        session_adapter.Store.openFromEnv(alloc)) catch |err| {
+        debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+/// The sink's snapshot store case, opaque as `JournalHandle` is.
+const SnapshotHandle = opaque {
+    fn stored(self: *SnapshotHandle) *SnapshotStored {
+        return @ptrCast(@alignCast(self));
+    }
+
+    fn of(stored_value: *SnapshotStored) *SnapshotHandle {
+        return @ptrCast(stored_value);
+    }
 };
 
 /// What a save of the whole session takes from the live session beside its
@@ -158,6 +256,16 @@ pub const LiveSession = struct {
     now_ms: i64,
 };
 
+/// A preference the client chose for the session (`preferenceChosen`).
+pub const PreferenceChange = union(enum) {
+    /// A provider, with the model the session runs on it.
+    provider: struct { id: model_provider.ProviderId, model: []const u8 },
+    model: []const u8,
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+};
+
 /// A session a wasm host's snapshot store keeps, as its list gives it.
 pub const SnapshotListed = js_host_session_store.Metadata;
 
@@ -165,13 +273,43 @@ pub const SessionSink = union(enum) {
     /// No store keeps the session: a libfx session before its journal
     /// opens, or a session that only memory keeps.
     none,
-    /// The native session log. The sink owns it: `close` closes it.
-    v2: *Session,
+    /// The native session log. The sink owns it: `close` closes it. A host
+    /// with no session logs (`runtime_profile.host.durable_sessions`, every
+    /// wasm build) has the case as `noreturn`. Zig does not analyze a switch
+    /// prong whose payload is `noreturn`, though the prong must still be
+    /// named, so there each call's `.v2` prong drops out of the build: the
+    /// build target is chosen here, once, and no caller gates a call on it.
+    v2: if (runtime_profile.host.durable_sessions) *Session else noreturn,
     /// The libfx journal a host keeps. The sink owns it: `close` frees it.
-    journal: Journaled,
+    journal: *JournalHandle,
     /// The snapshot a wasm host keeps of the whole session (`fx-core.wasm`'s
     /// `session/*`). The sink owns it: `close` frees it.
-    snapshot_store: *SnapshotStored,
+    snapshot_store: *SnapshotHandle,
+
+    /// The sink of a session that `maybe_log` keeps, or `.none` with no
+    /// log. A host with no session logs has none.
+    pub fn ofLog(maybe_log: ?*Session) SessionSink {
+        if (comptime !runtime_profile.host.durable_sessions) return .none;
+        const log = maybe_log orelse return .none;
+        return .{ .v2 = log };
+    }
+
+    /// A new session in the native session log of `log_store`, first written
+    /// with `seed`, as its sink, which owns the log. A host with no session
+    /// logs has none.
+    pub fn createLog(alloc: Allocator, log_store: *session_adapter.Store, workspace: []const u8, host: session_adapter.Host, seed: session_adapter.Seed) !SessionSink {
+        if (comptime !runtime_profile.host.durable_sessions) return error.SessionPersistenceUnavailable;
+        return .{ .v2 = try Session.create(alloc, log_store, workspace, host, seed) };
+    }
+
+    /// The session `session_id` from the native session log of `log_store`, as
+    /// its sink, which owns the log, on one try of the writer lock
+    /// (`Session.resumeSessionWithoutWaiting`). A host with no session logs
+    /// has none.
+    pub fn openLog(alloc: Allocator, log_store: *session_adapter.Store, session_id: []const u8, workspace: []const u8, host: session_adapter.Host) !SessionSink {
+        if (comptime !runtime_profile.host.durable_sessions) return error.SessionPersistenceUnavailable;
+        return .{ .v2 = try Session.resumeSessionWithoutWaiting(alloc, log_store, .{ .id = session_id }, workspace, host) };
+    }
 
     /// Whether the store keeps facts of `fact`'s kind. A fact of a kind it
     /// does not keep is not written.
@@ -214,8 +352,8 @@ pub const SessionSink = union(enum) {
         return switch (self) {
             .none => "none",
             .v2 => |log| log.id(),
-            .journal => |journaled| journaled.session_id,
-            .snapshot_store => |stored| stored.state.id,
+            .journal => |journaled| journaled.sessionId(),
+            .snapshot_store => |handle| handle.stored().state.id,
         };
     }
 
@@ -225,10 +363,12 @@ pub const SessionSink = union(enum) {
             .none => {},
             .v2 => |log| log.close(),
             .journal => |journaled| {
-                journaled.log.deinit(journaled.alloc);
-                journaled.alloc.destroy(journaled.log);
+                const alloc = journaled.alloc();
+                journaled.log().deinit(alloc);
+                alloc.destroy(journaled.journaled());
             },
-            .snapshot_store => |stored| {
+            .snapshot_store => |handle| {
+                const stored = handle.stored();
                 const alloc = stored.alloc;
                 stored.state.deinit(alloc);
                 if (stored.revision) |revision| alloc.free(revision);
@@ -243,7 +383,7 @@ pub const SessionSink = union(enum) {
         switch (mark) {
             .stored => {},
             .journal => |seq| switch (self) {
-                .journal => |journaled| try journaled.log.store(journaled.alloc, journaled.session_id, seq),
+                .journal => |journaled| try journaled.log().store(journaled.alloc(), journaled.sessionId(), seq),
                 // Only a journal makes a journal mark.
                 .none, .snapshot_store, .v2 => unreachable,
             },
@@ -259,7 +399,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.beginTurn(),
-            .journal => |journaled| journaled.log.startTurn(),
+            .journal => |journaled| journaled.log().startTurn(),
         }
     }
 
@@ -293,10 +433,10 @@ pub const SessionSink = union(enum) {
                 if (running.calls.len == 0) return .stored;
                 const intent: journal_events.Event = .{ .tool_intent = running.calls };
                 if (!running.waits) {
-                    try journaled.log.append(journaled.alloc, journaled.session_id, intent);
+                    try journaled.log().append(journaled.alloc(), journaled.sessionId(), intent);
                     return .stored;
                 }
-                return journaled.log.appendBarrier(journaled.alloc, journaled.session_id, intent);
+                return journaled.log().appendBarrier(journaled.alloc(), journaled.sessionId(), intent);
             },
         }
         return .stored;
@@ -327,8 +467,8 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return .{},
             .journal => |journaled| {
-                const log = journaled.log;
-                const progress_mark = try log.appendProgress(journaled.alloc, journaled.alloc, journaled.session_id, checkpoint, model);
+                const log = journaled.log();
+                const progress_mark = try log.appendProgress(journaled.alloc(), journaled.alloc(), journaled.sessionId(), checkpoint, model);
                 // Only the save right before a request can yield; a
                 // compaction or a paused retry finishes where it is.
                 const kind: libfx_journal.QuiesceKind = if (!checkpoint.outstanding_reservation)
@@ -338,7 +478,7 @@ pub const SessionSink = union(enum) {
                 else
                     .request;
                 if (!log.yieldsAt(now_ms, kind, stop_requested)) return .{ .mark = progress_mark };
-                const yielded = try log.appendBarrier(journaled.alloc, journaled.session_id, .turn_yielded);
+                const yielded = try log.appendBarrier(journaled.alloc(), journaled.sessionId(), .turn_yielded);
                 return .{ .mark = Unstored.later(progress_mark, yielded), .yields = true };
             },
         }
@@ -350,7 +490,7 @@ pub const SessionSink = union(enum) {
     pub fn checkpointCancelled(self: SessionSink, checkpoint: session_codec.RecoveryCheckpoint) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.keepCancelledProgress(journaled.alloc, checkpoint),
+            .journal => |journaled| try journaled.log().keepCancelledProgress(journaled.alloc(), checkpoint),
         }
     }
 
@@ -360,7 +500,7 @@ pub const SessionSink = union(enum) {
     pub fn turnYielded(self: SessionSink, checkpoint: session_codec.RecoveryCheckpoint) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.keepYielded(journaled.alloc, checkpoint),
+            .journal => |journaled| try journaled.log().keepYielded(journaled.alloc(), checkpoint),
         }
     }
 
@@ -371,7 +511,7 @@ pub const SessionSink = union(enum) {
     pub fn toolResult(self: SessionSink, result: journal_events.ToolResult) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.recordToolResult(journaled.alloc, journaled.session_id, result),
+            .journal => |journaled| try journaled.log().recordToolResult(journaled.alloc(), journaled.sessionId(), result),
         }
     }
 
@@ -392,7 +532,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| log.setContinuesYielded(base, crashes),
-            .journal => |journaled| return journaled.log.noteResumed(journaled.alloc, journaled.session_id, crashes),
+            .journal => |journaled| return journaled.log().noteResumed(journaled.alloc(), journaled.sessionId(), crashes),
         }
         return .stored;
     }
@@ -408,7 +548,7 @@ pub const SessionSink = union(enum) {
     pub fn turnCancelling(self: SessionSink) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => session_adapter.wakeCancelMarker(),
-            .journal => |journaled| try journaled.log.noteCancelling(journaled.alloc, journaled.session_id),
+            .journal => |journaled| try journaled.log().noteCancelling(journaled.alloc(), journaled.sessionId()),
         }
     }
 
@@ -434,7 +574,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.commitTurn(turn, language),
-            .journal => |journaled| try journaled.log.append(journaled.alloc, journaled.session_id, .{ .turn_committed = turn }),
+            .journal => |journaled| try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .turn_committed = turn }),
         }
     }
 
@@ -469,7 +609,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.commitCompaction(summary, active_prefix, retained_from),
-            .journal => |journaled| try journaled.log.append(journaled.alloc, journaled.session_id, .{ .history_replaced = history }),
+            .journal => |journaled| try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .history_replaced = history }),
         }
     }
 
@@ -479,7 +619,7 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store => {},
             .v2 => |log| try log.dropOpenTurn(reason),
-            .journal => |journaled| try journaled.log.clearProgress(journaled.alloc, journaled.session_id),
+            .journal => |journaled| try journaled.log().clearProgress(journaled.alloc(), journaled.sessionId()),
         }
     }
 
@@ -569,6 +709,68 @@ pub const SessionSink = union(enum) {
         };
     }
 
+    /// The client chose `change` for the session, which runs as `live`
+    /// before it, and the store keeps it: the session log writes the
+    /// session's preferences with it, and a snapshot store saves the whole
+    /// session with `runtime`, the change being the session's own choice
+    /// (`takeLive`). A snapshot session never changes its provider, and a
+    /// journal or no store keeps no preferences. The caller holds the
+    /// session's write lock and sets the live value only once this returns,
+    /// on every host.
+    pub fn preferenceChosen(
+        self: SessionSink,
+        alloc: Allocator,
+        runtime: *session_runtime.SessionRuntime,
+        live: LiveSession,
+        change: PreferenceChange,
+    ) !void {
+        switch (self) {
+            .none, .journal => return error.SessionPersistenceUnavailable,
+            .v2 => |log| {
+                var stored = try log.currentPreferences(alloc);
+                defer stored.deinit(alloc);
+                // A provider, a model, or an effort is written with what the
+                // session runs on beside it; Fast and Ultrafast change only
+                // their own field of what the log keeps.
+                var next: session_codec.DurableSessionPreferences = .{
+                    .provider = live.provider.value,
+                    .model = @constCast(live.model.value),
+                    .effort = live.effort.value,
+                    .fast_mode = live.fast_mode.value,
+                    .ultrafast_mode = stored.ultrafast_mode,
+                };
+                switch (change) {
+                    .provider => |chosen| {
+                        next.provider = chosen.id;
+                        next.model = @constCast(chosen.model);
+                    },
+                    .model => |model| next.model = @constCast(model),
+                    .effort => |effort| next.effort = effort,
+                    .fast_mode => |fast| {
+                        next = stored;
+                        next.fast_mode = fast;
+                    },
+                    .ultrafast_mode => |ultrafast| {
+                        next = stored;
+                        next.ultrafast_mode = ultrafast;
+                    },
+                }
+                try log.setPreferences(next);
+            },
+            .snapshot_store => {
+                var next = live;
+                switch (change) {
+                    .provider => return error.SessionPersistenceUnavailable,
+                    .model => |model| next.model = .{ .value = model, .source = .flag },
+                    .effort => |effort| next.effort = .{ .value = effort, .source = .flag },
+                    .fast_mode => |fast| next.fast_mode = .{ .value = fast, .source = .flag },
+                    .ultrafast_mode => |ultrafast| next.ultrafast_mode = .{ .value = ultrafast, .source = .flag },
+                }
+                try self.wholeSessionChanged(runtime, next);
+            },
+        }
+    }
+
     // -- inputs -------------------------------------------------------------
 
     /// The host accepted `text` as an input of `kind`, which a libfx host
@@ -582,7 +784,7 @@ pub const SessionSink = union(enum) {
             .v2 => |log| if (name != null) null else try log.recordInputAccepted(text),
             .journal => |journaled| accepted: {
                 const input_name = name orelse break :accepted null;
-                try journaled.log.append(journaled.alloc, journaled.session_id, .{ .input_accepted = .{ .id = input_name, .text = text, .kind = kind } });
+                try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .input_accepted = .{ .id = input_name, .text = text, .kind = kind } });
                 break :accepted null;
             },
         };
@@ -599,7 +801,7 @@ pub const SessionSink = union(enum) {
             },
             .journal => |journaled| switch (input_id) {
                 .numbered => {},
-                .named => |name| try journaled.log.append(journaled.alloc, journaled.session_id, .{ .input_withdrawn = name }),
+                .named => |name| try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .input_withdrawn = name }),
             },
         }
     }
@@ -626,7 +828,7 @@ pub const SessionSink = union(enum) {
     pub fn inputsPlaced(self: SessionSink, ids: []const []const u8) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.notePlaced(journaled.alloc, ids),
+            .journal => |journaled| try journaled.log().notePlaced(journaled.alloc(), ids),
         }
     }
 
@@ -635,7 +837,7 @@ pub const SessionSink = union(enum) {
     pub fn followUpPlaced(self: SessionSink, name: []const u8) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.placeFollowUp(journaled.alloc, name),
+            .journal => |journaled| try journaled.log().placeFollowUp(journaled.alloc(), name),
         }
     }
 
@@ -645,7 +847,7 @@ pub const SessionSink = union(enum) {
     pub fn unplacedInputsEnd(self: SessionSink, alloc: Allocator) !void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.endUnplaced(alloc, journaled.alloc, journaled.session_id),
+            .journal => |journaled| try journaled.log().endUnplaced(alloc, journaled.alloc(), journaled.sessionId()),
         }
     }
 
@@ -654,7 +856,7 @@ pub const SessionSink = union(enum) {
     pub fn takeHeldFollowUps(self: SessionSink) []journal_events.PendingInput {
         return switch (self) {
             .none, .snapshot_store, .v2 => &.{},
-            .journal => |journaled| journaled.log.takeFollowUps(),
+            .journal => |journaled| journaled.log().takeFollowUps(),
         };
     }
 
@@ -669,7 +871,7 @@ pub const SessionSink = union(enum) {
     pub fn leftTurn(self: SessionSink) ?types.HistoryTurn {
         return switch (self) {
             .none, .snapshot_store, .v2 => null,
-            .journal => |journaled| if (journaled.log.pending_resume) |pending| pending.interruptedTurn() else null,
+            .journal => |journaled| if (journaled.log().pending_resume) |pending| pending.interruptedTurn() else null,
         };
     }
 
@@ -678,7 +880,7 @@ pub const SessionSink = union(enum) {
     pub fn leftTurnCancelled(self: SessionSink) bool {
         return switch (self) {
             .none, .snapshot_store, .v2 => false,
-            .journal => |journaled| journaled.log.cancel_marked,
+            .journal => |journaled| journaled.log().cancel_marked,
         };
     }
 
@@ -697,7 +899,7 @@ pub const SessionSink = union(enum) {
     pub fn leftRunningCalls(self: SessionSink) []const types.ToolCall {
         return switch (self) {
             .none, .snapshot_store, .v2 => &.{},
-            .journal => |journaled| journaled.log.ambiguousCalls(),
+            .journal => |journaled| journaled.log().ambiguousCalls(),
         };
     }
 
@@ -722,16 +924,16 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return null,
             .journal => |journaled| {
-                const log = journaled.log;
+                const log = journaled.log();
                 const pending = log.pending_resume orelse return null;
                 const inputs = log.takePendingInputs();
-                defer journal_events.freePendingInputs(journaled.alloc, inputs);
+                defer journal_events.freePendingInputs(journaled.alloc(), inputs);
                 var checkpoint = try libfx_journal.resumeCheckpoint(alloc, pending, inputs, log.pending_resume_yielded);
                 errdefer checkpoint.deinit(alloc);
                 const ids = try alloc.alloc([]const u8, inputs.len);
                 defer alloc.free(ids);
                 for (inputs, ids) |input, *name| name.* = input.id;
-                try log.notePlaced(journaled.alloc, ids);
+                try log.notePlaced(journaled.alloc(), ids);
                 return .{
                     .checkpoint = checkpoint,
                     .answered_step = log.pending_resume_answered,
@@ -748,7 +950,7 @@ pub const SessionSink = union(enum) {
     pub fn resumeStoreRefused(self: SessionSink) void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| journaled.log.storeResumedWithNextProgress(),
+            .journal => |journaled| journaled.log().storeResumedWithNextProgress(),
         }
     }
 
@@ -759,8 +961,8 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return 0,
             .journal => |journaled| {
-                const inputs = journaled.log.takePendingInputs();
-                defer journal_events.freePendingInputs(journaled.alloc, inputs);
+                const inputs = journaled.log().takePendingInputs();
+                defer journal_events.freePendingInputs(journaled.alloc(), inputs);
                 for (inputs) |input| try self.inputWithdrawn(.{ .named = input.id });
                 return inputs.len;
             },
@@ -772,7 +974,7 @@ pub const SessionSink = union(enum) {
     pub fn dropLeftTurn(self: SessionSink) void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| journaled.log.dropPendingResume(journaled.alloc),
+            .journal => |journaled| journaled.log().dropPendingResume(journaled.alloc()),
         }
     }
 
@@ -785,8 +987,8 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
             .journal => |journaled| {
-                journaled.log.startYieldClock(yield_at_ms);
-                journaled.log.nameNextTurn(turn_id);
+                journaled.log().startYieldClock(yield_at_ms);
+                journaled.log().nameNextTurn(turn_id);
             },
         }
     }
@@ -795,7 +997,7 @@ pub const SessionSink = union(enum) {
     pub fn openTurnId(self: SessionSink) ?[]const u8 {
         return switch (self) {
             .none, .snapshot_store, .v2 => null,
-            .journal => |journaled| journaled.log.open_turn_id.slice(),
+            .journal => |journaled| journaled.log().open_turn_id.slice(),
         };
     }
 
@@ -807,15 +1009,15 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
             .journal => |journaled| {
-                const log = journaled.log;
+                const log = journaled.log();
                 if (log.progress_open) {
                     debug_trace.logf("session", "event=libfx_journal_turn_closed reason=ended_without_commit", .{});
                     try self.dropOpenTurn("ended_without_commit");
                 }
-                try log.endUnplaced(alloc, journaled.alloc, journaled.session_id);
+                try log.endUnplaced(alloc, journaled.alloc(), journaled.sessionId());
                 if (log.takeCancelledProgress()) |checkpoint| {
                     var unused = checkpoint;
-                    unused.deinit(journaled.alloc);
+                    unused.deinit(journaled.alloc());
                 }
             },
         }
@@ -828,9 +1030,9 @@ pub const SessionSink = union(enum) {
         switch (self) {
             .none, .snapshot_store, .v2 => return null,
             .journal => |journaled| {
-                var checkpoint = journaled.log.takeCancelledProgress() orelse return null;
-                if (!journaled.log.progress_open) {
-                    checkpoint.deinit(journaled.alloc);
+                var checkpoint = journaled.log().takeCancelledProgress() orelse return null;
+                if (!journaled.log().progress_open) {
+                    checkpoint.deinit(journaled.alloc());
                     return null;
                 }
                 return checkpoint;
@@ -843,7 +1045,7 @@ pub const SessionSink = union(enum) {
     pub fn promptImageStored(self: SessionSink, image: types.ImageAttachment, name: session_codec.ImageName) Allocator.Error!void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.noteStoredImage(journaled.alloc, image, name),
+            .journal => |journaled| try journaled.log().noteStoredImage(journaled.alloc(), image, name),
         }
     }
 
@@ -852,7 +1054,7 @@ pub const SessionSink = union(enum) {
     pub fn historyWindowMoved(self: SessionSink, alloc: Allocator, history: []types.HistoryTurn) Allocator.Error!void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| try journaled.log.dropOutsideWindow(alloc, alloc, history),
+            .journal => |journaled| try journaled.log().dropOutsideWindow(alloc, alloc, history),
         }
     }
 
@@ -862,7 +1064,7 @@ pub const SessionSink = union(enum) {
     pub fn snapshot(self: SessionSink, alloc: Allocator, runtime: *const session_runtime.SessionRuntime, meta: checkpoint_codec.Meta) !Snapshot {
         return switch (self) {
             .none, .snapshot_store, .v2 => .none,
-            .journal => |journaled| try journaled.log.snapshot(alloc, runtime, meta),
+            .journal => |journaled| try journaled.log().snapshot(alloc, runtime, meta),
         };
     }
 
@@ -871,7 +1073,7 @@ pub const SessionSink = union(enum) {
     pub fn snapshotSent(self: SessionSink) void {
         switch (self) {
             .none, .snapshot_store, .v2 => {},
-            .journal => |journaled| journaled.log.noteOpenTurnSnapshot(),
+            .journal => |journaled| journaled.log().noteOpenTurnSnapshot(),
         }
     }
 
@@ -897,13 +1099,13 @@ pub const SessionSink = union(enum) {
     ) !JournalOpened {
         if (self.hasStore()) return error.SessionHasStore;
         var opened_journal, const opened = try libfx_journal.open(alloc, session_alloc, wire, runtime, events_json, snapshot_json, inputs_durable, images, image_store, window);
-        const log = session_alloc.create(libfx_journal.Journal) catch |err| {
+        const journaled = session_alloc.create(Journaled) catch |err| {
             opened_journal.deinit(session_alloc);
             opened.checkpoint_meta.free(alloc);
             return err;
         };
-        log.* = opened_journal;
-        self.* = .{ .journal = .{ .log = log, .alloc = session_alloc, .session_id = session_id } };
+        journaled.* = .{ .log = opened_journal, .alloc = session_alloc, .session_id = session_id };
+        self.* = .{ .journal = JournalHandle.of(journaled) };
         return opened;
     }
 
@@ -911,56 +1113,71 @@ pub const SessionSink = union(enum) {
     /// the host connection's tests.
     pub fn openJournalForTest(self: *SessionSink, session_alloc: Allocator, session_id: []const u8, wire: JournalWire, inputs_durable: bool) !void {
         if (self.hasStore()) return error.SessionHasStore;
-        const log = try session_alloc.create(libfx_journal.Journal);
-        log.* = .{ .wire = wire, .inputs_durable = inputs_durable };
-        self.* = .{ .journal = .{ .log = log, .alloc = session_alloc, .session_id = session_id } };
+        const journaled = try session_alloc.create(Journaled);
+        journaled.* = .{ .log = .{ .wire = wire, .inputs_durable = inputs_durable }, .alloc = session_alloc, .session_id = session_id };
+        self.* = .{ .journal = JournalHandle.of(journaled) };
+    }
+
+    /// The journal of a journal case, untyped, for a test host in `src/core`
+    /// that checks the journal's own state: only a file that imports
+    /// `libfx_journal.zig` can use it, and only a test build can call it.
+    pub fn journalForTest(self: SessionSink) *anyopaque {
+        if (comptime !builtin.is_test) @compileError("journalForTest is for tests only");
+        return switch (self) {
+            .journal => |journaled| journaled.log(),
+            .none, .v2, .snapshot_store => unreachable,
+        };
     }
 
     // -- the whole session ----------------------------------------------------
     //
     // A wasm host's snapshot store keeps a session as one snapshot, which each
     // save writes again whole and names the revision the last save returned.
-    // These calls reach the host's imports, so only a wasm build calls them,
-    // or a test that gives the commit import.
+    // These calls reach the host through the door its connection gives, and
+    // fail with no door: only fx-core.wasm's entry gives one.
 
     /// A new session in a wasm host's snapshot store, saved first as `state`,
     /// as its sink. The sink owns `state` once this returns; on an error the
     /// caller still does. `alloc` owns the store's state from then on.
-    pub fn createSnapshot(alloc: Allocator, state: session_codec.DurableSessionState) !SessionSink {
+    pub fn createSnapshot(alloc: Allocator, door: ?*const SnapshotDoor, state: session_codec.DurableSessionState) !SessionSink {
+        const host = door orelse return error.SessionStoreUnavailable;
         const stored = try alloc.create(SnapshotStored);
         errdefer alloc.destroy(stored);
-        const revision = try js_host_session_store.commit(alloc, state, null);
-        stored.* = .{ .state = state, .revision = revision, .alloc = alloc };
-        return .{ .snapshot_store = stored };
+        const revision = try host.wire().commit_fn(alloc, state, null);
+        stored.* = .{ .state = state, .revision = revision, .alloc = alloc, .door = host };
+        return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
     /// The session `session_id` from a wasm host's snapshot store, as its
     /// sink, or null when the host has no such session.
-    pub fn loadSnapshot(alloc: Allocator, session_id: []const u8) !?SessionSink {
-        var loaded = (try js_host_session_store.load(alloc, session_id)) orelse return null;
+    pub fn loadSnapshot(alloc: Allocator, door: ?*const SnapshotDoor, session_id: []const u8) !?SessionSink {
+        const host = door orelse return error.SessionStoreUnavailable;
+        var loaded = (try host.wire().load_fn(alloc, session_id)) orelse return null;
         errdefer loaded.deinit(alloc);
         const stored = try alloc.create(SnapshotStored);
-        stored.* = .{ .state = loaded.state, .revision = loaded.revision, .alloc = alloc };
-        return .{ .snapshot_store = stored };
+        stored.* = .{ .state = loaded.state, .revision = loaded.revision, .alloc = alloc, .door = host };
+        return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
-    /// A session in a wasm host's snapshot store that no save wrote yet, as
-    /// its sink, for the host connection's tests. The sink owns `state` once
-    /// this returns; on an error the caller still does.
-    pub fn snapshotForTest(alloc: Allocator, state: session_codec.DurableSessionState) !SessionSink {
+    /// A session in the snapshot store behind `door` that no save wrote yet,
+    /// as its sink, for the host connection's tests. The sink owns `state`
+    /// once this returns; on an error the caller still does.
+    pub fn snapshotForTest(alloc: Allocator, door: *const SnapshotDoor, state: session_codec.DurableSessionState) !SessionSink {
         const stored = try alloc.create(SnapshotStored);
-        stored.* = .{ .state = state, .revision = null, .alloc = alloc };
-        return .{ .snapshot_store = stored };
+        stored.* = .{ .state = state, .revision = null, .alloc = alloc, .door = door };
+        return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
     /// The sessions a wasm host's snapshot store keeps, owned by `alloc`.
-    pub fn listSnapshots(alloc: Allocator) ![]SnapshotListed {
-        return js_host_session_store.list(alloc);
+    pub fn listSnapshots(alloc: Allocator, door: ?*const SnapshotDoor) ![]SnapshotListed {
+        const host = door orelse return error.SessionStoreUnavailable;
+        return host.wire().list_fn(alloc);
     }
 
     /// Removes the session `session_id` from a wasm host's snapshot store.
-    pub fn removeSnapshot(session_id: []const u8) !void {
-        return js_host_session_store.remove(session_id);
+    pub fn removeSnapshot(door: ?*const SnapshotDoor, session_id: []const u8) !void {
+        const host = door orelse return error.SessionStoreUnavailable;
+        return host.wire().remove_fn(session_id);
     }
 
     /// The session as a snapshot store's last save wrote it, or null for
@@ -968,7 +1185,7 @@ pub const SessionSink = union(enum) {
     pub fn savedSnapshot(self: SessionSink) ?*const session_codec.DurableSessionState {
         return switch (self) {
             .none, .v2, .journal => null,
-            .snapshot_store => |stored| &stored.state,
+            .snapshot_store => |handle| &handle.stored().state,
         };
     }
 
@@ -977,7 +1194,7 @@ pub const SessionSink = union(enum) {
     pub fn wholeSessionSavedMs(self: SessionSink) ?i64 {
         return switch (self) {
             .none, .v2, .journal => null,
-            .snapshot_store => |stored| stored.state.updated_at_ms,
+            .snapshot_store => |handle| handle.stored().state.updated_at_ms,
         };
     }
 
@@ -988,7 +1205,7 @@ pub const SessionSink = union(enum) {
     pub fn wholeSessionChanged(self: SessionSink, runtime: *session_runtime.SessionRuntime, live: LiveSession) !void {
         const stored = switch (self) {
             .none, .v2, .journal => return error.SessionPersistenceUnavailable,
-            .snapshot_store => |stored| stored,
+            .snapshot_store => |handle| handle.stored(),
         };
         const alloc = stored.alloc;
         var next = try stored.state.dupe(alloc);
@@ -1014,7 +1231,7 @@ pub const SessionSink = union(enum) {
     ) !void {
         const stored = switch (self) {
             .none, .v2, .journal => return,
-            .snapshot_store => |stored| stored,
+            .snapshot_store => |handle| handle.stored(),
         };
         const alloc = stored.alloc;
         var next = try stored.state.dupe(alloc);
@@ -1135,7 +1352,7 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
 /// it keeps its last save, and the caller still owns `next`.
 fn saveWhole(stored: *SnapshotStored, next: session_codec.DurableSessionState) !void {
     const alloc = stored.alloc;
-    const revision = try js_host_session_store.commit(alloc, next, stored.revision);
+    const revision = try stored.door.wire().commit_fn(alloc, next, stored.revision);
     if (stored.revision) |old| alloc.free(old);
     stored.revision = revision;
     stored.state.deinit(alloc);
@@ -1171,9 +1388,9 @@ const TestWire = struct {
 };
 
 fn testJournalSink(alloc: Allocator, wire: *TestWire) !SessionSink {
-    const log = try alloc.create(libfx_journal.Journal);
-    log.* = .{ .wire = wire.wire() };
-    return .{ .journal = .{ .log = log, .alloc = alloc, .session_id = "session-1" } };
+    const journaled = try alloc.create(Journaled);
+    journaled.* = .{ .log = .{ .wire = wire.wire() }, .alloc = alloc, .session_id = "session-1" };
+    return .{ .journal = JournalHandle.of(journaled) };
 }
 
 test "a journal sink keeps turns, their calls and checkpoints, and inputs and their places, and gives no id of its own" {
@@ -1204,7 +1421,12 @@ test "a snapshot sink keeps only the whole session, as the session's one store, 
         .total_input_tokens = 0,
         .total_output_tokens = 0,
     };
-    var sink = try SessionSink.snapshotForTest(alloc, state);
+    const NoSaves = struct {
+        fn commit(_: Allocator, _: session_codec.DurableSessionState, _: ?[]const u8) anyerror![]u8 {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var sink = try SessionSink.snapshotForTest(alloc, snapshotDoorForTest(NoSaves.commit), state);
     defer sink.close();
     for (std.enums.values(Fact)) |fact| {
         try std.testing.expectEqual(fact == .whole_session, sink.keeps(fact));
@@ -1225,13 +1447,56 @@ test "a snapshot sink keeps only the whole session, as the session's one store, 
     try std.testing.expectEqual(@as(?i64, null), none.wholeSessionSavedMs());
 }
 
+test "a session log keeps Fast and Ultrafast as their own field, and never the environment's model beside them" {
+    if (comptime !runtime_profile.host.durable_sessions) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var settings_model = "openai/settings-model".*;
+    const sink = try SessionSink.createLog(alloc, &store, "/w", .acp, .{
+        .preferences = .{ .model = &settings_model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer sink.close();
+    var runtime = session_runtime.SessionRuntime.init(4);
+    defer runtime.deinit(alloc);
+    // The session runs on FX_MODEL, with an effort the log does not keep.
+    const live: LiveSession = .{
+        .provider = .{ .value = .gateway, .source = .session },
+        .model = .{ .value = "openai/env-model", .source = .env },
+        .effort = .{ .value = .literal("high"), .source = .session },
+        .fast_mode = .{ .value = false, .source = .session },
+        .ultrafast_mode = .{ .value = false, .source = .session },
+        .now_ms = 1,
+    };
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .fast_mode = true });
+    {
+        var kept = try sink.currentPreferences(alloc);
+        defer kept.deinit(alloc);
+        try std.testing.expectEqualStrings("openai/settings-model", kept.model);
+        try std.testing.expect(kept.effort.eql(.auto));
+        try std.testing.expect(kept.fast_mode);
+    }
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .ultrafast_mode = true });
+    var kept = try sink.currentPreferences(alloc);
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings("openai/settings-model", kept.model);
+    try std.testing.expect(kept.effort.eql(.auto));
+    try std.testing.expect(kept.ultrafast_mode);
+}
+
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {
     const alloc = std.testing.allocator;
     var wire: TestWire = .{};
     defer wire.appended.deinit(alloc);
     const sink = try testJournalSink(alloc, &wire);
     defer sink.close();
-    const journal = sink.journal.log;
+    const journal = sink.journal.log();
 
     // Inputs: the host's names, and nothing for an input with none.
     try std.testing.expectEqual(@as(?u64, null), try sink.inputAccepted("steer", "in-1", .steer));
@@ -1388,104 +1653,185 @@ test "src/acp reaches the session log only through the sink" {
     try std.testing.expect(checked > 10);
 }
 
-/// The journal events that carry the sink's facts, and the journal calls
-/// that write them: only the sink's journal case writes them.
-const journal_facts = [_][]const u8{ "turn_committed", "history_replaced", "input_accepted", "input_withdrawn", "turn_cancelling", "turn_resumed", "turn_progress_cleared", "tool_intent", "turn_yielded" };
-const journal_fact_calls = [_][]const u8{ "noteCancelling", "noteResumed", "clearProgress", "appendProgress", "recordToolResult", "keepYielded", "keepCancelledProgress" };
-
 fn isOneOf(name: []const u8, names: []const []const u8) bool {
     for (names) |candidate| if (std.mem.eql(u8, name, candidate)) return true;
     return false;
 }
 
-/// The lines of `source` above its top-level tests that write one of the
-/// sink's facts to a journal: a call of `journal_fact_calls`, or an
-/// `append` or `appendBarrier` whose arguments name one of `journal_facts`.
-/// Zig's own tokenizer reads the file, so a comment or a string is never
-/// counted.
-fn journalFactWrites(alloc: Allocator, source: [:0]const u8, found: *std.ArrayList(usize)) !void {
-    var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
-    defer tree.deinit(alloc);
-    for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) == .test_decl) continue;
-        var token = tree.firstToken(decl);
-        const last = tree.lastToken(decl);
-        while (token + 2 <= last) : (token += 1) {
-            if (tree.tokenTag(token) != .period or tree.tokenTag(token + 1) != .identifier or tree.tokenTag(token + 2) != .l_paren) continue;
-            const name = tree.tokenSlice(token + 1);
-            const line = tree.tokenLocation(0, token).line + 1;
-            if (isOneOf(name, &journal_fact_calls)) {
-                try found.append(alloc, line);
-                continue;
+/// The sink's calls, the stores' constructors and doors, and the `session/*`
+/// handlers whose store depends on the build target: a whole session's
+/// save, a store's open, a preference the store keeps, a journal's wait for
+/// its host, and fx-core.wasm's own session handlers. `Store.open`, the
+/// session log store's constructor, is matched as the pair of names.
+const target_store_calls = [_][]const u8{
+    "wholeSessionChanged",   "wholeSessionCompacted",  "commitWasmSessionLocked", "createSnapshot",
+    "loadSnapshot",          "listSnapshots",          "removeSnapshot",          "createLog",
+    "openLog",               "openLogStore",           "openFromEnv",             "preferenceChosen",
+    "snapshot_door",         "journal_flush",          "js_host_journal",         "handleNewWasmSession",
+    "handleLoadWasmSession", "handleListWasmSessions", "handleRemoveWasmSession",
+};
+
+/// The names that pick the build target: `host_target.is_wasm`, a wasm
+/// architecture check, such as `builtin.target.cpu.arch.isWasm()` or
+/// `.wasm32`, and the session log's host capability.
+const target_pick_names = [_][]const u8{ "is_wasm", "isWasm", "wasm32", "wasm64", "durable_sessions" };
+
+/// Whether `token` names a store call: one of `target_store_calls`, or the
+/// `open` of `Store.open`.
+fn namesStoreCall(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) bool {
+    const name = tree.tokenSlice(token);
+    if (isOneOf(name, &target_store_calls)) return true;
+    return std.mem.eql(u8, name, "open") and token >= 2 and
+        tree.tokenTag(token - 1) == .period and std.mem.eql(u8, tree.tokenSlice(token - 2), "Store");
+}
+
+/// Whether `node` lies in one of `source`'s tests.
+fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, node: std.zig.Ast.Node.Index) bool {
+    const first = tree.firstToken(node);
+    for (tests) |range| if (first >= range[0] and first <= range[1]) return true;
+    return false;
+}
+
+/// Adds to `picks` each name a declaration outside the tests gives a pick
+/// of the build target, such as `const on_wasm = host_target.is_wasm;` or
+/// `const logs = !on_wasm;`, until no new name comes. A declaration whose
+/// value only depends on the pick, such as an import that `if` chooses, is
+/// no alias.
+fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, picks: *std.ArrayList([]const u8)) !void {
+    var added = true;
+    while (added) {
+        added = false;
+        for (0..tree.nodes.len) |index| {
+            const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+            const decl = tree.fullVarDecl(node) orelse continue;
+            if (inTest(tree, tests, node)) continue;
+            const value = decl.ast.init_node.unwrap() orelse continue;
+            switch (tree.nodeTag(value)) {
+                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma => {},
+                else => continue,
             }
-            if (!std.mem.eql(u8, name, "append") and !std.mem.eql(u8, name, "appendBarrier")) continue;
-            var depth: usize = 0;
-            var argument = token + 2;
-            while (argument <= last) : (argument += 1) {
-                switch (tree.tokenTag(argument)) {
-                    .l_paren => depth += 1,
-                    .r_paren => {
-                        depth -= 1;
-                        if (depth == 0) break;
-                    },
-                    .period => if (tree.tokenTag(argument + 1) == .identifier and isOneOf(tree.tokenSlice(argument + 1), &journal_facts)) {
-                        try found.append(alloc, line);
-                        break;
-                    },
-                    else => {},
+            const name = tree.tokenSlice(decl.ast.mut_token + 1);
+            if (isOneOf(name, picks.items)) continue;
+            var token = tree.firstToken(value);
+            while (token <= tree.lastToken(value)) : (token += 1) {
+                if (tree.tokenTag(token) == .identifier and isOneOf(tree.tokenSlice(token), picks.items)) {
+                    try picks.append(alloc, name);
+                    added = true;
+                    break;
                 }
             }
         }
     }
 }
 
-test "a journal fact write is found above the tests, but not in a comment, a string, or another append" {
+/// The lines of the functions outside `source`'s tests, a container's
+/// members too, that pick the build target beside one of
+/// `target_store_calls`, but `allowed_function`'s: each picks the build
+/// target beside store work, which the sink picks once instead. A pick is
+/// one of `target_pick_names` or a name a declaration gives one
+/// (`addPickAliases`). Zig's own parser reads the file, so a comment or a
+/// string is never counted.
+fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_function: ?[]const u8, found: *std.ArrayList(usize)) !void {
+    var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
+    defer tree.deinit(alloc);
+    var tests: std.ArrayList([2]std.zig.Ast.TokenIndex) = .empty;
+    defer tests.deinit(alloc);
+    for (0..tree.nodes.len) |index| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        if (tree.nodeTag(node) == .test_decl) try tests.append(alloc, .{ tree.firstToken(node), tree.lastToken(node) });
+    }
+    var picks: std.ArrayList([]const u8) = .empty;
+    defer picks.deinit(alloc);
+    try picks.appendSlice(alloc, &target_pick_names);
+    try addPickAliases(alloc, &tree, tests.items, &picks);
+    for (0..tree.nodes.len) |index| {
+        const decl: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        if (tree.nodeTag(decl) != .fn_decl or inTest(&tree, tests.items, decl)) continue;
+        var buffer: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, decl) orelse continue;
+        const name_token = proto.name_token orelse continue;
+        if (allowed_function) |allowed| if (std.mem.eql(u8, tree.tokenSlice(name_token), allowed)) continue;
+        var picked = false;
+        var stores = false;
+        var token = tree.firstToken(decl);
+        while (token <= tree.lastToken(decl)) : (token += 1) {
+            if (tree.tokenTag(token) != .identifier) continue;
+            if (isOneOf(tree.tokenSlice(token), picks.items)) picked = true;
+            if (namesStoreCall(&tree, token)) stores = true;
+        }
+        if (picked and stores) try found.append(alloc, tree.tokenLocation(0, name_token).line + 1);
+    }
+    sort_utils.sort(usize, found.items, {}, std.sort.asc(usize));
+}
+
+test "a build target pick beside store work is found in a function, a member, by an alias or an architecture check, but not in the allowed one, a test, a comment, or a string" {
     const alloc = std.testing.allocator;
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(alloc);
-    try journalFactWrites(alloc,
-        \\fn a(j: anytype, s: anytype) !void {
-        \\    try j.append(s.alloc, s.id, .{ .turn_committed = s.turn });
-        \\    // try j.append(s.alloc, s.id, .turn_progress_cleared);
-        \\    try j.append(s.alloc, s.id, .{ .tool_result = s.result });
-        \\    const text = "j.noteCancelling(a, b)";
-        \\    _ = text;
-        \\    try list.append(s.alloc, .{ .turn = 1 });
-        \\    try j.noteCancelling(s.alloc, s.id);
+    try targetPicksBesideStore(alloc,
+        \\fn save(session: anytype) !void {
+        \\    if (comptime host_target.is_wasm) try sessions.commitWasmSessionLocked(session);
+        \\}
+        \\fn dispatch(method: anytype) void {
+        \\    if (comptime host_target.is_wasm) return handleNewWasmSession(method);
+        \\}
+        \\fn hostKind() bool {
+        \\    return host_target.is_wasm;
+        \\}
+        \\fn store(sink: anytype) !void {
+        \\    // host_target.is_wasm
+        \\    _ = "is_wasm";
+        \\    try sink.wholeSessionChanged(undefined, undefined);
         \\}
         \\test "x" {
-        \\    try j.append(s.alloc, s.id, .{ .input_accepted = s.input });
+        \\    if (host_target.is_wasm) try sink.createSnapshot(undefined, undefined, undefined);
         \\}
-        \\fn b(j: anytype, s: anytype) !void {
-        \\    const mark = try j.appendBarrier(
-        \\        s.alloc,
-        \\        s.id,
-        \\        .{ .turn_resumed = 2 },
-        \\    );
-        \\    _ = mark;
-        \\    try j.clearProgress(s.alloc, s.id);
+        \\const Nested = struct {
+        \\    fn openStore(alloc: anytype) void {
+        \\        if (comptime !host_target.is_wasm) _ = session_adapter.Store.open(alloc, "/h");
+        \\    }
+        \\};
+        \\const gate_on_wasm = host_target.is_wasm;
+        \\const no_logs = !gate_on_wasm;
+        \\fn flush(state: anytype) !void {
+        \\    if (comptime no_logs) return state.cfg.journal_flush.?();
         \\}
-    , &found);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 8, 14, 20 }, found.items);
+        \\fn arch(state: anytype) void {
+        \\    if (comptime @import("builtin").target.cpu.arch.isWasm()) state.store = openLogStore(state.alloc, null);
+        \\}
+        \\const tools = if (host_target.is_wasm) @import("tools.zig") else struct {};
+        \\fn useTools(sink: anytype) !void {
+        \\    tools.run();
+        \\    try sink.preferenceChosen(undefined, undefined, undefined, undefined);
+        \\}
+        \\fn open(file: anytype) void {
+        \\    if (host_target.is_wasm) file.open();
+        \\}
+    , "dispatch", &found);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 19, 25, 28 }, found.items);
 }
 
-const JournalFactCheck = struct {
+const TargetPickCheck = struct {
     alloc: Allocator,
     found: *std.ArrayList(usize),
 
-    fn visit(self: JournalFactCheck, path: []const u8, source: [:0]const u8) !void {
+    fn visit(self: TargetPickCheck, path: []const u8, source: [:0]const u8) !void {
         self.found.clearRetainingCapacity();
-        try journalFactWrites(self.alloc, source, self.found);
-        for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} writes a session fact to the journal past the sink; call SessionSink instead\n", .{ path, line });
+        // The `session/*` dispatch picks fx-core.wasm's handler set, which
+        // differs from the native one in far more than the store (hooks,
+        // MCP, the client's system prompt, catalogs): host kind.
+        const allowed: ?[]const u8 = if (std.mem.eql(u8, path, "server.zig")) "dispatch" else null;
+        try targetPicksBesideStore(self.alloc, source, allowed, self.found);
+        for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} picks the build target beside store work; the sink picks it once\n", .{ path, line });
         if (self.found.items.len != 0) return error.BoundaryViolation;
     }
 };
 
-test "src/acp writes the sink's facts to a journal only through the sink" {
+test "src/acp picks the build target beside store work only in its session dispatch" {
     const alloc = std.testing.allocator;
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(alloc);
-    const checked = try visitSources(alloc, "acp", JournalFactCheck{ .alloc = alloc, .found = &found }, JournalFactCheck.visit);
+    const checked = try visitSources(alloc, "acp", TargetPickCheck{ .alloc = alloc, .found = &found }, TargetPickCheck.visit);
     try std.testing.expect(checked > 10);
 }
 

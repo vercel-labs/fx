@@ -2878,6 +2878,34 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "an unlisted launch --model under --instances 2 runs in each instance, and each says once, on its own screen, that it is not kept",
+    async () => {
+      const requests: Array<{ body: string; headers: Headers }> = [];
+      const note = "--model openai/unlisted is not kept for this session";
+      const notes = async (session: TmuxSession) => (await session.captureFullScrollback()).split(note).length - 1;
+      await withHost(echoMarker, {
+        args: "--instances 2 --model openai/unlisted",
+        env: { FX_MODEL: undefined },
+        models: PREFERENCE_MODELS,
+        requests,
+      }, async ({ session }) => {
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_FIRST");
+        expect(await notes(session)).toBe(1);
+        await switchAgent(session, "next");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_SECOND");
+        expect(await notes(session)).toBe(1);
+      });
+      expect(preferencesOf(requests, "UNLISTED_FIRST")?.model).toBe("openai/unlisted");
+      expect(preferencesOf(requests, "UNLISTED_SECOND")?.model).toBe("openai/unlisted");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "/launch <profile> uses the profile's model unless the process chose one",
     async () => {
       for (const [fxModel, expected] of [[undefined, "profile/model"], ["openai/gpt-5", "openai/gpt-5"]] as const) {
@@ -2998,7 +3026,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "a group started in profiles resumes in each profile's model and effort, not the run's --effort",
+    "a group started in profiles resumes each instance in its own profile and every session at the run's --effort, but not in the launch profile",
     async () => {
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-resume-profiles-")));
@@ -3006,7 +3034,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         writeProfile(home, "first", { description: "The launch profile", model: "other/model", effort: "low" });
         writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "high" });
         const before: Array<{ body: string; headers: Headers }> = [];
-        await withHost(echoMarker, { args: "--profile first --effort medium", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: before, remainOnExit: true, reuse: { home, workspace } }, async ({ session }) => {
+        const settings = { model: "openai/gpt-5" };
+        await withHost(echoMarker, { args: "--profile first --effort medium", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: before, remainOnExit: true, reuse: { home, workspace }, settings }, async ({ session }) => {
           await promptMarker(session, "SAVED_FIRST");
           await session.sendText("/launch chooser");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
@@ -3018,7 +3047,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(preferencesOf(before, "SAVED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "medium" });
         const first = sessionHolding(home, "DONE_SAVED_FIRST")!;
         const after: Array<{ body: string; headers: Headers }> = [];
-        await withHost(echoMarker, { args: `--resume ${first}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace } }, async ({ session }) => {
+        await withHost(echoMarker, { args: `--resume ${first}`, env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests: after, reuse: { home, workspace }, settings }, async ({ session }) => {
           await session.waitForPane((pane) => pane.includes("DONE_SAVED_FIRST"), 30_000);
           await session.waitForComposer(15_000);
           await promptMarker(session, "RESUMED_FIRST");
@@ -3027,10 +3056,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForComposer(15_000);
           await promptMarker(session, "RESUMED_CHOOSER");
         });
-        // Each session saved its profile's model and effort when it started;
-        // `--effort` shaped only the run that passed it.
-        expect(preferencesOf(after, "RESUMED_FIRST")).toMatchObject({ model: "other/model", reasoning: "low" });
-        expect(preferencesOf(after, "RESUMED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "high" });
+        // `--effort` is the person's choice, so every session the run started
+        // keeps it. The launch profile is a settings source, so the first
+        // session resumes in the settings model without it; an instance runs
+        // in its own profile, so the chooser resumes in that profile's model.
+        expect(preferencesOf(after, "RESUMED_FIRST")).toMatchObject({ model: "openai/gpt-5", reasoning: "medium" });
+        expect(preferencesOf(after, "RESUMED_CHOOSER")).toMatchObject({ model: "profile/model", reasoning: "medium" });
       } finally {
         cleanupIsolatedTestHome(home);
         rmSync(workspace, { recursive: true, force: true });

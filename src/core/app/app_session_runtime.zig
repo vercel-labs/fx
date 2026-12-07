@@ -92,6 +92,29 @@ const TitleGenerationLoad = session_persistence.TitleGenerationLoad;
 const JsHostSessionStore = session_persistence.JsHostSessionStore;
 const PendingCancelledCommand = session_persistence.PendingCancelledCommand;
 pub const Persistence = session_persistence.Persistence;
+
+/// Starts an agent's `storage`, with fx-term.wasm's host snapshot store.
+/// Only the terminal app gives the host's store: a `JsHostSessionStore`
+/// made anywhere else reaches none.
+pub fn initPersistence(storage: *Persistence) void {
+    Persistence.initInto(storage);
+    if (comptime host_target.is_wasm) storage.js_host_store = host_js_store;
+}
+
+/// The wasm host's snapshot store, for the terminal app's sessions.
+const host_js_store: JsHostSessionStore = .{ .load_fn = hostLoad, .commit_fn = hostCommit, .list_fn = hostList };
+
+fn hostLoad(_: ?*anyopaque, alloc: Allocator, id: []const u8) anyerror!?js_host_session_store.Loaded {
+    return js_host_session_store.load(alloc, id);
+}
+
+fn hostCommit(_: ?*anyopaque, alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8 {
+    return js_host_session_store.commit(alloc, state, expected_revision);
+}
+
+fn hostList(_: ?*anyopaque, alloc: Allocator) anyerror![]js_host_session_store.Metadata {
+    return js_host_session_store.list(alloc);
+}
 pub const TranscriptArchiveBoundaries = session_persistence.TranscriptArchiveBoundaries;
 const optionalStringEql = session_persistence.optionalStringEql;
 const applySessionPickerCatalogPage = session_persistence.applySessionPickerCatalogPage;
@@ -693,9 +716,137 @@ pub fn Runtime(comptime App: type) type {
         /// `/new`, the model the launch chose with `--model`, `--provider`, or
         /// `FX_MODEL`, which the first instance takes through the app's
         /// selection at startup. An instance's
-        /// model is its own session preference, and its fresh session still
-        /// saves the one it started with, its profile's or the configured one,
-        /// as the first instance's does.
+        /// model is its own session preference. Its fresh session saves the
+        /// model the launch's `--model` or `--provider` chose
+        /// (`launch_choices`), else the one it started with, its profile's or
+        /// the configured one, as the first instance's does; `FX_MODEL` is
+        /// never saved.
+        /// Keeps a copy of what the launch's flags chose for `agent`'s
+        /// sessions (`session_codec.runChoices`), in place of the one before.
+        /// Its `--effort` waits in `launch_effort_choice` until a turn's check
+        /// accepts it (`saveLaunchEffort`), and its provider and model wait in
+        /// `launch_pair_choice` until the model's catalog answers
+        /// (`settleLaunchPair`).
+        pub fn adoptLaunchChoices(app: *App, agent: *AppAgent, choices: session_codec.RunChoices) !void {
+            const persistence = &agent.session_persistence;
+            const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try app.alloc.dupe(u8, value.model) } else null;
+            if (persistence.launch_choices.pair) |old| app.alloc.free(old.model);
+            if (persistence.launch_pair_choice) |old| app.alloc.free(old.model);
+            persistence.launch_choices = choices;
+            persistence.launch_choices.pair = null;
+            persistence.launch_pair_choice = pair;
+            // The startup notes borrow the flags' text and are shown once.
+            persistence.launch_choices.provider_not_kept = null;
+            persistence.launch_choices.model_not_kept = null;
+            persistence.launch_choices.effort = null;
+            persistence.launch_effort_choice = choices.effort;
+        }
+
+        /// A turn's check accepted the launch `--effort` (#4479): the session
+        /// keeps it as the person's choice, and so does every session this
+        /// launch starts or resumes later. Only the effort changes.
+        pub fn saveLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+            agent.session_persistence.launch_choices.effort = effort;
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            preferences.effort = effort;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            saved.effort = effort;
+            v2.setPreferences(saved) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// Settles the provider and model the launch's flags chose for
+        /// `agent` once the catalog of the provider it runs on answers: the
+        /// session keeps them when the catalog lists the model or cannot say,
+        /// and saves them; otherwise fx says that they are not kept, as fx ask
+        /// does (`cli_ask.catalogListsModel`). The run uses them either way
+        /// (`process_model_override`). Returns whether it settled.
+        pub fn settleLaunchPair(app: *App, agent: *AppAgent) !bool {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            const persistence = &agent.session_persistence;
+            const pair = persistence.launch_pair_choice orelse return false;
+            const has_catalog = comptime @hasDecl(App, "providerSet") and @hasDecl(App, "snapshotCachedModelIds") and
+                @hasDecl(App, "isModelCacheFailed") and @hasField(App, "model_cache");
+            // An app with no model catalog has nothing that can refuse it.
+            if (comptime !has_catalog) {
+                keepLaunchPair(app, agent, pair);
+                return true;
+            }
+            var ids: ?std.ArrayList([]u8) = null;
+            defer if (ids) |*list| {
+                for (list.items) |id| app.alloc.free(id);
+                list.deinit(app.alloc);
+            };
+            const catalog: LaunchCatalog = catalog: {
+                if (!pair.provider.eql(provider_runtime.providerOf(app, agent))) break :catalog .none;
+                if (!app.providerSet().select(pair.provider).capabilities.authoritative_model_catalog) break :catalog .none;
+                if (app.isModelCacheFailed()) break :catalog .failed;
+                if (!app.model_cache.isReady()) break :catalog .loading;
+                ids = try app.snapshotCachedModelIds(app.alloc);
+                break :catalog if (ids) |list| .{ .ready = list.items } else .none;
+            };
+            switch (launchPairVerdict(catalog, pair.model)) {
+                .wait => return false,
+                .keep => keepLaunchPair(app, agent, pair),
+                .drop => {
+                    persistence.launch_pair_choice = null;
+                    defer app.alloc.free(pair.model);
+                    const body = try (session_codec.ModelNotKept{ .model = pair.model, .provider = pair.provider, .why = .not_served }).text(app.alloc);
+                    defer app.alloc.free(body);
+                    // Into this agent's own transcript: an instance that is
+                    // not on screen settles too.
+                    try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{ .topic = "session", .tone = .warning, .body = body });
+                },
+            }
+            return true;
+        }
+
+        /// Makes the launch's waiting provider and model the session's
+        /// choice, and saves them into `agent`'s open session.
+        fn keepLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
+            agent.session_persistence.launch_pair_choice = null;
+            agent.session_persistence.launch_choices.pair = pair;
+            saveLaunchPair(app, agent, pair);
+        }
+
+        /// Saves the launch's provider and model into `agent`'s open session,
+        /// once its catalog let the session keep them (`settleLaunchPair`).
+        fn saveLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
+            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            app.alloc.free(preferences.model);
+            preferences.provider = pair.provider;
+            preferences.model = model;
+            commitJsHostSnapshot(app, agent, "preferences", .keep);
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            defer saved.deinit(app.alloc);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// Saves `agent`'s session preferences into its open session.
+        fn saveSessionPreferences(app: *App, agent: *AppAgent) void {
+            const preferences = agent.session_persistence.session_preferences orelse return;
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            v2.setPreferences(preferences) catch |err| warnPreferenceSaveFailed(app, agent, err);
+        }
+
+        /// A preference save failed, so the session keeps what it saved
+        /// before, and the person is told.
+        fn warnPreferenceSaveFailed(app: *App, agent: *AppAgent, err: anyerror) void {
+            // The warning is best effort: the failed save has nothing to
+            // undo, and the session goes on with what it saved.
+            warnDegraded(app, agent, err) catch {};
+        }
+
         pub fn applyProcessModelOverride(app: *App, agent: *AppAgent) !void {
             const model = agent.session_persistence.process_model_override orelse return;
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
@@ -949,8 +1100,14 @@ pub fn Runtime(comptime App: type) type {
                 return error.SessionPreferencesUnavailable;
             var preferences = try seed.dupe(app.alloc);
             defer preferences.deinit(app.alloc);
+            // A later instance starts in its own profile's model and effort,
+            // which its run takes from its session. The launch profile is a
+            // settings source: it reaches the first agent's run through the
+            // launch's process overrides while it is active, and its session
+            // keeps only what it keeps without one (ruling A of FXC-3190).
+            const later_instance = if (comptime @hasField(App, "main_agent")) agent != &app.main_agent else true;
             if (comptime agents.hasAgentField(App, "profile")) {
-                if (start == .instance_start) {
+                if (start == .instance_start and later_instance) {
                     const profile = &agent.profile.profile;
                     if (profile.model) |model| {
                         const owned = try app.alloc.dupe(u8, model);
@@ -960,6 +1117,9 @@ pub fn Runtime(comptime App: type) type {
                     if (profile.effort) |effort| preferences.effort = effort;
                 }
             }
+            // A session that carries the preferences of the one before has
+            // the launch's flags in them already, with any change made since.
+            if (carried == null) try takeLaunchChoices(app.alloc, &preferences, agent.session_persistence.launch_choices);
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
@@ -990,8 +1150,10 @@ pub fn Runtime(comptime App: type) type {
         /// `carried`, when given, is what the new session starts with in
         /// place of the workspace's preferences, as in `beginFresh`.
         fn beginFreshJsHostSession(app: *App, agent: *AppAgent, carried: ?session_codec.DurableSessionPreferences) !void {
-            const preferences = carried orelse agent.session_persistence.workspace_preferences orelse
+            const seed = carried orelse agent.session_persistence.workspace_preferences orelse
                 return error.SessionPreferencesUnavailable;
+            // Borrows the launch's model; both copies below own theirs.
+            const preferences = if (carried == null) seed.withRunChoices(agent.session_persistence.launch_choices) else seed;
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
@@ -1280,6 +1442,12 @@ pub fn Runtime(comptime App: type) type {
             }
             const dropped = agent.session_persistence.switch_dropped_unstarted_prompts;
             agent.session_persistence.switch_dropped_unstarted_prompts = 0;
+            noteUnsentPrompts(app, dropped);
+        }
+
+        /// Says on the screen that `dropped` prompts had not started and were not sent: the worker never had
+        /// them, so no session keeps them (R3.8).
+        pub fn noteUnsentPrompts(app: *App, dropped: usize) void {
             if (dropped == 0) return;
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             var body_buf: [128]u8 = undefined;
@@ -1759,6 +1927,7 @@ pub fn Runtime(comptime App: type) type {
             };
             loaded_owned = false;
             loaded = undefined;
+            if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
             try app.commitStartupResumeReplayAnchor();
             if (resend) {
                 // A reload here reads as a close: this host keeps no session log to count crashes in.
@@ -2441,7 +2610,7 @@ pub fn Runtime(comptime App: type) type {
                         _ = app.input_runtime.edit_state.setCursor(existing_len);
                         const suffix = try std.mem.concat(app.alloc, u8, &.{ "\n\n", combined_text.items });
                         defer app.alloc.free(suffix);
-                        try app.input_runtime.insertionState().insertSlice(app.alloc, suffix, .preserve);
+                        try app.input_runtime.insertionState().insertSlice(app.alloc, suffix);
                     }
                     if (has_images_owner) {
                         for (staged_tokens.items) |token| {
@@ -2862,12 +3031,23 @@ pub fn Runtime(comptime App: type) type {
                 state.permission_state,
             );
             updateStaleShellHandles(app, agent, state.history);
+            // The launch's flags are the person's choices for the session it
+            // resumes too, so they replace what the session saved, and the
+            // session keeps them. Borrows the launch's model.
+            const choices = resumedLaunchChoices(&agent.session_persistence, state.preferences);
+            // A launch pair that still waits for its catalog goes with this
+            // session's provider too (`settleLaunchPair`).
+            if (agent.session_persistence.launch_pair_choice) |*pair| {
+                if (agent.session_persistence.process_provider_override == null) pair.provider = state.preferences.provider;
+            }
+            const preferences = state.preferences.withRunChoices(choices);
             try replacePreferences(
                 app.alloc,
                 &agent.session_persistence.session_preferences,
-                state.preferences,
+                preferences,
             );
-            try restoreRuntimePreferences(app, agent, state.preferences, resume_model);
+            try restoreRuntimePreferences(app, agent, preferences, resume_model);
+            if (choices.any()) saveSessionPreferences(app, agent);
 
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
@@ -7288,8 +7468,10 @@ pub fn Runtime(comptime App: type) type {
                 std.heap.c_allocator,
                 provider_runtime.modelOf(app, agent),
             );
-            // Launch flags (fx --effort/--fast) win over the resumed session's
-            // stored preferences for this launch, without rewriting them.
+            // The launch's flags are in `preferences` already, and the session
+            // keeps them (`launch_choices`). A launch profile's effort and an
+            // environment value, such as `FX_ULTRAFAST`, win here for this
+            // launch only.
             const effective_effort = agent.session_persistence.process_effort_override orelse preferences.effort;
             const effective_fast_mode = agent.session_persistence.process_fast_override orelse preferences.fast_mode;
             const effective_ultrafast_mode = resolveUltrafastMode(
@@ -7370,6 +7552,65 @@ fn replacePreferences(
     const replacement = try source.dupe(alloc);
     if (target.*) |*current| current.deinit(alloc);
     target.* = replacement;
+}
+
+/// What can speak for a launch's provider and model (`settleLaunchPair`).
+const LaunchCatalog = union(enum) {
+    /// No catalog can: the agent runs on another provider, or its provider's
+    /// catalog does not list every model it serves.
+    none,
+    loading,
+    failed,
+    ready: []const []const u8,
+};
+
+/// Whether a session keeps a launch's provider and model: when the catalog
+/// lists the model or cannot say, as fx ask's run does, and only once a
+/// loading catalog has answered.
+fn launchPairVerdict(catalog: LaunchCatalog, model: []const u8) enum { keep, drop, wait } {
+    return switch (catalog) {
+        .none, .failed => .keep,
+        .loading => .wait,
+        .ready => |ids| for (ids) |id| {
+            if (std.mem.eql(u8, id, model)) break .keep;
+        } else if (ids.len == 0) .keep else .drop,
+    };
+}
+
+test "a launch's model is kept once its catalog lists it or cannot say, and only then" {
+    const listed = [_][]const u8{ "openai/gpt-5", "anthropic/claude-opus-4.6" };
+    try std.testing.expectEqual(.keep, launchPairVerdict(.{ .ready = &listed }, "openai/gpt-5"));
+    try std.testing.expectEqual(.drop, launchPairVerdict(.{ .ready = &listed }, "acme/unlisted"));
+    // A catalog that lists nothing says nothing.
+    try std.testing.expectEqual(.keep, launchPairVerdict(.{ .ready = &.{} }, "acme/unlisted"));
+    try std.testing.expectEqual(.wait, launchPairVerdict(.loading, "acme/unlisted"));
+    try std.testing.expectEqual(.keep, launchPairVerdict(.failed, "acme/unlisted"));
+    try std.testing.expectEqual(.keep, launchPairVerdict(.none, "acme/unlisted"));
+}
+
+/// What the launch's flags chose for a session it resumes, which ran on
+/// `saved.provider`. A flagged model runs on the provider the resume runs on:
+/// the launch's `--provider`, else the session's own, so the conversation
+/// stays with its provider unless a flag moves it, as an fx ask resume does
+/// (`session_codec.runChoices`, `.session`). Borrows the launch's model.
+fn resumedLaunchChoices(persistence: *const session_persistence.Persistence, saved: session_codec.DurableSessionPreferences) session_codec.RunChoices {
+    var choices = persistence.launch_choices;
+    if (choices.pair) |*pair| {
+        if (persistence.process_provider_override == null) pair.provider = saved.provider;
+    }
+    return choices;
+}
+
+/// `preferences` with what the launch's flags chose, in place. Owns its
+/// model, as `preferences` does.
+fn takeLaunchChoices(alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_codec.RunChoices) !void {
+    const model = if (choices.pair) |pair| try alloc.dupe(u8, pair.model) else null;
+    const next = preferences.withRunChoices(choices);
+    if (model) |owned| {
+        alloc.free(preferences.model);
+        preferences.* = next;
+        preferences.model = owned;
+    } else preferences.* = next;
 }
 
 fn resolveUltrafastMode(preference: bool, process_override: ?bool) bool {
@@ -8276,6 +8517,118 @@ test "js-host resume restores transcript context preferences and revision" {
         "revision-1",
         app.agent().session_persistence.js_host_session.?.revision.?,
     );
+}
+
+test "a launch's flagged model resumes on the session's own provider, unless its --provider moves it" {
+    var persistence: session_persistence.Persistence = .{};
+    persistence.launch_choices = .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false };
+    var saved_model = "saved/model".*;
+    const saved: session_codec.DurableSessionPreferences = .{ .provider = .codex, .model = &saved_model, .effort = .auto, .fast_mode = true };
+    // `fx --resume --model flag/model`: the conversation stays with the
+    // provider it ran on, with the flagged model.
+    const kept = resumedLaunchChoices(&persistence, saved);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, kept.pair.?.provider);
+    try std.testing.expectEqualStrings("flag/model", kept.pair.?.model);
+    try std.testing.expectEqual(@as(?bool, false), kept.fast_mode);
+    // `fx --resume --provider gateway --model flag/model` moves it.
+    persistence.process_provider_override = .gateway;
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, resumedLaunchChoices(&persistence, saved).pair.?.provider);
+    // The launch's own choices stay as they were, for its next session.
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, persistence.launch_choices.pair.?.provider);
+}
+
+test "a launch's flags replace what a resumed session saved, and the session keeps them" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{
+        .state = try makeJsHostTestState(alloc, "restored-session", "remember this prompt", "remembered reply"),
+        .updated_at_ms = 99,
+    };
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    // `fx --resume --model flag/model --no-fast`, with FX_ULTRAFAST=1 in its
+    // environment.
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "startup/model",
+        .process_override,
+        "flag/model",
+        .auto,
+        false,
+        false,
+        false,
+        true,
+        null,
+        false,
+        null,
+    );
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false });
+    // This app has no model catalog, so nothing can refuse the model.
+    try std.testing.expect(try Runtime(TestApp).settleLaunchPair(&app, (&app).agent()));
+    app.agent().session_persistence.js_host_store = fake.store();
+    app.requested_resume = .last;
+
+    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+
+    const preferences = app.agent().session_persistence.session_preferences.?;
+    try std.testing.expectEqualStrings("flag/model", preferences.model);
+    try std.testing.expect(!preferences.fast_mode);
+    // The session's own effort stays, and Ultrafast from the environment is
+    // this launch's only.
+    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), preferences.effort);
+    try std.testing.expect(!preferences.ultrafast_mode);
+    // The test app's profile turns the host's commits off; the snapshot it
+    // would commit holds the choices.
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "preferences", .keep);
+    const saved = fake.committed_state.?.preferences;
+    try std.testing.expectEqualStrings("flag/model", saved.model);
+    try std.testing.expect(!saved.fast_mode and !saved.ultrafast_mode);
+    try std.testing.expectEqualStrings("flag/model", app.selected_model.items);
+    try std.testing.expect(!app.fast_mode);
+}
+
+test "a new session keeps the launch's flags, and its --effort only once a turn accepts it" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const agent = (&app).agent();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        agent,
+        .gateway,
+        "startup/model",
+        .user_global,
+        "startup/model",
+        .auto,
+        false,
+        false,
+        false,
+        null,
+        .literal("low"),
+        null,
+        null,
+    );
+    try Runtime(TestApp).adoptLaunchChoices(&app, agent, .{ .effort = .literal("low"), .ultrafast_mode = true });
+    agent.session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, agent, null);
+
+    const persistence = &agent.session_persistence;
+    try std.testing.expect(persistence.session_preferences.?.ultrafast_mode);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, persistence.session_preferences.?.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.auto, persistence.workspace_preferences.?.effort);
+    try std.testing.expect(persistence.launch_effort_choice.?.eql(.literal("low")));
+
+    Runtime(TestApp).saveLaunchEffort(&app, agent, .literal("low"));
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), persistence.session_preferences.?.effort);
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), persistence.launch_choices.effort.?);
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, agent, "preferences", .keep);
+    const saved = fake.committed_state.?.preferences;
+    try std.testing.expectEqual(types.ReasoningEffort.literal("low"), saved.effort);
+    try std.testing.expect(saved.ultrafast_mode);
 }
 
 /// Opens a v2 session in `workspace` for `agent`, whose newest history turn
@@ -15712,7 +16065,7 @@ test "eb03-b4d: restore arriving after user typed appends after blank line" {
     try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.input_runtime.insertionState().insertSlice(alloc, "typed meanwhile", .preserve);
+    try app.input_runtime.insertionState().insertSlice(alloc, "typed meanwhile");
     try eb03DrainPendingInputRestore(&app, (&app).agent());
 
     try std.testing.expectEqualStrings("typed meanwhile\n\nrestored prompt", app.input_runtime.edit_state.input.items);

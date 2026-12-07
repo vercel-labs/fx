@@ -106,6 +106,13 @@ pub const AgentTurnSettings = struct {
         return owned;
     }
 
+    /// The AI Gateway routing a request of these settings sends to
+    /// `provider`: none off AI Gateway (`GatewayRouting.on`). It borrows
+    /// `provider_order`, so it lives no longer than these settings.
+    pub fn gatewayRouting(self: *const AgentTurnSettings, provider: model_provider.ProviderId) model_capabilities.GatewayRouting {
+        return .on(provider, self.provider_order, self.provider_strict);
+    }
+
     /// Frees the lists of a copy from `clone` or `forChild`.
     pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
         provider_order.free(alloc, self.provider_order);
@@ -10105,6 +10112,13 @@ test "forChild gives a child its own lists and its own effort, fast mode and ult
     var allowed = try AgentTurnSettings.forChild(alloc, parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
     defer allowed.deinit(alloc);
     try std.testing.expect(allowed.ultrafast_mode and allowed.fast_mode);
+
+    // A parent without ultrafast caps a child that allows it.
+    var slow_parent = parent;
+    slow_parent.ultrafast_mode = false;
+    var capped = try AgentTurnSettings.forChild(alloc, slow_parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
+    defer capped.deinit(alloc);
+    try std.testing.expect(!capped.ultrafast_mode);
 }
 
 test "a clone that runs out of memory frees what it copied" {

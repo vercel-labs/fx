@@ -10262,6 +10262,43 @@ tmuxTest(
 );
 
 tmuxTest(
+  "cancelling the sign-in a waiting prompt needs drops the prompts held behind it, with one notice",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-auth-cancel-held-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+
+    session = await startFxWithoutAuth(home, stderrPath, gateway);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("first unauth prompt");
+    await session.waitForPane(
+      (pane) => pane.includes("fx needs access to Vercel AI Gateway") && pane.includes("first unauth prompt"),
+      TIMEOUT,
+    );
+    await session.sendText("second unauth prompt");
+    await session.waitForText("┋ second unauth prompt", TIMEOUT);
+    await session.sendText("third unauth prompt");
+    await session.waitForText("┋ third unauth prompt", TIMEOUT);
+
+    await session.sendText("/provider vercel api-key");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendKeys("Escape");
+    await session.waitForText("Your last 3 prompts had not started, so they were not sent.", TIMEOUT);
+
+    // No held prompt took the first one's place, so none asked for the sign-in again.
+    const output = await session.captureFullScrollback();
+    expect(output.split("fx needs access to Vercel AI Gateway").length - 1).toBe(1);
+    expect(output).not.toContain("┃ second unauth prompt");
+    expect(await session.capturePane()).not.toContain("┋ third unauth prompt");
+    expect(gateway.requests).toHaveLength(0);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "logout rejects an invalid revocation endpoint and removes the active login",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-logout-active-login-"));

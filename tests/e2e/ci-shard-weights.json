@@ -14,6 +14,7 @@
   { "file": "mods.test.ts", "weight": 178 },
   { "file": "context-limits-live.test.ts", "weight": 1 },
   { "file": "doctor.test.ts", "weight": 34 },
+  { "file": "theme-cli.test.ts", "weight": 1 },
   { "file": "file-tool-paths.test.ts", "weight": 1 },
   { "file": "poisoned-repository.test.ts", "weight": 2 },
   { "file": "file-tool-permissions.test.ts", "weight": 1 },

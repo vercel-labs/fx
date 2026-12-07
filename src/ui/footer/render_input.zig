@@ -698,16 +698,84 @@ pub fn steering_message_layout(
 /// it, such as a waiting prompt's card and its notices.
 pub const max_banner_messages: usize = 3;
 
-pub const BannerMessages = struct {
+const BannerMessages = struct {
     /// The newest messages, oldest first.
     shown: []const []const u8,
-    /// How many older messages the count row stands for.
+    /// How many older messages are past `max_banner_messages`.
     hidden: usize,
 };
 
-pub fn bannerMessages(messages: []const []const u8) BannerMessages {
+fn bannerMessages(messages: []const []const u8) BannerMessages {
     const shown_count = @min(messages.len, max_banner_messages);
     return .{ .shown = messages[messages.len - shown_count ..], .hidden = messages.len - shown_count };
+}
+
+/// What the banner paints in its rows: the newest messages that fit and, when any message does not show, one
+/// count row above them that counts every one that does not.
+pub const BannerLayout = struct {
+    /// The number the count row shows, or null when it does not show.
+    hidden_count: ?usize,
+    /// The messages that show, oldest first. The oldest shows only its first `oldest_row_limit` rows.
+    shown: []const []const u8,
+    oldest_row_limit: u16,
+    /// The rows the count row and the messages take.
+    rows: u16,
+};
+
+/// The banner's layout in `row_budget` rows, without the composer gap. The count row shows only with room for a
+/// message row under it.
+pub fn bannerLayout(
+    messages: []const []const u8,
+    width: u16,
+    waits_for_boundary: bool,
+    row_budget: u16,
+) BannerLayout {
+    const banner = bannerMessages(messages);
+    const without_count = fitNewestMessages(banner.shown, width, waits_for_boundary, row_budget);
+    const hides_none = banner.hidden == 0 and without_count.start == 0;
+    if (hides_none or row_budget <= 1) return without_count.layout(banner.shown, null);
+    const under_count = fitNewestMessages(banner.shown, width, waits_for_boundary, row_budget - 1);
+    var layout = under_count.layout(banner.shown, banner.hidden + under_count.start);
+    layout.rows += 1;
+    return layout;
+}
+
+/// The newest of a list of messages that fit in a row budget: `messages[start..]`, the oldest of them cut to
+/// `oldest_row_limit` rows.
+const NewestMessagesFit = struct {
+    start: usize,
+    oldest_row_limit: u16,
+    rows: u16,
+
+    fn layout(fit: NewestMessagesFit, messages: []const []const u8, hidden_count: ?usize) BannerLayout {
+        return .{
+            .hidden_count = hidden_count,
+            .shown = messages[fit.start..],
+            .oldest_row_limit = fit.oldest_row_limit,
+            .rows = fit.rows,
+        };
+    }
+};
+
+fn fitNewestMessages(
+    messages: []const []const u8,
+    width: u16,
+    waits_for_boundary: bool,
+    row_budget: u16,
+) NewestMessagesFit {
+    var fit: NewestMessagesFit = .{ .start = messages.len, .oldest_row_limit = 0, .rows = 0 };
+    while (fit.start > 0 and fit.rows < row_budget) {
+        const message_rows = steering_message_layout(
+            messages[fit.start - 1],
+            width,
+            waits_for_boundary,
+            max_steering_message_rows,
+        ).row_count;
+        fit.start -= 1;
+        fit.oldest_row_limit = @min(message_rows, row_budget - fit.rows);
+        fit.rows += fit.oldest_row_limit;
+    }
+    return fit;
 }
 
 /// Room for the count row's text with any count.
@@ -724,12 +792,8 @@ pub fn steeringBannerRowsForMessages(
     width: u16,
 ) u16 {
     if (messages.len == 0 or !waits_for_boundary) return 0;
-    const banner = bannerMessages(messages);
-    var rows: u16 = @intFromBool(banner.hidden > 0);
-    for (banner.shown) |message| {
-        rows +|= steering_message_layout(message, width, waits_for_boundary, max_steering_message_rows).row_count;
-    }
-    return rows +| steering_composer_gap_rows;
+    const unbounded_rows = std.math.maxInt(u16);
+    return bannerLayout(messages, width, waits_for_boundary, unbounded_rows).rows +| steering_composer_gap_rows;
 }
 
 pub fn steeringBannerRows(ctx: RenderContext, width: u16) u16 {
@@ -772,6 +836,35 @@ test "a long waiting list takes the rows of its newest few messages and one coun
     const few = many[0..max_banner_messages];
     try std.testing.expectEqual(@as(usize, 0), bannerMessages(few).hidden);
     try std.testing.expectEqual(@as(u16, max_banner_messages + 1), steeringBannerRowsForMessages(few, true, 80));
+}
+
+test "a banner too short for its newest messages counts every message it hides" {
+    const messages = [_][]const u8{ "long-1\nmore", "long-2\nmore", "long-3\nmore", "long-4\nmore", "long-5\nmore" };
+
+    // The count row and two messages of two rows each: three are hidden, one of them a newest one.
+    const short = bannerLayout(&messages, 60, true, 5);
+    try std.testing.expectEqual(@as(?usize, 3), short.hidden_count);
+    try std.testing.expectEqual(@as(usize, 2), short.shown.len);
+    try std.testing.expectEqualStrings("long-4\nmore", short.shown[0]);
+    try std.testing.expectEqual(@as(u16, 2), short.oldest_row_limit);
+    try std.testing.expectEqual(@as(u16, 5), short.rows);
+
+    // Three messages that do not fit get a count row too.
+    const three = bannerLayout(messages[2..], 60, true, 3);
+    try std.testing.expectEqual(@as(?usize, 2), three.hidden_count);
+    try std.testing.expectEqual(@as(usize, 1), three.shown.len);
+    try std.testing.expectEqual(@as(u16, 3), three.rows);
+
+    // One row leaves no room for a message under a count row.
+    const one_row = bannerLayout(&messages, 60, true, 1);
+    try std.testing.expectEqual(@as(?usize, null), one_row.hidden_count);
+    try std.testing.expectEqualStrings("long-5\nmore", one_row.shown[0]);
+    try std.testing.expectEqual(@as(u16, 1), one_row.oldest_row_limit);
+
+    // With room for all, the row count the footer reserves is the layout's, with the composer gap.
+    const roomy = bannerLayout(&messages, 60, true, std.math.maxInt(u16));
+    try std.testing.expectEqual(@as(?usize, 2), roomy.hidden_count);
+    try std.testing.expectEqual(roomy.rows + steering_composer_gap_rows, steeringBannerRowsForMessages(&messages, true, 60));
 }
 
 test "steering preview layout retains prefix slices at row boundaries" {

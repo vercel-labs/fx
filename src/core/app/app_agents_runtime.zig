@@ -1603,7 +1603,7 @@ pub fn Runtime(comptime App: type) type {
         fn modelPickerHolds(app: *App) bool {
             if (comptime !@hasField(App, "input_runtime")) return false;
             const input = &app.input_runtime;
-            return input.picker.activeModelPickerQuery(&input.edit_state) != null;
+            return input.picker.activeModelCommand(&input.edit_state) != null;
         }
 
         /// Whether the view holds the `/model` picker for a subagent's wait.
@@ -3696,6 +3696,17 @@ pub fn Runtime(comptime App: type) type {
             return if (child) |value| value.id else "main";
         }
 
+        /// Drops the prompts each child agent, instance or subagent, waited to send, which no worker had, and
+        /// returns how many, for the exit line that says they were not sent (R3.8). Runs before
+        /// `shutdownChildren`, whose teardown then finds none.
+        pub fn discardChildSubmissions(app: *App) usize {
+            var dropped: usize = 0;
+            for (app.child_agents.items) |child| {
+                dropped += input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, &child.agent, "shutdown");
+            }
+            return dropped;
+        }
+
         /// Stops every child agent and closes its session, each in its own
         /// context: its worker stops and is joined, its last finished turns are
         /// saved, its session closes, and its state is freed. Runs before main's
@@ -4287,6 +4298,7 @@ pub fn Runtime(comptime App: type) type {
             // clears the record only once the close can no longer fail and
             // leave this instance open with its monitors running.
             if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
+            dropUnsentPrompts(app, first);
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
@@ -4437,6 +4449,14 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// Drops the prompts `agent` waited to send, which its worker never had, and says how many on the agent
+        /// that stays on screen (R3.8). It runs outside `agent`'s own screen, so the notice is not written into the
+        /// transcript that closes. At exit, `discardChildSubmissions` counts them for the exit line instead.
+        fn dropUnsentPrompts(app: *App, agent: *AppAgent) void {
+            const dropped = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
+            app_session_runtime.Runtime(App).noteUnsentPrompts(app, dropped);
+        }
+
         /// What an agent that leaves takes with it, in the one step both
         /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
         /// can take its address: a clipboard read it started finishes without
@@ -4474,6 +4494,7 @@ pub fn Runtime(comptime App: type) type {
             // its worker whole, so it reads no freed memory, rather than
             // freezing the screen.
             const released = child.bound.waitReleased(releaseTimeoutMs());
+            dropUnsentPrompts(app, &child.agent);
             const closed = if (released) visit(app, child, {}, shutdownInContext) else visit(app, child, {}, closeInContext);
             closed catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
