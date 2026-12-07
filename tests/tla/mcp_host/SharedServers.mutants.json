@@ -35,5 +35,23 @@
     "new": "OwnerFor(x) == Builds\n",
     "invariant": "OwnerMatchesBuild",
     "config": "SharedServers.builds.cfg"
+  },
+  {
+    "description": "current-join-stale: a session that joins or registers again hears nothing until the server's phase changes, so it shows a stale state (ViewFollowsOwner)",
+    "old": "JoinView(x, p) == [view EXCEPT ![x] = p]\n",
+    "new": "JoinView(x, p) == view\n",
+    "invariant": "ViewFollowsOwner"
+  },
+  {
+    "description": "current-crash-keeps-ready: a session that takes in its owner's loss keeps showing the server ready (NoReadyAfterLoss)",
+    "old": "    /\\ alive[x] /\\ lost[x]\n    /\\ view' = [view EXCEPT ![x] = \"idle\"]\n",
+    "new": "    /\\ alive[x] /\\ lost[x]\n    /\\ UNCHANGED view\n",
+    "invariant": "NoReadyAfterLoss"
+  },
+  {
+    "description": "no-heal: a session joins an owner only for a call, so one that lost its owner stays away until the next call (HealsWithoutCall)",
+    "old": "Wants(x) == rejoin[x] \\/ ",
+    "new": "Wants(x) == ",
+    "property": "HealsWithoutCall"
   }
 ]

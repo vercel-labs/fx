@@ -220,7 +220,7 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
 
 /// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_option_docs },
+    .{ .usage = "list", .description = "List configured servers; starts none", .options = &mcp_list_option_docs },
     .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_option_docs },
     .{
         .usage = "add NAME URL",

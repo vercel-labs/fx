@@ -24,6 +24,7 @@ const login_words = @import("login_words.zig");
 const status_words = @import("status_words.zig");
 const menu = @import("menu.zig");
 const runtime_mod = @import("runtime.zig");
+const owner_client = @import("owner_client.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const login_flow = @import("../auth/login_flow.zig");
@@ -337,7 +338,7 @@ const JsonOut = struct {
 };
 
 const overview = [_][2][]const u8{
-    .{ "list", "configured servers; never connects" },
+    .{ "list", "configured servers; starts none" },
     .{ "show NAME", "connect to NAME: status, version, tools" },
     .{ "add NAME URL", "add an HTTP server" },
     .{ "add NAME -- CMD [ARGS...]", "add a stdio server" },
@@ -822,7 +823,8 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     // A login another fx saved since counts before statuses are read.
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
-    const statuses = if (host) |h| try h.runtime.statuses(arena) else &.{};
+    const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
+    if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses);
     if (host) |h| try writeNotes(c, h);
     const p = try paths(c, arena);
     if (json) {
@@ -835,6 +837,59 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     }
     try writeList(c.out, arena, statuses);
     return 0;
+}
+
+/// How long `list` asks the shared owner what it runs before it shows what
+/// the session knows.
+const owner_peek_ms: u32 = 500;
+
+/// Puts what the shared owner of this build runs over each shared row, so
+/// `list` says what the owner knows. It starts and registers nothing
+/// (`owner_client.peek`); with no owner, or no answer in time, the rows stay.
+fn peekOwner(arena: Allocator, share_home: []const u8, statuses: []Status) void {
+    var keys: std.ArrayList(@FieldType(owner_client.Peeked, "key")) = .empty;
+    for (statuses) |s| if (s.share_key) |key| keys.append(arena, key) catch return;
+    if (keys.items.len == 0) return;
+    const answers = owner_client.peek(io_mod.getIo(), arena, share_home, keys.items, owner_peek_ms) catch |err| {
+        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={s}", .{@errorName(err)});
+        return;
+    };
+    putPeeked(statuses, answers);
+}
+
+/// Each row the owner holds takes the owner's phase and tool count.
+fn putPeeked(statuses: []Status, answers: []const owner_client.Peeked) void {
+    for (answers) |answer| {
+        if (!answer.held) continue;
+        for (statuses) |*s| {
+            const key = s.share_key orelse continue;
+            if (!std.mem.eql(u8, &key, &answer.key)) continue;
+            s.state = runtime_mod.State.ofPhase(answer.phase);
+            s.tools = answer.tools;
+            s.tools_known = answer.tools_known;
+        }
+    }
+}
+
+test "list shows the owner's phase and tools for each row it holds, and leaves the others" {
+    const held: @FieldType(owner_client.Peeked, "key") = @splat('a');
+    const free: @FieldType(owner_client.Peeked, "key") = @splat('b');
+    var statuses = [_]Status{
+        .{ .name = "ready-there", .source = .profile, .transport = .stdio, .state = .idle, .share_key = held },
+        .{ .name = "not-held", .source = .profile, .transport = .stdio, .state = .idle, .share_key = free },
+        .{ .name = "local", .source = .profile, .transport = .stdio, .state = .ready, .tools = 4, .tools_known = true },
+    };
+    putPeeked(&statuses, &.{
+        .{ .id = 1, .key = held, .held = true, .phase = .ready, .tools = 3, .tools_known = true },
+        .{ .id = 1, .key = free, .held = false },
+    });
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[0].state);
+    try std.testing.expectEqual(@as(usize, 3), statuses[0].tools);
+    try std.testing.expect(statuses[0].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.idle, statuses[1].state);
+    try std.testing.expect(!statuses[1].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[2].state);
+    try std.testing.expectEqual(@as(usize, 4), statuses[2].tools);
 }
 
 /// Why fx left tools out of a server's list, in words: the one reason they share, or that there is more than one.
@@ -2130,7 +2185,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 17025308527658835691), h);
+    try testing.expectEqual(@as(u64, 15268701721315517181), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");

@@ -1106,6 +1106,26 @@ describe("modern MCP stdio compatibility", () => {
     60_000,
   );
 
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "an open /mcp shows the idle stop as it happens, with no key pressed",
+    async () => {
+      const root = createRoot("idle-redraw", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      // Long enough for the open list to show the server ready before it stops.
+      const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "2000" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/fixture +ready · 1 tool +profile/, 10_000);
+      expect(existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "").not.toContain("MCP server stopped while idle server=fixture");
+      // No key from here on: the stop alone redraws the row.
+      await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
+      await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 2_000);
+    },
+    40_000,
+  );
+
   for (const matchingPath of [false, true]) {
     test.skipIf(process.platform === "win32" || !tmuxAvailable())(
       `MCP slash add preserves scoped arguments with ${matchingPath ? "a matching" : "no matching"} local path`,

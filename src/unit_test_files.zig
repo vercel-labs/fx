@@ -359,6 +359,7 @@ test {
     _ = @import("core/mcp_host/owner.zig");
     _ = @import("core/mcp_host/owner_client.zig");
     _ = @import("core/mcp_host/owner_core.zig");
+    _ = @import("core/mcp_host/owner_heal.zig");
     _ = @import("core/mcp_host/owner_test_controls.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
