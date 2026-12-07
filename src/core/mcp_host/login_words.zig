@@ -54,6 +54,12 @@ pub const Reason = struct {
         refresh_refused,
         /// The server wants more scopes than the login has.
         more_scopes,
+
+        /// Whether the login fx held is gone for this reason: a refused
+        /// renewal or a refused saved login. Only a new login fixes it.
+        pub fn dropped(kind: Kind) bool {
+            return kind == .refresh_refused or kind == .login_refused;
+        }
     };
 };
 
@@ -190,6 +196,31 @@ pub fn errorText(arena: Allocator, name: []const u8, reason: Reason, at: ?local_
 pub fn modelText(arena: Allocator, name: []const u8, reason: Reason) Allocator.Error!?[]const u8 {
     const sentence = try cause(arena, name, reason) orelse return null;
     return try fmt_rt.allocPrint(arena, "{s}.", .{sentence});
+}
+
+/// Where the user signs in: fx's shell takes `/mcp login`; `fx ask` and an
+/// editor have no slash commands, so it's a terminal. A server the editor
+/// supplied isn't in fx's config, so its credentials go in the editor's.
+pub const SignIn = enum { shell, terminal, editor };
+
+/// What the user does to log in, as the rest of a sentence. Caller owns the text.
+pub fn signInStep(alloc: Allocator, server: []const u8, how: SignIn) Allocator.Error![]u8 {
+    return switch (how) {
+        .shell => fmt_rt.allocPrint(alloc, "run /mcp login {s}", .{server}),
+        .terminal => fmt_rt.allocPrint(alloc, "run fx mcp login {s} in a terminal", .{server}),
+        .editor => fmt_rt.allocPrint(alloc, "add an Authorization header for {s} in the editor's MCP server settings", .{server}),
+    };
+}
+
+/// The shell's transcript notice when a login it held drops: why, at `at`
+/// (`errorText`), and the shell's step to log in again. Null when `reason`
+/// isn't a drop (`Reason.Kind.dropped`).
+pub fn droppedNotice(arena: Allocator, name: []const u8, reason: Reason, at: ?local_time.Reading) Allocator.Error!?[]const u8 {
+    if (!reason.kind.dropped()) return null;
+    const why = (try errorText(arena, name, reason, at)).?;
+    const server = try safe(arena, name, 160);
+    const step = try signInStep(arena, server, .shell);
+    return try fmt_rt.allocPrint(arena, "{s} needs login: {s} To log in again, {s}.", .{ server, why, step });
 }
 
 fn monthName(month: std.time.epoch.Month) []const u8 {
@@ -337,6 +368,30 @@ test "each reason has its row words, its sentence for show and JSON, and its wor
     for ([_]Reason.Kind{ .none, .refresh_refused, .more_scopes }) |kind| {
         try testing.expectEqual(@as(?[]const u8, null), try refusal(a, "fixture", .{ .kind = kind, .code = "invalid_grant" }, .saved));
     }
+}
+
+test "a dropped login's notice says why, when, and the shell's step; nothing else is a drop" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const at: local_time.Reading = .{ .year = 2026, .month = .dec, .day = 7, .hour = 0, .minute = 23, .second = 0, .millisecond = 0, .zone_name_buf = undefined, .zone_name_len = 0 };
+    try testing.expectEqualStrings(
+        "datadog needs login: The sign-in server refused to renew the saved login (invalid_grant) on Dec 7 at 00:23. To log in again, run /mcp login datadog.",
+        (try droppedNotice(a, "datadog", .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 }, at)).?,
+    );
+    try testing.expectEqualStrings(
+        "datadog needs login: datadog refused the saved login (invalid_token). To log in again, run /mcp login datadog.",
+        (try droppedNotice(a, "datadog", .{ .kind = .login_refused, .code = "invalid_token", .status = 401 }, at)).?,
+    );
+    // The name is the config's: it is written terminal-safe everywhere in the notice.
+    const unsafe = (try droppedNotice(a, "dd\x1b[2J", .{ .kind = .refresh_refused }, null)).?;
+    try testing.expect(std.mem.findScalar(u8, unsafe, 0x1b) == null);
+    // Never logged in, or more access: no notice.
+    for ([_]Reason.Kind{ .none, .more_scopes }) |kind| {
+        try testing.expect(!kind.dropped());
+        try testing.expectEqual(@as(?[]const u8, null), try droppedNotice(a, "datadog", .{ .kind = kind }, at));
+    }
+    try testing.expect(Reason.Kind.refresh_refused.dropped() and Reason.Kind.login_refused.dropped());
 }
 
 test "the server's words are terminal-safe and bounded" {
