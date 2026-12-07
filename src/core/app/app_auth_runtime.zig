@@ -4455,7 +4455,7 @@ test "provider picker preserves type-ahead cursor undo and dismissal through inv
         }
         const prefix = if (login) picker_state.login_prefix else picker_state.provider_prefix;
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
-        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         _ = app.input_runtime.edit_state.setCursor(prefix.len + 2);
         app.input_runtime.picker.dismissInlinePicker(.provider);
 
@@ -4500,7 +4500,7 @@ test "provider picker repeated opening preserves input while inventory is pendin
     var app: TestApp = .{};
     defer app.deinit();
     try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
-    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
 
     try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 1), app.auth.source_inventory_refresh_count);
@@ -4515,7 +4515,7 @@ test "provider picker stays dismissed when work starts during inventory refresh"
         var app: TestApp = .{};
         defer app.deinit();
         try Runtime(TestApp).runProviderCommand(&app, (&app).agent());
-        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+        try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         app.agent().stream.active = active;
         app.agent().worker.queued_prompts = if (active) 0 else 1;
 
@@ -4605,7 +4605,7 @@ test "login inventory failure leaves the picker closed and reports one error" {
     app.auth.inventory_refresh_fails = true;
 
     try Runtime(TestApp).runLoginCommand(&app, (&app).agent());
-    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex", .preserve);
+    try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
     try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
     try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 

@@ -14,6 +14,7 @@ const catalog = @import("catalog.zig");
 pub const LoadError = source.LoadError;
 pub const Problem = source.Problem;
 pub const Broken = source.Broken;
+pub const Detail = source.Detail;
 pub const Resolved = source.Resolved;
 pub const Source = source.PinnedSource;
 pub const resolveNamed = source.resolveNamed;
@@ -21,6 +22,16 @@ pub const Check = source.Check;
 pub const check = source.check;
 pub const validThemeName = source.validThemeName;
 pub const siblingName = source.siblingName;
+pub const FileCheck = source.FileCheck;
+pub const NameCheck = source.NameCheck;
+pub const checkName = source.checkName;
+pub const checkPath = source.checkPath;
+pub const Report = shared_theme.Report;
+pub const Finding = shared_theme.Finding;
+pub const Issue = shared_theme.Issue;
+pub const top_level_keys = shared_theme.top_level_keys;
+pub const color_slot_names = shared_theme.color_slot_names;
+pub const syntax_slot_names = shared_theme.syntax_slot_names;
 pub const hasProfileFile = source.hasProfileFile;
 pub const Catalog = catalog.Snapshot;
 pub const Entry = catalog.Entry;
@@ -288,12 +299,25 @@ pub fn writeBroken(writer: *std.Io.Writer, broken: *const Broken) std.Io.Writer.
         try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
     }
     try fmt_rt.print(writer, " {s}", .{broken.problem.text()});
+    if (broken.detail.text()) |detail| {
+        // Escapes can make a detail four times its length; a notice keeps
+        // it short.
+        var buf: [max_detail_columns]u8 = undefined;
+        // Room for one more escape, the longest `terminalSafe` writes.
+        var wider: [max_detail_columns + 12]u8 = undefined;
+        const shown = text_utils.writeTerminalSafePrefix(&buf, detail);
+        const cut = text_utils.writeTerminalSafePrefix(&wider, detail).len > shown.len;
+        try writer.print(" ({s}{s})", .{ shown, if (cut) "\u{2026}" else "" });
+    }
 }
+
+/// Most bytes of a parser detail a notice shows, after escapes.
+const max_detail_columns = 160;
 
 /// The broken file a catalog entry lists, or null for a theme that loads.
 pub fn brokenOf(entry: *const Entry) ?Broken {
     const problem = entry.problem orelse return null;
-    return Broken.init(problem, entry.name, entry.mod);
+    return Broken.init(problem, entry.name, entry.mod).withDetail(.fromText(entry.detail));
 }
 
 /// `writeFallbackNotice` into memory the caller owns, or null when there is

@@ -1346,6 +1346,11 @@ test.skipIf(!tmuxAvailable())(
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     try {
       const lines = exitTraceLines(tracePath);
+      const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
+      expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
+      expect(stepBegins[1]).toContain("stage_begin name=terminal_release");
+      const released = lines.findIndex((line) => line.includes("stage name=terminal_released"));
+      expect(released).toBeGreaterThan(lines.indexOf(stepBegins[1]!));
       const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
       const hookEnd = lines.findIndex((line) => line.includes("[hooks]") && line.includes("end-holder"));
       const closed = lines.findIndex((line) => line.includes("stage name=transcript_loads_stopped"));

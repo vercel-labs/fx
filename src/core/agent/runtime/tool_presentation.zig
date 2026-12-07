@@ -290,8 +290,7 @@ pub const ProvisionalToolStatuses = struct {
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
             if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
         } else if (toolbox.isCall(status.tool_name)) {
-            const action = try tooling_presentation.toolboxStreamedAction(alloc, arguments) orelse return;
-            alloc.free(action);
+            if (!try toolboxArgumentsNameAction(alloc, arguments)) return;
         } else {
             const spec = hooks.tool_registry.lookup(status.tool_name) orelse return;
             if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments) == null) return;
@@ -301,6 +300,23 @@ pub const ProvisionalToolStatuses = struct {
             .eligible => |metadata| metadata,
         };
         try self.publish(hooks, alloc, turn_id, status.id, status.tool_name, metadata.activity_kind, metadata.action_label, null, arguments);
+    }
+
+    /// Whether a toolbox call's arguments so far say what it does: a run or
+    /// an open whose whole value streamed in, or the whole call, which a
+    /// search waits for.
+    fn toolboxArgumentsNameAction(alloc: Allocator, arguments: []const u8) Allocator.Error!bool {
+        if (try tooling_presentation.toolboxStreamedAction(alloc, arguments)) |action| {
+            alloc.free(action);
+            return true;
+        }
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        _ = tool_args.parseToolArgsObject(scratch.allocator(), arguments) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        return true;
     }
 
     fn trackedLabel(self: *const ProvisionalToolStatuses, id: []const u8) ?[]const u8 {
@@ -2945,7 +2961,11 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
         // A name fx doesn't hold keeps toolbox's own row, which names it.
         .{ .arguments_json = "{\"run\":\"no_such_tool\",\"argu", .label = "Running", .value = "no_such_tool" },
-        .{ .arguments_json = "{\"search\":\"list files\"", .label = "Searching toolbox", .value = "list files" },
+        // A server may follow a search's words, so a search shows no row
+        // until its whole call is in.
+        .{ .arguments_json = "{\"search\":\"list files\"", .label = "Searching", .hidden = true },
+        .{ .arguments_json = "{\"server\":\"fixture\",\"search\":\"echo\"", .label = "Searching", .hidden = true },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .label = "Listing", .value = "fixture's tools" },
         .{ .arguments_json = "{\"open\":\"fixture\",\"res", .label = "Opening", .value = "fixture" },
         // A streamed skill location reads as the skill's name, never the
         // opaque location.
@@ -2953,7 +2973,8 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Matching", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
-        .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching toolbox", .value = "list files" },
+        .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching", .value = "skills and tools for list files" },
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .label = "Searching", .value = "fixture's tools for echo" },
         .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Opening", .value = "fixture" },
         // A skill's file reads as that file.
         .{ .arguments_json = "{\"open\":\"skill:opaque/location\",\"resource\":\"references/types.md\"}", .label = "Reading skill resource", .value = "references/types.md" },

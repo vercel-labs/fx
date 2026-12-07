@@ -317,6 +317,11 @@ SESSION_LOG_NAMES = (
     # (`"\x66x"`); src/acp declares none.
     r"\bextern\b",
     r"@extern\s*\(",
+    # The build target's store pick, which the sink's case types make once
+    # (`v2` is `noreturn` where a host keeps no session logs). The sink's own
+    # test finds an `is_wasm` pick beside store work in src/acp.
+    r"\bhas_v2_session_store\b",
+    r"\bdurable_sessions\b",
 )
 
 
@@ -581,6 +586,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 "src/core/session/js_host_session_store.zig",
                 # Its JsHostSessionStore reaches the wasm host's snapshot store too.
                 "src/core/session/session_persistence.zig",
+                # The wasm host's wait for its journal, which fx-core.wasm's
+                # entry gives as `acp_runner.Config.journal_flush`.
+                "src/core/hosts/js_host_journal.zig",
             ),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
             "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md R6.6). "
@@ -592,8 +600,8 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "src/acp",
             SESSION_LOG_NAMES,
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink, no @field of its session log, and no host import declared here, so no code holds a "
-            "store past the sink (RULES.md R6.6). Call the sink:",
+            "over the sink, no @field of its session log, no host import declared here, and no pick of the store by "
+            "the build target, which the sink's case types make once (RULES.md R6.6). Call the sink:",
             view="code_and_strings",
             outside_tests=True,
             multiline=True,
