@@ -3129,14 +3129,23 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        /// What a prompt waits for while a switch the person started
+        /// prepares its sign-in: a provider switch or a team switch, read
+        /// from the preparation's own intent. Null with none.
+        fn preparationWait(app: *App) ?wait.Name {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationKind")) return null;
+            return switch (app.auth.providerPreparationKind() orelse return null) {
+                .provider => .switching_provider,
+                .team => .switching_team,
+            };
+        }
+
         pub fn collectPendingPromptCredential(
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
             if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .{ .pending = .switching_provider };
-            }
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -3176,9 +3185,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
             if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .{ .pending = .switching_provider };
-            }
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -3965,10 +3972,14 @@ const TestAuth = struct {
     inventory_refresh_fails: bool = false,
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
-    provider_preparation_pending: bool = false,
+    provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
 
     pub fn providerPreparationPending(self: *const TestAuth) bool {
-        return self.provider_preparation_pending;
+        return self.provider_preparation != null;
+    }
+
+    pub fn providerPreparationKind(self: *const TestAuth) ?auth_runtime.ProviderPreparationKind {
+        return self.provider_preparation;
     }
 
     fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
@@ -5643,17 +5654,23 @@ const StartupCredentialApp = struct {
     }
 };
 
-test "a prompt waits while a provider switch the person started prepares its sign-in" {
-    var app: TestApp = .{};
-    defer app.deinit();
-    app.auth.active_source = null;
-    app.auth.provider_preparation_pending = true;
+test "a prompt waits while a provider or team switch the person started prepares its sign-in, and says which" {
+    const cases = [_]struct { kind: auth_runtime.ProviderPreparationKind, name: wait.Name }{
+        .{ .kind = .provider, .name = .switching_provider },
+        .{ .kind = .team, .name = .switching_team },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.active_source = null;
+        app.auth.provider_preparation = case.kind;
 
-    const switching: PendingPromptCredentialReadiness = .{ .pending = .switching_provider };
-    try std.testing.expectEqual(switching, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
-    try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
-    try std.testing.expect(!app.auth.picker_opened);
-    try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+        const switching: PendingPromptCredentialReadiness = .{ .pending = case.name };
+        try std.testing.expectEqual(switching, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expect(!app.auth.picker_opened);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+    }
 }
 
 test "prompts wait while the launch credential is still loading" {

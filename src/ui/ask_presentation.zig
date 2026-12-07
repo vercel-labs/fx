@@ -636,7 +636,7 @@ const PaintContext = struct {
             .label = thinking_activity_label,
             .shimmer_pos = 0,
             .style = .live,
-            .thinking_blink = true,
+            .thinking_blink = .lit,
         });
     }
 };
