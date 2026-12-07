@@ -581,10 +581,14 @@ fn lookupError(ctx: tool_dispatch.DispatchContext, target: []const u8, err: anye
     };
 }
 
+/// What a toolbox call's row names before its arguments say what it does.
+pub const unnamed_target = toolbox_core.unnamed_opened;
+
 pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
-    // Only a skill has files to read, so these read as the skill tool shows them.
+    // Only a skill has files to read, so these read as the skill tool shows
+    // them. Its own SKILL.md from the start reads as a plain open.
     if (args.get("open") != null and (args.get("resource") != null or args.get("offset") != null)) {
-        return skill_impl.presentation(args);
+        if (skill_impl.presentation(args)) |skill_file| return skill_file;
     }
     if (args.get("run")) |value| if (value == .string) {
         // An MCP tool's row reads as a direct call of it does. A built-in
@@ -600,16 +604,22 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
             .label_arg_default = "tool",
         };
     };
+    // The words of a search or a list name what it looks through
+    // (`toolbox_core.searchTarget`), never the toolbox.
     if (args.get("search")) |value| if (value == .string) {
-        // An empty search of one server lists that server's tools, so its
-        // row names the server.
-        const lists = std.mem.trim(u8, value.string, " \t\r\n").len == 0 and args.get("server") != null;
+        if (toolbox_core.listsServer(args)) return .{
+            .activity_kind = .read,
+            .action_label = "Listing",
+            .completed_action_label = "Listed",
+            .label_arg_kind = .server,
+            .label_arg_default = toolbox_core.unnamed_server_tools,
+        };
         return .{
             .activity_kind = .read,
-            .action_label = "Searching toolbox",
-            .completed_action_label = "Searched toolbox",
-            .label_arg_kind = if (lists) .server else .search,
-            .label_arg_default = "toolbox",
+            .action_label = "Searching",
+            .completed_action_label = "Searched",
+            .label_arg_kind = .search,
+            .label_arg_default = toolbox_core.all_searched,
         };
     };
     if (args.get("open")) |value| if (value == .string) return .{
@@ -617,7 +627,7 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
         .action_label = "Opening",
         .completed_action_label = "Opened",
         .label_arg_kind = .open,
-        .label_arg_default = "toolbox",
+        .label_arg_default = toolbox_core.unnamed_opened,
     };
     return null;
 }
@@ -633,6 +643,27 @@ pub fn isIrreversible(erased: tool_dispatch.ToolInput) bool {
 
 fn decodeForTest(args_json: []const u8) !tool_dispatch.DecodeResult {
     return decode(.{ .allocator = std.testing.allocator }, args_json);
+}
+
+test "a toolbox open or search names what it does, live and done, and never the toolbox" {
+    const cases = [_]struct { args: []const u8, live: []const u8, done: []const u8, kind: tool_dispatch.LabelArgKind }{
+        .{ .args = "{\"search\":\"review\"}", .live = "Searching", .done = "Searched", .kind = .search },
+        .{ .args = "{\"search\":\"echo\",\"server\":\"fixture\"}", .live = "Searching", .done = "Searched", .kind = .search },
+        .{ .args = "{\"search\":\"\",\"server\":\"fixture\"}", .live = "Listing", .done = "Listed", .kind = .server },
+        .{ .args = "{\"open\":\"demo-review\"}", .live = "Opening", .done = "Opened", .kind = .open },
+        .{ .args = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .live = "Opening", .done = "Opened", .kind = .open },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.args, .{});
+        defer parsed.deinit();
+        const shown = presentation(parsed.value.object).?;
+        try std.testing.expectEqualStrings(case.live, shown.action_label);
+        try std.testing.expectEqualStrings(case.done, shown.completed_action_label);
+        try std.testing.expectEqual(case.kind, shown.label_arg_kind);
+        for ([_][]const u8{ shown.action_label, shown.completed_action_label, shown.label_arg_default }) |text| {
+            try std.testing.expect(std.ascii.findIgnoreCase(text, "toolbox") == null);
+        }
+    }
 }
 
 test "toolbox takes exactly one of open, run, or search" {

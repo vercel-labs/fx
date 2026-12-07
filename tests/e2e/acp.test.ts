@@ -7935,6 +7935,9 @@ describe("acp: model-independent", () => {
         const toolCall = (id: string) => toolCalls.find((update) => update.toolCallId === id);
         expect(toolCall("search_http")?._meta.fx.toolCall).toEqual({ internal: true });
         expect(toolCall("select_http")?._meta.fx.toolCall).toEqual({ internal: true });
+        // An editor shows what a search looks through, never the toolbox.
+        expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
+        for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
           internal: false,
