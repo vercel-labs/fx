@@ -32,6 +32,7 @@ from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
     apply_profile,
+    collect_no_merge_functions,
     exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
@@ -51,10 +52,9 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
-from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -403,11 +403,13 @@ def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
 
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
-    if not path.is_file():
-        raise PgsoError(f"{label} does not exist: {path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not path.is_file():
+            raise PgsoError(f"{label} does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read {label}: {error}") from error
     return _mapping(payload, label)
 
@@ -963,10 +965,10 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     shutil.copy2(seed_paths.bitcode, paths.bitcode)
     _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
     startup_exemption = None
+    benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+    if not benchmark_profiles or any(profile is None for profile in benchmark_profiles):
+        raise PgsoError("benchmark training profile is incomplete")
     if startup_scenarios:
-        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
-        if any(profile is None for profile in benchmark_profiles):
-            raise PgsoError("benchmark training profile is incomplete")
         startup_exemption = exempt_cold_startup_functions(
             toolchain,
             paths,
@@ -974,12 +976,19 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
             startup_scenarios,
             benchmark_profiles=benchmark_profiles,
         )
+    no_merge_functions = collect_no_merge_functions(
+        toolchain,
+        paths,
+        benchmark_profiles=benchmark_profiles,
+        startup_scenarios=startup_scenarios,
+    )
     apply_profile(
         toolchain,
         paths,
         identity.bitcode_sha256,
         opt_size_functions=paths.startup_exempt if startup_scenarios else None,
         no_outline_functions=paths.startup_order if startup_scenarios else None,
+        no_merge_functions=no_merge_functions,
     )
     link_candidate(toolchain, paths)
     linked_benchmarks = relink_profile_linked_benchmarks(
@@ -1375,7 +1384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     arguments.corpus,
                     arguments.maximum_shards,
                 )
-                show_result(json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n")
+                show_result(json_result(payload, separators=(",", ":"), sort_keys=True))
                 return 0
             if arguments.command == "train-shard":
                 manifest = run_training_shard(arguments)
@@ -1391,22 +1400,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest = run_aggregate(arguments)
             show_result(f"{manifest}\n")
             return 0
-    except PgsoError as error:
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
         output = getattr(arguments, "output_dir", None)
         if isinstance(output, pathlib.Path):
-            output.mkdir(parents=True, exist_ok=True)
-            failure = output / "failure.json"
-            _write_json(
-                failure,
-                {
-                    "schema_version": 1,
-                    "status": "failed",
-                    "eligible": False,
-                    "command": arguments.command,
-                    "error": str(error),
-                },
-            )
-        show(sys.stderr, f"Distributed PGSO failed: {display(str(error))}\n")
+            try:
+                output.mkdir(parents=True, exist_ok=True)
+                failure = output / "failure.json"
+                _write_json(
+                    failure,
+                    {
+                        "schema_version": 1,
+                        "status": "failed",
+                        "eligible": False,
+                        "command": arguments.command,
+                        "error": str(error),
+                    },
+                )
+            except OSError as write_error:
+                # The error still prints when its record cannot be written.
+                show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
+        show(sys.stderr, f"Distributed PGSO failed: {entry_text(str(error))}\n")
         return 1
 
 

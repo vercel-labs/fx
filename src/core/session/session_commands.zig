@@ -178,6 +178,8 @@ fn postCommitResolutionError(
             .invalid_provider_strict_override,
             .invalid_review_model_override,
             .invalid_permission_mode_override,
+            .invalid_max_agent_steps_override,
+            .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
             .ignored_project_user_only_setting,
@@ -1160,6 +1162,8 @@ pub fn Commands(comptime App: type) type {
             // in the sessions this launch opens later.
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.process_effort_override = null;
+                agent.session_persistence.launch_effort_choice = null;
+                agent.session_persistence.launch_choices.effort = null;
             }
             agent.worker.syncQueuedPromptEffort(agent.effort);
 

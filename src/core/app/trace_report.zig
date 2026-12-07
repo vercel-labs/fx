@@ -106,7 +106,8 @@
 //!   `compaction` problems come from these.
 //! - `interrupted_turn`, only when the last turn was interrupted by the user:
 //!   `in_flight_tool`, `in_flight_args` (masked, the first 1200 bytes),
-//!   `in_flight_args_bytes`, and `completed_tools`, a list of names.
+//!   `in_flight_args_bytes`, and `completed_tools`, a list of names. A
+//!   `web_fetch` call has no `in_flight_args` or `in_flight_args_bytes`.
 //! - `session_title`: `setting`, `title` (masked; left out when there is
 //!   none), and `generation` {`status`, `session`, `model`, `reason`,
 //!   `detail`, `elapsed_ms`}.
@@ -1792,7 +1793,8 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     try r.begin("interrupted_turn");
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
-        if (call.arguments_json.len > 0) {
+        // A web_fetch call keeps no arguments, as a finished one keeps none.
+        if (call.arguments_json.len > 0 and !diagnostics.omitsToolPayloads(call.name)) {
             try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
@@ -6335,8 +6337,12 @@ fn checkSubagentText(fuzzed: []const u8) !void {
     }
 }
 
+/// The most bytes of an input that `fuzzSubagentText` reads. A saved input past it
+/// reads as empty.
+const subagent_task_line_buffer_bytes = 512;
+
 fn fuzzSubagentText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [subagent_task_line_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkSubagentText(buffer[0..len]);
 }
@@ -6354,8 +6360,8 @@ test "trace subagent records stay valid JSON lines and never show part of a plan
     });
 }
 
-test "every saved input of the subagent_task_line fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_task_line);
+test "every saved input of the subagent_task_line fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_task_line, subagent_task_line_buffer_bytes);
 }
 
 test "trace tool calls name why an MCP server refused the parameters" {
@@ -7616,6 +7622,33 @@ test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
     try std.testing.expectEqual(@as(i64, 2), try testInt(problem, "completed_tools"));
 }
 
+test "trace interrupted web_fetch call carries no URL, as a finished web_fetch call carries none" {
+    const urls = [_][]const u8{
+        "{\"url\":\"https://user:pw@host:tok_test_I1/x\"}",
+        "{\"url\":\"http://user:tok_test_I2@example.com/p\"}",
+        "{\"url\":\"https://example.com/p?sig=tok_test_I3&%74oken=tok_test_I4\"}",
+        "{\"url\":\"https://example.com/p?next=https://user:tok_test_I5@other.com/x",
+    };
+    for (urls) |arguments_json| {
+        const history = [_]types.HistoryTurn{.{ .interrupted = .{
+            .user = .{ .text = @constCast("go") },
+            .tool_call = .{ .id = "call_1", .name = "web_fetch", .arguments_json = arguments_json },
+            .completed_tool_names = &.{},
+        } }};
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeInterruptedTurn(&w.records, &history);
+        var trace = try w.trace();
+        defer trace.deinit();
+        try expectNotIn(w.out.written(), "tok_test_");
+        try expectNotIn(w.out.written(), "example.com");
+        const record = try trace.one("interrupted_turn");
+        try std.testing.expectEqualStrings("web_fetch", try testString(record, "in_flight_tool"));
+        try expectAbsent(record, "in_flight_args");
+        try expectAbsent(record, "in_flight_args_bytes");
+    }
+}
+
 test "trace permissions and MCP servers become records with errors masked" {
     const Status = struct {
         name: []const u8,
@@ -8272,8 +8305,12 @@ fn checkReviewAndSetupRecords(input: []const u8) !void {
     try std.testing.expect((try testString(try trace.one("skill_problem"), "path")).len <= line_bound);
 }
 
+/// The most bytes of an input that `fuzzReviewAndSetupRecords` reads. A saved input past it
+/// reads as empty.
+const trace_review_records_buffer_bytes = 2048;
+
 fn fuzzReviewAndSetupRecords(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [trace_review_records_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkReviewAndSetupRecords(buffer[0..len]);
 }
@@ -8290,8 +8327,8 @@ test "trace review and setup records stay valid JSON lines for fuzzed text" {
     });
 }
 
-test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_review_records);
+test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_review_records, trace_review_records_buffer_bytes);
 }
 
 test "trace log tail leaves out a line its read starts inside" {
@@ -8458,8 +8495,12 @@ fn checkTextRoundTrip(input: []const u8) !void {
     if (std.unicode.utf8ValidateSlice(input)) try std.testing.expectEqualStrings(input, try testString(record, "plain"));
 }
 
+/// The most bytes of an input that `fuzzRecordText` reads. A saved input past it
+/// reads as empty.
+const trace_record_text_buffer_bytes = 2048;
+
 fn fuzzRecordText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [trace_record_text_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkTextRoundTrip(buffer[0..len]);
 }
@@ -8476,8 +8517,8 @@ test "trace records stay one valid JSON line for fuzzed text" {
     });
 }
 
-test "every saved input of the trace_record_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_record_text);
+test "every saved input of the trace_record_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_record_text, trace_record_text_buffer_bytes);
 }
 
 test "trace stays well formed with every ring full and a long transcript" {

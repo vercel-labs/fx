@@ -475,6 +475,12 @@ pub const Server = struct {
         return &r.store.current;
     }
 
+    /// fx accepted a tool list of this server at least once: `toolList` is one the server sent, kept across an idle
+    /// stop and a restart until the next one.
+    pub fn hasToolList(r: *const Server) bool {
+        return r.catalog.cache != .none;
+    }
+
     /// How many tools of the list `toolList` returns fx left out, by reason; empty for a list that kept every tool and
     /// for a server that listed none. A refused newer list leaves it as it was, like the list it describes.
     pub fn droppedTools(r: *const Server) tools.Dropped {
@@ -618,6 +624,16 @@ pub const Server = struct {
     pub fn revocationAnswer(r: *const Server) ?u16 {
         if (r.stdio) return null;
         return r.auth.revocationAnswer();
+    }
+
+    /// Why the login was lost, in the words an `auth_required` gives: the
+    /// refresh the token endpoint refused, else the 401 that refused the
+    /// token. Nothing for a stdio server, or a login dropped for no refusal,
+    /// as by a sign-out.
+    pub fn lostLogin(r: *const Server) @FieldType(Event, "auth_required") {
+        if (r.stdio) return .{ .step_up = false };
+        const refused = r.auth.lastRefusal();
+        return .{ .step_up = false, .refused = refused, .rejected = if (refused != null) null else r.auth.rejection() };
     }
 
     /// Writes the sign-in credential for the host to keep securely,

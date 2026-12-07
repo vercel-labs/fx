@@ -156,6 +156,16 @@ class PgsoCliTests(unittest.TestCase):
         self.assertTrue(payload["eligible"])
         self.assertEqual("passed", payload["status"])
 
+    def test_read_only_reporting_refuses_a_manifest_that_is_not_utf_8(self) -> None:
+        # The gate of #4661: UnicodeDecodeError was not caught, so `report`
+        # ended in a traceback.
+        output = self.root / "output"
+        output.mkdir()
+        (output / "manifest.json").write_bytes(b"\xff{}")
+
+        with self.assertRaisesRegex(PgsoError, "could not read PGSO manifest: "):
+            load_read_only_manifest(output)
+
     def test_read_only_reporting_rejects_failed_or_incomplete_evidence(self) -> None:
         output = self.root / "output"
         output.mkdir()
@@ -252,10 +262,19 @@ class PgsoCliTests(unittest.TestCase):
             output.write_bytes(b"profile")
             return 0
 
-        def write_profile_use_ir(_toolchain, paths, _sha, *, opt_size_functions, no_outline_functions):
+        def write_profile_use_ir(
+            _toolchain,
+            paths,
+            _sha,
+            *,
+            opt_size_functions,
+            no_outline_functions,
+            no_merge_functions=None,
+        ):
             # macOS has no startup exemption, so nothing gets optsize or is kept out of outlining.
             self.assertIsNone(opt_size_functions)
             self.assertIsNone(no_outline_functions)
+            self.assertIsNone(no_merge_functions)
             paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
 
         def link_candidate(_toolchain, paths):

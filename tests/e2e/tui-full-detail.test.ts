@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { onlySessionId } from "./saved-sessions";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { stdoutFrames } from "./render-lab/tape";
@@ -13,7 +13,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
   hasEmptyComposer,
 } = await import("./tmux-helpers");
 
-const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
+const { FX_BIN } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 // The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
 const HINT = "esc close · pgup/pgdn scroll";
@@ -229,7 +229,7 @@ describe("Ctrl+O full detail", () => {
     ]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await ask(session, "List the folder", "Done: two lines.");
       await ask(session, "And once more?", "Second answer.");
       const live = await fullDetail(session);
@@ -238,7 +238,7 @@ describe("Ctrl+O full detail", () => {
       // The same details, in the same places, after quitting and resuming,
       // and each prompt keeps the time it was sent.
       await session.kill();
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       const resumed = await fullDetail(session);
       expectTwoTurns(resumed);
       const [liveTimes, resumedTimes] = [promptTimes(live), promptTimes(resumed)];
@@ -263,14 +263,14 @@ describe("Ctrl+O full detail", () => {
     ]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Stop me midway");
       await session.waitForPane(() => opened, TIMEOUT);
       const live = await fullDetail(session);
       await session.kill();
       // The resume comes well after the prompt, so its time can't pass for it.
       await Bun.sleep(3_000);
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       const resumed = await fullDetail(session);
       expectInOrder(resumed, [["┃ Stop me midway"], ["Checking the folder."], [MODEL, "in 120", "out 18", genId(4)], ["Ran", "printf"]]);
       const [sent, shown] = [promptTimes(live)[0]!, promptTimes(resumed)[0]!];
@@ -285,7 +285,7 @@ describe("Ctrl+O full detail", () => {
     const env = setup([rateLimited(), textReply("Recovered answer.", 90, 4, genId(7))]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await ask(session, "Try the flaky route", "Recovered answer.");
       const rows = await fullDetail(session);
       expectNoClutter(rows);
@@ -317,7 +317,7 @@ describe("Ctrl+O full detail", () => {
       rows.filter((row) => / · (retrying \(try|recovered on try)|Error · |^ {4}gateway · /.test(row)).map((row) => row.replace(/\d\d:\d\d:\d\d/, "T"));
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await ask(session, "Try the blocked route", "Recovered answer.");
       const live = await fullDetail(session);
       expectNoClutter(live);
@@ -334,7 +334,7 @@ describe("Ctrl+O full detail", () => {
       expect(live.filter((row) => row.includes("recovered on try"))).toHaveLength(1);
       expect(live.some((row) => row.includes("Error ·"))).toBe(false);
       await session.kill();
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       expect(callRows(await fullDetail(session))).toEqual(callRows(live));
     } finally {
       await session?.kill();
@@ -360,7 +360,7 @@ describe("Ctrl+O full detail", () => {
     const hintRow = `    gateway · ${MODEL} · unavailable · server asked to wait 1 s · no gen ID returned`;
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Retry, then die");
       await session.waitForText("retrying (try 2)", TIMEOUT);
       const deadline = Date.now() + TIMEOUT;
@@ -373,7 +373,7 @@ describe("Ctrl+O full detail", () => {
       expect(live.filter((row) => row === hintRow)).toHaveLength(1);
       process.kill(session.processPid(), "SIGKILL");
       await session.kill();
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       await session.waitForPane((pane) => pane.includes("Answered after the crash.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       const resumed = await fullDetail(session);
       // The same row, at the same time, and the resumed try that answered.
@@ -395,7 +395,7 @@ describe("Ctrl+O full detail", () => {
     const env = setup([unavailable, textReply("must not send", 1, 1, genId(11))]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
@@ -405,7 +405,7 @@ describe("Ctrl+O full detail", () => {
       expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"]]);
       expect(live.some((row) => row.includes("retrying (try"))).toBe(false);
       await session.kill();
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
     } finally {
       await session?.kill();
@@ -422,7 +422,7 @@ describe("Ctrl+O full detail", () => {
     const env = setup([blocked(), blocked(), blocked(), blocked()]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Block me four times");
       await session.waitForText("press Esc and rephrase", TIMEOUT);
       // At fx's question, one Esc ends the turn.
@@ -438,7 +438,7 @@ describe("Ctrl+O full detail", () => {
         ["▪ Cancelled"],
       ]);
       await session.kill();
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
     } finally {
       await session?.kill();
@@ -459,7 +459,7 @@ describe("Ctrl+O full detail", () => {
     writeFileSync(join(skill, "SKILL.md"), "---\nname: \"\"\n---\nbody\n");
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
@@ -483,7 +483,7 @@ describe("Ctrl+O full detail", () => {
     const env = setup([toolOnlyStep("run_1", "printf quiet", genId(5)), anonymousReply("Answered without an ID.")]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await ask(session, "Run it quietly", "Answered without an ID.");
       const rows = await fullDetail(session);
       expectNoClutter(rows);
@@ -508,7 +508,7 @@ describe("Ctrl+O full detail", () => {
     try {
       // With color the detail rows are gray, so fx writes their spaces too;
       // without it, a space at a row's end is never written on any build.
-      session = await start(shellQuote(binary), env.workspace, { ...env.env, NO_COLOR: undefined, FX_RECORD: tapePath });
+      session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, NO_COLOR: undefined, FX_RECORD: tapePath });
       await ask(session, "Answer without an ID", "Answered without an ID.");
       // At 11 columns a detail row has 7 columns after its 4-column indent.
       // "gen ID " fills them, and "returned" is longer than any row, so the
@@ -539,7 +539,7 @@ describe("Ctrl+O full detail", () => {
     const env = setup([serverError(), textReply("Second try worked.", 30, 3, genId(8))]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await ask(session, "Try the broken route", "Second try worked.");
       const rows = await fullDetail(session);
       expectNoClutter(rows);
@@ -556,7 +556,7 @@ describe("Ctrl+O full detail", () => {
     const env = setup([stalledReply("PARTIAL_ANSWER_BEFORE_ESC\n\n")]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Start and stop");
       await session.waitForText("PARTIAL_ANSWER_BEFORE_ESC", TIMEOUT);
       await session.sendKeys("Escape");
@@ -566,7 +566,7 @@ describe("Ctrl+O full detail", () => {
       const order = [["┃ Start and stop"], ["PARTIAL_ANSWER_BEFORE_ESC"], [MODEL, "cancelled"]];
       expectInOrder(await fullDetail(session), order);
       await session.kill();
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       expectInOrder(await fullDetail(session), order);
     } finally {
       await session?.kill();
@@ -582,7 +582,7 @@ describe("Ctrl+O full detail", () => {
       ]);
       let session: Session | undefined;
       try {
-        session = await start(shellQuote(binary), env.workspace, env.env, width);
+        session = await start(shellQuote(FX_BIN), env.workspace, env.env, width);
         await ask(session, "List the folder", "Done: two lines.");
         const rows = await fullDetail(session);
         expectNoClutter(rows);
@@ -602,7 +602,7 @@ describe("Ctrl+O full detail", () => {
     ]);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env, 100);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env, 100);
       await ask(session, "List the folder", "Done: two lines.");
       const rows = await fullDetail(session);
       const first = rows.findIndex((row) => row.startsWith("┃ List the folder"));
@@ -661,12 +661,12 @@ describe("Ctrl+O full detail", () => {
     const f = createConfiguredProviderFixture(reply);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), f.workspace, f.env);
+      session = await start(shellQuote(FX_BIN), f.workspace, f.env);
       await ask(session, "Answer from the local provider", "LOCAL_PROVIDER_REPLY");
       const order = [["┃ Answer from the local provider"], ["LOCAL_PROVIDER_REPLY"], ["local-model", "in 12", "out 3", "chatcmpl-FDX42"]];
       expectInOrder(await fullDetail(session), order);
       await session.kill();
-      session = await start(`${shellQuote(binary)} --resume ${onlySessionId(f.home)}`, f.workspace, f.env);
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(f.home)}`, f.workspace, f.env);
       expectInOrder(await fullDetail(session), order);
     } finally {
       await session?.kill();
@@ -684,7 +684,7 @@ describe("Ctrl+O full detail", () => {
     const env = setup(responses);
     let session: Session | undefined;
     try {
-      session = await start(shellQuote(binary), env.workspace, env.env, 120, 90);
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env, 120, 90);
       await session.sendText("Run the six steps");
       // Open and close Ctrl+O over and over while the steps' calls settle.
       for (let round = 0; round < 200; round += 1) {

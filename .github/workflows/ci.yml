@@ -182,6 +182,9 @@ jobs:
       - name: Check session log writer boundary
         run: ./scripts/check-session-log-writer-boundary.sh
 
+      - name: Check session store boundary
+        run: ./scripts/check-session-store-boundary.sh
+
       - name: Check gateway routing boundary
         run: ./scripts/check-gateway-routing-boundary.sh
 
@@ -196,6 +199,9 @@ jobs:
 
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
+
+      - name: Check capability resolver boundary
+        run: ./scripts/check-capability-resolver-boundary.sh
 
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
@@ -244,7 +250,7 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/tui_close/check.sh design-a design-b mutant-a-early-uninstall mutant-a-minimal-handler
 
       - name: Model-check CLI hang-up
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b effects-design-a effects-current
 
       - name: Model-check the terminal lifecycle
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/terminal/check.sh TerminalLifecycle
@@ -1766,6 +1772,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-capability-resolver-boundary.sh
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
@@ -1780,6 +1787,7 @@ jobs:
             scripts/check-recovery-boundary.sh
             scripts/check-request-door-boundary.sh
             scripts/check-session-log-writer-boundary.sh
+            scripts/check-session-store-boundary.sh
             scripts/check-team-readiness-boundary.sh
             scripts/check-thread-start-boundary.sh
             scripts/check-tmux-door-boundary.sh

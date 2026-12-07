@@ -67,6 +67,56 @@ class LlvmCase(unittest.TestCase):
         ).stdout
 
 
+class LlvmLibraryErrorTests(unittest.TestCase):
+    def test_a_library_that_is_not_libllvm_is_one_error_line_not_a_traceback(self) -> None:
+        # The gate of #4681: a missing symbol raised AttributeError, which
+        # main did not catch, so the run ended in a traceback.
+        import ctypes.util
+
+        libc = ctypes.util.find_library("c")
+        if libc is None:
+            self.skipTest("no C library to load")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", libc, "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(1, len(result.stderr.splitlines()), result.stderr)
+        self.assertIn("has no LLVMContextCreate", result.stderr)
+
+    def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
+        # The gate of #4681: str(path).encode() raised UnicodeEncodeError for
+        # a path that is not UTF-8.
+        from scripts.pgso import ir_size
+
+        seen: list[bytes] = []
+        llvm = object.__new__(ir_size.Llvm)
+        llvm.ContextCreate = lambda: object()
+        llvm.CreateMemBuf = lambda path, _buf, _msg: seen.append(path) or 1
+        llvm.WriteBC = lambda _mod, path: seen.append(path) or 1
+        with self.assertRaises(ir_size.PassError):
+            llvm.load(pathlib.Path("/tmp/in\udcff.bc"))
+        with self.assertRaises(ir_size.PassError):
+            llvm.save(object(), pathlib.Path("/tmp/out\udcff.bc"))
+        self.assertEqual([b"/tmp/in\xff.bc", b"/tmp/out\xff.bc"], seen)
+
+    def test_a_functions_list_that_is_not_utf_8_is_a_pass_error(self) -> None:
+        # The gate of #4691: no-outline and opt-size read the list as UTF-8
+        # and a UnicodeDecodeError ended the run in a traceback.
+        from scripts.pgso import ir_size
+
+        with tempfile.TemporaryDirectory() as tmp:
+            functions = pathlib.Path(tmp) / "functions.txt"
+            functions.write_bytes(b"main\n\xff\n")
+            for name, run in (("no-outline", ir_size.no_outline), ("opt-size", ir_size.opt_size)):
+                with self.subTest(name), self.assertRaises(ir_size.PassError) as raised:
+                    run(object(), pathlib.Path(tmp) / "in.bc", pathlib.Path(tmp) / "out.bc", functions)
+                self.assertIn("is not UTF-8", str(raised.exception))
+
+
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 21 with libLLVM is not installed")
 class IrSizeTests(LlvmCase):
     def test_error_union_return_copy_becomes_one_code_store(self) -> None:
@@ -760,6 +810,52 @@ class OverlayConstantTests(LlvmCase):
         self.assertIn("@big_a = internal unnamed_addr constant", ir)
         self.assertIn("[ptr @big_a]", ir)
         self.assertEqual({"big_b", "small", "none"}, set(_blob_layout(ir)[1]))
+
+
+
+class IrSizeErrorTests(unittest.TestCase):
+    def test_an_error_names_the_library_path_escaped(self) -> None:
+        # The gate of #4664: the pipeline copies this script's stderr to the
+        # terminal, and the error printed the --libllvm path raw.
+        with tempfile.TemporaryDirectory() as tmp:
+            library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(library), "sparse-constants", str(pathlib.Path(tmp) / "in.bc"), str(pathlib.Path(tmp) / "out.bc")],
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertTrue(result.stderr.startswith("ir_size: "), result.stderr)
+        self.assertIn("lib\\x1b]0;t\\x07\\u202e.so", result.stderr)
+        for raw in ("\x1b", "\x07", "\u202e"):
+            self.assertNotIn(raw, result.stderr)
+
+    def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
+        # The gate of #4681: display_text kept the line break, so a path could
+        # print a second line that looks like the pipeline's own.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", f"{tmp}/a\n[pgso] fake line", "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(1, len(result.stderr.splitlines()), result.stderr)
+        self.assertIn("a\\x0a[pgso] fake line", result.stderr)
+
+    def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # anywhere in a line.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", f"{tmp}/x ##[add-mask]lib.so", "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertNotIn("##[", result.stderr)
+        self.assertIn("x ##\\x5badd-mask]lib.so", result.stderr)
 
 
 if __name__ == "__main__":
@@ -2971,3 +3067,24 @@ class TailMergeStringsTests(LlvmCase):
         for kept in ("@s_as1 =", "@s_noalign =", "@s_gep_cmp =", "@s_gep_p2i =", "@s_sel_cmp =", "@s_phi_cmp ="):
             self.assertIn(kept, cleaned)
 
+
+class IrSizeJsonOutputTests(unittest.TestCase):
+    def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4753: the pipeline copies this script's stdout
+        # to the CI log, and dropped-outputs puts bitcode function names in
+        # its JSON summary, which json.dumps leaves with "##[" in it.
+        import contextlib
+        import io
+        from unittest import mock
+
+        from scripts.pgso import ir_size
+
+        summary = {"instances": ["f ##[add-mask]secret", "g\n::error::forged ##[error]x"], "count": 2}
+        stdout = io.StringIO()
+        with mock.patch.object(ir_size, "Llvm", lambda path: object()), mock.patch.object(ir_size, "dropped_outputs", lambda llvm, source: summary):
+            with contextlib.redirect_stdout(stdout):
+                self.assertEqual(0, ir_size.main(["--libllvm", "lib.so", "dropped-outputs", "in.bc"]))
+        shown = stdout.getvalue()
+        self.assertNotIn("##[", shown)
+        self.assertEqual(1, len(shown.splitlines()), shown)
+        self.assertEqual(summary, json.loads(shown))

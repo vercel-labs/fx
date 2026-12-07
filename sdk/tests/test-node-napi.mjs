@@ -38,6 +38,7 @@ const scripts = [
   "test-browser-import.mjs",
   "test-agent-bootstrap.mjs",
   "test-agent-step-limit.mjs",
+  "test-agent-model-text.mjs",
   "test-agent-effort.mjs",
   "test-agent-fast.mjs",
   "test-agent-ultrafast-options.mjs",

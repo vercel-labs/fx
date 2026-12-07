@@ -1090,10 +1090,11 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A prompt submitted while a /fast check waits is held with the check (R2.1): nothing reaches the gateway until the
-// check is applied, and then it is sent once, with the setting the check allowed. The fake gateway's request body
-// shows the speed, so the test checks what the model actually receives.
+// check is applied, and then it is sent once, with the setting the check allowed. A second prompt sent meanwhile
+// waits behind it and goes in the same request. The fake gateway's request body shows the speed, so the test checks
+// what the model actually receives.
 test.skipIf(!tmuxAvailable())(
-  "a prompt submitted while a /fast hook check waits is sent once the check allows it, with fast mode on",
+  "a prompt submitted while a /fast hook check waits is sent once the check allows it, with fast mode on and the prompt sent after it",
   async () => {
     const fixture = makeFixture();
     const gate = join(fixture.workspace, "fast-prompt-gate-open");
@@ -1111,15 +1112,67 @@ test.skipIf(!tmuxAvailable())(
     await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
     // The prompt stays on screen and nothing reaches the gateway while the check waits.
     expect(await session.capturePane()).toContain("held prompt waits for the check");
-    // A second submit while one is held stays in the composer, as a held credential submit keeps its text (R2.1).
+    // A second prompt sent while one is held leaves the composer and waits behind it as a queued row (R3.8).
     await session.sendText("second prompt");
-    await session.waitForText("second prompt", 3_000);
+    await session.waitForText("┋ second prompt", 3_000);
+    expect(await session.capturePane()).not.toMatch(/^┃ second prompt/m);
     expect(gateway.requestCount()).toBe(0);
 
     writeFileSync(gate, "");
     await session.waitForText("held answer", TIMEOUT);
+    // The second prompt joins the first one's turn, so one request carries both, in the order they were sent.
     expect(gateway.requestCount()).toBe(1);
-    expect(requestSpeed(gateway.requests[0]!.body)).toBe("fast");
+    const body = gateway.requests[0]!.body;
+    expect(body.indexOf("held prompt waits for the check")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("held prompt waits for the check")).toBeLessThan(body.indexOf("second prompt"));
+    expect(requestSpeed(body)).toBe("fast");
+  },
+  TEST_TIMEOUT,
+);
+
+// A full list of prompts held behind a waiting one takes only a few rows (`src/ui/footer/render_input.zig`
+// max_banner_messages), so in 120x40 the waiting prompt's card and the cap notice stay on screen and in the scrollback.
+test.skipIf(!tmuxAvailable())(
+  "a full list of held prompts shows its newest few and a count, and the card and the cap notice stay",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "tall-gate-open");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const { session, gateway } = await launchFastCapable(
+      fixture,
+      [fakeGatewayFinalText("tall answer 1"), fakeGatewayFinalText("tall answer 2")],
+      { FX_TRACE_LOG: trace },
+    );
+    await session.waitForText("full access ·", TIMEOUT);
+
+    await session.sendText("/fast");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    await session.sendText("tall first");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    const cap = 64;
+    for (let i = 1; i <= cap; i++) await session.sendText(`row-${String(i).padStart(2, "0")}`);
+    await session.waitForText("┋ row-64", TIMEOUT);
+    // One more than the cap stays in the composer, and its notice shows.
+    await session.sendText("one too many");
+    const notice = `${cap} prompts already wait behind one that has not started, so this one stays in the composer.`;
+    const held = await session.waitForPane((pane) => pane.includes(notice), TIMEOUT);
+    expect(held).toContain("┃ tall first");
+    expect(held).toMatch(/┋ … \d+ more queued/);
+    expect(held).toContain("┋ row-64");
+    expect(held).not.toContain("┋ row-01");
+    const rows = held.split("\n");
+    const count = rows.findIndex((row) => /┋ … \d+ more queued/.test(row));
+    expect(rows.findIndex((row) => row.includes("┃ tall first"))).toBeLessThan(count);
+    expect(rows.findIndex((row) => row.includes(notice))).toBeLessThan(count);
+    expect(gateway.requestCount()).toBe(0);
+
+    writeFileSync(gate, "");
+    await session.waitForText("tall answer 1", TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).toContain("┃ tall first");
+    expect(scrollback).toContain(notice);
   },
   TEST_TIMEOUT,
 );
@@ -1257,6 +1310,56 @@ test.skipIf(!tmuxAvailable())(
       const gone = await Promise.race([hookGone, bounded]);
       clearTimeout(timer);
       expect(gone).toBe(true);
+    } finally {
+      if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// The trace lines, from the start, that name each exit step.
+function exitTraceLines(tracePath: string): string[] {
+  return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[shutdown]") || line.includes("[hooks]"));
+}
+
+test.skipIf(!tmuxAvailable())(
+  "/quit with a SessionEnd hook that waits: the trace names the session close step before the hook ends, and the steps after the last stage",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "session-end-quit.pid");
+    const tracePath = join(fixture.root, "exit-trace.log");
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; exec sleep 30`));
+    await trust(fixture, "end-holder");
+    shell = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("first answer")], { models: () => catalog }),
+      { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "shutdown,hooks" },
+    );
+    const { session } = shell;
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForText("first answer", TIMEOUT);
+
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    try {
+      const lines = exitTraceLines(tracePath);
+      const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
+      expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
+      expect(stepBegins[1]).toContain("stage_begin name=terminal_release");
+      const released = lines.findIndex((line) => line.includes("stage name=terminal_released"));
+      expect(released).toBeGreaterThan(lines.indexOf(stepBegins[1]!));
+      const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
+      const hookEnd = lines.findIndex((line) => line.includes("[hooks]") && line.includes("end-holder"));
+      const closed = lines.findIndex((line) => line.includes("stage name=transcript_loads_stopped"));
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(hookEnd).toBeGreaterThan(begin);
+      expect(closed).toBeGreaterThan(hookEnd);
+      const complete = lines.findIndex((line) => line.includes("stage name=complete"));
+      expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_written"))).toBeGreaterThan(complete);
+      expect(lines.at(-1)).toContain("exit_ready");
     } finally {
       if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
     }

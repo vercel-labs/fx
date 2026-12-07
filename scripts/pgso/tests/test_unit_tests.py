@@ -219,6 +219,53 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(("failed", "passed"), (first["status"], retry["status"]))
         self.assertIn("reached unreachable code", first["stderr"])
 
+    def test_the_retry_warning_shows_a_test_name_escaped_on_one_line(self) -> None:
+        # The deep review of #4639: the names come from the run's stderr and
+        # went into the annotation raw.
+        marker = self.root / "first-run-done"
+        binary = self.write_executable(
+            "fx-test",
+            "import os, pathlib, sys\n"
+            f"marker = pathlib.Path({str(marker)!r})\n"
+            "if not marker.exists():\n"
+            "    marker.touch()\n"
+            "    sys.stderr.write('1/2 a...OK\\n2/2 b\\x1b[2J\\u202ec...FAIL (TestExpectedEqual)\\n1 passed; 0 skipped; 1 failed.\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.stderr.write('1/2 a...OK\\n2/2 b...OK\\nAll 2 tests passed.\\n')",
+        )
+
+        summary, stdout = self.run_tests_capturing_stdout(binary)
+
+        self.assertTrue(summary["retried"])
+        self.assertIn("::warning title=Unit tests passed only on retry::b\\x1b[2J\\u202ec", stdout.splitlines())
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("\u202e", stdout)
+
+    def test_the_retry_warning_shows_the_first_error_escaped_when_no_test_name_was_read(self) -> None:
+        # The deep review of #4661: with no failed test names, the warning
+        # shows the first run's error, which names outside text, such as a
+        # path, and this branch had no test.
+        from unittest import mock
+
+        runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(unit_tests, "_run_once", run_once), contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+
+        self.assertTrue(summary["retried"])
+        self.assertEqual([], summary["first_attempt"]["failed_tests"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::fx-test\\x1b[2J ended\\x0aearly \\u202epath ##\\x5badd-mask]x"], warnings)
+        for raw in ("\x1b", "\u202e"):
+            self.assertNotIn(raw, stdout.getvalue())
+
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
         binary = self.write_executable(
@@ -332,6 +379,15 @@ sys.stderr.write(
 )
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         )
+        ir_merge_similar = self.write_executable(
+            "ir_merge_similar.py",
+            f"""import json, pathlib, sys
+args = sys.argv[3:]
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("merge-similar-cold " + " ".join(args) + "\\n")
+pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdemerged")
+print(json.dumps({{"pass": "merge-similar-cold"}}))""",
+        )
         libllvm = self.root / "libLLVM.so"
         libllvm.write_bytes(b"libllvm")
         toolchain = types.SimpleNamespace(
@@ -341,6 +397,7 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
             llvm_link=llvm_link,
             llvm_nm=llvm_nm,
             ir_size=ir_size,
+            ir_merge_similar=ir_merge_similar,
             libllvm=libllvm,
             tools=linux.Tools(ld_lld=ld_lld, readelf=self.root / "llvm-readelf"),
             platform=linux.ARM64,
@@ -354,9 +411,11 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
         self.assertEqual({"pass": "tail-merge-strings"}, passes["tail-merge-strings"])
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
+        self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
         lines = actions.read_text().splitlines()
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,

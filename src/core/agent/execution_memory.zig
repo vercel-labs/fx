@@ -672,29 +672,39 @@ const ArgumentRedactionPolicy = struct {
 /// for every host, and ACP replay. Persisted history keeps arguments
 /// verbatim; only display surfaces mask. Each string is masked on its own,
 /// so valid JSON stays valid. Text deeper than any JSON fx writes
-/// (`json_depth.stringify_max_depth`) is masked as text, so the walk stays
-/// shallow.
+/// (`json_depth.stringify_max_depth`), or that does not parse, is masked as
+/// text (`maskUnreadArguments`), so the walk stays shallow.
 pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
 ) Allocator.Error![]u8 {
-    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return maskTextForDisplay(alloc, arguments_json);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return maskTextForDisplay(alloc, arguments_json),
-    };
-    defer parsed.deinit();
-
     const policy = ArgumentRedactionPolicy{
         .web_fetch = std.mem.eql(u8, tool_name, "web_fetch"),
     };
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return maskUnreadArguments(alloc, policy, arguments_json);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return maskUnreadArguments(alloc, policy, arguments_json),
+    };
+    defer parsed.deinit();
+    if (policy.web_fetch and parsed.value != .object) return maskUnreadArguments(alloc, policy, arguments_json);
+
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
+}
+
+/// Arguments that are not a JSON value fx writes, or for web_fetch not an
+/// object. No reader can tell a web_fetch call's URL in them, so none of
+/// them shows: they show as one JSON string, as `url_reader` shows a URL it
+/// cannot read. Other text is masked as text.
+fn maskUnreadArguments(alloc: Allocator, policy: ArgumentRedactionPolicy, arguments_json: []const u8) Allocator.Error![]u8 {
+    if (policy.web_fetch) return alloc.dupe(u8, "\"" ++ url_reader.unreadable_text ++ "\"");
+    return maskTextForDisplay(alloc, arguments_json);
 }
 
 fn writeRedactedJsonValue(
@@ -1064,6 +1074,28 @@ test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeD
     }
 }
 
+test "redactToolArgumentsJson shows none of a web_fetch call's arguments that do not parse, since no reader can read its URL from them" {
+    const alloc = std.testing.allocator;
+    const depth = json_depth.stringify_max_depth + 1;
+    const arguments = [_][]const u8{
+        "{\"url\":\"https://user:pw@host:tok_test_M1/x\"",
+        "{\"url\":\"http://user:tok_test_M2@example.com/p\",",
+        "{\"url\":\"https:\\/\\/user:tok_test_M3@example.com\\/p\"",
+        "{\"url\":\"https://example.com/p?next=https://user:tok_test_M4@other.com/x",
+        "[\"https://user:tok_test_M5@example.com/p\"]",
+        text_utils.repeat("[", depth) ++ "\"http://user:tok_test_M6@example.com/p\"" ++ text_utils.repeat("]", depth),
+    };
+    for (arguments) |raw| {
+        const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+        defer alloc.free(redacted);
+        try std.testing.expectEqualStrings("\"[redacted URL]\"", redacted);
+    }
+    // Other tools' text that does not parse is masked as text, as before.
+    const shell = try redactToolArgumentsJson(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777");
+    defer alloc.free(shell);
+    try std.testing.expectEqualStrings("{\"command\":\"API_KEY=[redacted]", shell);
+}
+
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {
     const alloc = std.testing.allocator;
     const arguments_json =
@@ -1174,7 +1206,7 @@ test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and
 
     const malformed = try redactToolArgumentsJson(std.testing.allocator, "web_fetch", "{not json");
     defer std.testing.allocator.free(malformed);
-    try std.testing.expectEqualStrings("{not json", malformed);
+    try std.testing.expectEqualStrings("\"[redacted URL]\"", malformed);
 }
 
 test "redactToolArgumentsJson masks arguments deeper than fx writes as text, without walking them" {

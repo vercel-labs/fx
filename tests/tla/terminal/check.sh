@@ -42,6 +42,8 @@ ShellSnapshot ShellSnapshot-shared_command_epoch AdmissionUsesCurrentEpoch -dead
 ShellSnapshot ShellSnapshot-notice_repeat NoticeOncePerEpisode -deadlock
 ShellSnapshot ShellSnapshot-clear_dirty_late FreshWhenClean -deadlock
 ShellSnapshot ShellSnapshot-keep_broken NoReuseOfBroken -deadlock
+ShellSnapshot ShellSnapshot-auto_without_names AutoRunsOnCheckedNames -deadlock
+ShellSnapshot ShellSnapshot-auto_no_recheck AutoRunsOnCheckedNames -deadlock
 ShellSnapshot ShellSnapshot-one_session-reload_per_command DotfilesPaidOnce -deadlock
 ShellSnapshot ShellSnapshot-one_session-no_single_flight SingleFlight -deadlock
 ShellSnapshot ShellSnapshot-one_session-free_while_leased NoUseAfterFree -deadlock

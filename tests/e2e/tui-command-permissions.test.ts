@@ -3,7 +3,6 @@ import { EventEmitter } from "node:events";
 import { processAlive } from "./process-alive";
 import {
   execFileSync,
-  spawn as nodeSpawn,
   type ChildProcess,
 } from "node:child_process";
 import {
@@ -22,6 +21,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
 import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -43,6 +43,7 @@ import {
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
+const GATEWAY_KEY = "fake-command-permission-key";
 const COMMAND_APPROVAL_PROMPT = "Would you like to run the following command?";
 const MANAGE_SUBAGENT_PROGRESS = "Managing subagent\n";
 
@@ -647,7 +648,7 @@ function gatewayEnv(
 ) {
   return {
     HOME: root.home,
-    AI_GATEWAY_API_KEY: "fake-command-permission-key",
+    AI_GATEWAY_API_KEY: GATEWAY_KEY,
     VERCEL_OIDC_TOKEN: undefined,
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -3057,6 +3058,69 @@ describe("effect-aware command permissions", () => {
       expect(report.problems("network_call").map((problem) => (problem.call as { status?: number }).status)).toContain(400);
       expect(report.one("problems").count).toBeGreaterThan(0);
       expect(statSync(reportPath).mode & 0o077).toBe(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps no key from a Gateway 400 that quotes it in its schema fields",
+    async () => {
+      const root = createIsolatedRoot();
+      const key = GATEWAY_KEY;
+      const gateway = startFakeGateway([
+        new Response(
+          JSON.stringify({
+            error: {
+              message: `Invalid input: expected string, received ${key}`,
+              param: ["prompt", 0, key],
+              received: key,
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      ]);
+      const stderrPath = join(root.root, "stderr.log");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Trigger the gateway schema diagnostic.");
+      await activeSession.waitForText("The provider rejected this request", TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin"
+          ? "Clipboard copy failed"
+          : "Trace saved at",
+        TIMEOUT,
+      );
+      const report = readTraceReport(latestTraceReportPath(root.root));
+
+      expect(gateway.requests).toHaveLength(1);
+      const refused = report.all("network_call").filter((call) => call.status === 400);
+      expect(refused).toHaveLength(1);
+      // The schema is made from the masked body, so the key reads as `_`.
+      expect(refused[0]!.gateway_schema).toBe("path=prompt.0._ expected=string received=_");
+      const strings = (value: unknown): string[] =>
+        typeof value === "string" ? [value] : value !== null && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
+      expect(report.records.flatMap(strings).filter((text) => text.includes(key))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await activeSession.sendText("/quit");
@@ -5648,8 +5712,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         { classifierResponses: [() => heldClassifier] },
       );
       const tracePath = join(root.root, "trace.log");
-      const child = nodeSpawn(
-        FX_BIN,
+      const child = spawnFx(
         ["ask", "--quiet", "--json", "--no-save", "Run the classifier cancellation fixture."],
         {
           cwd: root.workspace,
@@ -6428,7 +6491,7 @@ class AcpClient {
   }
 
   static create(cwd: string, env: Record<string, string | undefined>) {
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv(fxChildEnv({ ...env, NO_COLOR: "1" })),
       stdio: ["pipe", "pipe", "pipe"],

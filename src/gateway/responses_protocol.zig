@@ -2262,11 +2262,15 @@ test "Responses text finalization releases state on allocation failure" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
+/// The most bytes of an input that the `responses_text` fuzz function reads,
+/// the first part of its buffer. A saved input past it reads as empty.
+const responses_text_buffer_bytes = 256;
+
 test "Responses text finalization fuzzes chunking and capture boundaries" {
     const Probe = struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
             var buffer: [262]u8 = undefined;
-            const len: usize = @intCast(smith.slice(buffer[0..256]));
+            const len: usize = @intCast(smith.slice(buffer[0..responses_text_buffer_bytes]));
             for (buffer[0..len]) |*byte| byte.* = 32 + byte.* % 95;
             const split = if (len == 0) 0 else buffer[0] % (len + 1);
             const separator: []const u8 = if (len == 0) "" else "\n\n";
@@ -2285,8 +2289,8 @@ test "Responses text finalization fuzzes chunking and capture boundaries" {
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "a", "two chunks", "capture limit is not receipt progress" }) ++ @import("fuzz_corpus").responses_text.*) });
 }
 
-test "every saved input of the responses_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").responses_text);
+test "every saved input of the responses_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").responses_text, responses_text_buffer_bytes);
 }
 
 test "Responses captures assistant commentary phase" {

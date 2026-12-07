@@ -35,7 +35,7 @@ from scripts.pgso.pipeline import (
     emit_bitcode,
     rewrite_sparse_constants,
 )
-from scripts.pgso.runner import run_checked, show
+from scripts.pgso.runner import display_line, run_checked, show
 from scripts.pgso.toolchain import Toolchain
 
 SELECTOR = "unit_tests"
@@ -52,7 +52,13 @@ OPTIMIZE_FLAGS = (
 )
 
 # These passes must run on the unit tests and must not skip the module.
-REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names", "tail-merge-strings", "cold-memops")
+REQUIRED_PASSES = (
+    "zero-fill-globals",
+    "compact-error-names",
+    "tail-merge-strings",
+    "cold-memops",
+    "merge-similar-cold",
+)
 
 # This bounds only the run of the prebuilt test binary, which takes about
 # six minutes in CI, so it stays well under CI's limit for compile and run.
@@ -325,7 +331,11 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
             f"retry: {error}, failed {failed_tests(_logged_stderr(retry_log))}; "
             f"logs: {log_path} and {retry_log}"
         ) from error
-    show(sys.stdout, f"::warning title=Unit tests passed only on retry::{', '.join(first['failed_tests']) or first['error']}\n")
+    # The test names come from the run's stderr and the error from a child,
+    # so both are outside text; display_line() keeps the annotation one line
+    # and starts no "##[" command in it.
+    detail = ", ".join(first["failed_tests"]) or first["error"]
+    show(sys.stdout, f"::warning title=Unit tests passed only on retry::{display_line(detail)}\n")
     return {**summary, "retried": True, "first_attempt": first}
 
 

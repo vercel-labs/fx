@@ -9,6 +9,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+const command_runner = @import("../execution/command_runner.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -666,10 +667,15 @@ fn preflightPreparedFileMutation(
         .prepared => |value| value,
     };
     if (request.session_permission_state) |state| {
+        // As for any other call, a key lost to out of memory, which a failed
+        // write into memory also is, would skip a saved deny.
         const key = permissionStateKeyForPreparedFileMutation(
             arena,
             authorization.prepared.?,
-        ) catch null;
+        ) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => null,
+        };
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
@@ -1547,24 +1553,20 @@ fn resolveOrdinaryPermissionOutcome(
     if (permission_mode == .auto) {
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
-            // A user-profile alias or function can redefine a routine name,
-            // so those commands go to review instead, as does every command
-            // while a failed capture hides which names are redefined.
             if (command.execution_mode == .captured and
-                !(command.environment == .user and
-                    (shell_snapshot.processOwner().definesAnyWord(command.command) or
-                        shell_snapshot.processOwner().startupNamesUnknown())) and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
                     command.command,
                     false,
                 ))
             {
-                return shellPermissionOutcome(
-                    command,
-                    .once,
-                    .auto_mode,
-                );
+                switch (startupNamesForAuto(input, command)) {
+                    .clear => |grant_epoch| return withShellGrantEpoch(
+                        shellPermissionOutcome(command, .once, .auto_mode),
+                        grant_epoch,
+                    ),
+                    .review => {},
+                }
             }
         }
         return automaticReviewOutcome(
@@ -2790,6 +2792,43 @@ test "shell reload detection reads top-level and wrapped arguments" {
     }
 }
 
+/// What a user-profile alias or function means for a routine command that
+/// would skip review in auto mode.
+const StartupNames = union(enum) {
+    /// No startup file redefines its words. For a `user` profile command the
+    /// decision holds only under this shell snapshot epoch, which the runner
+    /// compares with the snapshot it runs with.
+    clear: ?u64,
+    /// A startup file redefines one of its words, or fx cannot tell.
+    review,
+};
+
+/// A `user` profile command runs with the user's aliases and functions, and
+/// either can redefine a routine name, so the command skips review only
+/// when fx knows they redefine none of its words. Admission waits for the
+/// snapshot the command will run with rather than check before its first
+/// capture, and a command that runs the startup files in full is never
+/// known (`tests/tla/terminal/ShellSnapshot.tla` `AutoRunsOnCheckedNames`).
+fn startupNamesForAuto(input: Input, command: command_admission.CommandContext) StartupNames {
+    const shell_path = switch (command.environment) {
+        .user => |path| path,
+        else => return .{ .clear = null },
+    };
+    // A build that never runs from the snapshot must not reach its capture.
+    if (comptime !command_runner.runs_from_snapshot) return .review;
+    if (!command_runner.snapshotEligible(shell_path, command.command)) return .review;
+    const check = shell_snapshot.processOwner().checkNames(
+        shell_path,
+        command.resolved_cwd,
+        .{ .cancel_flag = input.auto_classifier.provider_input.cancel_flag },
+        command.command,
+    );
+    return switch (check) {
+        .clear => |epoch| .{ .clear = epoch },
+        .redefined, .unknown => .review,
+    };
+}
+
 /// Binds the remembered grant's shell snapshot epoch to a shell admission.
 fn withShellGrantEpoch(
     outcome: command_admission.PermissionOutcome,
@@ -2985,7 +3024,7 @@ fn defaultRunCommandPermissionOutcome(
 ) Allocator.Error!command_admission.PermissionOutcome {
     const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse
         return .{ .decision = .permission_required };
-    return switch (command_admission.defaultForRunCommand(
+    return switch (try command_admission.defaultForRunCommand(
         arena,
         command_ctx,
         permission_mode,
@@ -4713,6 +4752,37 @@ test "admission returns out of memory for a shell call in every mode and never a
             for ([_]Input{ bare, answered }) |template| {
                 var input = template;
                 input.sandbox_policy = sandbox;
+                for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+                    try std.testing.checkAllAllocationFailures(
+                        testing_allocator.no_resize,
+                        checkShellAdmissionAllocationFailures,
+                        .{ input, call, mode },
+                    );
+                    try expectEveryAllocationFailureReturned(input, call, mode);
+                }
+            }
+        }
+    }
+
+    // In auto mode a clean run is planned, and the plan holds git in a
+    // repository whose config names a filter safe git cannot turn off. A plan
+    // lost to out of memory would let `knownReversibleAutoCommand` approve it.
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "repo/.git/config", .data = "[filter \"bad=name\"]\n\tclean = /bin/true\n" });
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const clean_ls: ToolCall = .{ .id = "shell-run-clean", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"profile\":\"clean\"}" };
+    const clean_git: ToolCall = .{ .id = "shell-run-clean-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    for ([_]?*const sandbox_policy.Policy{ null, policy }) |sandbox| {
+        for ([_]Input{ bare, answered }) |template| {
+            var input = template;
+            input.sandbox_policy = sandbox;
+            input.workspace_root = repo;
+            const held = try requestPermissionOutcome(input, arena, clean_git, .auto, &.{});
+            try std.testing.expect(held.execution_authority == null);
+            try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
+            for ([_]ToolCall{ clean_ls, clean_git }) |call| {
                 for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
                     try std.testing.checkAllAllocationFailures(
                         testing_allocator.no_resize,
@@ -7817,6 +7887,8 @@ test "invalid automatic review returns a recoverable denial without a prompter" 
 }
 
 test "exhausted review transport preserves deterministic auto lanes" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var worker: WorkerRuntime = .{};
@@ -8192,6 +8264,99 @@ test "routine commands that a user alias or function redefines go to review" {
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
+/// A snapshot whose startup files define no alias or function.
+fn noNamesSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    const generation = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
+    generation.shell_path = generation.arena.allocator().dupe(u8, request.shell_path) catch {
+        generation.destroy();
+        return .{ .failed = .out_of_memory };
+    };
+    return .{ .ready = generation };
+}
+
+// tests/tla/terminal/ShellSnapshot.tla AutoRunsOnCheckedNames: admission
+// checks the names of the snapshot the command runs with, not the empty one
+// before the first capture.
+test "the first routine command waits for the snapshot, so a function that redefines it goes to review" {
+    shell_snapshot.resetProcessOwnerForTest(npmAliasSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    // Nothing is captured yet; admission captures and sees `npm`.
+    const first = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "first", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"npm install 2>&1\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        first.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    // Quotes stop an alias but never a function, so a quoted name is the same name.
+    for ([_][]const u8{ "n\"\"pm install 2>&1", "'npm' install 2>&1", "\\npm install 2>&1" }, 2..) |command, calls| {
+        const arguments = try arena_state.allocator().print(
+            "{{\"action\":\"run\",\"command\":{f}}}",
+            .{std.json.fmt(command, .{})},
+        );
+        const quoted = try requestPermissionOutcome(
+            input,
+            arena_state.allocator(),
+            .{ .id = "quoted", .name = "shell", .arguments_json = arguments },
+            .auto,
+            &.{},
+        );
+        try std.testing.expectEqual(
+            command_admission.ShellAuthorizationSource.auto_classifier,
+            quoted.execution_authority.?.run_command.shell_allowed.source,
+        );
+        try std.testing.expectEqual(calls, fake.calls);
+    }
+}
+
+test "a routine command that skips review holds only under the snapshot epoch it checked" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status --short\"}" };
+    const before = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
+    const shell_before = before.execution_authority.?.run_command.shell_allowed;
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_before.source);
+    try std.testing.expectEqual(@as(?u64, 0), shell_before.grant_epoch);
+
+    shell_snapshot.processOwner().markDirty(.user_reload);
+    const after = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
+    const shell_after = after.execution_authority.?.run_command.shell_allowed;
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_after.source);
+    try std.testing.expectEqual(@as(?u64, 1), shell_after.grant_epoch);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
 fn failedSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
     return .{ .failed = .too_large };
 }
@@ -8229,7 +8394,8 @@ test "routine commands go to review while the snapshot has fallen back" {
 
 test "known reversible auto commands bypass the reviewer" {
     // An earlier test's snapshot could redefine a routine name.
-    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var worker: WorkerRuntime = .{};
@@ -8764,6 +8930,76 @@ test "prepared session deny blocks local file mutation without setup effects" {
         error.FileNotFound,
         tmp.dir.openFile(io_mod.getIo(), "workspace/blocked.txt", .{}),
     );
+}
+
+fn checkDeniedWriteAllocationFailures(alloc: Allocator, input: Input, call: ToolCall, mode: PermissionMode) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const outcome = try requestPermissionOutcome(input, arena_state.allocator(), call, mode, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+    try std.testing.expect(outcome.execution_authority == null);
+}
+
+test "admission returns out of memory for a write a saved session rule denies and never approves it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/existing.txt", .data = "before" });
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    const calls = [_]ToolCall{
+        .{
+            .id = "prepared-edit-session-deny-oom",
+            .name = "edit_file",
+            .arguments_json = "{\"path\":\"existing.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+        },
+        .{
+            .id = "prepared-file-session-deny-oom",
+            .name = "write_file",
+            .arguments_json = "{\"path\":\"blocked.txt\",\"content\":\"blocked\"}",
+        },
+    };
+    for (calls) |call| {
+        errdefer std.debug.print("the saved deny of {s} did not hold under out of memory\n", .{call.name});
+        const identity = try preparePermissionStateAction(input, arena, call);
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(alloc);
+        var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+            .key = identity.key,
+            .display_identity = identity.display_identity,
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+        defer state.deinit(alloc);
+        input.session_permission_state = &state;
+
+        // A new file is reversible, so in auto mode it runs without review: a key
+        // lost to out of memory would skip the saved deny and approve the write.
+        for ([_]PermissionMode{ .ask, .auto, .yolo }) |mode| {
+            try std.testing.checkAllAllocationFailures(
+                testing_allocator.no_resize,
+                checkDeniedWriteAllocationFailures,
+                .{ input, call, mode },
+            );
+            try expectEveryAllocationFailureReturned(input, call, mode);
+        }
+    }
+    try std.testing.expectError(
+        error.FileNotFound,
+        tmp.dir.openFile(io_mod.getIo(), "workspace/blocked.txt", .{}),
+    );
+    const kept = try tmp.dir.readFileAlloc(io_mod.getIo(), "workspace/existing.txt", alloc, .limited(64));
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("before", kept);
 }
 
 test "js host workspace sandbox default is lowest priority and prompt disables it" {

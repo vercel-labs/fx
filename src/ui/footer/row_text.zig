@@ -2,6 +2,7 @@ const std = @import("std");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const ui_render = @import("../render.zig");
 const render_request = @import("../render_request.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -14,6 +15,7 @@ pub const max_top_row_len: usize = 512;
 
 pub fn composeDividerRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.divider_style);
     var col: u16 = 0;
     while (col < width) : (col += 1) {
@@ -21,6 +23,15 @@ pub fn composeDividerRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
+}
+
+fn composeDividerRowAndFree(alloc: Allocator, width: u16) !void {
+    var row = try composeDividerRow(alloc, width);
+    row.deinit(alloc);
+}
+
+test "a divider row that runs out of memory while it grows is freed" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeDividerRowAndFree, .{@as(u16, 80)});
 }
 
 /// Appends `bytes` cut to `width` columns, each line break drawn as a space.
@@ -32,6 +43,7 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
     const width_usize: usize = width;
     if (width_usize == 0) return;
 
+    const start_len = out.items.len;
     var visible: usize = 0;
     var i: usize = 0;
     // The escape sequences after the last drawn character start here.
@@ -60,8 +72,14 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
         escapes_start = i;
     }
     if (i >= bytes.len) return out.appendSlice(alloc, bytes[escapes_start..]);
+    // A cut that draws no column draws nothing: a style or a link that opens
+    // before a zero-width mark, and the mark, would reach what the caller
+    // writes next.
+    if (visible == 0) return out.shrinkRetainingCapacity(start_len);
 
-    try appendStylesOff(alloc, out, bytes[escapes_start..i]);
+    // A style off ends a style of the drawn text; with none drawn, it would
+    // end the caller's own style instead.
+    if (escapes_start > 0) try appendStylesOff(alloc, out, bytes[escapes_start..i]);
     if (transcript_blocks.linkOpenAfter(bytes[0..escapes_start])) try out.appendSlice(alloc, transcript_blocks.link_close);
 }
 
@@ -399,6 +417,19 @@ test "a cut keeps the escapes after the drawn text that only turn styles off" {
     try expectClipped("\x1b[1mabc\x1b[m\x1b[31mdef", 3, "\x1b[1mabc\x1b[m");
     try expectClipped("\x1b[1mabc\x1b[22m\x1b[38;5;75mdef", 3, "\x1b[1mabc\x1b[22m");
     try expectClipped("\x1b[4;31mabc\x1b[24;39m\x1b[2Gdef", 3, "\x1b[4;31mabc\x1b[24;39m");
+}
+
+test "a cut that draws nothing writes nothing, not even a style off" {
+    // The reset is for text the cut leaves out; written, it would end the
+    // caller's own style before what the caller writes next.
+    try expectClipped("\x1b[0m\u{754c}", 1, "");
+    try expectClipped("\x1b[22m\x1b]8;;https://fx.sh/a\x1b\\\u{754c}", 1, "");
+    // From #4712's deep review: a zero-width mark fits any width, so the cut
+    // wrote the style or link before it, and the mark, with no column drawn.
+    try expectClipped("\x1b[1m\u{0301}\u{754c}", 1, "");
+    try expectClipped("\x1b]8;;https://fx.sh/a\x1b\\\u{0301}\u{754c}", 1, "");
+    // A mark after a drawn character stays with it.
+    try expectClipped("a\u{0301}\u{754c}", 2, "a\u{0301}");
 }
 
 test "a cut closes the link that the drawn text leaves open, once" {

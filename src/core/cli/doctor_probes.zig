@@ -36,11 +36,13 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const child_status = @import("doctor_child_status.zig");
+const status_words = @import("../mcp_host/status_words.zig");
 
 const Allocator = std.mem.Allocator;
 const Check = doctor_runtime.Check;
@@ -440,6 +442,14 @@ fn stopping(hung_up: *const std.atomic.Value(bool)) bool {
     return stopRequested() or hung_up.load(.seq_cst);
 }
 
+/// `stopping`, asked right before a check starts. The stdout watch looks at
+/// stdout only every 50 ms, so this also looks at `stdout` itself (null: the
+/// process's stdout): a hang-up the watch has not seen yet starts no check
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn stoppingBeforeStart(hung_up: *const std.atomic.Value(bool), stdout: ?std.posix.fd_t) bool {
+    return stopping(hung_up) or terminal_hangup.terminalHungUp(stdout orelse std.posix.STDOUT_FILENO);
+}
+
 /// The `hung_up` of a run whose terminal never hangs up, such as a test's.
 const terminal_open: std.atomic.Value(bool) = .init(false);
 
@@ -492,6 +502,10 @@ pub const ServerChecks = struct {
     last_start: i64 = std.math.maxInt(i64),
     /// Set when the terminal hung up (`stopping`).
     hung_up: *const std.atomic.Value(bool) = &terminal_open,
+    /// The terminal doctor writes to, which each start looks at
+    /// (`stoppingBeforeStart`). Null: the process's stdout. A test gives it
+    /// a pty of its own.
+    stdout: ?std.posix.fd_t = null,
 
     /// Starts the queued checks in order while fewer than `cap` run. Before
     /// each start it looks, in this order, at `last_start`, past which it
@@ -501,7 +515,7 @@ pub const ServerChecks = struct {
     pub fn startMore(self: *ServerChecks, waiters: *std.Io.Group, deadline: i64) void {
         while (self.next < self.probes.len and self.running() < self.cap) {
             if (io_mod.milliTimestamp() >= self.last_start) return self.dropQueued(.cutoff);
-            if (stopping(self.hung_up) or io_mod.milliTimestamp() >= deadline) return;
+            if (stoppingBeforeStart(self.hung_up, self.stdout) or io_mod.milliTimestamp() >= deadline) return;
             self.probes[self.next].spawn(waiters, null);
             self.next += 1;
         }
@@ -583,7 +597,7 @@ pub fn startServerChildren(
 /// It gets the environment those get, with prompts and the update check
 /// turned off, so it never waits on a person or writes its update state.
 pub fn startGh(alloc: Allocator, waiters: *std.Io.Group, processes: *std.ArrayList(*ProcessProbe), hung_up: *const std.atomic.Value(bool)) !?*ProcessProbe {
-    if (stopping(hung_up)) {
+    if (stoppingBeforeStart(hung_up, null)) {
         const why = if (stopRequested()) "doctor got a signal first" else "doctor's terminal hung up first";
         debug_trace.logf("doctor", "check gh was never started, since {s}", .{why});
         return null;
@@ -833,33 +847,34 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
     const word = std.meta.stringToEnum(ChildWord, parsed.status) orelse return wordFailure(checks, alloc, c.name, parsed.status, parsed.err);
     switch (word) {
         .ready => {
-            try appendCheck(checks, alloc, "mcp", .ok, try fmt_rt.allocPrint(alloc, "{s} ready, {d} tool{s}", .{ c.name, parsed.tools, if (parsed.tools == 1) "" else "s" }), null);
+            try appendCheck(checks, alloc, "mcp", .ok, try alloc.print("{s} {f}", .{ c.name, status_words.ready(parsed.tools) }), null);
             return .{ .connection = .ready, .authentication = .ok };
         },
         .needs_login => {
             try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} needs sign-in", .{c.name}), "login", c.name);
             return .{ .connection = .failed, .authentication = .needs_login };
         },
-        .connecting, .retrying, .not_started => {
-            try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} did not start", .{c.name}), "show", c.name);
-            return failed;
-        },
         // Not connected yet, with a login saved: an idle server whose sign-in is in order gets no line (`statusLine`).
-        .saved_login => return .{ .connection = .not_checked },
+        .idle => if (parsed.saved_login) return .{ .connection = .not_checked } else return didNotStart(checks, alloc, c.name),
+        .connecting, .retrying => return didNotStart(checks, alloc, c.name),
         .failed => return wordFailure(checks, alloc, c.name, parsed.status, parsed.err),
         // Doctor starts a check only for an idle server, so these mean the config changed after doctor read it.
         .disabled, .waiting_for_approval, .rejected, .not_supported, .missing_env, .invalid_env => return wordFailure(checks, alloc, c.name, parsed.status, parsed.err),
     }
 }
 
-/// The `status` words `fx mcp show NAME --json` writes: `statusToken` in `src/core/mcp_host/verbs.zig`, which a test here walks.
+fn didNotStart(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8) !Found {
+    try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} did not start", .{name}), "show", name);
+    return .{ .connection = .failed };
+}
+
+/// The `status` words `fx mcp show NAME --json` writes: `token` in `src/core/mcp_host/status_words.zig`, which a test here walks.
 const ChildWord = enum {
     ready,
     needs_login,
     connecting,
     retrying,
-    not_started,
-    saved_login,
+    idle,
     failed,
     disabled,
     waiting_for_approval,
@@ -1311,6 +1326,39 @@ test "a server whose name fx mcp would read as an option gets no child and a ren
     try std.testing.expect(processes.items[0].not_started);
 }
 
+test "a queued server check never starts once stdout hung up, before the stdout watch looks again" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.posix.fd_t = pty.master;
+    defer if (master) |fd| test_pty.closeTestFd(fd);
+    defer test_pty.closeTestFd(pty.slave);
+    const alloc = std.heap.c_allocator;
+    var waiters: std.Io.Group = .init;
+    var processes: std.ArrayList(*ProcessProbe) = .empty;
+    defer processes.deinit(alloc);
+    const queued = [_]mcp_runtime.Status{.{ .name = "queued", .source = .profile, .transport = .stdio, .state = .idle }};
+    // Queued while a stop holds it back, so nothing starts yet.
+    var held_back = std.atomic.Value(bool).init(true);
+    const far = io_mod.milliTimestamp() + 60_000;
+    var servers = try startServerChildren(alloc, &waiters, &processes, &queued, "/nonexistent/fx", far, 60_000, 4, &held_back);
+    try std.testing.expectEqual(@as(usize, 0), servers.next);
+    servers.hung_up = &terminal_open;
+    servers.stdout = pty.slave;
+    try std.testing.expect(!stoppingBeforeStart(&terminal_open, pty.slave));
+
+    test_pty.closeTestFd(pty.master);
+    master = null;
+    // The watch's flag has not caught up, as `terminal_open` stands for.
+    try std.testing.expect(!stopping(&terminal_open));
+    try std.testing.expect(stoppingBeforeStart(&terminal_open, pty.slave));
+    servers.startMore(&waiters, far);
+    try std.testing.expectEqual(@as(usize, 0), servers.next);
+    try std.testing.expect(wait(0, null, processes.items, &waiters, &servers, &terminal_open) == null);
+    try std.testing.expect(processes.items[0].not_started);
+    try std.testing.expectEqual(@as(std.posix.pid_t, 0), processes.items[0].pid);
+}
+
 test "every fix line passes a name from a config file to a shell as one word" {
     const alloc = std.testing.allocator;
     const hostile = "x; touch /tmp/p #";
@@ -1348,6 +1396,7 @@ test "doctor reads each status word that fx mcp show can write" {
     // A row with only a word is a failed check with no sign-in finding.
     const Row = struct {
         word: []const u8,
+        login: []const u8 = "null",
         check: ?CheckStatus = .fail,
         connection: ServerResult.Connection = .failed,
         authentication: ServerResult.Authentication = .not_checked,
@@ -1357,10 +1406,11 @@ test "doctor reads each status word that fx mcp show can write" {
         .{ .word = "needs_login", .authentication = .needs_login },
         .{ .word = "connecting" },
         .{ .word = "retrying" },
-        .{ .word = "not_started" },
+        // Idle with no saved login: the check did not start it.
+        .{ .word = "idle" },
         .{ .word = "failed" },
         // Not connected yet, with a login saved: nothing is wrong, so there is no line.
-        .{ .word = "saved_login", .check = null, .connection = .not_checked },
+        .{ .word = "idle", .login = "\"saved\"", .check = null, .connection = .not_checked },
         .{ .word = "disabled" },
         .{ .word = "waiting_for_approval" },
         .{ .word = "rejected" },
@@ -1370,7 +1420,7 @@ test "doctor reads each status word that fx mcp show can write" {
         .{ .word = "a_word_from_a_newer_fx" },
     };
     for (rows) |row| {
-        const body = try alloc.print("{{\"status\":\"{s}\",\"error\":null,\"tools\":[]}}", .{row.word});
+        const body = try alloc.print("{{\"status\":\"{s}\",\"login\":{s},\"error\":null,\"tools\":[]}}", .{ row.word, row.login });
         defer alloc.free(body);
         var reader: ChildStatusReader = undefined;
         answer(&reader, body);
@@ -1495,12 +1545,11 @@ test "the gh check that runs out of memory at any allocation leaks nothing, howe
 }
 
 test "doctor knows every status word that fx mcp list and show can write" {
-    const mcp_verbs = @import("../mcp_host/verbs.zig");
     for (std.enums.values(mcp_runtime.State)) |state| {
         for ([_]bool{ false, true }) |needs_login| {
             for ([_]bool{ false, true }) |signed_in| {
                 const status: mcp_runtime.Status = .{ .name = "x", .source = .profile, .transport = .http, .state = state, .needs_login = needs_login, .signed_in = signed_in };
-                const word = mcp_verbs.statusToken(status);
+                const word = status_words.token(status);
                 std.testing.expect(std.meta.stringToEnum(ChildWord, word) != null) catch |err| {
                     std.debug.print("doctor does not know the status word {s}\n", .{word});
                     return err;
