@@ -7185,9 +7185,16 @@ describe("a subagent's wait shows in the view the person is on", () => {
           }
           await session.sendKeys("C-u");
 
-          // Back on main, its own list is still hidden until main's next edit.
+          // Back on main, the subagent's wait shows its card again; Esc on
+          // the card ends that wait and leaves main's draft (S1). Main's own
+          // list is still hidden until main's next edit.
           await showAgent(session, "main");
-          await session.waitForPane((pane) => composerContains(pane, "/mo") && !listRow(pane, "/model"), 10_000);
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane(
+            (pane) => !pane.includes("Open reviewer's screen") && composerContains(pane, "/mo") && !listRow(pane, "/model"),
+            15_000,
+          );
           await session.sendLiteral("d");
           await session.waitForPane((pane) => composerContains(pane, "/mod") && listRow(pane, "/model"), 10_000);
         },
