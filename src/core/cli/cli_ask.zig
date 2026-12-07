@@ -887,7 +887,9 @@ const AskContext = struct {
     /// MCP bridge write stderr from other tasks while the answer streams.
     answer_line_open: std.atomic.Value(bool) = .init(false),
     has_model_output: bool = false,
-    command_output_line_open: bool = false,
+    /// A command's output on stderr left its line open. Atomic: the
+    /// command's worker task writes it while the agent thread ends commands.
+    command_output_line_open: std.atomic.Value(bool) = .init(false),
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
     final_source: std.ArrayList(u8) = .empty,
@@ -4776,9 +4778,8 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.output_mode.isTerminal() or !ctx.command_output_line_open) return;
+    if (ctx.output_mode.isTerminal() or !ctx.command_output_line_open.swap(false, .acq_rel)) return;
     try ctx.writeStderr("\n");
-    ctx.command_output_line_open = false;
 }
 
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
@@ -4815,7 +4816,7 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId, _: comma
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
     try ctx.writeStderr(chunk);
-    if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
+    if (chunk.len > 0) ctx.command_output_line_open.store(chunk[chunk.len - 1] != '\n', .release);
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -11189,6 +11190,49 @@ test "piped fx ask keeps the answer's open line safe for stderr writers on other
     // The last answer byte leaves the line open; a later stderr line closes it.
     try ctx.writeStderr("done\n");
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
+}
+
+/// A command's output on its worker task and the end of that command on the
+/// agent thread, sharing one ask's open command output line. The writers
+/// drop their bytes. A ThreadSanitizer build reports the flag if it is not
+/// synchronized.
+const CommandLineRace = struct {
+    const rounds = 2000;
+
+    fn writeOutput(ctx: *AskContext) void {
+        for (0..rounds) |_| onCommandOutputChunk(ctx, null, .stdout, "partial line") catch return;
+    }
+
+    fn endCommands(ctx: *AskContext) void {
+        for (0..rounds) |_| pushCommandOutputComplete(ctx, null) catch return;
+    }
+};
+
+test "fx ask keeps a command's open output line safe for the command's worker task" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.write_stdout = AnswerLineRace.discard;
+    deps.write_stderr = AnswerLineRace.discard;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const output = try std.Thread.spawn(.{}, CommandLineRace.writeOutput, .{&ctx});
+    const ends = try std.Thread.spawn(.{}, CommandLineRace.endCommands, .{&ctx});
+    output.join();
+    ends.join();
+
+    // The command's last chunk left its line open; its end closes it once.
+    try onCommandOutputChunk(&ctx, null, .stdout, "tail");
+    try std.testing.expect(ctx.command_output_line_open.load(.acquire));
+    try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expect(!ctx.command_output_line_open.load(.acquire));
+    try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expect(!ctx.command_output_line_open.load(.acquire));
 }
 
 test "piped fx ask starts a notice on its own line after an unended answer line" {
