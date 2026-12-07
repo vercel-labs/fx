@@ -158,7 +158,9 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "session-store", "process-door", "thread-start", "tmux-door", "gateway-routing", "turn-settings", "capability-resolver"):
+        # Every rule in the table, so a new rule is checked by being there
+        # and no pull request that adds one edits this line.
+        for name in check_boundaries.RULES:
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
