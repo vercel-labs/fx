@@ -763,14 +763,27 @@ fn appendToolStatusRowBreak(
     before: []const u8,
     indent: usize,
 ) !?[]const u8 {
+    const link = try appendPlainToolStatusRowBreak(alloc, out, before, indent);
+    var index: usize = 0;
+    while (nextToolStatusSgr(before, &index)) |sgr| try out.appendSlice(alloc, sgr);
+    return link;
+}
+
+/// The row break and the plain indent of `appendToolStatusRowBreak`, without
+/// the styles of `before` opened again after the indent: for a row with no
+/// text of its own, whose marker those styles are not for.
+fn appendPlainToolStatusRowBreak(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    before: []const u8,
+    indent: usize,
+) !?[]const u8 {
     const link = openLinkAfter(before);
     if (link != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.append(alloc, '\n');
     var probe: usize = 0;
     if (nextToolStatusSgr(before, &probe) != null) try out.appendSlice(alloc, "\x1b[0m");
     try out.appendNTimes(alloc, ' ', indent);
-    var index: usize = 0;
-    while (nextToolStatusSgr(before, &index)) |sgr| try out.appendSlice(alloc, sgr);
     return link;
 }
 
@@ -963,9 +976,12 @@ fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 
         text[first.next..second.end]
     else
         display_width.withoutTrailingSequences(text[first.next..second.end]);
-    var link = try appendToolStatusRowBreak(alloc, &out, text[0..first.end], continuation_indent);
-    // A row that the marker fills has no text for the link.
-    if (second_text.len == 0) link = null;
+    // A row that the marker fills has no text for the link or the styles of
+    // the row above, so its indent and marker are drawn plain.
+    var link = if (second_text.len == 0) blk: {
+        _ = try appendPlainToolStatusRowBreak(alloc, &out, text[0..first.end], continuation_indent);
+        break :blk null;
+    } else try appendToolStatusRowBreak(alloc, &out, text[0..first.end], continuation_indent);
     if (link) |opener| try out.appendSlice(alloc, opener);
     try out.appendSlice(alloc, second_text);
     if (second_fits) {
@@ -4289,6 +4305,25 @@ test "a notice row that starts with the sequences before a wide character fits 3
     }
 }
 
+// `bareUrlEnd` takes no URL longer than `ansi.max_link_url_bytes`, which is
+// well below what a terminal grid reads (`vt_emulator.linkFits`).
+test "a notice keeps a bare URL whose link a terminal grid could not read as text" {
+    const alloc = std.testing.allocator;
+    const url = "https://auth.example/authorize?state=" ++ text_utils.repeat("x", vt_emulator.max_string_bytes);
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Go to " ++ url ++ " now.",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "\x1b]8;") == null);
+    // Every grid that reads the transcript reads it, one that fails on a
+    // string past its limit too.
+    var grid = try vt_emulator.Grid.init(alloc, 80, 80);
+    defer grid.deinit();
+    try grid.feed(rendered);
+}
+
 test "a notice keeps a short bare URL whole and still links it" {
     const alloc = std.testing.allocator;
     const url = "https://fx.sh/feedback";
@@ -4561,6 +4596,44 @@ test "tool status preview leaves the sequences of the text it cuts out of its ma
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case.want, out);
     }
+}
+
+test "tool status preview draws a row that holds only its marker plain" {
+    // From #4663's deep review: a second row with no text of its own, because
+    // the second line is empty or the row has no room, opened the first row's
+    // styles again after the indent, so the marker took them.
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // A style that the first row opens at its end, for the text after it.
+        .{ .text = "first\x1b[7m\n\nthird", .want = "first\x1b[7m\n\x1b[0m  ...\x1b[0m" },
+        // A style that the second line closes before its end.
+        .{ .text = "\x1b[7mfirst\n\x1b[0m\nthird", .want = "\x1b[7mfirst\n\x1b[0m  ...\x1b[0m" },
+    };
+    for (cases) |case| {
+        const out = try formatToolStatusPreview(alloc, case.text, 80);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // At the widths where the second row has room for the marker alone, the
+    // first row's reverse video stays out of it.
+    var marker_rows: usize = 0;
+    for (1..12) |cols| {
+        const out = try formatToolStatusPreview(alloc, "\x1b[7mfirst word\nsecond line\nthird", @intCast(cols));
+        defer alloc.free(out);
+        var grid = try vt_emulator.Grid.init(alloc, @intCast(cols), 3);
+        defer grid.deinit();
+        try grid.feed(out);
+        var marker_only = std.mem.findScalar(u8, out, '\n') != null;
+        for (1..cols + 1) |col| {
+            const codepoint = grid.cellAt(2, @intCast(col)).?.codepoint;
+            if (codepoint != ' ' and codepoint != '.') marker_only = false;
+        }
+        if (!marker_only) continue;
+        marker_rows += 1;
+        for (1..cols + 1) |col| try std.testing.expect(!grid.cellAt(2, @intCast(col)).?.style.flags.reverse);
+    }
+    try std.testing.expect(marker_rows > 0);
 }
 
 /// Checks the cells of `row` in `grid` against `mask`, one character a cell:

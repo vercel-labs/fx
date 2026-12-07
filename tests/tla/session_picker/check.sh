@@ -37,6 +37,9 @@
 #   footer-keeps-open       a picker that takes the footer, such
 #                           as a sign-in fx opens, closes this one
 #                           and leaves its open running            OpenNeedsPicker
+#   refuse-after-teardown   the install's checks, such as the
+#                           model of a session that saved none,
+#                           refuse after the old session closed    OldKeptUntilInstall
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -70,6 +73,7 @@ SessionOpen mutant-hold-until-polled temporal
 SessionOpen mutant-switch-keeps-picker temporal
 SessionOpen mutant-card-keeps-picker temporal
 SessionOpen mutant-footer-keeps-open OpenNeedsPicker
+SessionOpen mutant-refuse-after-teardown OldKeptUntilInstall
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

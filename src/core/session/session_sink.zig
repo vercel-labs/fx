@@ -10,7 +10,11 @@
 //! snapshot store comes next, and each keeps its own format
 //! (`tests/tla/session_manager/system-design.md` D63). `src/acp` reaches the
 //! session log only through here, and writes the facts below to a journal
-//! only through here (the tests at the end of this file).
+//! only through here (the tests at the end of this file). It never holds a
+//! journal: what only a journal keeps, such as the turn a stop left, the
+//! turn's clock, image names, snapshots, and where inputs go, is reached
+//! through calls here too, and `scripts/check-session-store-boundary.sh`
+//! refuses a store's file or field in `src/acp`.
 
 const std = @import("std");
 const types = @import("../shared/types.zig");
@@ -20,9 +24,26 @@ const session_child_store = @import("session_child_store.zig");
 const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const libfx_journal = @import("libfx_journal.zig");
 const journal_events = @import("../agent/runtime/journal.zig");
+const session_runtime = @import("session.zig");
+const checkpoint_codec = @import("../agent/runtime/checkpoint.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
+
+/// How a libfx journal reaches its host: the connection gives it
+/// (`src/acp/prompt.zig` `journalWire`).
+pub const JournalWire = libfx_journal.Wire;
+/// What a journal's open found (`SessionSink.openJournal`).
+pub const JournalOpened = libfx_journal.Opened;
+/// The most bytes of events a journal opens from.
+pub const max_journal_load_bytes = libfx_journal.max_load_bytes;
+/// A snapshot of a session for its host to store (`SessionSink.snapshot`).
+pub const Snapshot = libfx_journal.Journal.Snapshot;
+pub const SnapshotSkip = libfx_journal.Journal.SnapshotSkip;
+/// Runs again, before a resumed turn goes on, the calls a stop left running
+/// that the host asked to run again (`libfx_journal.rerunCalls`).
+pub const rerunCalls = libfx_journal.rerunCalls;
 
 /// A fact that a later step depends on, written but perhaps not stored yet.
 /// The caller passes it to `store` before that step, after it released the
@@ -96,6 +117,10 @@ pub const Fact = enum {
     preferences,
     /// The inputs the host accepted, and those it took back.
     inputs,
+    /// Where each input the host named goes in its turn: the request that
+    /// places it, so a resume places it once, and the turn's end, which
+    /// hands back the ones it never placed (`inputsPlaced`).
+    input_placement,
 };
 
 pub const SessionSink = union(enum) {
@@ -115,22 +140,20 @@ pub const SessionSink = union(enum) {
             .none => false,
             .v2 => switch (fact) {
                 .turns, .turn_pieces, .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences, .inputs => true,
-                .checkpoints => false,
+                .checkpoints, .input_placement => false,
             },
             .journal => switch (fact) {
-                .turns, .turn_pieces, .checkpoints, .inputs => true,
+                .turns, .turn_pieces, .checkpoints, .inputs, .input_placement => true,
                 .request_records, .saved_history, .usage, .prompt_images, .workspace_captures, .preferences => false,
             },
         };
     }
 
-    /// The journal, for what only a journal keeps: its open turn's
-    /// progress, the resume a crash left, its yield, images and snapshot.
-    /// Null for every other store.
-    pub fn libfxJournal(self: SessionSink) ?*libfx_journal.Journal {
+    /// Whether a store keeps the session. A session takes one store, once.
+    pub fn hasStore(self: SessionSink) bool {
         return switch (self) {
-            .none, .v2 => null,
-            .journal => |journaled| journaled.log,
+            .none => false,
+            .v2, .journal => true,
         };
     }
 
@@ -420,8 +443,8 @@ pub const SessionSink = union(enum) {
     }
 
     /// The request a crash or a close left unfinished, to continue, or
-    /// null when there is none. A journal continues from its own pending
-    /// resume (`libfxJournal`).
+    /// null when there is none. A journal keeps the turn a stop left
+    /// instead (`takeLeftTurn`).
     pub fn interruptedRequest(self: SessionSink) !?Session.InterruptedRequest {
         return switch (self) {
             .none, .journal => null,
@@ -549,6 +572,301 @@ pub const SessionSink = union(enum) {
         };
     }
 
+    /// The next model request places the inputs named `ids`, in a store that
+    /// keeps `input_placement`. The caller holds the session's write lock.
+    pub fn inputsPlaced(self: SessionSink, ids: []const []const u8) !void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.notePlaced(journaled.alloc, ids),
+        }
+    }
+
+    /// The starting turn runs the follow-up named `name`, and its first
+    /// progress places it. The caller holds the session's write lock.
+    pub fn followUpPlaced(self: SessionSink, name: []const u8) !void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.placeFollowUp(journaled.alloc, name),
+        }
+    }
+
+    /// Settles the inputs the last turn took for a request that never went
+    /// out, since the turn ended first. The caller holds the session's write
+    /// lock; `alloc` is for scratch.
+    pub fn unplacedInputsEnd(self: SessionSink, alloc: Allocator) !void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.endUnplaced(alloc, journaled.alloc, journaled.session_id),
+        }
+    }
+
+    /// The follow-ups a journal held when it opened, which its host runs
+    /// after any resume. The caller owns them, in the session's allocator.
+    pub fn takeHeldFollowUps(self: SessionSink) []journal_events.PendingInput {
+        return switch (self) {
+            .none, .v2 => &.{},
+            .journal => |journaled| journaled.log.takeFollowUps(),
+        };
+    }
+
+    // -- the turn a stop left -------------------------------------------------
+    //
+    // A store that keeps `checkpoints` holds the turn a crash, a close, or a
+    // yield left open until a resume takes it or a new prompt ends it. The
+    // session log keeps its own (`interruptedRequest`).
+
+    /// The turn a stop left, as the history holds it interrupted, or null.
+    /// It points into the store until `dropLeftTurn`.
+    pub fn leftTurn(self: SessionSink) ?types.HistoryTurn {
+        return switch (self) {
+            .none, .v2 => null,
+            .journal => |journaled| if (journaled.log.pending_resume) |pending| pending.interruptedTurn() else null,
+        };
+    }
+
+    /// Whether the host cancelled the turn a stop left: a resume ends it as
+    /// cancelled and never continues it (D108).
+    pub fn leftTurnCancelled(self: SessionSink) bool {
+        return switch (self) {
+            .none, .v2 => false,
+            .journal => |journaled| journaled.log.cancel_marked,
+        };
+    }
+
+    /// The turn a stop left as a new prompt in its place ends it:
+    /// interrupted, or cancelled when its host cancelled it. It points into
+    /// the store until `dropLeftTurn`.
+    pub fn leftTurnEnded(self: SessionSink) ?types.HistoryTurn {
+        var turn = self.leftTurn() orelse return null;
+        if (self.leftTurnCancelled()) turn.interrupted.terminal_reason = .cancelled;
+        return turn;
+    }
+
+    /// The calls the turn a stop left had running and recorded no result
+    /// for, which its host may have the resume run again. Borrowed from the
+    /// store.
+    pub fn leftRunningCalls(self: SessionSink) []const types.ToolCall {
+        return switch (self) {
+            .none, .v2 => &.{},
+            .journal => |journaled| journaled.log.ambiguousCalls(),
+        };
+    }
+
+    /// What a resume of the turn a stop left continues from (`takeLeftTurn`).
+    pub const LeftTurn = struct {
+        /// Owned by the allocator `takeLeftTurn` was given.
+        checkpoint: session_codec.RecoveryCheckpoint,
+        /// The step whose calls a rerun answers, when the stop left calls
+        /// running.
+        answered_step: ?usize,
+        /// The turn stopped for its host, not in a crash.
+        yielded: bool,
+        /// The deaths the turn counted before this stop.
+        crashes: u8,
+    };
+
+    /// Takes the turn a stop left, to resume it: the checkpoint it continues
+    /// from, with the inputs it accepted and never placed, which its first
+    /// progress places. Null when no turn was left. The caller holds the
+    /// session's write lock.
+    pub fn takeLeftTurn(self: SessionSink, alloc: Allocator) !?LeftTurn {
+        switch (self) {
+            .none, .v2 => return null,
+            .journal => |journaled| {
+                const log = journaled.log;
+                const pending = log.pending_resume orelse return null;
+                const inputs = log.takePendingInputs();
+                defer journal_events.freePendingInputs(journaled.alloc, inputs);
+                var checkpoint = try libfx_journal.resumeCheckpoint(alloc, pending, inputs, log.pending_resume_yielded);
+                errdefer checkpoint.deinit(alloc);
+                const ids = try alloc.alloc([]const u8, inputs.len);
+                defer alloc.free(ids);
+                for (inputs, ids) |input, *name| name.* = input.id;
+                try log.notePlaced(journaled.alloc, ids);
+                return .{
+                    .checkpoint = checkpoint,
+                    .answered_step = log.pending_resume_answered,
+                    .yielded = log.pending_resume_yielded,
+                    .crashes = log.pending_resume_crashes,
+                };
+            },
+        }
+    }
+
+    /// A cancel refused the store of the resume's mark (`continueTurn`): the
+    /// resume's count is stored with the turn's next progress instead. The
+    /// caller holds the session's write lock.
+    pub fn resumeStoreRefused(self: SessionSink) void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| journaled.log.storeResumedWithNextProgress(),
+        }
+    }
+
+    /// Withdraws the inputs the turn a stop left accepted and never placed,
+    /// as a cancel hands back a running turn's, and returns how many. The
+    /// caller holds the session's write lock.
+    pub fn withdrawLeftInputs(self: SessionSink) !usize {
+        switch (self) {
+            .none, .v2 => return 0,
+            .journal => |journaled| {
+                const inputs = journaled.log.takePendingInputs();
+                defer journal_events.freePendingInputs(journaled.alloc, inputs);
+                for (inputs) |input| try self.inputWithdrawn(.{ .named = input.id });
+                return inputs.len;
+            },
+        }
+    }
+
+    /// Forgets the turn a stop left, once a resume took it or a new prompt
+    /// ended it.
+    pub fn dropLeftTurn(self: SessionSink) void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| journaled.log.dropPendingResume(journaled.alloc),
+        }
+    }
+
+    // -- what a store that keeps checkpoints holds of the running turn --------
+
+    /// The next turn's clock stops it at `yield_at_ms`, and its first
+    /// progress records the host's `turn_id` for it; a resumed turn keeps the
+    /// id it started with. The caller holds the session's write lock.
+    pub fn turnStarting(self: SessionSink, turn_id: ?[]const u8, yield_at_ms: ?i64) void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| {
+                journaled.log.startYieldClock(yield_at_ms);
+                journaled.log.nameNextTurn(turn_id);
+            },
+        }
+    }
+
+    /// The host's id for the open turn, or null. Borrowed from the store.
+    pub fn openTurnId(self: SessionSink) ?[]const u8 {
+        return switch (self) {
+            .none, .v2 => null,
+            .journal => |journaled| journaled.log.open_turn_id.slice(),
+        };
+    }
+
+    /// The running turn ended with no history entry: its progress is
+    /// cleared, since a resume is for turns a stopped process left open, and
+    /// the inputs it took and never placed are settled. The caller holds the
+    /// session's write lock; `alloc` is for scratch.
+    pub fn turnEndedUncommitted(self: SessionSink, alloc: Allocator) !void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| {
+                const log = journaled.log;
+                if (log.progress_open) {
+                    debug_trace.logf("session", "event=libfx_journal_turn_closed reason=ended_without_commit", .{});
+                    try self.dropOpenTurn("ended_without_commit");
+                }
+                try log.endUnplaced(alloc, journaled.alloc, journaled.session_id);
+                if (log.takeCancelledProgress()) |checkpoint| {
+                    var unused = checkpoint;
+                    unused.deinit(journaled.alloc);
+                }
+            },
+        }
+    }
+
+    /// The checkpoint whose store a cancel refused, while the turn it holds
+    /// is still open: the turn commits from it as interrupted. Owned by the
+    /// session's allocator. The caller holds the session's write lock.
+    pub fn takeCancelledCheckpoint(self: SessionSink) ?session_codec.RecoveryCheckpoint {
+        switch (self) {
+            .none, .v2 => return null,
+            .journal => |journaled| {
+                var checkpoint = journaled.log.takeCancelledProgress() orelse return null;
+                if (!journaled.log.progress_open) {
+                    checkpoint.deinit(journaled.alloc);
+                    return null;
+                }
+                return checkpoint;
+            },
+        }
+    }
+
+    /// The host stored the prompt image `image` under `name` before it sent
+    /// it, so the store's events name it instead of holding its bytes.
+    pub fn promptImageStored(self: SessionSink, image: types.ImageAttachment, name: session_codec.ImageName) Allocator.Error!void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.noteStoredImage(journaled.alloc, image, name),
+        }
+    }
+
+    /// A turn entered `history` (owned by `alloc`), so the session's images
+    /// older than its image window give up their bytes and keep their names.
+    pub fn historyWindowMoved(self: SessionSink, alloc: Allocator, history: []types.HistoryTurn) Allocator.Error!void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| try journaled.log.dropOutsideWindow(alloc, alloc, history),
+        }
+    }
+
+    /// A snapshot of the session for its host to store, when it is at a
+    /// point one can stand for; `.none` for a store that takes none. The
+    /// caller holds the session's write lock.
+    pub fn snapshot(self: SessionSink, alloc: Allocator, runtime: *const session_runtime.SessionRuntime, meta: checkpoint_codec.Meta) !Snapshot {
+        return switch (self) {
+            .none, .v2 => .none,
+            .journal => |journaled| try journaled.log.snapshot(alloc, runtime, meta),
+        };
+    }
+
+    /// The host has a snapshot that carries the open turn (`snapshot`). The
+    /// caller holds the session's write lock.
+    pub fn snapshotSent(self: SessionSink) void {
+        switch (self) {
+            .none, .v2 => {},
+            .journal => |journaled| journaled.log.noteOpenTurnSnapshot(),
+        }
+    }
+
+    /// Opens a libfx journal from the events and snapshot its host stored,
+    /// as this session's store, which owns it from then on. A session with a
+    /// store takes none: a libfx session has none until its journal opens,
+    /// and opens one. `session_alloc` owns the journal; `session_id` lives as
+    /// long as the session. The caller owns the result's `checkpoint_meta`
+    /// in `alloc`.
+    pub fn openJournal(
+        self: *SessionSink,
+        alloc: Allocator,
+        session_alloc: Allocator,
+        session_id: []const u8,
+        wire: JournalWire,
+        runtime: *session_runtime.SessionRuntime,
+        events_json: []const u8,
+        snapshot_json: ?[]const u8,
+        inputs_durable: bool,
+        images: *session_codec.ImageResolver,
+        image_store: bool,
+        window: session_codec.ImageWindow,
+    ) !JournalOpened {
+        if (self.hasStore()) return error.SessionHasStore;
+        var opened_journal, const opened = try libfx_journal.open(alloc, session_alloc, wire, runtime, events_json, snapshot_json, inputs_durable, images, image_store, window);
+        const log = session_alloc.create(libfx_journal.Journal) catch |err| {
+            opened_journal.deinit(session_alloc);
+            opened.checkpoint_meta.free(alloc);
+            return err;
+        };
+        log.* = opened_journal;
+        self.* = .{ .journal = .{ .log = log, .alloc = session_alloc, .session_id = session_id } };
+        return opened;
+    }
+
+    /// A new journal with no events on `wire`, as this session's store, for
+    /// the host connection's tests.
+    pub fn openJournalForTest(self: *SessionSink, session_alloc: Allocator, session_id: []const u8, wire: JournalWire, inputs_durable: bool) !void {
+        if (self.hasStore()) return error.SessionHasStore;
+        const log = try session_alloc.create(libfx_journal.Journal);
+        log.* = .{ .wire = wire, .inputs_durable = inputs_durable };
+        self.* = .{ .journal = .{ .log = log, .alloc = session_alloc, .session_id = session_id } };
+    }
+
     // -- reads --------------------------------------------------------------
 
     /// Visits the saved history, oldest turn first.
@@ -656,17 +974,18 @@ fn testJournalSink(alloc: Allocator, wire: *TestWire) !SessionSink {
     return .{ .journal = .{ .log = log, .alloc = alloc, .session_id = "session-1" } };
 }
 
-test "a journal sink keeps turns, their calls and checkpoints, and inputs, and gives no id of its own" {
+test "a journal sink keeps turns, their calls and checkpoints, and inputs and their places, and gives no id of its own" {
     const alloc = std.testing.allocator;
     var wire: TestWire = .{};
     defer wire.appended.deinit(alloc);
     const sink = try testJournalSink(alloc, &wire);
     defer sink.close();
     for (std.enums.values(Fact)) |fact| {
-        try std.testing.expectEqual(fact == .turns or fact == .turn_pieces or fact == .checkpoints or fact == .inputs, sink.keeps(fact));
+        try std.testing.expectEqual(fact == .turns or fact == .turn_pieces or fact == .checkpoints or fact == .inputs or fact == .input_placement, sink.keeps(fact));
     }
     try std.testing.expectEqual(@as(?[]const u8, null), sink.id());
-    try std.testing.expect(sink.libfxJournal() != null);
+    try std.testing.expect(sink.hasStore());
+    try std.testing.expect(!(SessionSink{ .none = {} }).hasStore());
 }
 
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {
@@ -675,7 +994,7 @@ test "a journal sink writes each fact as its journal event, and its store waits 
     defer wire.appended.deinit(alloc);
     const sink = try testJournalSink(alloc, &wire);
     defer sink.close();
-    const journal = sink.libfxJournal().?;
+    const journal = sink.journal.log;
 
     // Inputs: the host's names, and nothing for an input with none.
     try std.testing.expectEqual(@as(?u64, null), try sink.inputAccepted("steer", "in-1", .steer));

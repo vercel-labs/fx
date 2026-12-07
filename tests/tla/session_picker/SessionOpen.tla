@@ -22,7 +22,10 @@
 (* task and shows in the opened session at the install. A theme change    *)
 (* waits while a transcript is replayed or finalized, since the finalize   *)
 (* reads the theme. Teardown joins the worker before it frees the screen.  *)
-(* A failed open marks its own row only while that row is selected.      *)
+(* A failed open marks its own row only while that row is selected. The   *)
+(* install's own checks, such as the model a session that saved none     *)
+(* resumes with, run on the UI thread before the old session closes, so  *)
+(* their refusal is such a failure.                                       *)
 (* Ctrl+X may show another instance, and so may a subagent's wait card    *)
 (* lent over the picker: either closes the picker and drops its open      *)
 (* first, and this hidden instance is never polled, so an open abandoned  *)
@@ -48,7 +51,8 @@ CONSTANTS
     BugHoldUntilPolled,     \* an abandoned open holds the theme until a poll frees it
     BugSwitchKeepsPicker,   \* Ctrl+X shows another instance and leaves the picker's open running
     BugCardKeepsPicker,     \* a wait card's Open shows the subagent and leaves the picker's open running
-    BugFooterKeepsOpen      \* a picker that takes the footer closes this one and leaves its open running
+    BugFooterKeepsOpen,     \* a picker that takes the footer closes this one and leaves its open running
+    BugRefuseAfterTeardown  \* the install's checks refuse after the old session closed
 
 None == "none"
 
@@ -304,15 +308,33 @@ PollTask ==
                        /\ req' = r
                        /\ UNCHANGED <<owner, locks, pending, installed, oldOpen, pickerOpen, failMark>>
                   [] task.stage = "finalize" ->
-                       \* The one atomic install: the old session closes here.
-                       /\ owner' = [owner EXCEPT ![r] = "installed"]
-                       /\ installed' = r
-                       /\ oldOpen' = FALSE
-                       /\ pickerOpen' = FALSE
-                       /\ task' = NoTask
-                       /\ phase' = "idle"
-                       /\ req' = 0
-                       /\ UNCHANGED <<locks, pending, failMark>>
+                       \/ \* The one atomic install: the old session closes here.
+                          /\ owner' = [owner EXCEPT ![r] = "installed"]
+                          /\ installed' = r
+                          /\ oldOpen' = FALSE
+                          /\ pickerOpen' = FALSE
+                          /\ task' = NoTask
+                          /\ phase' = "idle"
+                          /\ req' = 0
+                          /\ UNCHANGED <<locks, pending, failMark>>
+                       \/ \* The install's own checks refuse the session, such
+                          \* as one that saved no model whose provider has none
+                          \* now (`resumeModel`). They run first, so the old
+                          \* session stays, the open is freed, and its row says
+                          \* why. Under BugRefuseAfterTeardown they run after
+                          \* the old session closed, as fx did before.
+                          /\ Failures
+                          /\ Free(r)
+                          /\ task' = NoTask
+                          /\ phase' = "idle"
+                          /\ req' = 0
+                          /\ failMark' = IF reqRow[r] = sel \/ BugFailOnSelection
+                                            THEN <<sel, reqRow[r]>>
+                                            ELSE NoMark
+                          /\ IF BugRefuseAfterTeardown
+                               THEN /\ oldOpen' = FALSE /\ pickerOpen' = FALSE
+                               ELSE UNCHANGED <<oldOpen, pickerOpen>>
+                          /\ UNCHANGED <<pending, installed>>
     /\ UNCHANGED <<ui, reqRow, nextReq, cancelled, quitting, exited>>
     /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
 

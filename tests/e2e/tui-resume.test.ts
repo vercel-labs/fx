@@ -9013,6 +9013,126 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
+// A session that saved no model resumes on its own provider with the model a
+// new run takes for it. When there is none, the picker refuses it before the
+// open session closes (`tests/tla/session_picker/SessionOpen.tla`
+// OldKeptUntilInstall), and sends nothing.
+test.skipIf(!tmuxAvailable())(
+  "/resume of a session that saved no model keeps the open session while its provider has no model, opens it on that provider's settings model, and refuses its fork once the settings name none",
+  async () => {
+    const f = createConfiguredProviderFixture();
+    const stderrPath = join(f.home, "stderr.log");
+    let active: TmuxSession | null = null;
+    try {
+      f.settings.provider = "remote";
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const made = await runFx(["ask", "--auto", "NOMODEL_TARGET_SESSION"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+      expect(made.code).toBe(0);
+      const [target] = rootSessionIds(f.home);
+      const remoteRequests = () => f.requests.filter((request) => request.authorization === "Bearer own-provider-token").length;
+      const sentRemote = remoteRequests();
+      expect(sentRemote).toBe(1);
+      // The person's default moves to local, which names a model.
+      f.settings.provider = "local";
+      f.save();
+
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: f.env, stderrPath, width: 120, height: 32 });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("ACTIVE_SESSION_MARKER");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const openId = rootSessionIds(f.home).find((id) => id !== target)!;
+      expect(openId).toBeDefined();
+
+      const pickTarget = async () => {
+        await active!.sendText("/resume");
+        await waitForSessionPicker(active!);
+        await active!.sendLiteralText("NOMODEL_TARGET");
+        await active!.waitForPane((pane) => {
+          const plain = stripAnsi(pane);
+          return /Sessions 1\b/.test(plain) && plain.includes("NOMODEL_TARGET_SESSION");
+        }, TIMEOUT);
+        await active!.sendKeys("Enter");
+      };
+
+      // Nothing names a model for remote: the row says so, and the picker stays.
+      await pickTarget();
+      const refused = await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection"), TIMEOUT);
+      expect(stripAnsi(refused)).toContain("[Current workspace]");
+      expect(remoteRequests()).toBe(sentRemote);
+      await active.sendKeys("Escape");
+      await waitForSessionPickerClosed(active);
+      // The open session is as it was: its next turn sends its history and
+      // saves into its own log.
+      await active.sendText("SECOND_PROMPT");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const second = f.requests.at(-1)!;
+      expect(second.authorization).toBeNull();
+      expect(JSON.stringify(second.body.messages)).toContain("ACTIVE_SESSION_MARKER");
+      expect(JSON.stringify(second.body.messages)).toContain("SECOND_PROMPT");
+      expect(savedText(f.home, openId)).toContain("SECOND_PROMPT");
+      expect(remoteRequests()).toBe(sentRemote);
+
+      // As the refusal said: save a model for remote. The picker opens the
+      // session on remote with it, though the default is still local.
+      (f.settings.models as Record<string, string>).remote = "remote-model";
+      f.save();
+      await pickTarget();
+      await waitForSessionPickerClosed(active);
+      await active.sendText("THIRD_PROMPT");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const third = f.requests.at(-1)!;
+      expect({ model: third.body.model, authorization: third.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(JSON.stringify(third.body.messages)).toContain("NOMODEL_TARGET_SESSION");
+      expect(JSON.stringify(third.body.messages)).not.toContain("ACTIVE_SESSION_MARKER");
+      expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
+      expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+
+      // The person picks the model by hand, which the session saves from now
+      // on; the prompt before it saved no model. Once the settings name none
+      // for remote again, a fork before that prompt, which takes what the
+      // session saved then, is refused before the fork exists, and the open
+      // session goes on.
+      // The open session's log can end in a line fx is still writing.
+      const savedModels = () => {
+        try {
+          return endedLogLines(f.home, target!).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value.model);
+        } catch {
+          return [];
+        }
+      };
+      await active.sendText("/model remote-model");
+      await active.waitForPane(() => savedModels().at(-1) === "remote-model", TIMEOUT);
+      expect(savedModels()).toEqual(["(no model selected)", "remote-model"]);
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      const sessionsBeforeFork = rootSessionIds(f.home).length;
+      await active.sendText("/fork");
+      await active.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("no model is selected for this connection") && !pane.includes("enter fork"), TIMEOUT);
+      expect(rootSessionIds(f.home)).toHaveLength(sessionsBeforeFork);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("FOURTH_PROMPT");
+      await active.waitForReplyAndTurnEnd("local reply", TIMEOUT);
+      const fourth = f.requests.at(-1)!;
+      expect({ model: fourth.body.model, authorization: fourth.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      expect(JSON.stringify(fourth.body.messages)).toContain("THIRD_PROMPT");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      if (active) await active.kill();
+      f.close();
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g waits while a subagent works, then upgrades once it is done",
   async () => {

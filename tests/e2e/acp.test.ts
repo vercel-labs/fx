@@ -1236,6 +1236,61 @@ test("configured provider ACP shows the served-model notice once per session, ac
   } finally { fixture.close(); }
 }, 45000);
 
+test("configured provider ACP loads a session that saved no model on its own provider, with the model the settings name for it", async () => {
+  const fixture = createConfiguredProviderFixture();
+  fixture.settings.provider = "remote";
+  delete (fixture.settings.models as Record<string, string>).remote;
+  fixture.save();
+  try {
+    // FX_MODEL is this run's: the new session keeps remote and no model.
+    const made = await runFx(["ask", "--auto", "first"], { cwd: fixture.workspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    expect(made.code).toBe(0);
+    const [sessionId] = savedSessionIds(fixture.home);
+    const savedPrefs = () => {
+      const prefs = endedLogLines(fixture.home, sessionId!).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+      return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+    };
+    expect(savedPrefs()).toEqual({ provider: "remote", model: "(no model selected)" });
+    // As fx says: save a model for remote. The default moves to local too,
+    // which must not move the session.
+    (fixture.settings.models as Record<string, string>).remote = "remote-model";
+    fixture.settings.provider = "local";
+    fixture.save();
+    const sent = fixture.requests.length;
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (loaded.error) throw new Error(JSON.stringify(loaded));
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "second" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
+      expect(turn.length).toBeGreaterThan(0);
+      for (const request of turn) {
+        expect({ model: request.body?.model, authorization: request.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      }
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    expect(savedPrefs()).toEqual({ provider: "remote", model: "(no model selected)" });
+
+    // With no model for remote anywhere, the load refuses and sends nothing.
+    delete (fixture.settings.models as Record<string, string>).remote;
+    fixture.save();
+    const before = fixture.requests.length;
+    const refused = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    try {
+      await refused.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const loaded = await refused.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+      expect(loaded.error?.code).toBe(-32600);
+      expect(loaded.error?.message).toContain("no model is selected for this connection");
+      refused.endStdin();
+      expect(await refused.waitForExit()).toBe(0);
+    } finally { await refused.close(); }
+    expect(fixture.requests.filter((request) => request.path === "/v1/chat/completions").length).toBe(fixture.requests.slice(0, before).filter((request) => request.path === "/v1/chat/completions").length);
+  } finally { fixture.close(); }
+}, 60000);
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).

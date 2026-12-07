@@ -773,7 +773,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         with cancellation_guard():
             return _run_command(arguments)
     except PgsoError as error:
-        # emit_progress escapes the message, as it does for every caller.
+        # emit_progress makes the message safe to show, as for every caller.
         emit_progress(f"error: {error}")
         return 1
 
