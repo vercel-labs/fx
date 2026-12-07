@@ -2,7 +2,8 @@
 // A model request the provider refuses (a plain HTTP 400) leaves the browser
 // terminal waiting for the person, as the native terminal does. Esc must end
 // that wait and give the composer back, and `abort()` must end it too, so
-// the host's own work goes on after `exited`.
+// the host's own work goes on after `exited`. Two lone Escs must also cancel
+// a turn whose reply is still streaming and give the composer back.
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -49,6 +50,41 @@ function createFakeGateway() {
     return sseResponse(`REFUSED_TURN_REPLY_${modelBodies.length}`);
   };
   return { fetch, modelBodies };
+}
+
+// The fake model server opens the first reply's stream, sends one text
+// delta, and holds the rest until fx aborts the request or the test
+// releases it. It answers every later request at once.
+function createHeldStreamGateway() {
+  const modelBodies = [];
+  let held = null;
+  let heldAborted = false;
+  const fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.pathname !== "/v4/ai/language-model") return new Response("not found", { status: 404 });
+    const body = init.body;
+    modelBodies.push(typeof body === "string" ? body : body ? new TextDecoder().decode(body) : "");
+    if (modelBodies.length > 1) return sseResponse(`HELD_STREAM_REPLY_${modelBodies.length}`);
+    return new Response(new ReadableStream({
+      start(controller) {
+        held = controller;
+        controller.enqueue(encoder.encode('data: {"type":"text-delta","id":"answer","delta":"HELD_STREAM_PARTIAL"}\n\n'));
+        init.signal?.addEventListener("abort", () => {
+          heldAborted = true;
+          controller.error(init.signal.reason);
+        }, { once: true });
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  return {
+    fetch,
+    modelBodies,
+    heldAborted: () => heldAborted,
+    release() {
+      if (!held || heldAborted) return;
+      held.close();
+    },
+  };
 }
 
 function createTerminalCapture() {
@@ -158,6 +194,59 @@ async function escScenario() {
   if (code !== 0) throw new Error(`the terminal exited with ${code}`);
 }
 
+// Esc Esc cancels a turn whose reply stream is open and held, ends the held
+// request, and the next prompt reaches the model.
+async function heldStreamEscScenario() {
+  const gateway = createHeldStreamGateway();
+  const terminal = await start(gateway);
+  const diagnostics = () => `requests=${gateway.modelBodies.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+  try {
+    const beforePrompt = terminal.capture.text().length;
+    terminal.runtime.write("FIRST_PROMPT_STREAMING\r");
+    // fx shows "Generating" once it reads the reply's first text; it draws
+    // the text itself only later.
+    await waitFor(
+      () => gateway.modelBodies.length === 1 && terminal.capture.text().slice(beforePrompt).includes("Generating"),
+      "the held stream's first text",
+      diagnostics,
+    );
+    // Active work stops on a second Esc within the gesture window; the
+    // first only arms. Each Esc is a lone one, which fx ends on its own.
+    const beforeEsc = terminal.capture.text().length;
+    terminal.runtime.write("\x1b");
+    await waitFor(
+      () => terminal.capture.text().slice(beforeEsc).includes("esc again to interrupt"),
+      "the first Esc to arm the interrupt",
+      diagnostics,
+    );
+    const beforeSecondEsc = terminal.capture.text().length;
+    terminal.runtime.write("\x1b");
+    await waitFor(
+      () => terminal.capture.text().slice(beforeSecondEsc).includes("Cancelled"),
+      "the second Esc to cancel the streaming turn",
+      diagnostics,
+    );
+    await waitFor(gateway.heldAborted, "the cancel to abort the held request", diagnostics);
+    terminal.runtime.write("SECOND_PROMPT_AFTER_STREAM\r");
+    await waitFor(
+      () => gateway.modelBodies.length === 2 && terminal.capture.text().includes("HELD_STREAM_REPLY_2"),
+      "the next prompt's request and reply after Esc",
+      diagnostics,
+    );
+    if (!gateway.modelBodies[1].includes("SECOND_PROMPT_AFTER_STREAM")) {
+      throw new Error("the request after Esc did not carry the next prompt");
+    }
+    terminal.runtime.write("/exit\r");
+    const code = await Promise.race([
+      terminal.runtime.exited,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for exit")), 5000)),
+    ]);
+    if (code !== 0) throw new Error(`the terminal exited with ${code}`);
+  } finally {
+    gateway.release();
+  }
+}
+
 // abort() in the refused state settles `exited`, and the process's own work
 // after it still runs. spawnSync waits without the event loop, so its
 // deadline holds even when the child starves its own.
@@ -182,10 +271,11 @@ if (abortChild) {
   // the result ends the process.
   const failures = [];
   try { await escScenario(); } catch (error) { failures.push(`esc: ${error.message}`); }
+  try { await heldStreamEscScenario(); } catch (error) { failures.push(`stream esc: ${error.message}`); }
   try { abortScenarioInChild(); } catch (error) { failures.push(`abort: ${error.message}`); }
   if (failures.length) {
     console.error(`term refused turn failed:\n${failures.join("\n")}`);
     process.exit(1);
   }
-  console.log("term refused turn passed: esc_returns_to_composer=true, abort_keeps_event_loop=true");
+  console.log("term refused turn passed: esc_returns_to_composer=true, stream_esc_returns_to_composer=true, abort_keeps_event_loop=true");
 }
