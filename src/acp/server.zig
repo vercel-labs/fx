@@ -255,17 +255,14 @@ const PendingLegacyUrl = struct {
 pub const ActiveSessionState = struct {
     observer_hooks: ?@import("libfx_hooks.zig").Config = null,
     session_id: []u8,
-    /// Where the session's facts are kept: the native session log, or none
-    /// on the wasm host, which keeps `wasm_state`, and for a libfx session,
-    /// which keeps `journal`.
+    /// Where the session's facts are kept: the native session log, a libfx
+    /// session's journal, or a wasm host's snapshot of the whole session.
     sink: session_sink.SessionSink = .none,
     /// The home of the session store while workspace captures are on, set
     /// as each prompt starts; null when they are off (D98).
     capture_home: ?[]const u8 = null,
     /// The current turn's workspace captures.
     turn_capture: turn_capture.TurnCapture = .{},
-    wasm_state: ?session_codec.DurableSessionState = null,
-    wasm_revision: ?[]u8 = null,
     session_write_mutex: std.Io.Mutex = .init,
     /// Input plus output tokens of the latest main-model completion, the
     /// context `usage_update` reports; 0 until a completion reports both.
@@ -1105,8 +1102,6 @@ fn destroyActiveSession(state: *ServerState) void {
     // Before the session closes: a start capture still running uses it.
     active.turn_capture.deinit();
     active.sink.close();
-    if (active.wasm_state) |*wasm_state| wasm_state.deinit(state.alloc);
-    if (active.wasm_revision) |revision| state.alloc.free(revision);
     state.active_session = null;
 }
 
@@ -4978,7 +4973,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     });
                 const previous_model = session.model;
                 session.model = next_model;
-                sessions.commitWasmSession(alloc, session) catch {
+                sessions.commitWasmSession(session) catch {
                     session.model = previous_model;
                     alloc.free(next_model);
                     return state.writer.writeError(alloc, msg.id, .{
@@ -5395,7 +5390,7 @@ fn commitActiveSessionEffort(
     if (host_target.is_wasm) {
         const previous = session.turn_settings.effort;
         session.turn_settings.effort = effort;
-        sessions.commitWasmSession(alloc, session) catch |err| {
+        sessions.commitWasmSession(session) catch |err| {
             session.turn_settings.effort = previous;
             return err;
         };
@@ -5469,7 +5464,7 @@ fn storeSessionUltrafast(
     session: *ActiveSessionState,
     ultrafast: bool,
 ) !bool {
-    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
+    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
         session.turn_settings.ultrafast_mode = ultrafast;
         return true;
     }
@@ -5531,7 +5526,7 @@ fn storeSessionFast(
     session: *ActiveSessionState,
     fast: bool,
 ) !bool {
-    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and session.wasm_state == null) {
+    if (state.cfg.minimalKernel() and !session.sink.keeps(.preferences) and !session.sink.keeps(.whole_session)) {
         session.turn_settings.fast_mode = fast;
         return true;
     }
@@ -5549,7 +5544,7 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
     if (host_target.is_wasm) {
         const previous = session.turn_settings.fast_mode;
         session.turn_settings.fast_mode = fast;
-        sessions.commitWasmSession(alloc, session) catch |err| {
+        sessions.commitWasmSession(session) catch |err| {
             session.turn_settings.fast_mode = previous;
             return err;
         };
@@ -5645,7 +5640,6 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     state.cfg.minimal_kernel = true;
     var active: ActiveSessionState = undefined;
     active.sink = .none;
-    active.wasm_state = null;
     active.turn_settings.ultrafast_mode = true;
     var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/set_config_option" };
     try std.testing.expect(try applyActiveSessionUltrafast(&state, std.testing.allocator, &msg, &active, false));
@@ -5682,7 +5676,7 @@ fn commitActiveSessionUltrafast(
     ultrafast: bool,
 ) !void {
     if (comptime host_target.is_wasm) {
-        return sessions.commitWasmUltrafastPreference(alloc, session, ultrafast);
+        return sessions.commitWasmUltrafastPreference(session, ultrafast);
     }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -7110,7 +7104,6 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     defer v2.close();
     var active: ActiveSessionState = undefined;
     active.session_write_mutex = .init;
-    active.wasm_state = null;
     active.sink = .{ .v2 = v2 };
     active.model = try alloc.dupe(u8, "old-model");
     defer alloc.free(active.model);

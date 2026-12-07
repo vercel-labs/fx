@@ -284,8 +284,10 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 # never past it. A journal's file and its handle: `libfx_journal`,
 # `libfxJournal`, `Journaled`, and the sink's journal case, read, matched, or
 # built (`sink.journal`, `.journal.log`, `.journal =>`, `.journal = .{`, and
-# `@field` of it). The snapshot store's file and its fields on the session:
-# `js_host_session_store`, `.wasm_state`, `.wasm_revision`.
+# `@field` of it). The snapshot store's file, its case and its struct
+# (`js_host_session_store`, `.snapshot_store`, `SnapshotStored`), and the
+# fields the session held it in before the sink did (`.wasm_state`,
+# `.wasm_revision`).
 SESSION_STORE_NAMES = (
     r"\blibfx_?[jJ]ournal\b",
     r"\bJournaled\b",
@@ -293,31 +295,11 @@ SESSION_STORE_NAMES = (
     r"\.\s*journal\s*\.\s*log\b",
     r"\.journal\s*=>",
     r"\.journal\s*=\s*\.\{",
-    r"@field\s*\([^,]*,\s*\"(?:journal|v2|wasm_state|wasm_revision)\"",
+    r"@field\s*\([^,]*,\s*\"(?:journal|v2|snapshot_store|wasm_state|wasm_revision)\"",
     r"\bjs_host_session_store\b",
+    r"\.\s*snapshot_store\b",
+    r"\bSnapshotStored\b",
     r"\.\s*wasm_(?:state|revision)\b",
-)
-
-# The top-level declarations of src/acp that still reach the snapshot store
-# themselves. Sink PR 3b puts that store behind the sink and empties this
-# list; until then it may only shrink (scripts/tests/test_check_boundaries.py
-# SessionStoreTests).
-SESSION_STORE_SITES_BEFORE: tuple[tuple[str, str], ...] = (
-    ("src/acp/prompt.zig", "handlePromptWithInputId"),
-    ("src/acp/prompt.zig", "persistAcpHistoryTurn"),
-    ("src/acp/prompt.zig", "commitContextCompaction"),
-    ("src/acp/server.zig", "ActiveSessionState"),
-    ("src/acp/server.zig", "destroyActiveSession"),
-    ("src/acp/server.zig", "storeSessionUltrafast"),
-    ("src/acp/server.zig", "storeSessionFast"),
-    ("src/acp/sessions.zig", "js_host_session_store"),
-    ("src/acp/sessions.zig", "handleNewWasmSession"),
-    ("src/acp/sessions.zig", "commitWasmSessionLocked"),
-    ("src/acp/sessions.zig", "commitWasmUltrafastPreference"),
-    ("src/acp/sessions.zig", "handleLoadWasmSession"),
-    ("src/acp/sessions.zig", "handleListWasmSessions"),
-    ("src/acp/sessions.zig", "handleRemoveWasmSession"),
-    ("src/acp/sessions.zig", "sendActiveSessionInfoUpdate"),
 )
 
 
@@ -573,9 +555,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     "session-store": (
         NoReach(
             "src/acp",
-            ("src/core/session/libfx_journal.zig",),
+            ("src/core/session/libfx_journal.zig", "src/core/session/js_host_session_store.zig"),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
-            "here holds a journal, and every fact a session keeps names its barrier once (RULES.md R6.6). Call the sink:",
+            "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md R6.6). "
+            "Call the sink:",
             (),
             "",
         ),
@@ -584,10 +567,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             SESSION_STORE_NAMES,
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no store's "
             "file, field, or case here, so no code holds a journal or writes a snapshot past the sink (RULES.md R6.6). "
-            "Call the sink. The snapshot store's sites in the rule's list move behind the sink in sink PR 3b:",
+            "Call the sink:",
             view="code_and_strings",
             outside_tests=True,
-            allowed_in=SESSION_STORE_SITES_BEFORE,
             multiline=True,
         ),
     ),

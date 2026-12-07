@@ -67,8 +67,8 @@ NAMED_FILES = (
     ),
     # The files whose raw thread starts the thread-start rule lists.
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
-    # The files whose snapshot store sites the session-store rule lists.
-    *dict.fromkeys(path for path, _name in check_boundaries.SESSION_STORE_SITES_BEFORE),
+    # A file of src/acp, the folder the session-store rule scans.
+    "src/acp/server.zig",
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -920,36 +920,13 @@ class GatewayRoutingTests(unittest.TestCase):
 
 
 class SessionStoreTests(unittest.TestCase):
-    # The snapshot store sites the session-store rule listed when it landed
-    # (sink PR 3a). The list may only shrink, and sink PR 3b empties it.
-    SITES_AT_START = frozenset(
-        {
-            ("src/acp/prompt.zig", "handlePromptWithInputId"),
-            ("src/acp/prompt.zig", "persistAcpHistoryTurn"),
-            ("src/acp/prompt.zig", "commitContextCompaction"),
-            ("src/acp/server.zig", "ActiveSessionState"),
-            ("src/acp/server.zig", "destroyActiveSession"),
-            ("src/acp/server.zig", "storeSessionUltrafast"),
-            ("src/acp/server.zig", "storeSessionFast"),
-            ("src/acp/sessions.zig", "js_host_session_store"),
-            ("src/acp/sessions.zig", "handleNewWasmSession"),
-            ("src/acp/sessions.zig", "commitWasmSessionLocked"),
-            ("src/acp/sessions.zig", "commitWasmUltrafastPreference"),
-            ("src/acp/sessions.zig", "handleLoadWasmSession"),
-            ("src/acp/sessions.zig", "handleListWasmSessions"),
-            ("src/acp/sessions.zig", "handleRemoveWasmSession"),
-            ("src/acp/sessions.zig", "sendActiveSessionInfoUpdate"),
-        }
-    )
-
-    def test_the_listed_snapshot_sites_only_shrink(self) -> None:
-        listed = check_boundaries.SESSION_STORE_SITES_BEFORE
-        self.assertEqual(len(listed), len(set(listed)))
-        self.assertLessEqual(set(listed), self.SITES_AT_START)
+    def test_the_rule_lists_no_site_that_reaches_a_store(self) -> None:
+        # Sink PR 3a listed the snapshot store's sites, and sink PR 3b moved
+        # them behind the sink: no site of src/acp may reach a store now.
+        for check in check_boundaries.RULES["session-store"]:
+            self.assertEqual((), getattr(check, "allowed_in", ()))
 
     def test_a_store_field_or_a_journal_reach_in_src_acp_is_found(self) -> None:
-        listed_path, listed_name = ("src/acp/server.zig", "destroyActiveSession")
-        self.assertIn((listed_path, listed_name), check_boundaries.SESSION_STORE_SITES_BEFORE)
         repo = Repo(self)
         repo.write(
             {
@@ -981,18 +958,40 @@ class SessionStoreTests(unittest.TestCase):
                     "    _ = session.wasm_revision;\n"
                     "}\n"
                 ),
-                listed_path: f"fn {listed_name}(active: anytype) void {{\n    _ = active.wasm_state;\n}}\n",
-                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    _ = sink.journal.log;\n}\n",
+                "src/acp/snapshot.zig": (
+                    'const store = @import("../core/session/js_host_session_store.zig");\n'
+                    "fn saved(session: anytype) void {\n"
+                    "    _ = session.sink.snapshot_store.state;\n"
+                    "    switch (session.sink) {\n"
+                    "        .snapshot_store => |stored| _ = stored,\n"
+                    "        else => {},\n"
+                    "    }\n"
+                    '    _ = @field(session.sink, "snapshot_store");\n'
+                    "    var stored: session_sink.SnapshotStored = undefined;\n"
+                    "    _ = &stored;\n"
+                    "    _ = js_host_session_store.commit;\n"
+                    "}\n"
+                    "fn kept(session: anytype) bool {\n"
+                    "    return session.sink.keeps(.whole_session);\n"
+                    "}\n"
+                ),
+                # A site the rule listed until sink PR 3b.
+                "src/acp/server.zig": "fn destroyActiveSession(active: anytype) void {\n    _ = active.wasm_state;\n}\n",
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    _ = sink.journal.log;\n    _ = sink.snapshot_store;\n}\n",
             }
         )
         result = repo.check("session-store")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         for line in (1, 3, 6, 7, 8, 13, 16, 17):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
+        for line in (1, 3, 5, 8, 9, 11):
+            self.assertIn(f"src/acp/snapshot.zig:{line}: ".encode(), result.stderr)
+        self.assertIn(b"src/acp/server.zig:2: ", result.stderr)
         # A comment, a string that only reads like a name, another .journal,
-        # a test, a listed site, and the sink itself are not.
-        for line in (b"new.zig:19:", b"new.zig:20:", b"new.zig:22:", b"new.zig:25:", f"{listed_path}:".encode(), b"session_sink.zig:"):
+        # a test, the fact a snapshot keeps, and the sink itself are not.
+        for line in (b"new.zig:19:", b"new.zig:20:", b"new.zig:22:", b"new.zig:25:", b"snapshot.zig:14:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 
