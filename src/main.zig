@@ -855,7 +855,7 @@ const App = struct {
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
         );
-        app_session_runtime.Persistence.initInto(&app.main_agent.session_persistence);
+        app_session_runtime.initPersistence(&app.main_agent.session_persistence);
         InputRuntime.initInto(&app.input_runtime);
         SessionRuntime.initInto(&app.main_agent.session, max_history_turns);
         app.main_agent.worker.trace_agent = "main";

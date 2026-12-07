@@ -1220,9 +1220,12 @@ pub fn resumePageLimitForRows(rows: u16) usize {
 
 pub const JsHostSessionStore = struct {
     ctx: ?*anyopaque = null,
-    load_fn: *const fn (?*anyopaque, Allocator, []const u8) anyerror!?js_host_session_store.Loaded = if (host_target.is_wasm) loadDefault else loadUnavailable,
-    commit_fn: *const fn (?*anyopaque, Allocator, session_codec.DurableSessionState, ?[]const u8) anyerror![]u8 = if (host_target.is_wasm) commitDefault else commitUnavailable,
-    list_fn: *const fn (?*anyopaque, Allocator) anyerror![]js_host_session_store.Metadata = if (host_target.is_wasm) listDefault else listUnavailable,
+    // A store made with its defaults reaches no host on any target: the
+    // terminal app gives fx-term.wasm the host's own (`app_session_runtime`
+    // `initPersistence`), where code that libfx builds cannot reach it.
+    load_fn: *const fn (?*anyopaque, Allocator, []const u8) anyerror!?js_host_session_store.Loaded = loadUnavailable,
+    commit_fn: *const fn (?*anyopaque, Allocator, session_codec.DurableSessionState, ?[]const u8) anyerror![]u8 = commitUnavailable,
+    list_fn: *const fn (?*anyopaque, Allocator) anyerror![]js_host_session_store.Metadata = listUnavailable,
 
     pub fn load(self: JsHostSessionStore, alloc: Allocator, id: []const u8) !?js_host_session_store.Loaded {
         return self.load_fn(self.ctx, alloc, id);
@@ -1239,23 +1242,6 @@ pub const JsHostSessionStore = struct {
 
     pub fn list(self: JsHostSessionStore, alloc: Allocator) ![]js_host_session_store.Metadata {
         return self.list_fn(self.ctx, alloc);
-    }
-
-    fn loadDefault(_: ?*anyopaque, alloc: Allocator, id: []const u8) !?js_host_session_store.Loaded {
-        return js_host_session_store.load(alloc, id);
-    }
-
-    fn commitDefault(
-        _: ?*anyopaque,
-        alloc: Allocator,
-        state: session_codec.DurableSessionState,
-        expected_revision: ?[]const u8,
-    ) ![]u8 {
-        return js_host_session_store.commit(alloc, state, expected_revision);
-    }
-
-    fn listDefault(_: ?*anyopaque, alloc: Allocator) ![]js_host_session_store.Metadata {
-        return js_host_session_store.list(alloc);
     }
 
     fn loadUnavailable(_: ?*anyopaque, _: Allocator, _: []const u8) !?js_host_session_store.Loaded {
