@@ -7,6 +7,7 @@ const permission_request = @import("../../core/permissions/permission_request.zi
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 const approval_readiness = @import("approval_readiness.zig");
@@ -2975,6 +2976,51 @@ test "an approval draft cut at its start leaves out the marks of the character i
     const kept_draft = "ae\u{0301}x";
     const kept = approvalDraftWindow(kept_draft, kept_draft.len, 3);
     try std.testing.expectEqualStrings("e\u{0301}x", kept.before);
+    // From #4684's deep review: a window that cuts nothing keeps a mark at
+    // the draft's start, which belongs to no character it leaves out.
+    const leading = approvalDraftWindow("\u{0301}x", "\u{0301}x".len, 3);
+    try std.testing.expectEqualStrings("\u{0301}x", leading.before);
+    // The marks are skipped only in the text before the cursor: a cursor
+    // right before a mark keeps the window's start at the cursor.
+    const before_mark = approvalDraftWindow("\u{6f22}\u{0301}x", "\u{6f22}".len, 1);
+    try std.testing.expectEqualStrings("", before_mark.before);
+    try std.testing.expect(before_mark.cursor_visible);
+    // A cut that leaves only stacked marks before the cursor leaves them out.
+    const stacked = "\u{6f22}\u{0301}\u{0302}";
+    const marks_only = approvalDraftWindow(stacked, stacked.len, 2);
+    try std.testing.expectEqualStrings("", marks_only.before);
+}
+
+test "approval panel row draws no mark of a cut character on the choice before the draft" {
+    // From #4684's deep review: the cut draft's accent landed on the last
+    // cell of the choice drawn before the draft. Every width that cuts the
+    // wide character must leave its mark out of the row.
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .label = "shell.run printf done" }));
+    _ = try prompt.decision.apply(alloc, .tab, prompt.request.?.amendment_allowed, null);
+    _ = try prompt.decision.insertAmendmentSlice(alloc, "\u{6f22}\u{0301}QZW", 4096);
+    var cut_widths: usize = 0;
+    for (12..60) |width| {
+        var row = try composeApprovalPanelRow(alloc, prompt.projection().?, @intCast(width), 6, interaction_state.approval_panel_rows_spacious);
+        defer row.deinit(alloc);
+        var grid = try vt_emulator.Grid.init(alloc, @intCast(width), 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var wide_drawn = false;
+        var q_drawn = false;
+        for (1..width + 1) |col| {
+            const cell = grid.cellAt(1, @intCast(col)).?;
+            if (cell.codepoint == 0x6f22) wide_drawn = true;
+            if (cell.codepoint == 'Q') q_drawn = true;
+            // Only the wide character carries the mark.
+            if (cell.combining_suffix_id != 0) try std.testing.expectEqual(@as(u21, 0x6f22), cell.codepoint);
+        }
+        // The draft is cut right after the wide character and its mark.
+        if (q_drawn and !wide_drawn) cut_widths += 1;
+    }
+    try std.testing.expect(cut_widths > 0);
 }
 
 test "an approval draft window with its cursor inside one character never cuts past the cursor" {

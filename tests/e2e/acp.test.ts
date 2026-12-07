@@ -1085,6 +1085,8 @@ test("configured provider ACP names a refused setting and what to do", async () 
 for (const [name, value, rule] of [
   ["FX_PROVIDER_ORDER", ",", "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats"],
   ["FX_PERMISSION_MODE", "sometimes", "FX_PERMISSION_MODE accepts ask, auto, or full-access"],
+  ["FX_MAX_AGENT_STEPS", "many", "FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit"],
+  ["FX_AUTO_COMPACT_PERCENT", "5", "FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80"],
 ] as const) {
   test(`ACP initialize names a refused ${name} and sends no request`, async () => {
     const fixture = createConfiguredProviderFixture();

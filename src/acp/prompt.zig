@@ -2295,7 +2295,7 @@ pub fn handlePromptWithInputId(
     };
     scope.prompt_input = &prompt_input;
     if (prompt_input.pending_images.len > 0) {
-        if (session.wasm_state == null and !session.sink.keeps(.prompt_images)) {
+        if (!session.sink.keeps(.whole_session) and !session.sink.keeps(.prompt_images)) {
             // libfx kernel session: images stay in memory and ride the kernel
             // checkpoint, so no filesystem snapshot backend is needed.
             if (!fitsLibfxPrompt(prompt_input.pending_images)) {
@@ -5249,7 +5249,7 @@ fn persistAcpHistoryTurn(
         prepared_owned = false;
         if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
         try keepImageWindow(alloc, session);
-        if (session.wasm_state != null) try sessions.commitWasmSessionLocked(alloc, session);
+        if (session.sink.keeps(.whole_session)) try sessions.commitWasmSessionLocked(session);
         return;
     }
     session.turn_capture.committed(capture_token);
@@ -5294,33 +5294,11 @@ fn commitContextCompaction(
             if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
         }
     }
+    // A wasm host's snapshot store saves the whole session again, with the
+    // history the compaction leaves.
     if (comptime host_target.is_wasm) {
-        if (session.wasm_state) |*base| {
-            var next = try base.dupe(ctx.alloc);
-            var next_owned = true;
-            defer if (next_owned) next.deinit(ctx.alloc);
-            const history = try session_runtime.snapshotOwnedContextHistory(ctx.alloc, prepared, 0, 0);
-            types.freeHistoryTurnSlice(ctx.alloc, next.history);
-            next.history = history;
-            const permission_state = try session.session_rt.snapshotPermissionState(ctx.alloc);
-            next.permission_state.deinit(ctx.alloc);
-            next.permission_state = permission_state;
-            next.context_history_start = 0;
-            next.conversation_language = session.session_rt.languageSnapshot();
-            next.updated_at_ms = io_mod.milliTimestamp();
-            const model = try ctx.alloc.dupe(u8, session.model);
-            ctx.alloc.free(next.preferences.model);
-            next.preferences.model = model;
-            next.preferences.provider = session.provider;
-            next.preferences.effort = session.turn_settings.effort;
-            next.preferences.fast_mode = session.turn_settings.fast_mode;
-            next.preferences.ultrafast_mode = session.turn_settings.ultrafast_mode;
-            const revision = try @import("../core/session/js_host_session_store.zig").commit(ctx.alloc, next, session.wasm_revision);
-            if (session.wasm_revision) |old| ctx.alloc.free(old);
-            base.deinit(ctx.alloc);
-            session.wasm_state = next;
-            session.wasm_revision = revision;
-            next_owned = false;
+        if (session.sink.keeps(.whole_session)) {
+            try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session));
             if (active_prefix != null) {
                 if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
             }

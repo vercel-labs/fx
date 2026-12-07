@@ -188,6 +188,11 @@ for (const [name, value, rule] of [
   ["FX_PROVIDER_STRICT", "maybe", "FX_PROVIDER_STRICT accepts 1, true, on, yes, 0, false, off, or no"],
   ["FX_REVIEW_MODEL", "bad\x07model", "FX_REVIEW_MODEL accepts a model id: UTF-8 text of at most 1024 bytes with no control characters"],
   ["FX_ULTRAFAST", "maybe", "FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no"],
+  // A step limit or compaction percent fx cannot read never falls back to
+  // the saved one without a word.
+  ["FX_MAX_AGENT_STEPS", "many", "FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit"],
+  ["FX_AUTO_COMPACT_PERCENT", "5", "FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80"],
+  ["FX_AUTO_COMPACT_PERCENT", "half", "FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80"],
 ] as const) {
   test(`fx ask refuses a ${name} value it cannot use before any request`, async () => {
     const root = createFixtureRoot(`refused-${name}`, JSON.stringify({ provider_order: ["azure"], provider_strict: true }));

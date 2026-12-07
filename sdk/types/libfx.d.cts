@@ -40,7 +40,7 @@ export type FxEffort = "default" | "low" | "medium" | "high" | "xhigh" | (string
 
 /** Model configuration: the model ID and model-specific options. */
 export interface FxModelOptions {
-  /** The model ID, such as `"anthropic/claude-haiku-4.5"`. */
+  /** The model ID, such as `"anthropic/claude-haiku-4.5"`. Spaces around it are trimmed, and an ID of only spaces names no model. */
   id: string;
   /** The reasoning effort, for models that advertise effort levels. A named level is validated at creation. */
   effort?: FxEffort;
@@ -60,7 +60,7 @@ export type FxModelChoice =
     ultrafast?: never;
   }
   | {
-    /** The model ID. On AI Gateway it defaults to fx's built-in model; Google, Codex, Grok, and custom providers need one. */
+    /** The model ID. On AI Gateway it defaults to fx's built-in model; Google, Codex, Grok, and custom providers need one. Spaces around it are trimmed, and an ID of only spaces names no model. */
     model?: string | undefined;
     /** @deprecated Use `model: { id, effort }`. */
     effort?: FxEffort;
@@ -80,7 +80,7 @@ export interface FxModelCatalogEntry {
 export interface FxListModelsOptions {
   /** The AI Gateway credential. */
   apiKey: string;
-  /** Replaces the global `fetch` for the catalog request. */
+  /** Replaces the global `fetch` for the catalog request. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
 }
 
@@ -798,7 +798,7 @@ export type FxEngineOptions = FxSharedOptions<FxEngineEvent> & FxModelChoice & F
   | ((FxGoogleProvider | FxCodexProvider | FxGrokProvider | FxCustomProvider) & {
     /** The AI Gateway credential, unused by this provider's turns. */
     apiKey?: string | undefined;
-    /** The provider's own model. Required: fx's built-in model is an AI Gateway id. */
+    /** The provider's own model. Required: fx's built-in model is an AI Gateway id. Spaces around an ID are trimmed, and an ID of only spaces names no model. */
     model: string | FxModelOptions;
   })
 ) & {
@@ -852,7 +852,7 @@ export type FxAgentOptions = Omit<FxSharedOptions<FxAgentEvent>, "tools"> & FxMo
 export interface FxSessionOptions {
   /** JSON every tool call of those turns receives as `context`, copied when `session()` is called. */
   context?: JsonValue;
-  /** The model for those turns instead of the agent's whole model choice: a model ID, or a model object. */
+  /** The model for those turns instead of the agent's whole model choice: a model ID, or a model object. Spaces around an ID are trimmed, as for the agent's. */
   model?: string | FxModelOptions;
   /** The system context for those turns instead of the agent's. An array is joined with blank lines. */
   instructions?: string | readonly string[];
@@ -1097,6 +1097,7 @@ export interface FxTerminalOptions {
   args?: readonly string[];
   /** Input that aborts host effects. Default Ctrl+C (`"\x03"`). */
   interruptKey?: string;
+  /** Replaces the global `fetch` for the terminal's sign-in, model and usage requests. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
   onEvent?: (event: FxTerminalEvent) => void;
   workspace?: FxWorkspace;
