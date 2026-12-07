@@ -917,6 +917,19 @@ test "withoutTrailingSequences leaves out the sequences after the last drawn uni
     try std.testing.expectEqualStrings("", withoutTrailingSequences(""));
 }
 
+test "withoutTrailingSequences reads a bare ESC and an unterminated sequence as the width scan does" {
+    // A bare ESC at the end, and a two-byte escape, are sequences of their own.
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b"));
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1bM"));
+    // A bare ESC before a character's lead byte stays with the character
+    // after it, which is drawn.
+    try std.testing.expectEqualStrings("a\x1b\xc3\xa9", withoutTrailingSequences("a\x1b\xc3\xa9"));
+    // An unterminated CSI or OSC runs to the end, so it all goes.
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b[31"));
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b]8;;file:///x cd"));
+    try std.testing.expectEqualStrings("", withoutTrailingSequences("\x1b]8;;file:///x cd"));
+}
+
 test "prefixByWidthIgnoringAnsi returns empty on zero budget" {
     try std.testing.expectEqualStrings("", prefixByWidthIgnoringAnsi("\x1b[31mhello\x1b[0m", 0));
 }
@@ -1237,6 +1250,8 @@ test "fuzz display unit boundaries" {
             "a\x1b\xc3\xa9b\x1bMc",
             "ab\x1b[31",
             "a\x1b]8;;file:///unterminated cd",
+            "one two\x1b[1m three \u{6f22}\u{5b57} four",
+            "a \x1b]8;;file:///x y\x1b\\b c\x1b]8;;\x1b\\ d\t\u{1F44D}\u{1F3FD}",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
@@ -1290,7 +1305,59 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(visibleWidthIgnoringAnsi(cut) <= budget);
         try std.testing.expectEqual(visibleWidthIgnoringAnsi(prefix), visibleWidthIgnoringAnsi(cut));
         if (budget > 0 and ansi_width <= budget) try std.testing.expectEqualStrings(text, cut);
+        // A cut ends at its last drawn unit: what the plain prefix keeps
+        // after it draws nothing, and none of it stays at the cut's end.
+        if (cut.len < text.len) {
+            try std.testing.expectEqual(cut.len, withoutTrailingSequences(cut).len);
+            try std.testing.expectEqual(@as(usize, 0), visibleWidthIgnoringAnsi(prefix[cut.len..]));
+        }
+
+        // A wrapped line is the plain prefix, or the part of it before its
+        // last break.
+        const wrapped = wrapCutIgnoringAnsi(text, budget);
+        try std.testing.expect(wrapped.len <= prefix.len);
+        try std.testing.expect(visibleWidthIgnoringAnsi(wrapped) <= budget);
+        if (prefix.len == text.len) try std.testing.expectEqualStrings(text, wrapped);
+
+        // The end that fits starts where the width scan steps, and leaves out
+        // at most one column of the budget, the half of a wide unit.
+        const suffix = suffixByWidthIgnoringAnsi(text, budget);
+        try std.testing.expect(isAnsiScanBoundary(text, text.len - suffix.len));
+        try std.testing.expect(visibleWidthIgnoringAnsi(suffix) <= budget);
+        if (budget > 0 and ansi_width <= budget) try std.testing.expectEqualStrings(text, suffix);
+        if (ansi_width > budget) try std.testing.expect(visibleWidthIgnoringAnsi(suffix) + 1 >= budget);
     }
+
+    // Leaving out the sequences at the end, and the marks after them, keeps
+    // every column, and the rest has none left to leave out.
+    const trimmed = withoutTrailingSequences(text);
+    try std.testing.expect(isAnsiScanBoundary(text, trimmed.len));
+    try std.testing.expect(!endsWithSequence(trimmed));
+    try std.testing.expectEqual(@as(usize, 0), visibleWidthIgnoringAnsi(text[trimmed.len..]));
+    try std.testing.expectEqual(ansi_width, visibleWidthIgnoringAnsi(trimmed));
+    try std.testing.expectEqual(trimmed.len, withoutTrailingSequences(trimmed).len);
+}
+
+/// Whether the last step of the width scan of `text` is a sequence.
+fn endsWithSequence(text: []const u8) bool {
+    var index: usize = 0;
+    var sequence = false;
+    while (index < text.len) {
+        sequence = text[index] == 0x1b;
+        index = if (sequence) ansiSequenceEnd(text, index) else index + displayUnitAt(text, index).byte_len;
+    }
+    return sequence;
+}
+
+/// Whether the width scan of `text`, which steps over each sequence and
+/// each unit, reaches `target`.
+fn isAnsiScanBoundary(text: []const u8, target: usize) bool {
+    if (target > text.len) return false;
+    var index: usize = 0;
+    while (index < target) {
+        index = if (text[index] == 0x1b) ansiSequenceEnd(text, index) else index + displayUnitAt(text, index).byte_len;
+    }
+    return index == target;
 }
 
 fn isDisplayUnitBoundary(text: []const u8, target: usize) bool {

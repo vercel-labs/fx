@@ -17,8 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, display_text, hermetic_environment, run_checked, show, show_result
-from scripts.zig_imports import display
+from scripts.pgso.runner import CommandResult, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -723,10 +722,9 @@ def _run_scenarios(
                                 environment,
                                 state,
                             )
-                            show(
-                                sys.stderr,
-                                f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {display(scenario.name)}\n",
+                            emit_progress(
+                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}",
+                                sink=sys.stderr,
                             )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
@@ -905,7 +903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))
     except PgsoError as error:
-        show(sys.stderr, f"{display_text(str(error))}\n")
+        show(sys.stderr, f"PGSO corpus failed: {entry_text(str(error))}\n")
         return 1
     return 0
 

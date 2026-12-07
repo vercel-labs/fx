@@ -425,6 +425,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
+    debug_trace.logf("shutdown", "stage_begin name=exit_records_clear", .{});
     // A quit the user chose removes the terminal's resume record. An upgrade
     // relaunch keeps it, since the process and its pid continue. A hang-up or a
     // signal never reaches this line.
@@ -501,8 +502,10 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             App.formatResumeHandoff(&message_buffer, handoff.session_id)
         else
             formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
+        debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
         deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
+    debug_trace.logf("shutdown", "exit_ready", .{});
     return .returned;
 }
 

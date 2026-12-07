@@ -1,5 +1,5 @@
 //! Why an MCP server needs a login, and the words for it. Every surface that
-//! says it, `fx mcp show` and its JSON, the `/mcp` status line, `/trace`,
+//! says it, `fx mcp show` and its JSON, `/trace`,
 //! the model's `capability_search` answer, and the sign-in's own report, gets
 //! the words from here, so they can't drift apart.
 //!
@@ -122,15 +122,6 @@ pub fn refusal(arena: Allocator, name: []const u8, reason: Reason, which: Which)
     return try fmt_rt.allocPrint(arena, "{s} refused the {s} login", .{ server, what });
 }
 
-/// What a server that waits for a login is short of, in a few words, for the
-/// status line and the `/trace` problem: the refusal, or `needs login`.
-pub fn attention(reason: Reason) []const u8 {
-    return switch (reason.kind) {
-        .login_refused => "refused the saved login",
-        .none, .refresh_refused, .more_scopes => "needs login",
-    };
-}
-
 /// The line `fx mcp show` and its JSON `error` carry for a server that needs
 /// a login: the refusal with a closing period, or null when the reason adds
 /// nothing to `needs login`.
@@ -179,7 +170,6 @@ test "a refused login names the server's error and puts its description in quote
     try testing.expectEqualStrings("fixture refused the saved login (invalid_token)", (try refusal(a, "fixture", .{ .kind = .login_refused, .code = "invalid_token" }, .saved)).?);
     try testing.expectEqualStrings("fixture refused the saved login (\"No authorization provided\")", (try refusal(a, "fixture", .{ .kind = .login_refused, .description = "No authorization provided" }, .saved)).?);
     try testing.expectEqualStrings("fixture refused the saved login", (try refusal(a, "fixture", .{ .kind = .login_refused }, .saved)).?);
-    try testing.expectEqualStrings("refused the saved login", attention(full));
 }
 
 test "a server's words can't close fx's sentence or start one of its own" {
@@ -208,7 +198,6 @@ test "the other reasons add nothing to needs login" {
         const reason: Reason = .{ .kind = kind, .code = "invalid_grant" };
         try testing.expectEqual(@as(?[]const u8, null), try refusal(a, "fixture", reason, .saved));
         try testing.expectEqual(@as(?[]const u8, null), try errorText(a, "fixture", reason));
-        try testing.expectEqualStrings("needs login", attention(reason));
     }
 }
 

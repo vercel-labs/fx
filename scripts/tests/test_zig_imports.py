@@ -712,7 +712,11 @@ class ZigTextTests(unittest.TestCase):
 # why their text is safe to show (R4.6). Every other write to stderr shows
 # outside text through zig_imports.show_error or display(). The writes
 # themselves, not only the function, so a new raw write in an allowed
-# function fails, and so does one put in place of another.
+# function fails, and so does one put in place of another. The list holds
+# each write's text, not where its names get their values: a change that
+# keeps a write's text but gives a name other values, such as
+# `for problem in problems + argv` before `print(problem, file=sys.stderr)`,
+# still passes, so a review reads such a change in the diff.
 RAW_STDERR = {
     ("scripts/check_libfx_boundary.py", "main"): (
         (
@@ -766,14 +770,15 @@ def shown_safely(text: ast.AST, safe_names: set[str]) -> bool:
     written string or number, a name that holds only such text
     (`safe_names`), the module's doc, a display() call or a call of
     `scripts/pgso/runner.py` display_text(), which is display() with the line
-    breaks and tabs kept, or an f-string, a
+    breaks and tabs kept, or of its entry_text(), which is display_text()
+    with each later line behind a gutter, or an f-string, a
     sum, or a conditional made of those, where a part that formats a whole
     number, such as `{status:d}`, counts too."""
     if isinstance(text, ast.Constant):
         return True
     if isinstance(text, ast.Name) and text.id in safe_names:
         return True
-    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id in ("display", "display_text"):
+    if isinstance(text, ast.Call) and isinstance(text.func, ast.Name) and text.func.id in ("display", "display_text", "entry_text"):
         return True
     if isinstance(text, ast.JoinedStr):
         return all(isinstance(part, ast.Constant) or (isinstance(part, ast.FormattedValue) and (shown_safely(part.value, safe_names) or writes_digits(part))) for part in text.values)
@@ -917,6 +922,8 @@ class StderrTests(unittest.TestCase):
         self.assertEqual([], stderr_problems([listed], allowed))
         self.assertEqual(1, len(stderr_problems([listed, other], allowed)), "one more raw write")
         self.assertEqual(1, len(stderr_problems([other], allowed)), "one raw write in place of another")
+        # The #4586 gate (N1): a compare of sets would pass this.
+        self.assertEqual(1, len(stderr_problems([listed, listed], allowed)), "a second copy of a listed write")
         self.assertEqual(["a.py: main no longer writes raw text to stderr; RAW_STDERR lists 1"], stderr_problems([], allowed))
         self.assertEqual(["b.py:4: f"], stderr_problems([listed, ("b.py", 4, "f", "print(x, file=sys.stderr)")], allowed))
 
@@ -968,12 +975,16 @@ class StderrTests(unittest.TestCase):
                 raise SystemExit(f"status {error.returncode}")
                 raise SystemExit(f"status {error.returncode:d}" + (f": {reason}" if reason else ""))
                 raise SystemExit(f"status {error.returncode:d}" + (f": {given}" if given else ""))
+                raise SystemExit(f"status {error.returncode:d}" + ("" if given else f": {given}"))
             if __name__ == "__main__":
                 sys.exit(main())
                 raise SystemExit(main())
             '''
         ).encode()
-        self.assertEqual(["x.py:5: f", "x.py:9: f", "x.py:14: f", "x.py:15: f", "x.py:20: f", "x.py:22: f", "x.py:24: f"], raw_stderr_writes(source, "x.py"))
+        # The last raw case has the outside text in the `else` side (the
+        # merge check of #4586, N5), so a rule that reads only the `if` side
+        # misses it.
+        self.assertEqual(["x.py:5: f", "x.py:9: f", "x.py:14: f", "x.py:15: f", "x.py:20: f", "x.py:22: f", "x.py:24: f", "x.py:25: f"], raw_stderr_writes(source, "x.py"))
 
 
 class ImportPathTests(unittest.TestCase):

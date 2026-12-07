@@ -1467,6 +1467,12 @@ def apply_profile(
             raise PgsoError(
                 f"opt-size function list is not UTF-8: {display(str(opt_size_functions))}: {error}"
             ) from error
+        except OSError as error:
+            # A list that exists but cannot be read, such as one without read
+            # permission, is an error that names the file too.
+            raise PgsoError(
+                f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
+            ) from error
         if listed.strip():
             staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
             run_checked(

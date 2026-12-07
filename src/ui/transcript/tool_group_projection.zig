@@ -5662,10 +5662,22 @@ fn fileLinkTarget(link: FileLink) ?[]const u8 {
     return target;
 }
 
+/// The `file://` address of `absolute`, percent-encoded, in `buf`. Null when
+/// its link would not fit the terminal engine (`vt_emulator.linkFits`), so
+/// the name draws unlinked: every grid that reads the row keeps its bytes.
+fn fileLinkAddress(buf: *[vt_emulator.max_string_bytes]u8, absolute: []const u8) ?[]const u8 {
+    var out: std.Io.Writer = .fixed(buf);
+    out.writeAll("file://") catch return null;
+    writeFileUrlPath(&out, absolute) catch return null;
+    const address = out.buffered();
+    return if (vt_emulator.linkFits("", address)) address else null;
+}
+
 /// A file by its name, in place of its whole path. The name links to the
 /// file core resolved (`fileLinkTarget`), so Cmd+click opens it, when both
-/// the name and that file open safely. A path with no name shows whole. The
-/// text is terminal-safe, and the link's path is percent-encoded.
+/// the name and that file open safely and the link fits the terminal engine
+/// (`fileLinkAddress`). A path with no name shows whole. The text is
+/// terminal-safe, and the link's path is percent-encoded.
 fn writeFileName(writer: *std.Io.Writer, path: []const u8, link: FileLink) !void {
     const base = std.Io.Dir.path.basename(path);
     const name = if (base.len == 0) path else base;
@@ -5673,13 +5685,11 @@ fn writeFileName(writer: *std.Io.Writer, path: []const u8, link: FileLink) !void
     // The file the link opens can have another name than the row shows,
     // such as a symlink's target, which must open safely too.
     const opens = if (target) |absolute| linkOpensSafely(std.Io.Dir.path.basename(absolute)) else false;
-    if (opens) {
-        try writer.writeAll("\x1b]8;;file://");
-        try writeFileUrlPath(writer, target.?);
-        try writer.writeAll("\x1b\\");
-    }
+    var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
+    const address = if (opens) fileLinkAddress(&address_buf, target.?) else null;
+    if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
     try writeTerminalSafe(writer, name);
-    if (opens) try writer.writeAll(link_close);
+    if (address != null) try writer.writeAll(link_close);
 }
 
 test "a file name links only to the file core resolved, when that file opens safely" {
@@ -5716,6 +5726,39 @@ test "a file name links only to the file core resolved, when that file opens saf
         try writeFileName(&out, case.path, case.link);
         errdefer std.debug.print("path {s}: {s}\n", .{ case.path, out.buffered() });
         try std.testing.expectEqualStrings(case.want, out.buffered());
+    }
+}
+
+test "a file name links only while the terminal engine reads its link" {
+    const alloc = std.testing.allocator;
+    // The engine reads `8;;file://` and the encoded path as one payload.
+    const longest_encoded = vt_emulator.max_string_bytes - "8;;file://".len;
+    const file = "/plan.md";
+    const Case = struct { body: u8, len: usize, linked: bool };
+    for ([_]Case{
+        .{ .body = 'a', .len = longest_encoded, .linked = true },
+        .{ .body = 'a', .len = longest_encoded + 1, .linked = false },
+        // A space takes three bytes in the address, so a short path can be
+        // too long to link.
+        .{ .body = ' ', .len = 1400, .linked = false },
+        .{ .body = 'a', .len = 9000, .linked = false },
+    }) |case| {
+        const resolved = try alloc.alloc(u8, case.len);
+        defer alloc.free(resolved);
+        resolved[0] = '/';
+        @memset(resolved[1 .. resolved.len - file.len], case.body);
+        @memcpy(resolved[resolved.len - file.len ..], file);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try writeFileName(&out.writer, "docs/plan.md", .{ .resolved = resolved });
+        if (!case.linked) try std.testing.expectEqualStrings("plan.md", out.written());
+        // The row reaches a grid that fails on a payload it cannot read.
+        var grid = try vt_emulator.Grid.init(alloc, 20, 1);
+        defer grid.deinit();
+        try grid.feed(out.written());
+        const link_id = grid.cellAt(1, 1).?.style.hyperlink_id;
+        try std.testing.expectEqual(case.linked, link_id != 0);
+        if (case.linked) try std.testing.expectEqual("file://".len + resolved.len, grid.hyperlinkUrl(link_id).?.len);
     }
 }
 
