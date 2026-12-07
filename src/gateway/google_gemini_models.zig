@@ -13,6 +13,7 @@ const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
+const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
@@ -486,12 +487,14 @@ fn effortList(alloc: Allocator, levels: []const ThinkingLevel) Allocator.Error!s
     return efforts;
 }
 
+/// A refusal of the list request can quote `x-goog-api-key`, so the body and
+/// its read buffer go back wiped.
 const PageResponse = struct {
     status: std.http.Status,
     body: []u8,
 
     pub fn deinit(self: *PageResponse, alloc: Allocator) void {
-        alloc.free(self.body);
+        secret.zeroAndFree(alloc, self.body);
         self.* = undefined;
     }
 };
@@ -511,7 +514,7 @@ const PageFetch = struct {
             .{ .name = "x-goog-api-key", .value = self.auth.api_key },
         };
         const body_buffer = try self.alloc.alloc(u8, max_list_bytes + 1);
-        defer self.alloc.free(body_buffer);
+        defer secret.zeroAndFree(self.alloc, body_buffer);
         var response_writer = std.Io.Writer.fixed(body_buffer);
         const result = gateway_client.fetchWholeBodyOnOpenJob(.{
             .location = .{ .url = self.url },
@@ -991,6 +994,30 @@ test "a refused or unreadable live list falls back to the fixed table" {
         var catalog = try expectCatalog(try fetchFromServer(&server, credentials.catalogAccessForCredential(.gemini_api_key, "test-gemini-key", null)));
         defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
         try expectIds(catalog.items, &fixed_table_ids);
+    }
+}
+
+test "a refused live list wipes every block that held its body, which quotes the key" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    for ([_]usize{ 64, 16 * 1024 }) |pad| {
+        const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", pad);
+        defer std.testing.allocator.free(body);
+        const answer = try raw_answer_testing.httpAnswer(std.testing.allocator, "400 Bad Request", body);
+        defer std.testing.allocator.free(answer);
+        var server = try ListServer.init(&.{answer});
+        defer server.deinit();
+        const env = try installBaseUrl(&server);
+        defer env.deinit();
+        try server.start();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var catalog = try expectCatalog(try model_catalog_provider.fetch(scan.allocator(), .{
+            .access = credentials.catalogAccessForCredential(.gemini_api_key, "SECRET_MARK", null),
+            .endpoint = "",
+        }));
+        try expectIds(catalog.items, &fixed_table_ids);
+        model_catalog.freeModelCatalog(scan.allocator(), &catalog);
+        try scan.expectWiped();
     }
 }
 
