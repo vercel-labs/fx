@@ -1390,11 +1390,8 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
 /// model hears where to look, and the person reads the tool in words.
 fn missingToolTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
     const model = try model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)});
-    // An alias with no words, such as a unicode server's, still never shows.
-    const unnamed: ?[]const u8 = if (types.isMcpToolName(tool)) mcp_tool_words.unnamed else null;
-    const words = try mcp_tool_words.words(arena, tool, null, "") orelse unnamed;
-    const display = if (words) |shown|
-        try arena.print("fx can't find {s}.", .{shown})
+    const display = if (types.isMcpToolName(tool))
+        try mcp_tool_words.missingText(arena, tool)
     else
         try arena.print("fx has no tool named {f}.", .{text_utils.terminalSafe(tool)});
     return .{ .model = model.model, .display = display };

@@ -419,9 +419,9 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
     return has_tool(context, name, input.runtime.access);
 }
 
-/// The result of a direct call of an MCP tool the request didn't send: the
-/// model hears how to run it, and the person reads the tool in words, never
-/// its alias or the toolbox. The name is the model's, so it is written as
+/// The result of a direct call of an MCP tool the request didn't send, even
+/// one the model opened: the model hears how to run it, and the person
+/// reads the tool in words, never its alias or the toolbox. The name is the model's, so it is written as
 /// visible text.
 pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
@@ -431,7 +431,7 @@ pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context
         .{ shown, shown },
     );
     const words = try mcp_tool_words.words(arena, name, null, "") orelse mcp_tool_words.unnamed;
-    const display = try arena.print("{s} wasn't opened first, so fx didn't run it.", .{words});
+    const display = try arena.print("{s} wasn't in this request's tools, so fx didn't run it.", .{words});
     display[0] = std.ascii.toUpper(display[0]);
     return .{ .model = model.model, .display = display };
 }
@@ -444,7 +444,7 @@ test "a direct call of a tool the request didn't send names it as visible text" 
     for (text) |byte| try std.testing.expect(byte >= 0x20);
     // The person reads the tool in words, never the alias or the toolbox.
     const shown = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_fixture_echo")).display.?;
-    try std.testing.expectEqualStrings("Fixture to echo wasn't opened first, so fx didn't run it.", shown);
+    try std.testing.expectEqualStrings("Fixture to echo wasn't in this request's tools, so fx didn't run it.", shown);
     const unsure = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).display.?;
-    try std.testing.expectEqualStrings("An MCP tool wasn't opened first, so fx didn't run it.", unsure);
+    try std.testing.expectEqualStrings("An MCP tool wasn't in this request's tools, so fx didn't run it.", unsure);
 }

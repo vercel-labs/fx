@@ -27,6 +27,15 @@ pub fn words(scratch: Allocator, alias: []const u8, name: ?types.McpToolName, se
     return fromAlias(scratch, alias, server_hint);
 }
 
+/// What a person reads when fx has no MCP tool by `alias`, such as "fx
+/// can't find Fixture to nosuch." The caller owns the result.
+pub fn missingText(alloc: Allocator, alias: []const u8) Allocator.Error![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const shown = try words(scratch.allocator(), alias, null, "") orelse unnamed;
+    return alloc.print("fx can't find {s}.", .{shown});
+}
+
 /// The words from the names fx gave a tool's call: sure of the server and
 /// whole, with no alias cut short or `_2` it took for a name another tool
 /// had. Null when the names leave no words. Terminal-safe; lives in `scratch`.
@@ -225,4 +234,14 @@ test "an alias a model sent with a control byte shows it escaped" {
     const a = arena_state.allocator();
     try std.testing.expectEqualStrings("S to \\x1b[31mboom", (try fromAlias(a, "mcp_s_\x1b[31mboom", "")).?);
     try std.testing.expectEqualStrings("S to \\u{009b}31mboom", (try fromAlias(a, "mcp_s_\xc2\x9b31mboom", "")).?);
+}
+
+test "a missing MCP tool reads in words, or as an MCP tool" {
+    const alloc = std.testing.allocator;
+    const named_text = try missingText(alloc, "mcp_fixture_nosuch");
+    defer alloc.free(named_text);
+    try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", named_text);
+    const unsure = try missingText(alloc, "mcp_my_srv_echo");
+    defer alloc.free(unsure);
+    try std.testing.expectEqualStrings("fx can't find an MCP tool.", unsure);
 }

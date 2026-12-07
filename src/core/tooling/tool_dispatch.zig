@@ -28,6 +28,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const host = @import("../hosts/host.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
@@ -686,11 +687,17 @@ pub fn unsupportedToolOutputTexts(
             .{model_context_encoding.scalar(hint)},
         );
     }
-    return model_context_encoding.formatModelAndDisplay(
+    const texts = try model_context_encoding.formatModelAndDisplay(
         alloc,
         "Unsupported tool: {f}",
         .{model_context_encoding.scalar(name)},
     );
+    // A person reads an MCP tool in words, never its alias.
+    if (!core_types.isMcpToolName(name)) return texts;
+    errdefer texts.deinit(alloc);
+    const shown = try mcp_tool_words.missingText(alloc, name);
+    if (texts.display) |old| alloc.free(old);
+    return .{ .model = texts.model, .display = shown };
 }
 
 pub const ProgressLabelKind = enum {
@@ -1880,6 +1887,10 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     try std.testing.expectEqualStrings("Unsupported tool: bash", has_bash);
 
     const no_shell = (try unsupportedToolOutputTexts(arena, without_shell, "bash")).model;
+    // An MCP tool fx doesn't know: the model hears its alias, the person reads it in words.
+    const mcp = try unsupportedToolOutputTexts(arena, without_shell, "mcp_fixture_nosuch");
+    try std.testing.expectEqualStrings("Unsupported tool: mcp_fixture_nosuch", mcp.model);
+    try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", mcp.display.?);
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
 }
 
