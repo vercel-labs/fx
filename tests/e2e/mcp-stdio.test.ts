@@ -6901,14 +6901,19 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       `a tty command's fx mcp call token never shows, even when the shell's startup files set -v (${shellPath})`,
       async () => {
         const root = bridgeRoot(`bridge-tty-set-v-${shellPath.split("/").pop()}`);
-        for (const file of [".bash_profile", ".bashrc", ".zshenv", ".zshrc"]) writeFileSync(join(root.home, file), "set -v\n");
+        for (const file of [".bash_profile", ".bashrc", ".zshrc"]) writeFileSync(join(root.home, file), "set -v\n");
+        // Ubuntu's global zshrc runs compinit, which on the CI runner asks about its folders in a terminal and
+        // waits, as the "Install zsh" step of ci.yml says.
+        writeFileSync(join(root.home, ".zshenv"), "skip_global_compinit=1\nset -v\n");
         const [seen] = await runShellCalls(root, [{
           action: "run",
           tty: true,
           shell: { kind: "executable", path: shellPath, clean_start: false },
           command: `printf %s "$FX_MCP_CALL_TOKEN" > token.txt; ${callTo("v.txt")}`,
         }]);
-        const token = readFileSync(join(root.workspace, "token.txt"), "utf8");
+        const tokenPath = join(root.workspace, "token.txt");
+        if (!existsSync(tokenPath)) throw new Error(`the command never ran; the shell call returned: ${seen}`);
+        const token = readFileSync(tokenPath, "utf8");
         expect(token).toMatch(/^[0-9a-f]{64}$/);
         expect(seen).toContain("exit=0");
         expect(seen).not.toContain("FX_MCP_CALL_TOKEN=");
