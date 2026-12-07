@@ -122,6 +122,8 @@ fn valueOf(entries: []const keys.Entry, workspace: ?[]const u8, key: []const u8)
 fn workspaceNothing(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, key, "skill_symlink_authorities")) return "[]";
     if (std.mem.eql(u8, key, "yolo_acknowledged")) return "false";
+    // The side with no mode anywhere: fx's default, said here so the workspace cannot take a wider top level's.
+    if (std.mem.eql(u8, key, "permission_mode")) return default_mode;
     if (!std.mem.eql(u8, key, "experimental")) return null;
     var flags: std.json.ObjectMap = .empty;
     for ([_]?[]const u8{ a, b }) |maybe| {
@@ -133,17 +135,19 @@ fn workspaceNothing(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b
     return try keys.canonical(arena, .{ .object = flags });
 }
 
-/// The stricter of two permission modes, either absent. When fx cannot order them (a side has no mode, so the default
-/// or a wider top level would apply, or a mode fx does not read), ask: taking the key out could fall through to a wider
-/// mode.
+/// The stricter of two permission modes. No mode is fx's default (`config_runtime.default_permission_mode`), and only ask
+/// is stricter, so a side with no mode stays without one unless the other asks: then a put-back restores no mode, as
+/// the person had it. When fx cannot order two modes (a mode fx does not read), ask: taking the key out could fall
+/// through to a wider mode.
 fn modeNarrower(arena: std.mem.Allocator, a: ?[]const u8, b: ?[]const u8) std.mem.Allocator.Error!KeyChoice {
-    if (a != null and b != null) {
-        if (try narrows.keyNarrows(arena, "permission_mode", a.?, b.?)) return .{ .keep_b = true };
-        if (try narrows.keyNarrows(arena, "permission_mode", b.?, a.?)) return .{ .value = a.? };
-    }
-    if (b) |text| if (narrows.modeIsAsk(arena, text)) return .{ .keep_b = true };
+    const a_text = a orelse return if (narrows.modeIsAsk(arena, b.?)) .{ .keep_b = true } else .{ .value = null };
+    const b_text = b orelse return if (narrows.modeIsAsk(arena, a_text)) .{ .value = a_text } else .{ .keep_b = true };
+    if (try narrows.keyNarrows(arena, "permission_mode", a_text, b_text)) return .{ .keep_b = true };
+    if (try narrows.keyNarrows(arena, "permission_mode", b_text, a_text)) return .{ .value = a_text };
     return .{ .value = "\"ask\"" };
 }
+
+const default_mode = "\"auto\"";
 
 /// The bytes of a single-file state (`{}` for none), or null for anything else.
 fn single(entries: []const Entry) ?[]const u8 {
@@ -263,16 +267,23 @@ test "permission modes are ranked by every name fx reads, and two it cannot orde
         const result = try narrower(arena, .settings, pair[0], pair[1]);
         try testing.expectEqualStrings("ask", (try workspaceValue(arena, result.entries[0].bytes, "permission_mode")).?.string);
     }
-    // A mode fx does not read, or none on one side, gives ask.
-    for ([_][2][]const u8{
-        .{ "{\"permission_mode\":\"bogus\"}", "{\"permission_mode\":\"full-access\"}" },
-        .{ "{\"permission_mode\":\"auto\"}", "{}" },
-        .{ "{}", "{\"permission_mode\":\"auto\"}" },
-    }) |pair| {
-        const a = file(pair[0]);
-        const b = file(pair[1]);
-        const result = try narrower(arena, .settings, &a, &b);
+    // A mode fx does not read gives ask.
+    const bogus = file("{\"permission_mode\":\"bogus\"}");
+    const full = file("{\"permission_mode\":\"full-access\"}");
+    const asked = try std.json.parseFromSliceLeaky(std.json.Value, arena, (try narrower(arena, .settings, &bogus, &full)).entries[0].bytes, .{});
+    try testing.expectEqualStrings("ask", asked.object.get("permission_mode").?.string);
+    // No mode is fx's default, auto: against full access, the default stays.
+    const none = file("{}");
+    for ([_][2][]const Entry{ .{ &none, &full }, .{ &full, &none } }) |pair| {
+        const result = try narrower(arena, .settings, pair[0], pair[1]);
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.entries[0].bytes, .{});
-        try testing.expectEqualStrings("ask", parsed.object.get("permission_mode").?.string);
+        try testing.expect(parsed.object.get("permission_mode") == null);
+    }
+    // A workspace with no mode on one side and full access on the other says the default, auto, there.
+    const full_here = file("{\"workspaces\":{\"/w\":{\"permission_mode\":\"full-access\"}}}");
+    for ([_][2][]const Entry{ .{ &none, &full_here }, .{ &full_here, &none } }) |pair| {
+        const result = try narrower(arena, .settings, pair[0], pair[1]);
+        const mode = try workspaceValue(arena, result.entries[0].bytes, "permission_mode");
+        if (mode) |value| try testing.expectEqualStrings("auto", value.string);
     }
 }
