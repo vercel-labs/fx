@@ -2,6 +2,9 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
+const provider_order = @import("provider_order.zig");
+const agent_steps = @import("../config/agent_steps.zig");
+const auto_compact_percent = @import("../config/auto_compact_percent.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -521,6 +524,132 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
+/// The words `parseEnvBool` reads, as fx lists them.
+pub const env_bool_words = "1, true, on, yes, 0, false, off, or no";
+
+/// The env-var booleans: `1`, `true`, `on`, or `yes`, and `0`, `false`, `off`,
+/// or `no`, in any case. The caller trims the text.
+pub fn parseEnvBool(raw: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return null;
+}
+
+test "parseEnvBool reads every word env_bool_words lists, in any case, and nothing else" {
+    var words = std.mem.splitSequence(u8, env_bool_words, ", ");
+    var count: usize = 0;
+    while (words.next()) |listed| : (count += 1) {
+        const word = if (std.mem.startsWith(u8, listed, "or ")) listed["or ".len..] else listed;
+        // The list names the four true words first, then the four false ones.
+        try std.testing.expectEqual(@as(?bool, count < 4), parseEnvBool(word));
+    }
+    try std.testing.expectEqual(@as(usize, 8), count);
+    try std.testing.expectEqual(true, parseEnvBool("TRUE"));
+    try std.testing.expectEqual(false, parseEnvBool("Off"));
+    for ([_][]const u8{ "", "maybe", " 1", "2" }) |raw| try std.testing.expect(parseEnvBool(raw) == null);
+}
+
+/// The `FX_*` variables whose value startup refuses when fx cannot use it, so
+/// that such a value never falls back to a saved setting or a default without
+/// the person knowing: a routing list must not turn into no restriction, and
+/// a mistyped permission mode must not turn into a saved full access, and a
+/// step limit or compaction percent fx cannot read must not turn into the
+/// saved one. The settings loader records each refusal as a configuration diagnostic
+/// (`config_runtime.ConfigDiagnostic.refusedEnvOverride`), and fx shows its
+/// rule for the startup error, in `fx doctor`, and in `fx status`.
+pub const RefusedEnvOverride = enum {
+    provider_order,
+    provider_strict,
+    review_model,
+    ultrafast_mode,
+    permission_mode,
+    max_agent_steps,
+    auto_compact_percent,
+
+    pub const Error = error{
+        InvalidProviderOrderOverride,
+        InvalidProviderStrictOverride,
+        InvalidReviewModelOverride,
+        InvalidUltrafastOverride,
+        InvalidPermissionModeOverride,
+        InvalidMaxAgentStepsOverride,
+        InvalidAutoCompactPercentOverride,
+    };
+
+    pub fn variable(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => "FX_PROVIDER_ORDER",
+            .provider_strict => "FX_PROVIDER_STRICT",
+            .review_model => "FX_REVIEW_MODEL",
+            .ultrafast_mode => "FX_ULTRAFAST",
+            .permission_mode => "FX_PERMISSION_MODE",
+            .max_agent_steps => "FX_MAX_AGENT_STEPS",
+            .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
+        };
+    }
+
+    /// What the variable accepts, such as "FX_PERMISSION_MODE accepts ask,
+    /// auto, or full-access".
+    pub fn rule(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            inline else => |override| comptime override.variable() ++ " accepts " ++ override.accepts(),
+        };
+    }
+
+    fn accepts(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => provider_order.text_rule,
+            .provider_strict, .ultrafast_mode => env_bool_words,
+            .review_model => std.fmt.comptimePrint("a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes}),
+            .permission_mode => PermissionMode.names,
+            .max_agent_steps => agent_steps.rule,
+            .auto_compact_percent => auto_compact_percent.rule,
+        };
+    }
+
+    /// The error startup refuses the value with.
+    pub fn startupError(self: RefusedEnvOverride) Error {
+        return switch (self) {
+            .provider_order => error.InvalidProviderOrderOverride,
+            .provider_strict => error.InvalidProviderStrictOverride,
+            .review_model => error.InvalidReviewModelOverride,
+            .ultrafast_mode => error.InvalidUltrafastOverride,
+            .permission_mode => error.InvalidPermissionModeOverride,
+            .max_agent_steps => error.InvalidMaxAgentStepsOverride,
+            .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
+        };
+    }
+
+    /// The override a startup error name refuses, or null for another name.
+    pub fn fromErrorName(name: []const u8) ?RefusedEnvOverride {
+        inline for (comptime std.enums.values(RefusedEnvOverride)) |override| {
+            if (std.mem.eql(u8, name, @errorName(override.startupError()))) return override;
+        }
+        return null;
+    }
+};
+
+test "each refused FX_ override's startup error reads as its rule, which names its variable" {
+    var buf: [64]u8 = undefined;
+    for (std.enums.values(RefusedEnvOverride)) |override| {
+        const name = @errorName(override.startupError());
+        try std.testing.expectEqualStrings(override.rule(), plainErrorText(name, &buf));
+        try std.testing.expectEqual(override, RefusedEnvOverride.fromErrorName(name).?);
+        try std.testing.expect(std.mem.startsWith(u8, override.rule(), override.variable()));
+    }
+    try std.testing.expectEqualStrings(
+        "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats",
+        RefusedEnvOverride.provider_order.rule(),
+    );
+    try std.testing.expectEqualStrings("FX_PERMISSION_MODE accepts ask, auto, or full-access", RefusedEnvOverride.permission_mode.rule());
+    try std.testing.expectEqualStrings("FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no", RefusedEnvOverride.ultrafast_mode.rule());
+    try std.testing.expectEqualStrings("FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit", RefusedEnvOverride.max_agent_steps.rule());
+    try std.testing.expectEqualStrings("FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80", RefusedEnvOverride.auto_compact_percent.rule());
+    try std.testing.expect(RefusedEnvOverride.fromErrorName("InvalidProfileConfiguration") == null);
+}
+
 /// Plain words for an error name fx shows people: the phrase for a name it
 /// knows, else the name split into lowercase words, so `InvalidModelReply`
 /// reads "invalid model reply". Text that is not an error name, such as a
@@ -583,6 +712,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];
     }
+    // Startup refuses an `FX_*` value fx cannot use.
+    if (RefusedEnvOverride.fromErrorName(raw)) |override| return override.rule();
     if (!isErrorName(raw)) return raw;
     var len: usize = 0;
     for (raw, 0..) |c, i| {
@@ -2617,6 +2748,8 @@ test "provider replay projection preserves matching origin and excludes other ro
 
 pub const Usage = struct {
     input_tokens: ?u64 = null,
+    /// Every token the reply produced, reasoning included, so
+    /// `reasoning_tokens` is a part of it.
     output_tokens: ?u64 = null,
     cache_read_tokens: ?u64 = null,
     cache_write_tokens: ?u64 = null,
@@ -2924,14 +3057,17 @@ fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "fuzzed team slugs and ids show only a valid team name" {
-    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "vercel-labs",
-            "",
-            "\x1b]2;title\x07\x1b[2J",
-            "\xe2\x80\xaeslug",
-        }) ++ @import("fuzz_corpus").gateway_team_display.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each slug with no id, a valid id, and an id with escape bytes.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "team_123" }}, &.{.{ .bytes = "\x1b[2Jteam" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "vercel-labs",
+        "",
+        "\x1b]2;title\x07\x1b[2J",
+        "\xe2\x80\xaeslug",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzDisplayGatewayTeam, &seeds);
+    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_team_display.*) });
 }
 
 test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
@@ -3560,6 +3696,10 @@ pub const PermissionMode = enum {
     ask,
     auto,
     yolo,
+
+    /// The modes `parse` reads, as fx lists them. It also reads "full access"
+    /// and the older "yolo".
+    pub const names = "ask, auto, or full-access";
 
     pub fn parse(raw: []const u8) ?PermissionMode {
         if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;

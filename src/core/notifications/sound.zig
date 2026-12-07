@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const notification_contract = @import("notification_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -45,7 +46,7 @@ fn ensureCueSoundPath(cue: Cue) ?[]const u8 {
 
     const dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const sep: []const u8 = if (dir.len > 0 and dir[dir.len - 1] == '/') "" else "/";
-    const path = std.mem.print(&sound_path_bufs[idx], "{s}{s}{s}", .{ dir, sep, materializedName(cue) }) catch return null;
+    const path = fmt_rt.bufPrint(&sound_path_bufs[idx], "{s}{s}{s}", .{ dir, sep, materializedName(cue) }) catch return null;
     const chime = embeddedChime(cue);
 
     const reusable = cueFileMatches(path, chime);

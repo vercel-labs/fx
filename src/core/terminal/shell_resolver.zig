@@ -465,25 +465,29 @@ pub fn buildBootstrap(
     nonce: []const u8,
     command_path: ?[]const u8,
     identity: child_env.Identity,
+    variables: []const contracts.EnvironmentVariable,
 ) Allocator.Error![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(alloc);
 
-    try output.appendSlice(alloc, "set +x; ");
+    // Its own first line: a shell echoes each line it reads under `set -v`, so
+    // the line that holds the values is read only after verbose and xtrace
+    // are off, and no value, such as the `fx mcp call` token, reaches the
+    // terminal (`tests/e2e/mcp-stdio.test.ts` "a tty command's fx mcp call
+    // token never shows, even when the shell's startup files set -v").
+    try output.appendSlice(alloc, "set +x +v\n");
     // The shell's startup files run before this text, so each value here
     // wins over one they set, and a value fx has none for is unset.
     for (child_env.variables(identity)) |variable| {
         if (variable.value) |value| {
-            try output.appendSlice(alloc, "export ");
-            try output.appendSlice(alloc, variable.name);
-            try output.append(alloc, '=');
-            try appendShellWord(&output, alloc, value);
+            try appendExport(&output, alloc, variable.name, value);
         } else {
             try output.appendSlice(alloc, "unset ");
             try output.appendSlice(alloc, variable.name);
+            try output.appendSlice(alloc, "; ");
         }
-        try output.appendSlice(alloc, "; ");
     }
+    for (variables) |variable| try appendExport(&output, alloc, variable.name, variable.value);
     if (command_path) |path| {
         try output.appendSlice(alloc, "fx_terminal_command=$(< ");
         try appendShellWord(&output, alloc, path);
@@ -514,6 +518,19 @@ pub fn buildBootstrap(
         try output.appendSlice(alloc, " || exit 125\n");
     }
     return output.toOwnedSlice(alloc);
+}
+
+fn appendExport(
+    output: *std.ArrayList(u8),
+    alloc: Allocator,
+    name: []const u8,
+    value: []const u8,
+) Allocator.Error!void {
+    try output.appendSlice(alloc, "export ");
+    try output.appendSlice(alloc, name);
+    try output.append(alloc, '=');
+    try appendShellWord(output, alloc, value);
+    try output.appendSlice(alloc, "; ");
 }
 
 pub fn buildSourceCommand(
@@ -989,10 +1006,11 @@ test "bootstrap quotes private paths and separates command completion" {
         "nonce",
         null,
         .{},
+        &.{},
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         commandless,
     );
@@ -1005,10 +1023,11 @@ test "bootstrap quotes private paths and separates command completion" {
         "nonce",
         null,
         .{ .session_id = "" },
+        &.{},
     );
     defer std.testing.allocator.free(empty_session);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         empty_session,
     );
@@ -1020,12 +1039,13 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
-        .{ .session_id = "chat'1", .agent = "reviewer/helper", .parent_session_id = "outer'chat" },
+        .{ .session_id = "chat'1", .agent = "reviewer/helper", .parent_session_id = "outer'chat", .executable = "/opt/fx'bin" },
+        &.{},
     );
     defer std.testing.allocator.free(with_session);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; " ++
-            "export FX_PARENT_SESSION_ID='outer'\"'\"'chat'; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; " ++
+            "export FX_PARENT_SESSION_ID='outer'\"'\"'chat'; export FX_BIN='/opt/fx'\"'\"'bin'; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         with_session,
     );
@@ -1038,6 +1058,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "nonce",
         "/tmp/command",
         .{},
+        &.{},
     );
     defer std.testing.allocator.free(command);
     try std.testing.expect(
@@ -1058,6 +1079,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "nonce",
         "/tmp/command",
         .{},
+        &.{},
     );
     defer std.testing.allocator.free(bash_command);
     try std.testing.expect(
@@ -1076,6 +1098,29 @@ test "bootstrap quotes private paths and separates command completion" {
     );
 }
 
+test "bootstrap exports the start's own variables, quoted, after the agent's, so a command in the terminal can reach the fx mcp call bridge" {
+    const bootstrap = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "chat-1" },
+        &.{
+            .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp call'1/sock" },
+            .{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" },
+        },
+    );
+    defer std.testing.allocator.free(bootstrap);
+    try std.testing.expectEqualStrings(
+        "set +x +v\nexport AI_AGENT='fx'; export FX_SESSION_ID='chat-1'; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; " ++
+            "export FX_MCP_CALL_SOCKET='/tmp/fx-mcp call'\"'\"'1/sock'; export FX_MCP_CALL_TOKEN='00ff'; " ++
+            "'/tmp/fx' '--fx-internal-terminal-control' '/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        bootstrap,
+    );
+}
+
 fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
     const bootstrap = try buildBootstrap(
         alloc,
@@ -1085,6 +1130,7 @@ fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
         "nonce",
         "/tmp/command",
         .{ .session_id = "child-session-1" },
+        &.{.{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" }},
     );
     defer alloc.free(bootstrap);
     const source = try buildSourceCommand(alloc, "/tmp/bootstrap");

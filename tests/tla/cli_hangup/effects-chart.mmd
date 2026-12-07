@@ -1,0 +1,33 @@
+%% CliHangupEffects.tla: what `fx mod add --yes` and `fx mod update [NAME] --yes`
+%% do after the terminal hung up. Drawn for design-a; the rule break is the
+%% path `current` and design-b take.
+stateDiagram-v2
+    [*] --> Preview: a mod whose change needs a confirmation
+    [*] --> Checked: a mod whose change needs none
+    Preview --> Checked: the preview goes to stderr
+    Checked --> Changing: no terminal stdout or stderr hung up
+    Checked --> QuietExit129: a terminal stdout or stderr hung up
+    Changing --> ResultLine: the mod is installed or updated
+    ResultLine --> Preview: the next mod needs a confirmation
+    ResultLine --> Checked: the next mod needs none
+    ResultLine --> QuietExit129: the last mod, and the result line found the hang-up
+    ResultLine --> Exit0: the last mod, and the terminal is open
+    QuietExit129 --> [*]
+    Exit0 --> [*]
+
+    Checked --> ChangedAfterHangUp: current and design-b, the terminal hung up but no write failed
+    ChangedAfterHangUp --> ResultLine: the mod is installed or updated
+    note right of ChangedAfterHangUp
+        NoEffectAfterGone breaks here.
+        Shortest path for current: the terminal hung up before
+        `fx mod update NAME --yes`, the change needs no
+        confirmation, so nothing is written and the check passes.
+        For design-b: stderr goes to a file, or the hang-up comes
+        after the status line and before the check.
+    end note
+
+    %% Left out: the terminal hanging up at any step (an arrow from every state);
+    %% a hang-up between the check and the change, a race no check closes, after
+    %% which the next write or check ends the command; Ctrl+C; prompts without
+    %% --yes, which CliHangup.tla covers; the order of batch lines on the screen;
+    %% an interrupted write.

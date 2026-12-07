@@ -10,7 +10,7 @@ import {
 } from "./render-lab/analyzer";
 import { renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
 import type { RenderLabFrame, RenderLabManifest } from "./render-lab/types";
-import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmuxAvailable } from "./tmux-helpers";
+import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmux, tmuxAvailable, tmuxShellCommand } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 120_000;
@@ -148,22 +148,22 @@ test.skipIf(SKIP)("a render-lab tmux server ignores the developer's tmux config"
   writeFileSync(join(outDir, ".config", "tmux", "tmux.conf"), hostileConfig);
   const socket = `fx-render-lab-config-${process.pid}-${Date.now().toString(36)}`;
   const referenceSocket = `${socket}-ref`;
-  const state = (socketName: string) => execFileSync(
-    "tmux",
-    ["-L", socketName, "display-message", "-p", "-t", "render-lab", "#{history-limit}|#{remain-on-exit-format}"],
-    { encoding: "utf8" },
+  const state = (socketName: string) => tmux(
+    ["display-message", "-p", "-t", "render-lab", "#{history-limit}|#{remain-on-exit-format}"],
+    { encoding: "utf8", server: socketName },
   ).trim();
   try {
-    execFileSync("tmux", ["-L", socket, ...renderLabSessionArgs("render-lab", 80, 24, outDir, "sleep 30")], {
+    tmux(renderLabSessionArgs("render-lab", 80, 24, outDir, "sleep 30"), {
       env: { ...process.env, HOME: outDir, XDG_CONFIG_HOME: join(outDir, ".config") },
+      server: socket,
     });
     // tmux's defaults, from a server that loads no config at all.
-    execFileSync("tmux", ["-L", referenceSocket, "-f", "/dev/null", "new-session", "-d", "-s", "render-lab", "sleep 30"]);
+    tmux(["-f", "/dev/null", "new-session", "-d", "-s", "render-lab", "sleep 30"], { server: referenceSocket });
     expect(state(socket)).toBe(state(referenceSocket));
   } finally {
     for (const socketName of [socket, referenceSocket]) {
       try {
-        execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+        tmux(["kill-server"], { stdio: "pipe", server: socketName });
       } catch {}
     }
   }
@@ -183,7 +183,9 @@ test("a render-lab pane starts without the names TmuxSession clears and keeps it
   }).split("\n");
 
   expect(DEFAULT_UNSET_ENV_KEYS).toContain("FX_TEST_GREP_RELEASE");
-  expect(paneEnv.filter((row) => row.includes("=stale-"))).toEqual([]);
+  // tmux sets TMUX and TMUX_PANE for each pane, naming the pane's own server,
+  // so the pane's command keeps them and drops every other name.
+  expect(paneEnv.filter((row) => row.includes("=stale-")).sort()).toEqual(["TMUX=stale-tmux", "TMUX_PANE=stale-tmux_pane"]);
   expect(paneEnv).toContain("FX_PERMISSION_MODE=render-lab-own");
   expect(paneEnv).toContain(`HOME=${outDir}`);
 });
@@ -204,21 +206,23 @@ test.skipIf(SKIP)("a render-lab pane mutes fx on a tmux server that already runs
       "#!/bin/sh",
       `env > ${quoted(envPath)}`,
       `${quoted(FX_BIN)} config list --json > ${quoted(configPath)} 2>&1`,
-      `tmux -L ${quoted(socket)} wait-for -S probe-done`,
+      tmuxShellCommand(["wait-for", "-S", "probe-done"], socket),
       "",
     ].join("\n"),
     { mode: 0o755 },
   );
   try {
-    execFileSync("tmux", ["-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 60"], {
+    tmux(["-f", "/dev/null", "new-session", "-d", "-s", "keep", "sleep 60"], {
       env: { ...fxChildEnv(), FX_SOUND: "max" },
+      server: socket,
     });
     const command = renderLabPaneCommand(probe, { HOME: outDir, FX_DISABLE_KEYCHAIN: "1" });
-    execFileSync("tmux", ["-L", socket, ...renderLabSessionArgs("render-lab", 80, 24, outDir, command)], {
+    tmux(renderLabSessionArgs("render-lab", 80, 24, outDir, command), {
       env: fxChildEnv(),
+      server: socket,
     });
     // The probe signals once both files are written.
-    execFileSync("tmux", ["-L", socket, "wait-for", "probe-done"], { timeout: 30_000 });
+    tmux(["wait-for", "probe-done"], { timeout: 30_000, server: socket });
     const paneEnv = readFileSync(envPath, "utf8").split("\n");
     expect(paneEnv).toContain("FX_SOUND=0");
     const listed = JSON.parse(readFileSync(configPath, "utf8")) as { entries?: { key: string; value: unknown }[] };
@@ -227,7 +231,7 @@ test.skipIf(SKIP)("a render-lab pane mutes fx on a tmux server that already runs
     expect(sound.filter((entry) => entry.value !== false)).toEqual([]);
   } finally {
     try {
-      execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "pipe" });
+      tmux(["kill-server"], { stdio: "pipe", server: socket });
     } catch {}
   }
 });

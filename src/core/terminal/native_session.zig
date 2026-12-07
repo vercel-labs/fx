@@ -657,6 +657,16 @@ const UnsupportedRegistry = struct {
         return false;
     }
 
+    pub fn attachEndNotice(_: *UnsupportedRegistry, _: []const u8, _: contracts.EndNotice) bool {
+        return false;
+    }
+
+    pub fn endNoticeId(_: *UnsupportedRegistry, _: []const u8) ?u64 {
+        return null;
+    }
+
+    pub fn sendEndNoticeNow(_: *UnsupportedRegistry, _: []const u8) void {}
+
     pub fn deinit(self: *UnsupportedRegistry) void {
         self.* = undefined;
     }
@@ -827,6 +837,32 @@ const SupportedRegistry = struct {
             if (session.isLive()) return true;
         }
         return false;
+    }
+
+    /// Gives terminal `session_id` the notice to send once when it ends, at
+    /// once when it has ended. False when no such terminal is here, so the
+    /// caller ends what it holds itself.
+    pub fn attachEndNotice(self: *SupportedRegistry, session_id: []const u8, notice: contracts.EndNotice) bool {
+        const reference = self.find(session_id) orelse return false;
+        defer self.releaseReference(reference.index, reference.session);
+        reference.session.attachEndNotice(notice);
+        return true;
+    }
+
+    /// The id of the notice attached to terminal `session_id` while its
+    /// command runs.
+    pub fn endNoticeId(self: *SupportedRegistry, session_id: []const u8) ?u64 {
+        const reference = self.find(session_id) orelse return null;
+        defer self.releaseReference(reference.index, reference.session);
+        return reference.session.endNoticeId();
+    }
+
+    /// Sends the notice attached to terminal `session_id` now, whatever its
+    /// state, as a stop asks.
+    pub fn sendEndNoticeNow(self: *SupportedRegistry, session_id: []const u8) void {
+        const reference = self.find(session_id) orelse return;
+        defer self.releaseReference(reference.index, reference.session);
+        reference.session.sendEndNoticeNow();
     }
 
     pub fn deinit(self: *SupportedRegistry) void {
@@ -1607,6 +1643,13 @@ const Session = struct {
     backend_started: bool = false,
     live_counted: bool = false,
     input_quiesced: bool = false,
+    /// What the shell tool attached after the start (`attachEndNotice`),
+    /// sent once when this terminal ends or goes. Guarded by `mutex`.
+    end_notice: ?contracts.EndNotice = null,
+    /// The launcher reported that the command ended, though its output may
+    /// still drain: a child that holds the terminal can keep it open long
+    /// after. The end notice goes then. Guarded by `mutex`.
+    command_ended: bool = false,
     close_committed: bool = false,
     /// Set when the owning fx process ends this terminal on exit. Its record
     /// is then marked lost instead of exited, which a resume reports as
@@ -1614,8 +1657,18 @@ const Session = struct {
     ending_with_owner: bool = false,
     /// The process tree recorded when the owner's exit hangs this terminal
     /// up, so processes outside the shell's process group can be killed
-    /// after the shell itself exits. Used only by the exit path.
+    /// after the shell itself exits. Used only by the exit path, under
+    /// `exit_mutex`.
     exit_tree: ?process_tree.Tracker = null,
+    /// Held by each step of ending this terminal with its owner
+    /// (`hangUpForExit`, `exitTreeAlive`, `killForExit`) for the whole step.
+    /// Two closers can end one terminal at once: a start that raced
+    /// `closeAllForExit`, and two exit closes, such as `closeEveryTerminal`
+    /// while `closeOwnedTerminals` runs. So one closer at a time uses
+    /// `exit_tree` and sweeps the launcher's session, and each step is one
+    /// step, as `tests/tla/terminal/TerminalLifecycle.tla` ExitHangup and
+    /// ExitKill take it. Taken before `mutex`, never while `mutex` is held.
+    exit_mutex: std.Io.Mutex = .init,
     /// The launcher, as it was when it started. It leads the terminal's
     /// session, and the exit path ends what is left in that session only
     /// while this identity still matches the process at its pid. The host
@@ -1806,6 +1859,7 @@ const Session = struct {
             &nonce,
             command_path,
             request.identity,
+            request.environment,
         );
         defer self.alloc.free(bootstrap);
         const source_command = try shell_resolver.buildSourceCommand(
@@ -1828,14 +1882,17 @@ const Session = struct {
             .handle = pty.slave,
             .flags = .{ .nonblocking = false },
         };
-        // The launcher makes its own session; the door lists it by its pid
-        // until `reapLauncher` or `deinit` collects it.
+        // The launcher makes its own session; the door lists it as a
+        // terminal's launcher until `reapLauncher` or `deinit` collects it.
+        // No signal from fx reaches it: a close ends the terminal by its own
+        // stop (`client.closeEveryTerminal`), which then collects it
+        // (`tests/tla/recovery/HeadlessClose.tla` StopsByKind).
         const spawned = try process_group.spawn(io_mod.getIo(), .{
             .argv = &helper_argv,
             .stdin = .pipe,
             .stdout = .{ .file = slave_file },
             .stderr = .pipe,
-        }, .{});
+        }, .{ .terminal = true });
         var child = spawned.child;
         var child_owned = true;
         errdefer if (child_owned) {
@@ -1959,6 +2016,7 @@ const Session = struct {
         if (self.launcher) |*child| {
             if (child.id != null) child.kill(io_mod.getIo());
         }
+        self.sendEndNoticeNow();
         self.releaseLauncherSlot();
         self.markNotLive();
         self.deinitUnlaunched();
@@ -2024,18 +2082,84 @@ const Session = struct {
         return self.lifecycle == .starting or self.lifecycle == .running;
     }
 
+    /// Keeps `notice` until this terminal ends, or sends it at once when it
+    /// has ended already. The shell tool attaches one per start, after the
+    /// start returns.
+    fn attachEndNotice(self: *Session, notice: contracts.EndNotice) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        std.debug.assert(self.end_notice == null);
+        self.end_notice = notice;
+        self.mutex.unlock(zio);
+        self.sendEndNoticeIfEnded();
+    }
+
+    /// The id of the notice attached to this terminal while its command runs.
+    fn endNoticeId(self: *Session) ?u64 {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        if (self.commandEndedLocked()) return null;
+        const notice = self.end_notice orelse return null;
+        return notice.id;
+    }
+
+    fn commandEndedLocked(self: *const Session) bool {
+        return self.command_ended or (self.lifecycle != .starting and self.lifecycle != .running);
+    }
+
+    /// Records the launcher's report that the command ended and sends the
+    /// end notice, before the terminal's output has drained.
+    fn markCommandEnded(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        self.command_ended = true;
+        self.mutex.unlock(zio);
+        self.sendEndNoticeIfEnded();
+    }
+
+    /// Sends the attached notice, once, when the command no longer runs.
+    /// Each path that ends a terminal calls it after it lets go of the
+    /// terminal's locks.
+    fn sendEndNoticeIfEnded(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const ended = self.commandEndedLocked();
+        const notice = if (ended) self.end_notice else null;
+        if (ended) self.end_notice = null;
+        self.mutex.unlock(zio);
+        if (notice) |value| value.notify(value.id);
+    }
+
+    /// Sends the attached notice, once, whatever the terminal's state: as the
+    /// terminal goes, when nothing can end it later, and when a stop is asked
+    /// for, which may not end it.
+    fn sendEndNoticeNow(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const notice = self.end_notice;
+        self.end_notice = null;
+        self.mutex.unlock(zio);
+        if (notice) |value| value.notify(value.id);
+    }
+
     /// First step of ending a terminal with its owner: marks it and hangs up
     /// its process group. Job control can run the shell's commands in their
     /// own process groups, so the process tree is recorded first and those
-    /// processes are hung up too. Returns whether it was live.
+    /// processes are hung up too. Returns whether it was live. A second
+    /// closer finds the tree that the first recorded and hung up, and keeps
+    /// it.
     fn hangUpForExit(self: *Session) bool {
         const zio = io_mod.getIo();
         self.timeout_done.set(zio);
+        self.exit_mutex.lockUncancelable(zio);
+        defer self.exit_mutex.unlock(zio);
         self.mutex.lockUncancelable(zio);
         const live = self.lifecycle == .starting or self.lifecycle == .running;
         if (live) self.ending_with_owner = true;
         self.mutex.unlock(zio);
         if (!live) return false;
+        if (self.exit_tree != null) return true;
         self.exit_tree = self.recordProcessTreeForExit();
         if (builtin.is_test) if (test_after_exit_record) |hook| {
             hook(self.id, if (self.launcherTarget()) |launcher| launcher.pid else null);
@@ -2065,6 +2189,9 @@ const Session = struct {
     }
 
     fn exitTreeAlive(self: *Session) bool {
+        const zio = io_mod.getIo();
+        self.exit_mutex.lockUncancelable(zio);
+        defer self.exit_mutex.unlock(zio);
         if (self.exit_tree) |*tree| return tree.anyAlive();
         return false;
     }
@@ -2073,20 +2200,37 @@ const Session = struct {
     /// left, including processes outside the shell's process group after the
     /// shell exited, and records a terminal still running as lost. Closing
     /// the liveness pipe also makes the launcher kill the process group if
-    /// the signal missed it.
+    /// the signal missed it. A second closer waits for the first and then
+    /// finds no tree left to kill.
     fn killForExit(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.exit_mutex.lockUncancelable(zio);
+        defer self.exit_mutex.unlock(zio);
         if (self.isLive()) {
             _ = self.killTerminal();
             self.markLost();
         }
         if (self.exit_tree) |*tree| {
+            // A recorded process in a session of its own ignored the hangup
+            // and can have started another since the record, which neither
+            // the record nor the session's sweep has. Stopped, and listed
+            // again until nothing is new, the kill finds it, as the terminal
+            // kill does (`tests/tla/terminal/TerminalLifecycle.tla`
+            // NoHolderAfterCleanExit).
+            if (tree.root) |root| {
+                var subject_buf: [96]u8 = undefined;
+                _ = tree.stopUntilNoneNew(root.pid, .{
+                    .trace_scope = "terminal_host",
+                    .subject = std.mem.print(&subject_buf, "terminal {s} at exit", .{self.id}) catch "terminal at exit",
+                    .after_stop = if (builtin.is_test) test_after_stop else null,
+                });
+            }
             _ = tree.signalAll(signalValue(.kill));
             tree.deinit();
             self.exit_tree = null;
         }
         if (builtin.is_test) if (test_before_session_end) |hook| hook(self.id);
         self.endLauncherSession();
-        const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         self.exit_swept = true;
         self.mutex.unlock(zio);
@@ -2516,8 +2660,17 @@ const Session = struct {
         if (!self.matchesSignalTarget(target, "tree_recheck")) return false;
         // Killing the process group ends the launcher, which hangs up the
         // terminal's foreground job, and a shell outside the group that sees
-        // its job end runs its next command. Stopped first, nothing can.
-        if (signal == .kill) descendants.stopAll();
+        // its job end runs its next command. Stopped first, nothing can. A
+        // process outside the group that started another before its stop
+        // landed is found by listing again once every stop has landed.
+        if (signal == .kill) {
+            var subject_buf: [96]u8 = undefined;
+            _ = descendants.stopUntilNoneNew(target.pid, .{
+                .trace_scope = "terminal_host",
+                .subject = std.mem.print(&subject_buf, "terminal {s}", .{self.id}) catch "terminal",
+                .after_stop = if (builtin.is_test) test_after_stop else null,
+            });
+        }
 
         const shell_group_delivery = if (failSignalStageForTest("shell_group"))
             ProcessGroupDelivery.failed
@@ -2590,6 +2743,8 @@ const Session = struct {
     }
 
     fn appendOutput(self: *Session, bytes: []const u8) void {
+        var lost = false;
+        defer if (lost) self.sendEndNoticeIfEnded();
         const zio = io_mod.getIo();
         self.write_mutex.lockUncancelable(zio);
         defer self.write_mutex.unlock(zio);
@@ -2611,6 +2766,7 @@ const Session = struct {
                 },
             );
             self.persistLostLocked(now_ms);
+            lost = true;
             self.mutex.unlock(zio);
             return;
         };
@@ -2745,6 +2901,7 @@ const Session = struct {
                         self.shell_ready_seen = true;
                     }
                     self.mutex.unlock(zio);
+                    self.sendEndNoticeIfEnded();
                 }
             },
             .command_started => {
@@ -2821,6 +2978,7 @@ const Session = struct {
     }
 
     fn publishStarted(self: *Session, raw_pid: u32) void {
+        defer self.sendEndNoticeIfEnded();
         const pid = std.math.cast(std.posix.pid_t, raw_pid) orelse {
             self.failClosed(.session_lost);
             return;
@@ -2894,6 +3052,7 @@ const Session = struct {
     }
 
     fn setTerm(self: *Session, term: std.process.Child.Term) void {
+        defer self.sendEndNoticeIfEnded();
         const zio = io_mod.getIo();
         self.timeout_done.set(zio);
         self.write_mutex.lockUncancelable(zio);
@@ -2981,6 +3140,7 @@ const Session = struct {
         self: *Session,
         code: contracts.StructuredErrorCode,
     ) void {
+        defer self.sendEndNoticeIfEnded();
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         if (self.lifecycle == .starting or self.lifecycle == .running) {
@@ -3003,6 +3163,7 @@ const Session = struct {
     }
 
     fn markLost(self: *Session) void {
+        defer self.sendEndNoticeIfEnded();
         debug_trace.logf(
             "terminal_host",
             "terminal marked lost id={s}",
@@ -3861,6 +4022,7 @@ fn closeAction(
     session.mutex.lockUncancelable(zio);
     session.lifecycle = .closed;
     session.mutex.unlock(zio);
+    session.sendEndNoticeIfEnded();
     session.finalizeBackend();
     session.reapLauncher();
     try session.durable.finish_close(io_mod.milliTimestamp());
@@ -4088,6 +4250,9 @@ fn controlMain(session: *Session) void {
             .startup_failed,
             .invalid_term,
             => {
+                // A child that holds the terminal can keep its output from
+                // draining long after the command ended.
+                session.markCommandEnded();
                 if (!(builtin.is_test and test_end_before_drain)) {
                     session.output_done.waitUncancelable(io_mod.getIo());
                 }
@@ -4245,6 +4410,13 @@ pub var test_launcher_event: if (builtin.is_test) ?*const fn (
     session_id: []const u8,
     launcher_pid: std.posix.pid_t,
 ) void else void = if (builtin.is_test) null else {};
+
+/// Test builds only. The test "killing a terminal ends what a process outside
+/// its group started before its stop landed" (`client.zig`) sets it to run,
+/// with the pid of the terminal's shell, right after a kill has sent a stop to
+/// each process it found: the moment a stop that has not landed yet lets a
+/// process start more.
+pub var test_after_stop: if (builtin.is_test) ?*const fn (root: std.posix.pid_t) void else void = if (builtin.is_test) null else {};
 
 /// Test builds only: when set, the control thread handles a terminal's end
 /// without waiting for its PTY to drain. macOS ends a PTY's output once the
@@ -4607,6 +4779,51 @@ test "terminal state does not release live work before backend cleanup" {
     try std.testing.expect(session.isRecyclable());
     session.markNotLive();
     try std.testing.expectEqual(@as(usize, 2), probe.updates);
+}
+
+/// Records the end notices a session test's terminal sends.
+const SessionEndNotices = struct {
+    var count: u32 = 0;
+    var last_id: u64 = 0;
+
+    fn notify(id: u64) void {
+        count += 1;
+        last_id = id;
+    }
+};
+
+test "a terminal whose output the journal refuses is lost and sends its end notice once" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-journal-loss");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .command = "printf ready",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    session.lifecycle = .running;
+    SessionEndNotices.count = 0;
+    session.attachEndNotice(.{ .id = 21, .notify = SessionEndNotices.notify });
+    try std.testing.expectEqual(@as(u32, 0), SessionEndNotices.count);
+    try std.testing.expectEqual(@as(?u64, 21), session.endNoticeId());
+
+    fixture.profile.options.fail_at = .append;
+    session.appendOutput("refused");
+    try std.testing.expectEqual(contracts.Lifecycle.lost, session.lifecycle);
+    try std.testing.expectEqual(@as(u32, 1), SessionEndNotices.count);
+    try std.testing.expectEqual(@as(u64, 21), SessionEndNotices.last_id);
+    session.appendOutput("refused again");
+    try std.testing.expectEqual(@as(u32, 1), SessionEndNotices.count);
 }
 
 test "durable journal preserves startup matches" {
@@ -5414,6 +5631,146 @@ test "exit close skips sessions that already ended" {
     try std.testing.expect(!session.ending_with_owner);
     try std.testing.expectEqual(contracts.Lifecycle.exited, session.lifecycle);
     registry.sessions[0] = null;
+}
+
+/// Starts `sleep 30` and records it as the root of `session`'s exit process
+/// tree, as the exit close's record would. The caller kills and collects it.
+fn recordSleepAsExitTreeForTest(session: *Session, io: std.Io) !std.process.Child {
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    errdefer child.kill(io);
+    var tree = try process_tree.Tracker.init(session.alloc);
+    errdefer tree.deinit();
+    try tree.refresh(child.id.?);
+    try std.testing.expect(tree.root != null);
+    session.exit_tree = tree;
+    return child;
+}
+
+test "a second hang-up for exit keeps the process tree the first one recorded" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-exit-second-hangup");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    defer if (session.exit_tree) |*tree| tree.deinit();
+    session.markLive();
+    session.lifecycle = .running;
+    session.liveness_file = try std.Io.Dir.createFileAbsolute(io, "/dev/null", .{ .truncate = false });
+
+    // A closer before this one recorded the tree. The session has no child
+    // left to record, so a second record would find nothing and drop it.
+    var child = try recordSleepAsExitTreeForTest(&session, io);
+    defer child.kill(io);
+    const recorded = session.exit_tree.?.root.?.pid;
+
+    try std.testing.expect(session.hangUpForExit());
+    try std.testing.expect(session.exit_tree != null);
+    try std.testing.expectEqual(recorded, session.exit_tree.?.root.?.pid);
+
+    // The kill uses that tree and frees it.
+    session.killForExit();
+    try std.testing.expect(session.exit_tree == null);
+}
+
+/// The second closer of the two-closer test. The first closer's
+/// `test_after_stop` hook starts it while the first is in the exit tree's
+/// stop rounds, and returns once it waits on the exit lock.
+const SecondCloser = struct {
+    const Step = enum { hang_up, alive, kill };
+    var session: ?*Session = null;
+    var step: Step = .kill;
+    var thread: ?std.Thread = null;
+    var started: std.atomic.Value(bool) = .init(false);
+    var waited = false;
+
+    fn run(target: *Session) void {
+        switch (step) {
+            .hang_up => _ = target.hangUpForExit(),
+            .alive => _ = target.exitTreeAlive(),
+            .kill => target.killForExit(),
+        }
+    }
+
+    fn afterStop(root: std.posix.pid_t) void {
+        _ = root;
+        if (started.swap(true, .acq_rel)) return;
+        const target = session orelse return;
+        thread = std.Thread.spawn(.{}, run, .{target}) catch return;
+        // The lock reads as contended once a second caller waits on it. Only
+        // a closer that does not wait leaves the limit to run out.
+        const deadline = io_mod.milliTimestamp() + 5_000;
+        while (io_mod.milliTimestamp() < deadline) {
+            if (target.exit_mutex.state.load(.acquire) == .contended) {
+                waited = true;
+                return;
+            }
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+test "a second closer waits for the first before it uses the exit process tree" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]SecondCloser.Step{ .hang_up, .alive, .kill }) |second| {
+        var fixture = try TestDurableFixture.init(alloc);
+        defer fixture.deinit();
+        const id = try alloc.dupe(u8, "terminal-exit-two-closers");
+        var session = try Session.init(
+            alloc,
+            .{ .context = null, .update_fn = ignoreWorkUpdate },
+            &fixture.profile,
+            "test-host",
+            id,
+            .{
+                .cwd = "/workspace",
+                .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+            },
+            testPersistence("/workspace"),
+        );
+        defer session.deinitUnlaunched();
+        defer if (session.exit_tree) |*tree| tree.deinit();
+        var child = try recordSleepAsExitTreeForTest(&session, io);
+        defer child.kill(io);
+
+        SecondCloser.session = &session;
+        SecondCloser.step = second;
+        SecondCloser.thread = null;
+        SecondCloser.started.store(false, .release);
+        SecondCloser.waited = false;
+        test_after_stop = &SecondCloser.afterStop;
+        defer test_after_stop = null;
+
+        // A start that raced the exit close, or a second exit close, ends
+        // the same terminal while this kill is in the tree's stop rounds.
+        session.killForExit();
+        if (SecondCloser.thread) |thread| thread.join();
+        std.testing.expect(SecondCloser.started.load(.acquire) and SecondCloser.waited) catch |err| {
+            std.debug.print("second closer {s}: started={any} waited={any}\n", .{ @tagName(second), SecondCloser.started.load(.acquire), SecondCloser.waited });
+            return err;
+        };
+        try std.testing.expect(session.exit_tree == null);
+    }
 }
 
 /// A process provider for the recovered-close tests. The owner's process is

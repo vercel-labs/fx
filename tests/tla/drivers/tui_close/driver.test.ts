@@ -13,7 +13,7 @@
 //
 //   bun test ./tests/tla/drivers/tui_close/
 //
-// Needs tmux, Java with tla2tools.jar, and a built fx (FX_BIN or zig-out/bin/fx).
+// Needs tmux, Java with tla2tools.jar, and a built fx (FX_TLA_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
@@ -142,8 +142,9 @@ function enabledTtyFlags(sttyOutput: string): string[] {
   return ["isig", "icanon", "echo"].filter((flag) => words.has(flag));
 }
 
-function alternateScreenOn(session: { name: string }): boolean {
-  const state = execFileSync("tmux", ["display-message", "-p", "-t", `${session.name}:0.0`, "#{alternate_on}"], { encoding: "utf8" }).trim();
+// The session's own tmux server answers (tests/e2e/tmux-helpers.ts TmuxSession.run).
+function alternateScreenOn(session: { name: string; run(args: readonly string[], options: { encoding: "utf8" }): string }): boolean {
+  const state = session.run(["display-message", "-p", "-t", `${session.name}:0.0`, "#{alternate_on}"], { encoding: "utf8" }).trim();
   return state === "1";
 }
 

@@ -1,0 +1,2121 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+LLVM_BIN = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
+LIBLLVM = (LLVM_BIN.parent / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")).resolve()
+AVAILABLE = (
+    (LLVM_BIN / "llvm-as").is_file()
+    and (LLVM_BIN / "llvm-dis").is_file()
+    and (LLVM_BIN / "opt").is_file()
+    and (LLVM_BIN / "lli").is_file()
+    and LIBLLVM.is_file()
+)
+
+
+def _assemble(ir_text: str, out_bc: pathlib.Path) -> pathlib.Path:
+    ll_path = out_bc.with_suffix(".ll")
+    ll_path.write_text(ir_text, encoding="utf-8")
+    subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(out_bc)], check=True)
+    return out_bc
+
+
+def _disassemble(bc_path: pathlib.Path) -> str:
+    return subprocess.run(
+        [str(LLVM_BIN / "llvm-dis"), str(bc_path), "-o", "-"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class MergeSimilarColdTests(unittest.TestCase):
+    def _run_pass(
+        self,
+        ir_text: str,
+        *,
+        max_k: int = 8,
+        min_insts: int = 4,
+    ) -> tuple[dict[str, object], str, bytes]:
+        from scripts.pgso import ir_merge_similar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir_text, root / "in.bc")
+            out_bc = root / "out.bc"
+            summary = ir_merge_similar.merge_similar_cold(
+                LIBLLVM,
+                in_bc,
+                out_bc,
+                max_k=max_k,
+                min_insts=min_insts,
+            )
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_ir = _disassemble(out_bc)
+            return summary, out_ir, out_bc.read_bytes()
+
+    def _run_lli(self, ir_text: str, *, max_k: int = 8, min_insts: int = 4) -> tuple[dict[str, object], str, int]:
+        from scripts.pgso import ir_merge_similar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir_text, root / "in.bc")
+            out_bc = root / "out.bc"
+            summary = ir_merge_similar.merge_similar_cold(
+                LIBLLVM,
+                in_bc,
+                out_bc,
+                max_k=max_k,
+                min_insts=min_insts,
+            )
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_ir = _disassemble(out_bc)
+            result = subprocess.run(
+                [str(LLVM_BIN / "lli"), str(out_bc)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return summary, out_ir, result.returncode
+
+    def test_merges_scalar_global_and_callee_groups_and_executes_correctly(self) -> None:
+        ir = """
+@g1 = private unnamed_addr constant [4 x i8] c"\\01\\02\\03\\04"
+@g2 = private unnamed_addr constant [4 x i8] c"\\0a\\0b\\0c\\0d"
+
+define internal i32 @helper_a(i32 %x) #0 {
+  %r = add i32 %x, 3
+  ret i32 %r
+}
+
+define internal i32 @helper_b(i32 %x) #0 {
+  %r = add i32 %x, 9
+  ret i32 %r
+}
+
+define internal i32 @cold_f1(i32 %x) #0 {
+  %p = getelementptr inbounds i8, ptr @g1, i64 1
+  %b = load i8, ptr %p, align 1
+  %bz = zext i8 %b to i32
+  %s = add i32 %x, 10
+  %t = add i32 %s, 10
+  %u0 = add i32 %t, %bz
+  %u1 = xor i32 %u0, 0
+  %u2 = add i32 %u1, 0
+  %u3 = or i32 %u2, 0
+  %u4 = xor i32 %u3, 0
+  %u5 = add i32 %u4, 0
+  %u6 = or i32 %u5, 0
+  %u7 = xor i32 %u6, 0
+  %u8 = add i32 %u7, 0
+  %u9 = or i32 %u8, 0
+  %u10 = xor i32 %u9, 0
+  %u11 = add i32 %u10, 0
+  %u12 = or i32 %u11, 0
+  %r = call i32 @helper_a(i32 %u12)
+  ret i32 %r
+}
+
+define internal i32 @cold_f2(i32 %x) #0 {
+  %p = getelementptr inbounds i8, ptr @g2, i64 1
+  %b = load i8, ptr %p, align 1
+  %bz = zext i8 %b to i32
+  %s = add i32 %x, 20
+  %t = add i32 %s, 20
+  %u0 = add i32 %t, %bz
+  %u1 = xor i32 %u0, 0
+  %u2 = add i32 %u1, 0
+  %u3 = or i32 %u2, 0
+  %u4 = xor i32 %u3, 0
+  %u5 = add i32 %u4, 0
+  %u6 = or i32 %u5, 0
+  %u7 = xor i32 %u6, 0
+  %u8 = add i32 %u7, 0
+  %u9 = or i32 %u8, 0
+  %u10 = xor i32 %u9, 0
+  %u11 = add i32 %u10, 0
+  %u12 = or i32 %u11, 0
+  %r = call i32 @helper_b(i32 %u12)
+  ret i32 %r
+}
+
+define i32 @main() #0 {
+  %a = call i32 @cold_f1(i32 5)
+  %b = call i32 @cold_f2(i32 5)
+  ; cold_f1(5) = (5+10+10+2)+3 = 30; cold_f2(5) = (5+20+20+11)+9 = 65; sum = 95
+  %sum = add i32 %a, %b
+  ret i32 %sum
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(95, rc)
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertEqual(2, summary["merged_fns"])
+        self.assertIn("@_pgso.merged.0(", out_ir)
+        # Correlated constant (10/20 used twice) deduplicates to 1 int param + 1 global + 1 callee = 3 extra params
+        self.assertIn("define internal i32 @_pgso.merged.0(i32 %0, ptr %1, i32 %2, ptr %3)", out_ir)
+
+    def test_skips_address_taken_functions_and_preserves_pointer_identity(self) -> None:
+        ir = """
+@tbl = internal constant [2 x ptr] [ptr @at_table_1, ptr @at_table_2]
+
+define internal i32 @at_table_1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @at_table_2(i32 %x) #0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @at_cmp_1(i32 %x) #0 {
+  %a = add i32 %x, 11
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @at_cmp_2(i32 %x) #0 {
+  %a = add i32 %x, 11
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @take_cb(ptr %fn, i32 %x) #0 {
+  %r = call i32 %fn(i32 %x)
+  ret i32 %r
+}
+
+define i32 @main() #0 {
+  %p1 = load ptr, ptr @tbl, align 8
+  %r1 = call i32 %p1(i32 1)
+  %r2 = call i32 @take_cb(ptr @at_cmp_1, i32 1)
+  %r3 = call i32 @take_cb(ptr @at_cmp_2, i32 1)
+  %eq = icmp eq ptr @at_cmp_1, @at_cmp_2
+  %bad = zext i1 %eq to i32
+  ret i32 %bad
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(0, rc)
+        self.assertEqual(0, summary["merged_groups"])
+        self.assertNotIn("@_pgso.merged.", out_ir)
+
+    def test_immarg_operands_not_parameterized_while_umul_overflow_is(self) -> None:
+        ir = """
+declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), ptr noalias readonly captures(none), i64, i1 immarg)
+declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)
+
+define internal void @copy_nonvol(ptr %d, ptr %s) #0 {
+  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 false)
+  ret void
+}
+
+define internal void @copy_vol(ptr %d, ptr %s) #0 {
+  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 true)
+  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 true)
+  call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 true)
+  ret void
+}
+
+define internal i64 @scale_40(i64 %n) #0 {
+  %m = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %n, i64 40)
+  %v = extractvalue { i64, i1 } %m, 0
+  %o = extractvalue { i64, i1 } %m, 1
+  %s = select i1 %o, i64 0, i64 %v
+  %a = add i64 %s, 1
+  %b = add i64 %a, 40
+  %c = xor i64 %b, 0
+  %d = or i64 %c, 0
+  %e = add i64 %d, 0
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  ret i64 %g
+}
+
+define internal i64 @scale_80(i64 %n) #0 {
+  %m = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %n, i64 80)
+  %v = extractvalue { i64, i1 } %m, 0
+  %o = extractvalue { i64, i1 } %m, 1
+  %s = select i1 %o, i64 0, i64 %v
+  %a = add i64 %s, 1
+  %b = add i64 %a, 80
+  %c = xor i64 %b, 0
+  %d = or i64 %c, 0
+  %e = add i64 %d, 0
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  ret i64 %g
+}
+
+define i32 @main() #0 {
+  %buf = alloca [16 x i8], align 8
+  %p2 = getelementptr inbounds i8, ptr %buf, i64 8
+  call void @copy_nonvol(ptr %buf, ptr %p2)
+  call void @copy_vol(ptr %buf, ptr %p2)
+  %x = call i64 @scale_40(i64 2)
+  %y = call i64 @scale_80(i64 1)
+  ; scale_40(2) = 80+1+40 = 121; scale_80(1) = 80+1+80 = 161; diff = 40
+  %diff = sub i64 %y, %x
+  %r = trunc i64 %diff to i32
+  ret i32 %r
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(40, rc)
+        # copy_nonvol vs copy_vol MUST NOT merge (immarg differs), while scale_40/scale_80 MUST merge!
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertIn("call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 false)", out_ir)
+        self.assertIn("call void @llvm.memcpy.p0.p0.i64(ptr %d, ptr %s, i64 8, i1 true)", out_ir)
+
+    def test_abi_attributes_and_calling_conventions(self) -> None:
+        ir = """
+%pair = type { i32, i32 }
+
+define internal fastcc void @sret_fast_1(ptr sret(%pair) align 4 %out, i16 zeroext %v) #0 {
+  %z = zext i16 %v to i32
+  %a = add i32 %z, 3
+  %b = mul i32 %a, 2
+  %b1 = xor i32 %b, 0
+  %b2 = or i32 %b1, 0
+  %b3 = add i32 %b2, 0
+  %b4 = xor i32 %b3, 0
+  %b5 = or i32 %b4, 0
+  %p0 = insertvalue %pair poison, i32 %a, 0
+  %p1 = insertvalue %pair %p0, i32 %b5, 1
+  store %pair %p1, ptr %out, align 4
+  ret void
+}
+
+define internal fastcc void @sret_fast_2(ptr sret(%pair) align 4 %out, i16 zeroext %v) #0 {
+  %z = zext i16 %v to i32
+  %a = add i32 %z, 7
+  %b = mul i32 %a, 2
+  %b1 = xor i32 %b, 0
+  %b2 = or i32 %b1, 0
+  %b3 = add i32 %b2, 0
+  %b4 = xor i32 %b3, 0
+  %b5 = or i32 %b4, 0
+  %p0 = insertvalue %pair poison, i32 %a, 0
+  %p1 = insertvalue %pair %p0, i32 %b5, 1
+  store %pair %p1, ptr %out, align 4
+  ret void
+}
+
+define internal void @sret_ccc_diff(ptr sret(%pair) align 4 %out, i16 zeroext %v) #0 {
+  %z = zext i16 %v to i32
+  %a = add i32 %z, 11
+  %b = mul i32 %a, 2
+  %b1 = xor i32 %b, 0
+  %b2 = or i32 %b1, 0
+  %b3 = add i32 %b2, 0
+  %b4 = xor i32 %b3, 0
+  %b5 = or i32 %b4, 0
+  %p0 = insertvalue %pair poison, i32 %a, 0
+  %p1 = insertvalue %pair %p0, i32 %b5, 1
+  store %pair %p1, ptr %out, align 4
+  ret void
+}
+
+define internal fastcc void @sret_sext_diff(ptr sret(%pair) align 4 %out, i16 signext %v) #0 {
+  %z = zext i16 %v to i32
+  %a = add i32 %z, 13
+  %b = mul i32 %a, 2
+  %b1 = xor i32 %b, 0
+  %b2 = or i32 %b1, 0
+  %b3 = add i32 %b2, 0
+  %b4 = xor i32 %b3, 0
+  %b5 = or i32 %b4, 0
+  %p0 = insertvalue %pair poison, i32 %a, 0
+  %p1 = insertvalue %pair %p0, i32 %b5, 1
+  store %pair %p1, ptr %out, align 4
+  ret void
+}
+
+define i32 @main() #0 {
+  %o1 = alloca %pair, align 4
+  %o2 = alloca %pair, align 4
+  %o3 = alloca %pair, align 4
+  %o4 = alloca %pair, align 4
+  call fastcc void @sret_fast_1(ptr sret(%pair) align 4 %o1, i16 zeroext 5)
+  call fastcc void @sret_fast_2(ptr sret(%pair) align 4 %o2, i16 zeroext 5)
+  call void @sret_ccc_diff(ptr sret(%pair) align 4 %o3, i16 zeroext 5)
+  call fastcc void @sret_sext_diff(ptr sret(%pair) align 4 %o4, i16 signext 5)
+  %v1 = load %pair, ptr %o1, align 4
+  %v2 = load %pair, ptr %o2, align 4
+  %v3 = load %pair, ptr %o3, align 4
+  %v4 = load %pair, ptr %o4, align 4
+  %s1 = extractvalue %pair %v1, 1
+  %s2 = extractvalue %pair %v2, 1
+  %s3 = extractvalue %pair %v3, 0
+  %s4 = extractvalue %pair %v4, 0
+  ; s1=(5+3)*2=16, s2=(5+7)*2=24, s3=16, s4=18 => total=74
+  %t1 = add i32 %s1, %s2
+  %t2 = add i32 %s3, %s4
+  %tot = add i32 %t1, %t2
+  ret i32 %tot
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(74, rc)
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertEqual(2, summary["merged_fns"])
+        self.assertIn("define internal fastcc void @_pgso.merged.0(ptr sret(%pair)", out_ir)
+        self.assertIn("i16 zeroext", out_ir)
+
+    def test_personality_skipped_and_nounwind_intersected(self) -> None:
+        ir = """
+declare i32 @__gxx_personality_v0(...)
+
+define internal i32 @eh_1(i32 %x) #0 personality ptr @__gxx_personality_v0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = add i32 %b, 5
+  %d = xor i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @eh_2(i32 %x) #0 personality ptr @__gxx_personality_v0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = add i32 %b, 5
+  %d = xor i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @nw_yes(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = add i32 %b, 5
+  %d = xor i32 %c, 7
+  %e = add i32 %d, 11
+  %f = add i32 %e, 13
+  %g = xor i32 %f, 0
+  %h = or i32 %g, 0
+  %i = add i32 %h, 0
+  %j = xor i32 %i, 0
+  %k = or i32 %j, 0
+  ret i32 %k
+}
+
+define internal i32 @nw_no(i32 %x) #1 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = add i32 %b, 5
+  %d = xor i32 %c, 7
+  %e = add i32 %d, 11
+  %f = add i32 %e, 13
+  %g = xor i32 %f, 0
+  %h = or i32 %g, 0
+  %i = add i32 %h, 0
+  %j = xor i32 %i, 0
+  %k = or i32 %j, 0
+  ret i32 %k
+}
+
+define i32 @main() #0 {
+  %r1 = call i32 @eh_1(i32 1)
+  %r2 = call i32 @eh_2(i32 1)
+  %r3 = call i32 @nw_yes(i32 1)
+  %r4 = call i32 @nw_no(i32 1)
+  %s = add i32 %r1, %r2
+  %t = add i32 %r3, %r4
+  %u = add i32 %s, %t
+  ret i32 %u
+}
+
+attributes #0 = { minsize nounwind }
+attributes #1 = { minsize }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=4)
+        # eh_1/eh_2 skipped (personality); nw_yes/nw_no merged WITHOUT nounwind because nw_no lacks it
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertIn("define internal i32 @_pgso.merged.0(", out_ir)
+        # Verify @_pgso.merged.0's attribute group does NOT contain nounwind
+        merged_line = next(ln for ln in out_ir.splitlines() if "define internal i32 @_pgso.merged.0(" in ln)
+        attr_ref = merged_line.rsplit("#", 1)[-1].split()[0]
+        attr_line = next(ln for ln in out_ir.splitlines() if ln.startswith(f"attributes #{attr_ref} ="))
+        self.assertIn("minsize", attr_line)
+        self.assertNotIn("nounwind", attr_line)
+
+    def test_skips_varargs_musttail_and_inline_asm(self) -> None:
+        ir = """
+define internal i32 @va_1(i32 %x, ...) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @va_2(i32 %x, ...) #0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @mt_target(i32 %x) #0 {
+  ret i32 %x
+}
+
+define internal i32 @mt_1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %r = musttail call i32 @mt_target(i32 %c)
+  ret i32 %r
+}
+
+define internal i32 @mt_2(i32 %x) #0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %r = musttail call i32 @mt_target(i32 %c)
+  ret i32 %r
+}
+
+define internal i32 @asm_1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = call i32 asm "", "=r,0"(i32 %b)
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @asm_2(i32 %x) #0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = call i32 asm "", "=r,0"(i32 %b)
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define i32 @main() #0 {
+  %a = call i32 (i32, ...) @va_1(i32 1)
+  %b = call i32 (i32, ...) @va_2(i32 1)
+  %c = call i32 @mt_1(i32 1)
+  %d = call i32 @mt_2(i32 1)
+  %e = call i32 @asm_1(i32 1)
+  %f = call i32 @asm_2(i32 1)
+  ret i32 0
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"])
+        self.assertNotIn("@_pgso.merged.", out_ir)
+
+    def test_skips_external_weak_linkonce_and_comdat(self) -> None:
+        ir = """
+$c1 = comdat any
+$c2 = comdat any
+
+define i32 @ext_1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define i32 @ext_2(i32 %x) #0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define weak_odr i32 @weak_1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define linkonce_odr i32 @link_1(i32 %x) #0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @comdat_1(i32 %x) #0 comdat($c1) {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @comdat_2(i32 %x) #0 comdat($c2) {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define i32 @main() #0 {
+  %a = call i32 @ext_1(i32 1)
+  %b = call i32 @ext_2(i32 1)
+  %c = call i32 @weak_1(i32 1)
+  %d = call i32 @link_1(i32 1)
+  %e = call i32 @comdat_1(i32 1)
+  %f = call i32 @comdat_2(i32 1)
+  ret i32 0
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"])
+        self.assertNotIn("@_pgso.merged.", out_ir)
+
+    def test_distinct_panic_callees_and_messages_stay_distinct(self) -> None:
+        ir = """
+@msg_oob = private unnamed_addr constant [4 x i8] c"oob\\00"
+@msg_ovf = private unnamed_addr constant [4 x i8] c"ovf\\00"
+
+define internal i32 @panic_oob(ptr %msg) #0 {
+  %c = load i8, ptr %msg, align 1
+  %z = zext i8 %c to i32
+  %r = add i32 %z, 1
+  ret i32 %r
+}
+
+define internal i32 @panic_ovf(ptr %msg) #0 {
+  %c = load i8, ptr %msg, align 1
+  %z = zext i8 %c to i32
+  %r = add i32 %z, 2
+  ret i32 %r
+}
+
+define internal i32 @check_a(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 2
+  %b1 = xor i32 %b, 0
+  %b2 = or i32 %b1, 0
+  %b3 = add i32 %b2, 0
+  %b4 = xor i32 %b3, 0
+  %b5 = or i32 %b4, 0
+  %b6 = add i32 %b5, 0
+  %b7 = xor i32 %b6, 0
+  %b8 = or i32 %b7, 0
+  %cond = icmp ugt i32 %b8, 10
+  br i1 %cond, label %bad, label %ok
+bad:
+  %p = call i32 @panic_oob(ptr @msg_oob)
+  ret i32 %p
+ok:
+  %r = add i32 %b8, 1
+  ret i32 %r
+}
+
+define internal i32 @check_b(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 2
+  %b1 = xor i32 %b, 0
+  %b2 = or i32 %b1, 0
+  %b3 = add i32 %b2, 0
+  %b4 = xor i32 %b3, 0
+  %b5 = or i32 %b4, 0
+  %b6 = add i32 %b5, 0
+  %b7 = xor i32 %b6, 0
+  %b8 = or i32 %b7, 0
+  %cond = icmp ugt i32 %b8, 10
+  br i1 %cond, label %bad, label %ok
+bad:
+  %p = call i32 @panic_ovf(ptr @msg_ovf)
+  ret i32 %p
+ok:
+  %r = add i32 %b8, 1
+  ret i32 %r
+}
+
+define i32 @main() #0 {
+  %r1 = call i32 @check_a(i32 20)
+  %r2 = call i32 @check_b(i32 20)
+  ; panic_oob('o'=111)+1 = 112; panic_ovf('o'=111)+2 = 113; diff = 1, and ok path check_a(1) = 5
+  %ok = call i32 @check_a(i32 1)
+  %d = sub i32 %r2, %r1
+  %out = add i32 %ok, %d
+  ret i32 %out
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(6, rc)
+        self.assertGreaterEqual(summary["merged_groups"], 1)
+
+    def test_returnaddress_respects_register_budget(self) -> None:
+        ir = """
+declare ptr @llvm.returnaddress(i32 immarg)
+
+define internal i64 @ra_ok_1(i64 %x) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %a = add i64 %x, 40
+  %b = mul i64 %a, 40
+  %c = xor i64 %b, %i
+  %d = add i64 %c, 1
+  %e = add i64 %d, 2
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  %h = add i64 %g, 0
+  %j = xor i64 %h, 0
+  ret i64 %j
+}
+
+define internal i64 @ra_ok_2(i64 %x) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %a = add i64 %x, 80
+  %b = mul i64 %a, 80
+  %c = xor i64 %b, %i
+  %d = add i64 %c, 1
+  %e = add i64 %d, 2
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  %h = add i64 %g, 0
+  %j = xor i64 %h, 0
+  ret i64 %j
+}
+
+define internal i64 @ra_spill_1(i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %p0, %p1
+  %s1 = add i64 %p2, %p3
+  %s2 = add i64 %p4, %p5
+  %s3 = add i64 %p6, %p7
+  %t0 = add i64 %s0, %s1
+  %t1 = add i64 %s2, %s3
+  %t2 = add i64 %t0, %t1
+  %t3 = add i64 %t2, 40
+  %t4 = xor i64 %t3, %i
+  ret i64 %t4
+}
+
+define internal i64 @ra_spill_2(i64 %p0, i64 %p1, i64 %p2, i64 %p3, i64 %p4, i64 %p5, i64 %p6, i64 %p7) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %p0, %p1
+  %s1 = add i64 %p2, %p3
+  %s2 = add i64 %p4, %p5
+  %s3 = add i64 %p6, %p7
+  %t0 = add i64 %s0, %s1
+  %t1 = add i64 %s2, %s3
+  %t2 = add i64 %t0, %t1
+  %t3 = add i64 %t2, 80
+  %t4 = xor i64 %t3, %i
+  ret i64 %t4
+}
+
+define i32 @main() #0 {
+  %a = call i64 @ra_ok_1(i64 1)
+  %b = call i64 @ra_ok_2(i64 1)
+  %c = call i64 @ra_spill_1(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7, i64 8)
+  %d = call i64 @ra_spill_2(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6, i64 7, i64 8)
+  ret i32 0
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertEqual(1, summary["skipped_returnaddress"])
+        # ra_ok_1/ra_ok_2 became tail-call thunks; ra_spill_1/ra_spill_2 stayed untouched
+        self.assertIn("tail call i64 @_pgso.merged.0(i64 %x, i64 40)", out_ir)
+        self.assertIn("tail call i64 @_pgso.merged.0(i64 %x, i64 80)", out_ir)
+
+    def test_hot_functions_untouched_and_hot_called_k0_preserves_hot_ir(self) -> None:
+        ir = """
+define internal i32 @hot_a(i32 %x) #1 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @hot_b(i32 %x) #1 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @cold_k0_a(i32 %x) #0 {
+  %a = add i32 %x, 9
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define internal i32 @cold_k0_b(i32 %x) #0 {
+  %a = add i32 %x, 9
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  ret i32 %d
+}
+
+define i32 @hot_caller(i32 %x) #1 {
+  %a = call i32 @hot_a(i32 %x)
+  %b = call i32 @hot_b(i32 %x)
+  %c = call i32 @cold_k0_a(i32 %x)
+  %s = add i32 %a, %b
+  %t = add i32 %s, %c
+  ret i32 %t
+}
+
+define i32 @cold_caller(i32 %x) #0 {
+  %c = call i32 @cold_k0_b(i32 %x)
+  ret i32 %c
+}
+
+attributes #0 = { minsize nounwind }
+attributes #1 = { nounwind }
+"""
+        summary, out_ir, _ = self._run_pass(ir, min_insts=4)
+        # hot_a and hot_b are untouched; hot_caller still calls @cold_k0_a directly (not RAUW'd)
+        self.assertIn("call i32 @hot_a(i32 %x)", out_ir)
+        self.assertIn("call i32 @hot_b(i32 %x)", out_ir)
+        self.assertIn("call i32 @cold_k0_a(i32 %x)", out_ir)
+        self.assertEqual(0, summary["k0_rauw_fns"])
+
+    def test_deterministic_output_and_chained_k0_rauw(self) -> None:
+        ir = """
+define internal i32 @leaf_a(i32 %x) #0 {
+  %a = add i32 %x, 5
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 7
+  %d = add i32 %c, 11
+  ret i32 %d
+}
+
+define internal i32 @leaf_b(i32 %x) #0 {
+  %a = add i32 %x, 5
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 7
+  %d = add i32 %c, 11
+  ret i32 %d
+}
+
+define internal i32 @leaf_other(i32 %x) #0 {
+  %a = add i32 %x, 99
+  ret i32 %a
+}
+
+define internal i32 @wrap_1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 2
+  %c = add i32 %b, 3
+  %d = add i32 %c, 4
+  %e = add i32 %d, 5
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  %r = call i32 @leaf_a(i32 %j)
+  ret i32 %r
+}
+
+define internal i32 @wrap_2(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 2
+  %c = add i32 %b, 3
+  %d = add i32 %c, 4
+  %e = add i32 %d, 5
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  %r = call i32 @leaf_other(i32 %j)
+  ret i32 %r
+}
+
+define i32 @main() #0 {
+  %a = call i32 @leaf_a(i32 1)
+  %b = call i32 @leaf_b(i32 1)
+  %c = call i32 @wrap_1(i32 2)
+  %d = call i32 @wrap_2(i32 2)
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %c, %d
+  %tot = add i32 %s1, %s2
+  ret i32 %tot
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        from scripts.pgso import ir_merge_similar
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir, root / "in.bc")
+            out1 = root / "out1.bc"
+            out2 = root / "out2.bc"
+            s1 = ir_merge_similar.merge_similar_cold(LIBLLVM, in_bc, out1, min_insts=4)
+            s2 = ir_merge_similar.merge_similar_cold(LIBLLVM, in_bc, out2, min_insts=4)
+            for out_bc in (out1, out2):
+                subprocess.run(
+                    [str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            self.assertEqual(s1, s2)
+            self.assertEqual(
+                hashlib.sha256(out1.read_bytes()).hexdigest(),
+                hashlib.sha256(out2.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(2, s1["merged_groups"])
+            self.assertEqual(2, s1["k0_rauw_fns"])
+
+    def test_byval_inreg_and_conflicting_non_abi_attrs(self) -> None:
+        ir = """
+%box = type { i32, i32 }
+
+define internal i32 @byval_1(ptr byval(%box) align 4 %p, i32 inreg %k) #0 {
+  %a = load i32, ptr %p, align 4
+  %b = add i32 %a, %k
+  %c = add i32 %b, 5
+  %d = mul i32 %c, 2
+  %e = add i32 %d, 1
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @byval_2(ptr byval(%box) align 4 %p, i32 inreg %k) #0 {
+  %a = load i32, ptr %p, align 4
+  %b = add i32 %a, %k
+  %c = add i32 %b, 9
+  %d = mul i32 %c, 2
+  %e = add i32 %d, 1
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @byval_no_inreg(ptr byval(%box) align 4 %p, i32 %k) #0 {
+  %a = load i32, ptr %p, align 4
+  %b = add i32 %a, %k
+  %c = add i32 %b, 13
+  %d = mul i32 %c, 2
+  %e = add i32 %d, 1
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @range_a(i32 range(i32 0, 10) %x) #0 {
+  %a = add i32 %x, 3
+  %b = mul i32 %a, 2
+  %c = xor i32 %b, 1
+  %d = add i32 %c, 4
+  %e = add i32 %d, 5
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @range_b(i32 %x) #0 {
+  %a = add i32 %x, 7
+  %b = mul i32 %a, 2
+  %c = xor i32 %b, 1
+  %d = add i32 %c, 4
+  %e = add i32 %d, 5
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define i32 @main() #0 {
+  %b = alloca %box, align 4
+  store %box { i32 4, i32 0 }, ptr %b, align 4
+  %r1 = call i32 @byval_1(ptr byval(%box) align 4 %b, i32 inreg 2)
+  %r2 = call i32 @byval_2(ptr byval(%box) align 4 %b, i32 inreg 2)
+  %r3 = call i32 @byval_no_inreg(ptr byval(%box) align 4 %b, i32 2)
+  %r4 = call i32 @range_a(i32 5)
+  %r5 = call i32 @range_b(i32 50)
+  ; byval_1: ((4+2+5)*2)+1=23; byval_2: ((4+2+9)*2)+1=31; range_a(5): ((8*2)^1)+9=26; range_b(50): ((57*2)^1)+9=124
+  %t1 = add i32 %r1, %r2
+  %t2 = add i32 %r4, %r5
+  %sum = sub i32 %t2, %t1
+  ; 150 - 54 = 96
+  ret i32 %sum
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, out_ir, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(96, rc)
+        self.assertEqual(2, summary["merged_groups"])
+        # byval_no_inreg must NOT merge with byval_1/byval_2; range(...) must NOT leak onto merged fn!
+        merged_defs = [ln for ln in out_ir.splitlines() if ln.startswith("define internal i32 @_pgso.merged.")]
+        self.assertEqual(2, len(merged_defs))
+        self.assertTrue(any("byval(%box)" in ln and "inreg" in ln for ln in merged_defs))
+        self.assertFalse(any("range(" in ln for ln in merged_defs))
+
+    def test_cli_entry_point_outputs_json_summary(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        ir = """
+define internal i32 @f1(i32 %x) #0 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @f2(i32 %x) #0 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define i32 @main() #0 {
+  %a = call i32 @f1(i32 1)
+  %b = call i32 @f2(i32 1)
+  %s = add i32 %a, %b
+  ret i32 %s
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir, root / "in.bc")
+            out_bc = root / "out.bc"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(ir_merge_similar.__file__).resolve()),
+                    "--libllvm",
+                    str(LIBLLVM),
+                    str(in_bc),
+                    str(out_bc),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual("", proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual("merge-similar-cold", payload["pass"])
+            self.assertEqual(1, payload["merged_groups"])
+            self.assertEqual(2, payload["merged_fns"])
+
+    def test_switch_distinct_case_constants_never_merge_while_identical_cases_do(self) -> None:
+        ir = """
+define internal i32 @sw_a(i16 %v) #0 {
+  switch i16 %v, label %bad [
+    i16 0, label %zero
+    i16 135, label %ok
+  ]
+zero:
+  %z = call i32 @sink(i32 10)
+  %z1 = add i32 %z, 1
+  %z2 = xor i32 %z1, 0
+  %z3 = or i32 %z2, 0
+  %z4 = add i32 %z3, 0
+  %z5 = xor i32 %z4, 0
+  %z6 = or i32 %z5, 0
+  %z7 = add i32 %z6, 0
+  %z8 = xor i32 %z7, 0
+  %z9 = or i32 %z8, 0
+  ret i32 %z9
+ok:
+  ret i32 0
+bad:
+  %b = call i32 @sink(i32 11)
+  ret i32 %b
+}
+
+define internal i32 @sw_b(i16 %v) #0 {
+  switch i16 %v, label %bad [
+    i16 0, label %zero
+    i16 134, label %ok
+  ]
+zero:
+  %z = call i32 @sink(i32 20)
+  %z1 = add i32 %z, 1
+  %z2 = xor i32 %z1, 0
+  %z3 = or i32 %z2, 0
+  %z4 = add i32 %z3, 0
+  %z5 = xor i32 %z4, 0
+  %z6 = or i32 %z5, 0
+  %z7 = add i32 %z6, 0
+  %z8 = xor i32 %z7, 0
+  %z9 = or i32 %z8, 0
+  ret i32 %z9
+ok:
+  ret i32 0
+bad:
+  %b = call i32 @sink(i32 21)
+  ret i32 %b
+}
+
+define internal i32 @sw_c(i16 %v) #0 {
+  switch i16 %v, label %bad [
+    i16 0, label %zero
+    i16 135, label %ok
+  ]
+zero:
+  %z = call i32 @sink(i32 30)
+  %z1 = add i32 %z, 1
+  %z2 = xor i32 %z1, 0
+  %z3 = or i32 %z2, 0
+  %z4 = add i32 %z3, 0
+  %z5 = xor i32 %z4, 0
+  %z6 = or i32 %z5, 0
+  %z7 = add i32 %z6, 0
+  %z8 = xor i32 %z7, 0
+  %z9 = or i32 %z8, 0
+  ret i32 %z9
+ok:
+  ret i32 0
+bad:
+  %b = call i32 @sink(i32 31)
+  ret i32 %b
+}
+
+define i32 @sink(i32 %x) #0 {
+  ret i32 %x
+}
+
+define i32 @main() #0 {
+  %a1 = call i32 @sw_a(i16 135)
+  %a2 = call i32 @sw_a(i16 134)
+  %b1 = call i32 @sw_b(i16 134)
+  %b2 = call i32 @sw_b(i16 135)
+  %c1 = call i32 @sw_c(i16 135)
+  %s1 = add i32 %a1, %a2
+  %s2 = add i32 %b1, %b2
+  %s3 = add i32 %s1, %s2
+  %tot = add i32 %s3, %c1
+  ret i32 %tot
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, after_ll, rc = self._run_lli(ir, min_insts=4)
+        self.assertEqual(32, rc)
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertEqual(2, summary["merged_fns"])
+
+    def test_strips_non_abi_callsite_attrs_and_tail_in_spliced_body(self) -> None:
+        ir = """
+define internal i64 @c1(ptr %p) #0 {
+  %a = tail call i64 @callee(ptr nonnull align 8 %p, i64 range(i64 0, 100) 16)
+  %b = add i64 %a, 1
+  %c = xor i64 %b, 0
+  %d = or i64 %c, 0
+  %e = add i64 %d, 0
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  %h = add i64 %g, 0
+  %i = xor i64 %h, 0
+  %j = or i64 %i, 0
+  ret i64 %j
+}
+
+define internal i64 @c2(ptr %p) #0 {
+  %a = call i64 @callee(ptr nonnull align 1 %p, i64 200)
+  %b = add i64 %a, 1
+  %c = xor i64 %b, 0
+  %d = or i64 %c, 0
+  %e = add i64 %d, 0
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  %h = add i64 %g, 0
+  %i = xor i64 %h, 0
+  %j = or i64 %i, 0
+  ret i64 %j
+}
+
+define i64 @callee(ptr %p, i64 %n) #0 {
+  ret i64 %n
+}
+
+define i32 @main() #0 {
+  %buf = alloca [16 x i8], align 1
+  %p1 = getelementptr i8, ptr %buf, i64 1
+  %r1 = call i64 @c1(ptr %buf)
+  %r2 = call i64 @c2(ptr %p1)
+  %s = add i64 %r1, %r2
+  %t = trunc i64 %s to i32
+  ret i32 %t
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, after_ll, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(1, summary["merged_groups"])
+        m_idx = after_ll.index("define internal i64 @_pgso.merged.0(")
+        m_end = after_ll.index("\n}\n", m_idx)
+        merged_body = after_ll[m_idx:m_end]
+        self.assertNotIn("align 8", merged_body)
+        self.assertNotIn("range(", merged_body)
+        self.assertNotIn("tail call", merged_body)
+
+    def test_poison_flags_and_atomics_prevent_unsound_merge(self) -> None:
+        ir = """
+define internal i64 @or_disjoint(i64 %a, i64 %b) #0 {
+  %x = or disjoint i64 %a, %b
+  %x1 = add i64 %x, 1
+  %x2 = add i64 %x1, 2
+  %x3 = add i64 %x2, 3
+  %x4 = add i64 %x3, 4
+  %x5 = add i64 %x4, 5
+  %x6 = add i64 %x5, 6
+  %x7 = add i64 %x6, 7
+  %x8 = add i64 %x7, 8
+  %x9 = add i64 %x8, 9
+  %x10 = add i64 %x9, 10
+  ret i64 %x10
+}
+
+define internal i64 @or_plain(i64 %a, i64 %b) #0 {
+  %x = or i64 %a, %b
+  %x1 = add i64 %x, 1
+  %x2 = add i64 %x1, 2
+  %x3 = add i64 %x2, 3
+  %x4 = add i64 %x3, 4
+  %x5 = add i64 %x4, 5
+  %x6 = add i64 %x5, 6
+  %x7 = add i64 %x6, 7
+  %x8 = add i64 %x7, 8
+  %x9 = add i64 %x8, 9
+  %x10 = add i64 %x9, 10
+  ret i64 %x10
+}
+
+define internal i64 @zext_nneg(i32 %a) #0 {
+  %x = zext nneg i32 %a to i64
+  %x1 = add i64 %x, 1
+  %x2 = add i64 %x1, 2
+  %x3 = add i64 %x2, 3
+  %x4 = add i64 %x3, 4
+  %x5 = add i64 %x4, 5
+  %x6 = add i64 %x5, 6
+  %x7 = add i64 %x6, 7
+  %x8 = add i64 %x7, 8
+  %x9 = add i64 %x8, 9
+  %x10 = add i64 %x9, 10
+  ret i64 %x10
+}
+
+define internal i64 @zext_plain(i32 %a) #0 {
+  %x = zext i32 %a to i64
+  %x1 = add i64 %x, 1
+  %x2 = add i64 %x1, 2
+  %x3 = add i64 %x2, 3
+  %x4 = add i64 %x3, 4
+  %x5 = add i64 %x4, 5
+  %x6 = add i64 %x5, 6
+  %x7 = add i64 %x6, 7
+  %x8 = add i64 %x7, 8
+  %x9 = add i64 %x8, 9
+  %x10 = add i64 %x9, 10
+  ret i64 %x10
+}
+
+define internal i64 @atomic_add(ptr %p) #0 {
+  %x = atomicrmw add ptr %p, i64 1 monotonic, align 8
+  %x1 = add i64 %x, 1
+  %x2 = add i64 %x1, 2
+  %x3 = add i64 %x2, 3
+  %x4 = add i64 %x3, 4
+  %x5 = add i64 %x4, 5
+  %x6 = add i64 %x5, 6
+  %x7 = add i64 %x6, 7
+  %x8 = add i64 %x7, 8
+  %x9 = add i64 %x8, 9
+  %x10 = add i64 %x9, 10
+  ret i64 %x10
+}
+
+define internal i64 @atomic_sub(ptr %p) #0 {
+  %x = atomicrmw sub ptr %p, i64 1 monotonic, align 8
+  %x1 = add i64 %x, 1
+  %x2 = add i64 %x1, 2
+  %x3 = add i64 %x2, 3
+  %x4 = add i64 %x3, 4
+  %x5 = add i64 %x4, 5
+  %x6 = add i64 %x5, 6
+  %x7 = add i64 %x6, 7
+  %x8 = add i64 %x7, 8
+  %x9 = add i64 %x8, 9
+  %x10 = add i64 %x9, 10
+  ret i64 %x10
+}
+
+define i32 @main() #0 {
+  %slot = alloca i64, align 8
+  store i64 5, ptr %slot, align 8
+  %r1 = call i64 @or_disjoint(i64 1, i64 2)
+  %r2 = call i64 @or_plain(i64 3, i64 3)
+  %r3 = call i64 @zext_nneg(i32 4)
+  %r4 = call i64 @zext_plain(i32 -1)
+  %r5 = call i64 @atomic_add(ptr %slot)
+  %r6 = call i64 @atomic_sub(ptr %slot)
+  %s1 = add i64 %r1, %r2
+  %s2 = add i64 %r3, %r4
+  %s3 = add i64 %r5, %r6
+  %tot = add i64 %s1, %s2
+  %tot2 = add i64 %tot, %s3
+  %out = trunc i64 %tot2 to i32
+  ret i32 %out
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"])
+        self.assertEqual(0, summary["merged_fns"])
+
+    def test_returnaddress_and_frameaddress_respect_x86_64_and_multi_reg_abi(self) -> None:
+        ir = """
+target triple = "x86_64-unknown-linux-gnu"
+
+declare ptr @llvm.returnaddress(i32 immarg)
+declare ptr @llvm.frameaddress.p0(i32 immarg)
+
+define internal i64 @x86_ra_1(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, %f
+  %s5 = add i64 %s4, 11
+  %s6 = xor i64 %s5, %i
+  %s7 = add i64 %s6, 1
+  %s8 = xor i64 %s7, 0
+  %s9 = or i64 %s8, 0
+  %s10 = add i64 %s9, 0
+  ret i64 %s10
+}
+
+define internal i64 @x86_ra_2(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, %f
+  %s5 = add i64 %s4, 22
+  %s6 = xor i64 %s5, %i
+  %s7 = add i64 %s6, 1
+  %s8 = xor i64 %s7, 0
+  %s9 = or i64 %s8, 0
+  %s10 = add i64 %s9, 0
+  ret i64 %s10
+}
+
+define internal i64 @slice_ra_1({ ptr, i64 } %s1, { ptr, i64 } %s2, { ptr, i64 } %s3) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %l1 = extractvalue { ptr, i64 } %s1, 1
+  %l2 = extractvalue { ptr, i64 } %s2, 1
+  %l3 = extractvalue { ptr, i64 } %s3, 1
+  %a = add i64 %l1, %l2
+  %b = add i64 %a, %l3
+  %c = add i64 %b, 17
+  %d = xor i64 %c, %i
+  %e = add i64 %d, 1
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  ret i64 %g
+}
+
+define internal i64 @slice_ra_2({ ptr, i64 } %s1, { ptr, i64 } %s2, { ptr, i64 } %s3) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %l1 = extractvalue { ptr, i64 } %s1, 1
+  %l2 = extractvalue { ptr, i64 } %s2, 1
+  %l3 = extractvalue { ptr, i64 } %s3, 1
+  %a = add i64 %l1, %l2
+  %b = add i64 %a, %l3
+  %c = add i64 %b, 29
+  %d = xor i64 %c, %i
+  %e = add i64 %d, 1
+  %f = xor i64 %e, 0
+  %g = or i64 %f, 0
+  ret i64 %g
+}
+
+define internal i64 @x86_fa_1(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) #0 {
+  %fa = call ptr @llvm.frameaddress.p0(i32 0)
+  %i = ptrtoint ptr %fa to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, %f
+  %s5 = add i64 %s4, 33
+  %s6 = xor i64 %s5, %i
+  %s7 = add i64 %s6, 1
+  %s8 = xor i64 %s7, 0
+  %s9 = or i64 %s8, 0
+  %s10 = add i64 %s9, 0
+  ret i64 %s10
+}
+
+define internal i64 @x86_fa_2(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e, i64 %f) #0 {
+  %fa = call ptr @llvm.frameaddress.p0(i32 0)
+  %i = ptrtoint ptr %fa to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, %f
+  %s5 = add i64 %s4, 44
+  %s6 = xor i64 %s5, %i
+  %s7 = add i64 %s6, 1
+  %s8 = xor i64 %s7, 0
+  %s9 = or i64 %s8, 0
+  %s10 = add i64 %s9, 0
+  ret i64 %s10
+}
+
+define i32 @main() #0 {
+  %r1 = call i64 @x86_ra_1(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  %r2 = call i64 @x86_ra_2(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  %r3 = call i64 @slice_ra_1({ ptr, i64 } zeroinitializer, { ptr, i64 } zeroinitializer, { ptr, i64 } zeroinitializer)
+  %r4 = call i64 @slice_ra_2({ ptr, i64 } zeroinitializer, { ptr, i64 } zeroinitializer, { ptr, i64 } zeroinitializer)
+  %r5 = call i64 @x86_fa_1(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  %r6 = call i64 @x86_fa_2(i64 1, i64 2, i64 3, i64 4, i64 5, i64 6)
+  %s = add i64 %r1, %r2
+  %s2 = add i64 %s, %r3
+  %s3 = add i64 %s2, %r4
+  %s4 = add i64 %s3, %r5
+  %s5 = add i64 %s4, %r6
+  %out = trunc i64 %s5 to i32
+  ret i32 %out
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"])
+        self.assertEqual(3, summary["skipped_returnaddress"])
+
+    def test_returnaddress_skips_large_return_and_coldcc(self) -> None:
+        ir = """
+target triple = "x86_64-unknown-linux-gnu"
+
+declare ptr @llvm.returnaddress(i32 immarg)
+
+define internal { i64, i64, i64, i64 } @big_ret_ra_1(i64 %a) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, 11
+  %s1 = xor i64 %s0, %i
+  %s2 = add i64 %s1, 1
+  %s3 = xor i64 %s2, 0
+  %s4 = or i64 %s3, 0
+  %s5 = add i64 %s4, 0
+  %s6 = xor i64 %s5, 0
+  %s7 = or i64 %s6, 0
+  %r0 = insertvalue { i64, i64, i64, i64 } poison, i64 %s7, 0
+  %r1 = insertvalue { i64, i64, i64, i64 } %r0, i64 %a, 1
+  %r2 = insertvalue { i64, i64, i64, i64 } %r1, i64 1, 2
+  %r3 = insertvalue { i64, i64, i64, i64 } %r2, i64 2, 3
+  ret { i64, i64, i64, i64 } %r3
+}
+
+define internal { i64, i64, i64, i64 } @big_ret_ra_2(i64 %a) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, 22
+  %s1 = xor i64 %s0, %i
+  %s2 = add i64 %s1, 1
+  %s3 = xor i64 %s2, 0
+  %s4 = or i64 %s3, 0
+  %s5 = add i64 %s4, 0
+  %s6 = xor i64 %s5, 0
+  %s7 = or i64 %s6, 0
+  %r0 = insertvalue { i64, i64, i64, i64 } poison, i64 %s7, 0
+  %r1 = insertvalue { i64, i64, i64, i64 } %r0, i64 %a, 1
+  %r2 = insertvalue { i64, i64, i64, i64 } %r1, i64 1, 2
+  %r3 = insertvalue { i64, i64, i64, i64 } %r2, i64 2, 3
+  ret { i64, i64, i64, i64 } %r3
+}
+
+define internal coldcc i64 @coldcc_ra_1(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, 101
+  %s5 = xor i64 %s4, %i
+  %s6 = add i64 %s5, 1
+  %s7 = xor i64 %s6, 0
+  %s8 = or i64 %s7, 0
+  %s9 = add i64 %s8, 0
+  ret i64 %s9
+}
+
+define internal coldcc i64 @coldcc_ra_2(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) #0 {
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  %i = ptrtoint ptr %ra to i64
+  %s0 = add i64 %a, %b
+  %s1 = add i64 %s0, %c
+  %s2 = add i64 %s1, %d
+  %s3 = add i64 %s2, %e
+  %s4 = add i64 %s3, 202
+  %s5 = xor i64 %s4, %i
+  %s6 = add i64 %s5, 1
+  %s7 = xor i64 %s6, 0
+  %s8 = or i64 %s7, 0
+  %s9 = add i64 %s8, 0
+  ret i64 %s9
+}
+
+define i32 @main() #0 {
+  %b1 = call { i64, i64, i64, i64 } @big_ret_ra_1(i64 1)
+  %b2 = call { i64, i64, i64, i64 } @big_ret_ra_2(i64 2)
+  %c1 = call coldcc i64 @coldcc_ra_1(i64 1, i64 2, i64 3, i64 4, i64 5)
+  %c2 = call coldcc i64 @coldcc_ra_2(i64 1, i64 2, i64 3, i64 4, i64 5)
+  %e1 = extractvalue { i64, i64, i64, i64 } %b1, 0
+  %e2 = extractvalue { i64, i64, i64, i64 } %b2, 0
+  %s0 = add i64 %e1, %e2
+  %s1 = add i64 %s0, %c1
+  %s2 = add i64 %s1, %c2
+  %out = trunc i64 %s2 to i32
+  ret i32 %out
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, _ = self._run_pass(ir, min_insts=4)
+        self.assertEqual(0, summary["merged_groups"])
+        self.assertEqual(2, summary["skipped_returnaddress"])
+
+    def test_deny_by_default_text_check_blocks_switch_even_without_field_fix_and_header_diffs(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        ir_switch = """
+define internal i32 @sw_x(i16 %v) #0 {
+  switch i16 %v, label %bad [
+    i16 0, label %zero
+    i16 135, label %ok
+  ]
+zero:
+  %z = call i32 @sink(i32 10)
+  %z1 = add i32 %z, 1
+  %z2 = xor i32 %z1, 0
+  %z3 = or i32 %z2, 0
+  %z4 = add i32 %z3, 0
+  %z5 = xor i32 %z4, 0
+  %z6 = or i32 %z5, 0
+  %z7 = add i32 %z6, 0
+  %z8 = xor i32 %z7, 0
+  %z9 = or i32 %z8, 0
+  ret i32 %z9
+ok:
+  ret i32 0
+bad:
+  %b = call i32 @sink(i32 11)
+  ret i32 %b
+}
+
+define internal i32 @sw_y(i16 %v) #0 {
+  switch i16 %v, label %bad [
+    i16 0, label %zero
+    i16 134, label %ok
+  ]
+zero:
+  %z = call i32 @sink(i32 20)
+  %z1 = add i32 %z, 1
+  %z2 = xor i32 %z1, 0
+  %z3 = or i32 %z2, 0
+  %z4 = add i32 %z3, 0
+  %z5 = xor i32 %z4, 0
+  %z6 = or i32 %z5, 0
+  %z7 = add i32 %z6, 0
+  %z8 = xor i32 %z7, 0
+  %z9 = or i32 %z8, 0
+  ret i32 %z9
+ok:
+  ret i32 0
+bad:
+  %b = call i32 @sink(i32 21)
+  ret i32 %b
+}
+
+define i32 @sink(i32 %x) #0 {
+  ret i32 %x
+}
+
+define i32 @main() #0 {
+  %a = call i32 @sw_x(i16 135)
+  %b = call i32 @sw_y(i16 134)
+  %s = add i32 %a, %b
+  ret i32 %s
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            in_bc = _assemble(ir_switch, root / "in.bc")
+            out_bc = root / "out.bc"
+            # Disable the field-level switch-case hash check: the deny-by-default text verifier alone must block it.
+            summary = ir_merge_similar.merge_similar_cold(
+                LIBLLVM,
+                in_bc,
+                out_bc,
+                min_insts=4,
+                _include_switch_cases_in_hash=False,
+            )
+            self.assertEqual(0, summary["merged_groups"])
+            self.assertGreaterEqual(summary["skipped_text_mismatch"], 1)
+
+        ir_headers = """
+define internal i32 @sec_a(i32 %x) #0 section ".text.custom_a" {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @sec_b(i32 %x) #0 section ".text.custom_b" {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @pref_a(i32 %x) #0 prefix i32 42 {
+  %a = add i32 %x, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @pref_b(i32 %x) #0 prefix i32 99 {
+  %a = add i32 %x, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  %j = or i32 %i, 0
+  ret i32 %j
+}
+
+define internal i32 @md_a(ptr %p) #0 {
+  %v = load i32, ptr %p, align 4, !nontemporal !0
+  %a = add i32 %v, 1
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  ret i32 %i
+}
+
+define internal i32 @md_b(ptr %p) #0 {
+  %v = load i32, ptr %p, align 4
+  %a = add i32 %v, 2
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 9
+  %f = xor i32 %e, 0
+  %g = or i32 %f, 0
+  %h = add i32 %g, 0
+  %i = xor i32 %h, 0
+  ret i32 %i
+}
+
+define i32 @main() #0 {
+  %slot = alloca i32, align 4
+  store i32 5, ptr %slot, align 4
+  %r1 = call i32 @sec_a(i32 1)
+  %r2 = call i32 @sec_b(i32 2)
+  %r3 = call i32 @md_a(ptr %slot)
+  %r4 = call i32 @md_b(ptr %slot)
+  %r5 = call i32 @pref_a(i32 3)
+  %r6 = call i32 @pref_b(i32 4)
+  %s1 = add i32 %r1, %r2
+  %s2 = add i32 %r3, %r4
+  %s3 = add i32 %r5, %r6
+  %tot = add i32 %s1, %s2
+  %tot2 = add i32 %tot, %s3
+  ret i32 %tot2
+}
+
+attributes #0 = { minsize nounwind }
+!0 = !{i32 1}
+"""
+        summary2, _, _ = self._run_pass(ir_headers, min_insts=4)
+        self.assertEqual(0, summary2["merged_groups"])
+        self.assertGreaterEqual(summary2["skipped_text_mismatch"], 2)
+
+    def test_backslash_and_high_byte_symbol_names_merge_cleanly(self) -> None:
+        # Zig comptime slice parameters can produce symbol names with literal backslashes (\5C),
+        # quotes (\22), and high bytes (\C3\A9, \FF). Both indexing and canonical text check must
+        # handle them cleanly without choking or mis-merging.
+        ir = """
+@"g\\5C\\22\\C3\\A9_1" = internal constant [4 x i8] c"abcd"
+@"g\\5C\\22\\FF_2" = internal constant [4 x i8] c"efgh"
+
+define internal i32 @"zig.fn(\\5Cpath\\22\\C3\\A9\\FF)_a"(i32 %x) #0 {
+"lbl\\5C\\FF_entry":
+  %p = getelementptr inbounds i8, ptr @"g\\5C\\22\\C3\\A9_1", i64 1
+  %b = load i8, ptr %p, align 1
+  %bz = zext i8 %b to i32
+  %s = add i32 %x, 10
+  %u1 = add i32 %s, %bz
+  %u2 = xor i32 %u1, 0
+  %u3 = or i32 %u2, 0
+  %u4 = add i32 %u3, 0
+  %u5 = xor i32 %u4, 0
+  %u6 = or i32 %u5, 0
+  %u7 = add i32 %u6, 0
+  %u8 = xor i32 %u7, 0
+  %u9 = or i32 %u8, 0
+  %u10 = add i32 %u9, 0
+  ret i32 %u10
+}
+
+define internal i32 @"zig.fn(\\5Cpath\\22\\C3\\A9\\FF)_b"(i32 %x) #0 {
+"lbl\\5C\\FF_other":
+  %p = getelementptr inbounds i8, ptr @"g\\5C\\22\\FF_2", i64 1
+  %b = load i8, ptr %p, align 1
+  %bz = zext i8 %b to i32
+  %s = add i32 %x, 20
+  %u1 = add i32 %s, %bz
+  %u2 = xor i32 %u1, 0
+  %u3 = or i32 %u2, 0
+  %u4 = add i32 %u3, 0
+  %u5 = xor i32 %u4, 0
+  %u6 = or i32 %u5, 0
+  %u7 = add i32 %u6, 0
+  %u8 = xor i32 %u7, 0
+  %u9 = or i32 %u8, 0
+  %u10 = add i32 %u9, 0
+  ret i32 %u10
+}
+
+define i32 @main() #0 {
+  %a = call i32 @"zig.fn(\\5Cpath\\22\\C3\\A9\\FF)_a"(i32 1)
+  %b = call i32 @"zig.fn(\\5Cpath\\22\\C3\\A9\\FF)_b"(i32 2)
+  %s = add i32 %a, %b
+  %r = sub i32 %s, 200
+  ret i32 %r
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        summary, _, rc = self._run_lli(ir, min_insts=4)
+        # a = 1 + 10 + 'b'(98) = 109; b = 2 + 20 + 'f'(102) = 124; 109 + 124 - 200 = 33
+        self.assertEqual(33, rc)
+        self.assertEqual(1, summary["merged_groups"])
+        self.assertEqual(2, summary["merged_fns"])
+        self.assertEqual(0, summary["skipped_text_mismatch"])
+
+    def test_exclude_functions_skips_named_functions_via_api_and_cli(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        ir = """
+define internal i32 @bench_hot_cold(i32 %x) #0 {
+  %a = add i32 %x, 10
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define internal i32 @cold_a(i32 %x) #0 {
+  %a = add i32 %x, 20
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define internal i32 @cold_b(i32 %x) #0 {
+  %a = add i32 %x, 30
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define i32 @main() #0 {
+  %r0 = call i32 @bench_hot_cold(i32 1)
+  %r1 = call i32 @cold_a(i32 2)
+  %r2 = call i32 @cold_b(i32 3)
+  %s1 = add i32 %r0, %r1
+  %s2 = add i32 %s1, %r2
+  %m = urem i32 %s2, 251
+  ret i32 %m
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            in_bc = _assemble(ir, td / "in.bc")
+            base_rc = subprocess.run([str(LLVM_BIN / "lli"), str(in_bc)], check=False).returncode
+            exclude_file = td / "exclude.txt"
+            exclude_file.write_text("\nbench_hot_cold\n\n", encoding="utf-8")
+
+            # CLI path: --exclude-functions
+            out_cli = td / "out-cli.bc"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(ir_merge_similar.__file__).resolve()),
+                    "--libllvm",
+                    str(LIBLLVM),
+                    "--exclude-functions",
+                    str(exclude_file),
+                    "--min-insts",
+                    "4",
+                    str(in_bc),
+                    str(out_cli),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            summary = json.loads(proc.stdout)
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(out_cli), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_rc = subprocess.run([str(LLVM_BIN / "lli"), str(out_cli)], check=False).returncode
+            self.assertEqual(base_rc, out_rc)
+            self.assertEqual(1, summary["skipped_excluded"])
+            self.assertEqual(1, summary["merged_groups"])
+            self.assertEqual(2, summary["merged_fns"])
+
+            out_ir = _disassemble(out_cli)
+            # @bench_hot_cold must retain its original body and NOT call @_pgso.merged.*
+            m = re.search(r"define internal i32 @bench_hot_cold\b.*?^\}", out_ir, re.M | re.S)
+            self.assertIsNotNone(m)
+            assert m is not None
+            self.assertNotIn("_pgso.merged.", m.group(0))
+            self.assertIn("add i32 %x, 10", m.group(0))
+
+    def test_exclude_functions_matches_raw_high_byte_symbol_names(self) -> None:
+        from scripts.pgso import ir_merge_similar
+
+        ir = """
+define internal i32 @"hi\\FFexcl"(i32 %x) #0 {
+  %a = add i32 %x, 10
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define internal i32 @"hi\\FFkeep_a"(i32 %x) #0 {
+  %a = add i32 %x, 20
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define internal i32 @"hi\\FFkeep_b"(i32 %x) #0 {
+  %a = add i32 %x, 30
+  %b = mul i32 %a, 3
+  %c = xor i32 %b, 5
+  %d = add i32 %c, 7
+  %e = add i32 %d, 11
+  %f = mul i32 %e, 13
+  %g = xor i32 %f, 17
+  %h = add i32 %g, 19
+  %i = add i32 %h, 23
+  %j = add i32 %i, 29
+  %k = add i32 %j, 31
+  %l = add i32 %k, 37
+  ret i32 %l
+}
+
+define i32 @main() #0 {
+  %r0 = call i32 @"hi\\FFexcl"(i32 1)
+  %r1 = call i32 @"hi\\FFkeep_a"(i32 2)
+  %r2 = call i32 @"hi\\FFkeep_b"(i32 3)
+  %s1 = add i32 %r0, %r1
+  %s2 = add i32 %s1, %r2
+  %m = urem i32 %s2, 251
+  ret i32 %m
+}
+
+attributes #0 = { minsize nounwind }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            td = pathlib.Path(tmp)
+            in_bc = _assemble(ir, td / "in.bc")
+            base_rc = subprocess.run([str(LLVM_BIN / "lli"), str(in_bc)], check=False).returncode
+            exclude_file = td / "exclude.txt"
+            exclude_file.write_bytes(b"hi\xffexcl\n")
+            out_bc = td / "out.bc"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(pathlib.Path(ir_merge_similar.__file__).resolve()),
+                    "--libllvm",
+                    str(LIBLLVM),
+                    "--exclude-functions",
+                    str(exclude_file),
+                    "--min-insts",
+                    "4",
+                    str(in_bc),
+                    str(out_bc),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            summary = json.loads(proc.stdout)
+            subprocess.run(
+                [str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            out_rc = subprocess.run([str(LLVM_BIN / "lli"), str(out_bc)], check=False).returncode
+            self.assertEqual(base_rc, out_rc)
+            self.assertEqual(1, summary["skipped_excluded"])
+            self.assertEqual(1, summary["merged_groups"])
+            self.assertEqual(2, summary["merged_fns"])
+            out_ir = _disassemble(out_bc)
+            m = re.search(r'define internal i32 @"hi\\FFexcl"\(.*?^\}', out_ir, re.M | re.S)
+            self.assertIsNotNone(m)
+            assert m is not None
+            self.assertNotIn("_pgso.merged.", m.group(0))
+
+
+
+class IrMergeSimilarErrorTests(unittest.TestCase):
+    def test_an_error_names_the_library_path_escaped_with_no_traceback(self) -> None:
+        # The deep review of #4664: the pipeline copies this script's stderr
+        # to the terminal, and a missing --libllvm ended in a traceback that
+        # printed the path raw.
+        script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
+            result = subprocess.run(
+                [sys.executable, str(script), "--libllvm", str(library), str(pathlib.Path(tmp) / "in.bc"), str(pathlib.Path(tmp) / "out.bc")],
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertTrue(result.stderr.startswith("ir_merge_similar: "), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("lib\\x1b]0;t\\x07\\u202e.so", result.stderr)
+        for raw in ("\x1b", "\x07", "\u202e"):
+            self.assertNotIn(raw, result.stderr)
+
+    def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
+        # The gate of #4681: display_text kept the line break, so a path could
+        # print a second line that looks like the pipeline's own.
+        script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            library = f"{tmp}/a\n[pgso] fake line"
+            result = subprocess.run(
+                [sys.executable, str(script), "--libllvm", library, f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(1, len(result.stderr.splitlines()), result.stderr)
+        self.assertIn("a\\x0a[pgso] fake line", result.stderr)
+
+    def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
+        # The gate of #4681: str(path).encode() raised UnicodeEncodeError, a
+        # traceback, for a path that is not UTF-8.
+        from unittest import mock
+
+        from scripts.pgso import ir_merge_similar
+
+        seen: list[bytes] = []
+
+        class FakeApi:
+            def __init__(self, _path: object) -> None:
+                pass
+
+            def ContextCreate(self) -> object:
+                return object()
+
+            def CreateMemoryBufferWithContentsOfFile(self, path: bytes, _buf: object, _err: object) -> int:
+                seen.append(path)
+                return 1
+
+            def ContextDispose(self, _ctx: object) -> None:
+                pass
+
+        source = pathlib.Path("/tmp/in\udcff.bc")
+        with mock.patch.object(ir_merge_similar, "_LlvmApi", FakeApi):
+            with self.assertRaises(RuntimeError) as raised:
+                ir_merge_similar.merge_similar_cold(pathlib.Path("/lib.so"), source, pathlib.Path("/tmp/out.bc"))
+        self.assertEqual([b"/tmp/in\xff.bc"], seen)
+        self.assertIn("cannot read", str(raised.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

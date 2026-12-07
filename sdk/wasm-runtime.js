@@ -14,6 +14,7 @@ import {
   supportsJspi,
   utf8Prefix,
 } from "./engine.js";
+import { redirectStatus } from "./oauth.js";
 import { loadModule } from "./wasm-module.js";
 
 const workspaceInfoLimit = 4 * 1024;
@@ -314,6 +315,12 @@ function createRuntime(options) {
     return headers;
   }
 
+  // fx's model, usage and sign-in requests carry a credential or a sign-in
+  // secret, and a 307 or 308 would send their body on, so neither host call
+  // follows a redirect. fx refuses a 3xx, and shows its body as the refusal,
+  // as the native host does. A redirect the host's fetch hid, an opaque one
+  // or one it followed (`redirectStatus` 0), reaches fx as status 0 with no
+  // body, a failed request: fx never reads the redirect target's answer.
   function streamOpen(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen) {
     const controller = new AbortController();
     const handle = nextHandle++;
@@ -322,6 +329,7 @@ function createRuntime(options) {
       reader: null,
       leftover: new Uint8Array(),
       response: null,
+      status: 0,
       responseError: null,
       responseSettled: null,
       pendingRead: null,
@@ -334,10 +342,14 @@ function createRuntime(options) {
       method: text(methodPtr, methodLen),
       headers: headersFromJson(headersPtr, headersLen),
       body: bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined,
+      redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
+      const hidden = redirectStatus(response) === 0;
       state.response = response;
-      state.reader = response.body?.getReader() || null;
+      state.status = hidden ? 0 : response.status;
+      if (hidden) void cancelResponseBody(response);
+      else state.reader = response.body?.getReader() || null;
     }).catch((error) => {
       state.responseError = error;
     });
@@ -350,7 +362,7 @@ function createRuntime(options) {
     const settled = () => {
       if (state.responseError) return state.responseError?.name === "AbortError" ? -2 : -1;
       if (!state.response) return 0;
-      new DataView(memory().buffer).setUint16(statusOut, state.response.status, true);
+      new DataView(memory().buffer).setUint16(statusOut, state.status, true);
       return 1;
     };
     const immediate = settled();
@@ -423,11 +435,17 @@ function createRuntime(options) {
         method: text(methodPtr, methodLen),
         headers: headersFromJson(headersPtr, headersLen),
         body: bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined,
+        redirect: "manual",
         signal: controller.signal,
       });
       if (controller.signal.aborted) {
         void cancelResponseBody(response);
         return -1;
+      }
+      if (redirectStatus(response) === 0) {
+        void cancelResponseBody(response);
+        new DataView(memory().buffer).setUint16(statusOut, 0, true);
+        return 0;
       }
       const body = new Uint8Array(await response.arrayBuffer());
       if (controller.signal.aborted) return -1;

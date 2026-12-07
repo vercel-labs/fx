@@ -11239,6 +11239,46 @@ test "writeTranscriptClassified records raw entry class" {
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
 }
 
+test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, or is followed by it (D108)" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
+    try runtime.writeTurnCancelling(alloc, &metrics);
+    {
+        var source = try runtime.prepareTranscriptSource(alloc, null);
+        defer source.deinit(alloc);
+        // `tests/tla/recovery/Resume.tla` ShownCancelKept: no "Cancelled"
+        // before the cancel's mark is synced.
+        try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") != null);
+        try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelled") == null);
+    }
+    try runtime.finishTurnCancelling(alloc, &metrics);
+    {
+        var source = try runtime.prepareTranscriptSource(alloc, null);
+        defer source.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") == null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "Cancelled"));
+    }
+
+    // A line that came after "Cancelling" stays, and "Cancelled" follows it.
+    var later: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer later.deinit(alloc);
+    var later_metrics = Metrics{};
+    try later.writeTurnCancelling(alloc, &later_metrics);
+    try later.writeTranscript(alloc, &later_metrics, "LATER_LINE\n", true);
+    try later.finishTurnCancelling(alloc, &later_metrics);
+    var source = try later.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
+    const cancelled_at = std.mem.find(u8, source.bytes, "Cancelled").?;
+    try std.testing.expect(later_at < cancelled_at);
+    // One cancel asks what fx can do differently once, on its first line.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "What can fx do differently?"));
+    try std.testing.expect(std.mem.find(u8, source.bytes, "What can fx do differently?").? < later_at);
+}
+
 test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {
     const alloc = std.testing.allocator;
     var runtime: TranscriptRuntime = .{
@@ -15656,6 +15696,52 @@ test "recovered frame that leaves history behind the viewport flags the debt" {
     try std.testing.expect(anchor.history_catchup_pending);
 }
 
+test "a rewrite over a recovery whose scrollback reached its view owes the rows the view passes" {
+    // A cut took every row its frame planned, so the receipt's scrollback is
+    // at its view and it owes nothing. The reply then rewrites its last row
+    // (its paragraph was still growing) and lands four more: the source is
+    // not the receipt's flow with rows added, so the frame rebases its
+    // projection, and the view moves past four rows no scroll wrote. They
+    // are fx's rows, so the stable anchor owes them
+    // (`tests/tla/flow_ledger/FlowLedger.tla` mutant_rebase_drops_passed).
+    const alloc = std.testing.allocator;
+    const receipt_flow = "row-00\nrow-01\nrow-02\nrow-03\n" ++
+        "row-04\nrow-05\nrow-06\nrow-07\n" ++
+        "row-08\nrow-09\nrow-10\nrow-11 grow";
+    for ([_]bool{ false, true }) |tracks| {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(20, 8, 4),
+            .owned_top_row = 1,
+            .transcript_commit_state = .{ .recovering = .{
+                .normal_buffer_recovery_pending = false,
+                .accepted_visual_offset = 8,
+                .accepted_history_visual_offset = 8,
+                .attempt_visual_offset = 8,
+                .attempt_total_visual_rows = 12,
+                .materialized_visual_offset = 8,
+                .materialized_visual_rows = 4,
+                .materialized_flow_len = receipt_flow.len,
+                .attempt_cols = 20,
+                .tracks_semantic_progress = tracks,
+                .flow = try alloc.dupe(u8, receipt_flow),
+                .cursor_row = 4,
+                .cursor_col = 1,
+                .history_catchup_pending = false,
+                .history_behind_live_view = false,
+                .view_painted_past_progress = false,
+            } },
+        };
+        defer runtime.deinit(alloc);
+
+        try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+        const anchor = runtime.transcript_commit_state.stable;
+        errdefer std.debug.print("tracks={} anchor history={d} view={d} catchup={}\n", .{ tracks, anchor.history_visual_offset, anchor.visual_offset, anchor.history_catchup_pending });
+        try std.testing.expectEqual(@as(u32, 8), anchor.history_visual_offset);
+        try std.testing.expectEqual(@as(u32, 12), anchor.visual_offset);
+        try std.testing.expect(anchor.history_catchup_pending);
+    }
+}
+
 test "compatible growth after a recovered frame replays the rows it never wrote" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
@@ -16325,6 +16411,7 @@ test "recovery growth does not release rows past the finality floor" {
             .cursor_col = 1,
             .history_catchup_pending = false,
             .history_behind_live_view = false,
+            .view_painted_past_progress = false,
         } },
     };
     defer runtime.deinit(alloc);
@@ -16378,6 +16465,7 @@ fn installRetainedRowsReceiptForTest(
             .normal_buffer_recovery_pending = rebase_pending,
             .history_catchup_pending = false,
             .history_behind_live_view = false,
+            .view_painted_past_progress = false,
         },
     };
 }

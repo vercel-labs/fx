@@ -59,6 +59,11 @@
 #   tool-death-uncounted  a death while tools run is not counted           CrashLoopStops
 #   rerun-death-uncounted  the count reaches the log only after the rerun  CrashLoopStops
 #   fail-open           a failed turn left open reads as a crash           NoFalseCrash
+#   shows-cancelled-at-esc  Esc shows "Cancelled" before the mark is
+#                       synced                                             ShownCancelKept
+#   tools-run-unsaved   a failed save of the tool calls still runs them    ToolsRunSaved
+#   tools-run-unsaved-later  the same, only on a step after one that ran  ToolsRunSaved
+#                       tools
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel, with
@@ -164,8 +169,35 @@
 #   mark-not-synced     the mark is a plain line that is never synced     CancelKept
 #   late-cancel-marks   the marker marks a turn whose cancel came after
 #                       the close's save                                   LateCancelLoses
+#   late-cancel-acked   a session/cancel request after the close was taken
+#                       gets a success answer, though fx took no cancel    CancelKept
 # headless-close-cancel-today.cfg is fx today, with no cancel mark: a close
 # after a cancel saves the turn as closed (CloseKeepsCancel).
+#   close-kills-launcher  the close's stop kills a terminal's launcher
+#                       before the terminal's own stop, so its command can
+#                       run on after fx ended                              StopsByKind
+#   cancel-stops-process-entry  fx ask's Ctrl+C stops fx's own children,
+#                       a terminal's launcher among them                   CancelScope
+#   reserve-then-check  a start checks, then takes its slot later, so a
+#                       child starts after the close's save                NoStepAfterClose
+#   wait-skips-reserved  the close's wait skips a start that took its slot,
+#                       so fx ends while it spawns                         ChildrenStopped
+#
+# SessionHold.tla splits two of those steps into the steps the session's
+# code takes, with the closer's begin and its scan of the open sessions
+# between them: Session.close, which marks its turn, leaves the closer's
+# list, and only then reads whether the marks began, and a turn end that
+# needs a blob, which Session.admit decides once before any line or blob
+# lands. session-hold-close.cfg and session-hold-write.cfg are the design
+# and must pass. session-hold-*-current.cfg are fx before it: the close read
+# the marks before it left the list (NoEndAfterMark), and the write put the
+# turn's start and its blob before it decided (RefusedWritesNothing). Each
+# session-hold-mutation-*.cfg plants one defect:
+#
+#   leave-before-mark   the close leaves the list before its own mark, so a
+#                       close that holds leaves no close mark      HeldIsMarked
+#   admit-each-batch    the write decides again before its last batch
+#                                                                  RefusedWritesNothing
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -230,8 +262,11 @@ Resume resume-mutation-guard-late CrashLoopStops
 Resume resume-mutation-tool-death-uncounted CrashLoopStops
 Resume resume-mutation-rerun-death-uncounted CrashLoopStops
 Resume resume-mutation-fail-open NoFalseCrash -workers 1
+Resume resume-mutation-tools-run-unsaved ToolsRunSaved
+Resume resume-mutation-tools-run-unsaved-later ToolsRunSaved
 Resume resume-cancel-today CloseKeepsCancel
 Resume resume-mutation-close-ignores-cancel CloseKeepsCancel
+Resume resume-mutation-shows-cancelled-at-esc ShownCancelKept
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
@@ -296,4 +331,15 @@ HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
 HeadlessClose headless-close-mutation-ack-before-durable CancelKept
 HeadlessClose headless-close-mutation-mark-not-synced CancelKept
 HeadlessClose headless-close-mutation-late-cancel-marks LateCancelLoses
+HeadlessClose headless-close-mutation-late-cancel-acked CancelKept
+HeadlessClose headless-close-mutation-close-kills-launcher StopsByKind
+HeadlessClose headless-close-mutation-cancel-stops-process-entry CancelScope
+HeadlessClose headless-close-mutation-reserve-then-check NoStepAfterClose
+HeadlessClose headless-close-mutation-wait-skips-reserved ChildrenStopped
+SessionHold session-hold-close -
+SessionHold session-hold-write -
+SessionHold session-hold-close-current NoEndAfterMark
+SessionHold session-hold-write-current RefusedWritesNothing
+SessionHold session-hold-mutation-leave-before-mark HeldIsMarked
+SessionHold session-hold-mutation-admit-each-batch RefusedWritesNothing
 EOF

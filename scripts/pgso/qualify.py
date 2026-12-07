@@ -460,7 +460,7 @@ def _read_hyperfine_samples(
 ) -> dict[str, tuple[float, ...]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read Hyperfine export: {path}: {error}") from error
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
         raise PgsoError("Hyperfine export is missing its results list")

@@ -9,6 +9,7 @@ const hooks_host = @import("../hooks_host/hooks_host.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const wildcard = @import("../shared/wildcard.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
@@ -411,13 +412,22 @@ const FileTargetPolicyDecision = union(enum) {
 /// differs only in case can be the same file.
 fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     const home = io_mod.homeDir() orelse return false;
-    const trust_path = try hooks_host.trust.path(alloc, home);
-    defer alloc.free(trust_path);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const trust_path = try hooks_host.trust.path(arena, home);
     const folder = std.Io.Dir.path.dirname(trust_path) orelse return std.ascii.eqlIgnoreCase(target, trust_path);
-    const resolved_folder = io_mod.realpathAlloc(alloc, folder) catch try alloc.dupe(u8, folder);
-    defer alloc.free(resolved_folder);
-    const resolved = try std.Io.Dir.path.join(alloc, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
-    defer alloc.free(resolved);
+    // The folder resolves through its nearest existing parent, as a new
+    // file's target does, so a symlinked home names the file before the
+    // folder exists. Out of memory is returned: the unresolved folder would
+    // not name the file a target resolves to through a symlink, so the write
+    // would pass. Any other failure, such as no parent that exists, compares
+    // the folder as written.
+    const resolved_folder = pathing.resolveAbsoluteCreateTargetPath(arena, folder, 0) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => folder,
+    };
+    const resolved = try std.Io.Dir.path.join(arena, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
     return std.ascii.eqlIgnoreCase(target, resolved);
 }
 
@@ -1139,6 +1149,53 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
     defer beside.deinit(alloc);
 }
 
+fn checkHooksTrustFileRefusedAllocationFailures(alloc: std.mem.Allocator, workspace: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    switch (try prepareFileMutationTargets(arena_state.allocator(), workspace, testWriteMutationInput(".fx/hooks-trust.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => return error.TestExpectedRefusal,
+    }
+}
+
+test "out of memory while resolving the hooks trust folder is returned, never read as another file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    try tmp.dir.createDirPath(io_mod.getIo(), "real/.fx");
+    const real = try std.Io.Dir.path.join(alloc, &.{ base, "real" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io_mod.getIo(), real, "link", .{ .is_directory = true });
+    // HOME reaches the trust file through a symlink, so only the resolved
+    // folder names the file the target resolves to.
+    const home = try std.Io.Dir.path.join(alloc, &.{ base, "link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkHooksTrustFileRefusedAllocationFailures,
+        .{real},
+    );
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = fail_index };
+        if (checkHooksTrustFileRefusedAllocationFailures(once.allocator(), real)) |_| {
+            if (once.induced) return error.SwallowedOutOfMemoryError;
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+}
+
 test "allowsExternalPath preserves the exact eligible tool set" {
     const expected = [_][]const u8{
         "read_file",
@@ -1316,7 +1373,7 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
     }
 
     if (isPathBasedTool(target_kind)) {
-        if (externalPathGrantRoot(alloc, workspace_root, target_path)) |external_root| {
+        if (try externalPathGrantRoot(alloc, workspace_root, target_path)) |external_root| {
             defer alloc.free(external_root);
             const external_pattern = try directoryTreePattern(alloc, external_root);
             defer alloc.free(external_pattern);
@@ -1580,7 +1637,10 @@ pub fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: [
     if (std.Io.Dir.path.isAbsolute(pattern) and pathing.pathInside(workspace_root, pattern)) {
         if (directoryTreePatternMatches(pattern, workspace_root)) return alloc.dupe(u8, "*");
 
-        const relative = std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, pattern) catch return alloc.dupe(u8, pattern);
+        // Out of memory is returned: rules match paths relative to the
+        // workspace, so the absolute pattern in its place would save a rule
+        // that matches nothing.
+        const relative = try std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, pattern);
         if (relative.len == 0) {
             alloc.free(relative);
             return alloc.dupe(u8, "*");
@@ -1626,17 +1686,19 @@ fn isPathBasedTool(target_kind: PermissionTargetKind) bool {
     };
 }
 
-fn externalPathGrantRoot(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ?[]u8 {
+/// The folder a grant for an outside path covers, or null when the path has none. Caller owns the returned
+/// slice. Out of memory is returned: null in its place would save a grant of the one file instead.
+fn externalPathGrantRoot(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) std.mem.Allocator.Error!?[]u8 {
     if (!std.Io.Dir.path.isAbsolute(target_path)) return null;
     if (workspace_root.len > 0 and pathing.pathInside(workspace_root, target_path)) return null;
 
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), target_path, .{}) catch null;
     if (stat) |s| {
-        if (s.kind == .directory) return alloc.dupe(u8, target_path) catch null;
+        if (s.kind == .directory) return try alloc.dupe(u8, target_path);
     }
 
     const parent = std.Io.Dir.path.dirname(target_path) orelse return null;
-    return alloc.dupe(u8, parent) catch null;
+    return try alloc.dupe(u8, parent);
 }
 
 fn directoryTreePattern(alloc: std.mem.Allocator, dir_path: []const u8) ![]u8 {
@@ -1888,18 +1950,15 @@ const web_fetch_url_whitespace = " \t\r\n";
 
 pub fn webFetchDomainTargetForUrl(alloc: std.mem.Allocator, raw_url: []const u8) ![]u8 {
     const url = std.mem.trim(u8, raw_url, web_fetch_url_whitespace);
-    const scheme_end = std.mem.find(u8, url, "://") orelse return error.InvalidToolArguments;
-    const scheme = url[0..scheme_end];
-    // Matches `url_policy.normalize`, which fetches only these two schemes, in any case.
-    if (!std.ascii.eqlIgnoreCase(scheme, "http") and !std.ascii.eqlIgnoreCase(scheme, "https")) return error.InvalidToolArguments;
-    const authority_start = scheme_end + "://".len;
-    const authority_end = authorityEnd(url, authority_start);
-    if (authority_end == authority_start) return error.InvalidToolArguments;
-
-    const authority = url[authority_start..authority_end];
-    if (std.mem.findScalar(u8, authority, '@') != null) return error.InvalidToolArguments;
-    const host = hostFromAuthority(authority) orelse return error.InvalidToolArguments;
-    return canonicalWebFetchDomainPattern(alloc, host);
+    // The host comes from the reader `url_policy.normalize` fetches with, so
+    // a rule judges the host that is fetched. The fetch refuses a URL the
+    // reader cannot read, and one with user info.
+    const parts = switch (url_reader.read(url)) {
+        .url => |parts| parts,
+        .unreadable => return error.InvalidToolArguments,
+    };
+    if (parts.has_user_info) return error.InvalidToolArguments;
+    return canonicalWebFetchDomainPattern(alloc, parts.host);
 }
 
 pub fn canonicalWebFetchDomainPattern(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -1969,34 +2028,11 @@ fn isCanonicalizableWebFetchIpv6Literal(host: []const u8) bool {
     return true;
 }
 
-fn authorityEnd(url: []const u8, start: usize) usize {
-    var index = start;
-    while (index < url.len) : (index += 1) {
-        switch (url[index]) {
-            '/', '?', '#' => return index,
-            else => {},
-        }
-    }
-    return url.len;
-}
-
-fn hostFromAuthority(authority: []const u8) ?[]const u8 {
-    if (authority.len == 0) return null;
-    if (authority[0] == '[') {
-        const end = std.mem.findScalar(u8, authority, ']') orelse return null;
-        if (end == 1) return null;
-        if (end + 1 < authority.len and authority[end + 1] != ':') return null;
-        return authority[0 .. end + 1];
-    }
-
-    const colon = std.mem.findScalarLast(u8, authority, ':') orelse authority.len;
-    if (colon == 0) return null;
-    return authority[0..colon];
-}
-
+/// Rules match this text, so out of memory is returned: the absolute path in
+/// its place would miss a rule written relative to the workspace.
 fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
     if (std.Io.Dir.path.isAbsolute(target_path) and pathing.pathInside(workspace_root, target_path)) {
-        const relative = std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, target_path) catch return alloc.dupe(u8, target_path);
+        const relative = try std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, target_path);
         if (relative.len == 0) {
             alloc.free(relative);
             return alloc.dupe(u8, ".");
@@ -2006,6 +2042,7 @@ fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, targe
     return alloc.dupe(u8, target_path);
 }
 
+/// Rules match this text, so out of memory is returned, as in `displayPathTarget`.
 fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
     const separator = std.mem.find(u8, target_path, "::") orelse return alloc.dupe(u8, target_path);
     const cwd = target_path[0..separator];
@@ -2016,7 +2053,7 @@ fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, ta
     const display_cwd = try (if (std.mem.eql(u8, cwd, workspace_root))
         alloc.dupe(u8, ".")
     else if (std.Io.Dir.path.isAbsolute(cwd) and pathing.pathInside(workspace_root, cwd))
-        (std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, cwd) catch alloc.dupe(u8, cwd))
+        std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, cwd)
     else
         alloc.dupe(u8, cwd));
     defer alloc.free(display_cwd);
@@ -2506,6 +2543,142 @@ test "displayTargetForPolicy renders workspace-relative paths and command cwd" {
     const unknown = try displayTargetForPolicy(alloc, "/tmp/workspace", "/tmp/workspace/src/app.zig", .none);
     defer alloc.free(unknown);
     try std.testing.expectEqualStrings("/tmp/workspace/src/app.zig", unknown);
+}
+
+fn checkReadDenyAllocationFailures(alloc: std.mem.Allocator, rules: types.PermissionRuleSet) !void {
+    try std.testing.expectEqual(
+        RuleDecision.deny,
+        try ruleDecisionFor(alloc, rules, "/tmp/workspace", "read_file", "/tmp/workspace/secrets/key.txt", .path_existing),
+    );
+}
+
+test "out of memory while matching a path to a configured rule is returned, never read as no rule" {
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("secrets/**"), .action = .deny }};
+    const rules: types.PermissionRuleSet = .{ .rules = &deny };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkReadDenyAllocationFailures, .{rules});
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = fail_index };
+        if (checkReadDenyAllocationFailures(once.allocator(), rules)) |_| {
+            if (once.induced) return error.SwallowedOutOfMemoryError;
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+}
+
+fn expectHooksTrustFileRefused(alloc: std.mem.Allocator, workspace: []const u8, path: []const u8) !void {
+    switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => |value| {
+            var prepared = value;
+            prepared.deinit(alloc);
+            return error.TestExpectedRefusal;
+        },
+    }
+}
+
+test "a write to the hooks trust file is refused when home is a symlink and its profile folder does not exist yet" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    try tmp.dir.createDirPath(io_mod.getIo(), "real");
+    const real = try std.Io.Dir.path.join(alloc, &.{ base, "real" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io_mod.getIo(), real, "link", .{ .is_directory = true });
+    const home = try std.Io.Dir.path.join(alloc, &.{ base, "link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // With no .fx folder, only the home folder resolves, so the trust file is
+    // named through it, the way the write's target is.
+    const through_real = try std.Io.Dir.path.join(alloc, &.{ real, ".fx", "hooks-trust.json" });
+    defer alloc.free(through_real);
+    try expectHooksTrustFileRefused(alloc, real, through_real);
+    const through_link = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "hooks-trust.json" });
+    defer alloc.free(through_link);
+    try expectHooksTrustFileRefused(alloc, real, through_link);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "real/.fx", .{}));
+}
+
+test "out of memory while resolving a hooks trust folder that does not exist yet is returned, never read as another file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    try tmp.dir.createDirPath(io_mod.getIo(), "real");
+    const real = try std.Io.Dir.path.join(alloc, &.{ base, "real" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io_mod.getIo(), real, "link", .{ .is_directory = true });
+    const home = try std.Io.Dir.path.join(alloc, &.{ base, "link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // With no .fx folder the folder resolves through its nearest existing
+    // parent, the symlinked home, which the test with real/.fx never reaches.
+    const through_real = try std.Io.Dir.path.join(alloc, &.{ real, ".fx", "hooks-trust.json" });
+    defer alloc.free(through_real);
+    try testing_allocator.expectEachAllocationFailureReturned(expectHooksTrustFileRefused, .{ real, through_real });
+    const through_link = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "hooks-trust.json" });
+    defer alloc.free(through_link);
+    try testing_allocator.expectEachAllocationFailureReturned(expectHooksTrustFileRefused, .{ real, through_link });
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "real/.fx", .{}));
+}
+
+fn checkCommandTargetAllocationFailures(alloc: std.mem.Allocator) !void {
+    const shown = try displayTargetForPolicy(alloc, "/tmp/workspace", "/tmp/workspace/sub::npm test", .command_cwd);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("sub::npm test", shown);
+}
+
+test "out of memory while showing a command's folder relative to the workspace is returned, never an absolute folder" {
+    try testing_allocator.expectEachAllocationFailureReturned(checkCommandTargetAllocationFailures, .{});
+}
+
+fn checkGrantRulePatternAllocationFailures(alloc: std.mem.Allocator) !void {
+    const pattern = try permissionRulePatternForGrant(alloc, "/tmp/workspace", "edit", "/tmp/workspace/src/*");
+    defer alloc.free(pattern);
+    try std.testing.expectEqualStrings("src/*", pattern);
+}
+
+test "out of memory while saving a grant's pattern relative to the workspace is returned, never an absolute pattern" {
+    try testing_allocator.expectEachAllocationFailureReturned(checkGrantRulePatternAllocationFailures, .{});
+}
+
+fn checkExternalGrantAllocationFailures(alloc: std.mem.Allocator, external_path: []const u8, expected_pattern: []const u8) !void {
+    const grants = try suggestedSessionGrants(alloc, "/tmp/workspace", "read_file", external_path, .path_existing, shell_snapshot.processOwner().approvalEpoch());
+    defer freeGrants(alloc, grants);
+    try std.testing.expectEqual(@as(usize, 1), grants.len);
+    try std.testing.expectEqualStrings("read", grants[0].tool_name);
+    try std.testing.expectEqualStrings(expected_pattern, grants[0].target_path);
+}
+
+test "out of memory while naming an outside path's folder for a grant is returned, never a grant of the one path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    const external_file = try std.Io.Dir.path.join(alloc, &.{ base, "app.zig" });
+    defer alloc.free(external_file);
+    const expected_pattern = try std.Io.Dir.path.join(alloc, &.{ base, "**" });
+    defer alloc.free(expected_pattern);
+    // A file's grant covers its folder, and a folder's grant covers the folder itself.
+    try testing_allocator.expectEachAllocationFailureReturned(checkExternalGrantAllocationFailures, .{ external_file, expected_pattern });
+    try testing_allocator.expectEachAllocationFailureReturned(checkExternalGrantAllocationFailures, .{ base, expected_pattern });
 }
 
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {

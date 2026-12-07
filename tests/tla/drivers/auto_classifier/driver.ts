@@ -42,7 +42,7 @@
 //   --parallel N     FX_TLA_REPEAT turns (default 1), each with one assistant
 //                    message of N `rm` calls that fx admits as a parallel
 //                    batch, cycling the three server modes; run it against a
-//                    `zig build -Dsanitize-thread=true` binary through FX_BIN
+//                    `zig build -Dsanitize-thread=true` binary through FX_TLA_BIN
 //                    to check the batch under ThreadSanitizer
 //
 // Every fx process gets its own HOME and FX_HOME, FX_SOUND=0, and
@@ -526,7 +526,7 @@ async function runTrace(observations: Observation[], design: string, parent: str
 
 async function main(): Promise<number> {
   if (!existsSync(binary)) {
-    console.error(`missing ${binary}; run zig build first or set FX_BIN`);
+    console.error(`missing ${binary}; run zig build first or set FX_TLA_BIN`);
     return 2;
   }
   const fuzz = flag("--fuzz");

@@ -1,18 +1,15 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
-const host = @import("../core/hosts/host.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const types = @import("../core/shared/types.zig");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
 const theme_detection = @import("terminal/theme_detection.zig");
 const theme_protocol = @import("terminal/theme_protocol.zig");
-const title_status = @import("terminal/title_status.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const visual_layout = @import("input/visual_layout.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
-const record_tape = @import("../core/workspace/record_tape.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
 
 pub const TerminalRgb = user_message_card.Rgb;
@@ -574,7 +571,19 @@ pub fn buildSessionStatusLine(
     const status_limit = @min(@as(usize, width), out.len);
     appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, false, statusline);
     if (width == 0) return "";
-    return display_width.prefixByWidthIgnoringAnsi(out[0..end], width);
+    // A cut leaves out the sequences of the first character it leaves out,
+    // so the Ultrafast marker's color does not open with nothing after it.
+    // A cut right after the marker leaves out the status style that the
+    // marker ends with, too, so the line ends with it again.
+    const kept = display_width.cutPrefixIgnoringAnsi(out[0..end], width);
+    if (kept.len == end or statusline_style.len == 0) return kept;
+    const last_escape = std.mem.findScalarLast(u8, kept, 0x1b) orelse return kept;
+    if (std.mem.findLast(u8, kept, statusline_style)) |at| {
+        if (last_escape >= at and last_escape < at + statusline_style.len) return kept;
+    }
+    if (kept.len + statusline_style.len > out.len) return kept;
+    @memcpy(out[kept.len..][0..statusline_style.len], statusline_style);
+    return out[0 .. kept.len + statusline_style.len];
 }
 
 /// Builds the hint line from the segments that suit `width` columns. It is not
@@ -811,30 +820,14 @@ test "render width zero emits no row bytes and first cursor column" {
     try std.testing.expectEqual(@as(u16, 1), view.cursor_col);
 }
 
-/// Writes the title to the same file the transcript renders to, so a host
-/// that redirects its output keeps the escape sequence out of the real
-/// stdout. `out` must outlive every call.
-pub fn terminalTitleFor(out: *const std.Io.File) host.TerminalTitle {
-    return .{
-        .context = @constCast(out),
-        .set_fn = setTerminalTitleLabel,
-        .clear_fn = clearTerminalTitleProvider,
-    };
-}
-
-fn titleOutput(raw: ?*anyopaque) std.Io.File {
-    const out: *const std.Io.File = @ptrCast(@alignCast(raw.?));
-    return out.*;
-}
-
 // OSC 0 sets both icon/tab title and window title (OSC 2 only sets the window
 // title and is ignored by iTerm2 tabs and some tab strips). Terminating with
 // ST (`ESC \`) matches fx's other OSC sequences and avoids emitting stray BEL
-// (`0x07`) bytes during live status updates.
+// (`0x07`) bytes.
 const terminal_title_osc_prefix = "\x1b]0;";
 const terminal_title_osc_suffix = "\x1b\\";
 pub const terminal_title_clear_sequence = terminal_title_osc_prefix ++ terminal_title_osc_suffix;
-const terminal_title_max_content_bytes: usize = title_status.max_content_bytes;
+const terminal_title_max_content_bytes: usize = 128;
 const terminal_title_max_label_bytes = terminal_title_max_content_bytes;
 
 fn sanitizedTerminalTitleLabel(raw: []const u8, buffer: *[terminal_title_max_label_bytes]u8) []const u8 {
@@ -866,57 +859,30 @@ fn sanitizedTerminalTitleLabel(raw: []const u8, buffer: *[terminal_title_max_lab
     return buffer[0..written];
 }
 
-fn setTerminalTitleLabel(raw: ?*anyopaque, label: []const u8) void {
-    const out = titleOutput(raw);
+pub const TerminalTitleBuffer = [terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len]u8;
+
+/// The OSC 0 sequence that sets the title to `label`, sanitized and bounded.
+pub fn terminalTitleSequence(buffer: *TerminalTitleBuffer, label: []const u8) []const u8 {
     var label_buffer: [terminal_title_max_label_bytes]u8 = undefined;
     const sanitized = sanitizedTerminalTitleLabel(label, &label_buffer);
-    var sequence_buffer: [terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len]u8 = undefined;
-    var sequence: std.Io.Writer = .fixed(&sequence_buffer);
-    sequence.writeAll(terminal_title_osc_prefix) catch return;
-    sequence.writeAll(sanitized) catch return;
-    sequence.writeAll(terminal_title_osc_suffix) catch return;
-    const bytes = sequence.buffered();
-    out.writeStreamingAll(io_mod.getIo(), bytes) catch return;
-    record_tape.recordStdout(bytes);
+    var sequence: std.Io.Writer = .fixed(buffer);
+    sequence.writeAll(terminal_title_osc_prefix) catch unreachable;
+    sequence.writeAll(sanitized) catch unreachable;
+    sequence.writeAll(terminal_title_osc_suffix) catch unreachable;
+    return sequence.buffered();
 }
 
-fn clearTerminalTitleProvider(raw: ?*anyopaque) void {
-    const out = titleOutput(raw);
-    out.writeStreamingAll(io_mod.getIo(), terminal_title_clear_sequence) catch return;
-    record_tape.recordStdout(terminal_title_clear_sequence);
-}
-
-test "terminal title writes the label to the caller's output file" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "terminal-title.log", .{});
-    defer sink.close(io_mod.getIo());
-
-    // A host that redirects its output keeps the escape sequence off the
-    // real stdout, which the Zig test runner owns as its protocol channel.
-    terminalTitleFor(&sink).set("fx v" ++ build_options.app_version ++ " | fx");
-
-    var written_file = try tmp.dir.openFile(io_mod.getIo(), "terminal-title.log", .{});
-    defer written_file.close(io_mod.getIo());
-    const written = try io_mod.readFileToEnd(alloc, &written_file, 128);
-    defer alloc.free(written);
-    try std.testing.expectEqualStrings("\x1b]0;fx v" ++ build_options.app_version ++ " | fx\x1b\\", written);
+test "terminal title sets the label with OSC 0 and ST" {
+    var buffer: TerminalTitleBuffer = undefined;
+    try std.testing.expectEqualStrings(
+        "\x1b]0;fx v" ++ build_options.app_version ++ " | fx\x1b\\",
+        terminalTitleSequence(&buffer, "fx v" ++ build_options.app_version ++ " | fx"),
+    );
 }
 
 test "terminal title sanitizes and bounds untrusted labels" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "terminal-title-hostile.log", .{});
-    defer sink.close(io_mod.getIo());
-
-    terminalTitleFor(&sink).set("safe\x07\x1b]2;owned\xc2\x9b" ++ text_utils.repeat("é", 80));
-
-    var written_file = try tmp.dir.openFile(io_mod.getIo(), "terminal-title-hostile.log", .{});
-    defer written_file.close(io_mod.getIo());
-    const written = try io_mod.readFileToEnd(alloc, &written_file, 512);
-    defer alloc.free(written);
+    var buffer: TerminalTitleBuffer = undefined;
+    const written = terminalTitleSequence(&buffer, "safe\x07\x1b]2;owned\xc2\x9b" ++ text_utils.repeat("é", 80));
     try std.testing.expect(written.len <= terminal_title_osc_prefix.len + terminal_title_max_content_bytes + terminal_title_osc_suffix.len);
     try std.testing.expect(std.mem.startsWith(u8, written, "\x1b]0;safe]2;owned"));
     try std.testing.expect(std.mem.endsWith(u8, written, "...\x1b\\"));
@@ -927,38 +893,7 @@ test "terminal title sanitizes and bounds untrusted labels" {
 }
 
 test "terminal title clear restores a predictable empty state" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "terminal-title-clear.log", .{});
-    defer sink.close(io_mod.getIo());
-
-    terminalTitleFor(&sink).clear();
-
-    var written_file = try tmp.dir.openFile(io_mod.getIo(), "terminal-title-clear.log", .{});
-    defer written_file.close(io_mod.getIo());
-    const written = try io_mod.readFileToEnd(alloc, &written_file, 32);
-    defer alloc.free(written);
-    try std.testing.expectEqualStrings("\x1b]0;\x1b\\", written);
-}
-
-test "terminal title preserves the visible end of a long base across status transitions" {
-    var tracker: title_status.Tracker = .{};
-    const long_title = "fx / " ++ text_utils.repeat("终端标题", 15);
-
-    var idle_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const idle_emitted = sanitizedTerminalTitleLabel(tracker.setBase(long_title).?, &idle_buf);
-    var working_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const working_emitted = sanitizedTerminalTitleLabel(tracker.updateStatus(.working, 0).?, &working_buf);
-    var blocked_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const blocked_emitted = sanitizedTerminalTitleLabel(tracker.updateStatus(.blocked, 100).?, &blocked_buf);
-    var error_buf: [terminal_title_max_label_bytes]u8 = undefined;
-    const error_emitted = sanitizedTerminalTitleLabel(tracker.updateStatus(.@"error", 200).?, &error_buf);
-
-    try std.testing.expect(std.mem.endsWith(u8, idle_emitted, "..."));
-    try std.testing.expectEqualStrings(idle_emitted, working_emitted["⠋ ".len..]);
-    try std.testing.expectEqualStrings(idle_emitted, blocked_emitted["? ".len..]);
-    try std.testing.expectEqualStrings(idle_emitted, error_emitted["✗ ".len..]);
+    try std.testing.expectEqualStrings("\x1b]0;\x1b\\", terminal_title_clear_sequence);
 }
 
 /// The command gets a line to itself, so selecting that line copies only the
@@ -1492,6 +1427,14 @@ test "buildHintLine fits styled auto mode by visible width" {
     try std.testing.expect(std.mem.endsWith(u8, line, "gpt-4o"));
 }
 
+test "the hint line cuts a workspace name without the marks of the character it leaves out" {
+    // From #4651's deep review: the cut workspace name started with the
+    // accent of the character it left out, which joined the "…" before it.
+    var buf: [256]u8 = undefined;
+    const line = buildHintLine(false, true, "m", .ask, false, .auto, false, .{ .workspace_label = "\u{6f22}\u{0301}Z" }, 12, &buf);
+    try std.testing.expectEqualStrings("ask · m · …Z", line);
+}
+
 test "buildSessionStatusLine reuses model effort and context formatting" {
     var buf: [128]u8 = undefined;
     const line = buildSessionStatusLine(
@@ -1503,4 +1446,45 @@ test "buildSessionStatusLine reuses model effort and context formatting" {
         &buf,
     );
     try std.testing.expectEqualStrings("gemini-3.8-flash · high · 12k/100k 12%", line);
+}
+
+test "buildSessionStatusLine cuts at the Ultrafast marker without leaving its color open" {
+    const terminal_engine = @import("../core/terminal/engine.zig");
+    defer initTheme(false, null);
+    defer setTruecolorSupport(true);
+    initTheme(false, null);
+    setTruecolorSupport(false);
+    const yellow = "\x1b[38;5;220m";
+    const status_fg: terminal_engine.Color = .{ .indexed = 245 };
+    const items: StatuslineItems = .{ .ultrafast_indicator_active = true, .monitor_count = 1 };
+
+    var want_buf: [128]u8 = undefined;
+    const Case = struct { width: u16, want: []const u8, fg: terminal_engine.Color };
+    const cases = [_]Case{
+        // The cut comes right before the marker: its color stays out.
+        .{ .width = 22, .want = "gpt-6-astra · xhigh · ", .fg = .default },
+        .{ .width = 23, .want = "gpt-6-astra · xhigh · ", .fg = .default },
+        // The cut comes right after the marker: the status style comes back.
+        .{
+            .width = 24,
+            .want = try std.mem.print(want_buf[0..64], "gpt-6-astra · xhigh · {s}⚡︎{s}", .{ yellow, statusline_style }),
+            .fg = status_fg,
+        },
+        // Past the marker, the status style it ends with is there once.
+        .{
+            .width = 26,
+            .want = try std.mem.print(want_buf[64..], "gpt-6-astra · xhigh · {s}⚡︎{s} ·", .{ yellow, statusline_style }),
+            .fg = status_fg,
+        },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const line = buildSessionStatusLine("openai/gpt-6-astra", types.ReasoningEffort.literal("xhigh"), true, items, case.width, &buf);
+        try std.testing.expectEqualStrings(case.want, line);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= case.width);
+        var grid = try terminal_engine.Grid.init(std.testing.allocator, 80, 1);
+        defer grid.deinit();
+        try grid.feed(line);
+        try std.testing.expect(grid.current_style.fg.eql(case.fg));
+    }
 }

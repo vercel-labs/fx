@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const wasm = @import("wasm.zig");
 
@@ -312,7 +313,7 @@ pub fn operatingSystemText(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u
     const sysname = std.mem.sliceTo(&uts.sysname, 0);
     const release = std.mem.sliceTo(&uts.release, 0);
     if (release.len == 0) return alloc.dupe(u8, sysname);
-    return alloc.print("{s} {s}", .{ sysname, release });
+    return fmt_rt.allocPrint(alloc, "{s} {s}", .{ sysname, release });
 }
 
 test "terminal title forwards borrowed label bytes and clear" {

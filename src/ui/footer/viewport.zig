@@ -81,7 +81,14 @@ pub const ComposedFooterFrame = struct {
         self.rows.deinit(alloc);
     }
 
+    /// Takes `text` as frame row `row`, and leaves it empty. When the frame
+    /// cannot hold one more row, it frees `text` instead, so a caller never
+    /// frees a row it pushed.
     pub fn pushComposedRow(self: *ComposedFooterFrame, alloc: Allocator, row: u16, text: *std.ArrayList(u8)) !void {
+        errdefer {
+            text.deinit(alloc);
+            text.* = .empty;
+        }
         try self.rows.append(alloc, .{
             .row = row,
             .text = text.*,
@@ -161,14 +168,6 @@ pub const FooterViewport = struct {
 
     pub fn clearExternalInvalidation(self: *FooterViewport) void {
         self.externally_invalidated = false;
-    }
-
-    pub fn pushOwnedRow(self: *FooterViewport, alloc: Allocator, row: u16, text: *std.ArrayList(u8)) !void {
-        try self.rows.append(alloc, .{
-            .row = row,
-            .text = text.*,
-        });
-        text.* = .empty;
     }
 
     pub fn setCursor(self: *FooterViewport, row: u16, col: u16) void {
@@ -257,9 +256,18 @@ test "footer viewport installs composed frame without allocation" {
     const alloc = failing.allocator();
     var viewport = FooterViewport{};
     defer viewport.deinit(alloc);
+    var first = ComposedFooterFrame{};
+    defer first.deinit(alloc);
     var previous: std.ArrayList(u8) = .empty;
     try previous.appendSlice(alloc, "old");
-    try viewport.pushOwnedRow(alloc, 4, &previous);
+    try first.pushComposedRow(alloc, 4, &previous);
+    viewport.installComposedFrame(alloc, .{
+        .top = 4,
+        .top_divider = 4,
+        .input_base = 4,
+        .bottom_divider = 4,
+        .hint = 4,
+    }, &first);
 
     var composed = ComposedFooterFrame{};
     defer composed.deinit(alloc);
@@ -289,6 +297,43 @@ test "footer viewport installs composed frame without allocation" {
     try std.testing.expectEqual(@as(u16, 4), viewport.cursor.col);
     try std.testing.expect(!viewport.cursor_visible);
     try std.testing.expectEqual(@as(usize, 0), composed.rows.items.len);
+}
+
+/// Rows the push tests push: more than a new list holds before it grows,
+/// on every target, so a push also fails while the list grows.
+const test_pushed_rows = 9;
+
+/// Composes rows and pushes them as the footer's planner does, with no
+/// cleanup of its own for a row it pushed.
+fn pushRowsAsThePlannerDoes(alloc: Allocator) !void {
+    var frame = ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    for (0..test_pushed_rows) |index| {
+        var row: std.ArrayList(u8) = .empty;
+        try row.appendSlice(alloc, "row");
+        try frame.pushComposedRow(alloc, @intCast(index + 1), &row);
+    }
+}
+
+test "a composed row that the frame cannot hold is freed, so no push leaks it" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pushRowsAsThePlannerDoes, .{});
+}
+
+/// Pushes rows as the `/mcp` menu's rows are pushed (`paint_plan.zig`): a
+/// `defer` frees each row again after its push, taken or not.
+fn pushRowsFreedAgainAfterThePush(alloc: Allocator) !void {
+    var frame = ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    for (0..test_pushed_rows) |index| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try row.appendSlice(alloc, "row");
+        try frame.pushComposedRow(alloc, @intCast(index + 1), &row);
+    }
+}
+
+test "a push leaves the row it took or freed empty, so freeing it again frees nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, pushRowsFreedAgainAfterThePush, .{});
 }
 
 test "committed footer geometry maps pointer cells into its input window" {

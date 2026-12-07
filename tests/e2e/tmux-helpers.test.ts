@@ -8,6 +8,7 @@ import {
   realpathSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,11 +48,18 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   TMUX_NO_CONFIG,
+  TEST_TMUX_SERVER,
   TmuxSession,
+  tmux,
+  tmuxArgv,
   tmuxAvailable,
   tmuxReportsServerGone,
+  tmuxShellCommand,
+  shellWord,
+  tmuxStatus,
   turnSettled,
 } from "./tmux-helpers";
+import { directTmuxCalls } from "./tmux-call-scan";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
@@ -65,6 +73,7 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_HDR_SETTINGS_UNSET",
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
   "FX_TEST_MOD_HEADER_UNSET",
+  "FX_TEST_MOD_VAULT_UNSET",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",
@@ -124,7 +133,7 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
     await ended.kill();
     await keeper.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
   }
 });
@@ -282,7 +291,7 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
     await second.kill();
     await first.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
   }
 });
@@ -314,13 +323,12 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
       timeout: 60_000,
     });
     const { name, pane } = JSON.parse(readFileSync(report, "utf8")) as { name: string; pane: number };
-    const hasSession = spawnSync("tmux", ["-L", socketName, "has-session", "-t", name], { stdio: "pipe" });
-    expect(hasSession.status).not.toBe(0);
+    expect(tmuxStatus(["has-session", "-t", name], { stdio: "pipe", server: socketName })).not.toBe(0);
     const paneState = spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8" }).stdout.trim();
     expect(paneState === "" || paneState.startsWith("Z")).toBe(true);
   } finally {
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
@@ -466,10 +474,9 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
 
   let session: TmuxSession | undefined;
   try {
-    execFileSync(
-      "tmux",
-      ["-L", socketName, ...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-stale-env-seed", "sleep 60"],
-      { env: seedEnv, stdio: "pipe" },
+    tmux(
+      [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-stale-env-seed", "sleep 60"],
+      { env: seedEnv, stdio: "pipe", server: socketName },
     );
 
     for (const key of DEFAULT_UNSET_ENV_KEYS) delete process.env[key];
@@ -510,40 +517,42 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
       if (key === "AI_GATEWAY_API_KEY" || key === "FX_RECORD_INPUT" || key === "FX_TEST_GATEWAY_CREDITS_URL") continue;
       if (TMUX_DEFAULT_TEST_SWITCHES.has(key)) {
         expect(observed[key], `${key} should use tmux default`).toBe("1");
+      } else if (key === "TMUX" || key === "TMUX_PANE") {
+        // tmux sets these for the pane itself, naming the pane's own server.
+        continue;
       } else {
         expect(observed[key], `${key} reached the pane`).toBeNull();
       }
     }
+    expect(observed.TMUX).toContain(`/${socketName},`);
+    expect(observed.TMUX_PANE).toMatch(/^%\d+$/);
 
-    const startCommand = execFileSync(
-      "tmux",
+    const startCommand = tmux(
       [
-        "-L",
-        socketName,
         "display-message",
         "-t",
         `${session.name}:0.0`,
         "-p",
         "#{pane_start_command}",
       ],
-      { encoding: "utf8" },
+      { encoding: "utf8", server: socketName },
     );
     expect(startCommand).not.toContain(explicitCredential);
     for (const value of Object.values(staleValues)) {
       expect(startCommand).not.toContain(value);
     }
-    const sessionEnvironment = execFileSync(
-      "tmux",
-      ["-L", socketName, "show-environment", "-t", session.name],
-      { encoding: "utf8" },
+    const sessionEnvironment = tmux(
+      ["show-environment", "-t", session.name],
+      { encoding: "utf8", server: socketName },
     );
     expect(sessionEnvironment).not.toContain("AI_GATEWAY_API_KEY=");
     expect(sessionEnvironment).not.toContain(explicitCredential);
   } finally {
     await session?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
     for (const [key, value] of originalValues) {
@@ -551,6 +560,33 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
       else process.env[key] = value;
     }
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A pane starts from its tmux server's environment, so a server that a
+// TmuxSession starts must hold FX_SOUND=0 even when the tests run with sound.
+// Every tmux call here names the test's own socket, and TMUX and TMUX_PANE
+// are cleared while it runs, so it never reaches a developer's tmux server.
+tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests run with FX_SOUND=max", async () => {
+  const socketName = `fx-sound-server-${process.pid}-${Date.now()}`;
+  const original = { FX_SOUND: process.env.FX_SOUND, TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+  process.env.FX_SOUND = "max";
+  delete process.env.TMUX;
+  delete process.env.TMUX_PANE;
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 100, socketName });
+    const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
+    expect(global.trim()).toBe("FX_SOUND=0");
+  } finally {
+    await session?.kill();
+    try {
+      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+    } catch {}
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -635,10 +671,10 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
 
   let session: TmuxSession | undefined;
   try {
-    execFileSync(
-      "tmux",
-      ["-L", socketName, ...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-held-env-seed", "sleep 60"],
+    tmux(
+      [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-held-env-seed", "sleep 60"],
       {
+        server: socketName,
         env: {
           ...process.env,
           FX_TEST_WORKSPACE_CAPTURE_START_HELD: captureHeld,
@@ -676,7 +712,7 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
     await session?.kill();
     gateway.stop();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
     rmSync(root, { recursive: true, force: true });
   }
@@ -739,8 +775,9 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
     await second?.kill();
     await first?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
     if (originalRecord === undefined) delete process.env.FX_RECORD;
@@ -836,8 +873,9 @@ tmuxTest("minimum history lines survive a fresh tmux server restart", async () =
     await session?.kill();
     await first?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
   }
@@ -854,10 +892,10 @@ tmuxTest("a tmux server the harness starts ignores the developer's tmux config",
   const savedHome = process.env.HOME;
   const savedConfigHome = process.env.XDG_CONFIG_HOME;
   const serverState = (socket: string, sessionName: string) => {
-    const tmux = (...args: string[]) => execFileSync("tmux", ["-L", socket, ...args], { encoding: "utf8" }).trim();
+    const onServer = (...args: string[]) => tmux(args, { encoding: "utf8", server: socket }).trim();
     return {
-      indexes: tmux("display-message", "-p", "-t", sessionName, "#{window_index}.#{pane_index}"),
-      deadPaneFormat: tmux("show-options", "-gv", "remain-on-exit-format"),
+      indexes: onServer("display-message", "-p", "-t", sessionName, "#{window_index}.#{pane_index}"),
+      deadPaneFormat: onServer("show-options", "-gv", "remain-on-exit-format"),
     };
   };
   let session: TmuxSession | undefined;
@@ -873,13 +911,13 @@ tmuxTest("a tmux server the harness starts ignores the developer's tmux config",
       else process.env.XDG_CONFIG_HOME = savedConfigHome;
     }
     // tmux's defaults, from a server that loads no config at all.
-    execFileSync("tmux", ["-L", referenceSocket, "-f", "/dev/null", "new-session", "-d", "-s", "reference", "sleep 30"]);
+    tmux(["-f", "/dev/null", "new-session", "-d", "-s", "reference", "sleep 30"], { server: referenceSocket });
     expect(serverState(socketName, session.name)).toEqual(serverState(referenceSocket, "reference"));
   } finally {
     await session?.kill();
     for (const socket of [socketName, referenceSocket]) {
       try {
-        execFileSync("tmux", ["-L", socket, "kill-server"], { stdio: "pipe" });
+        tmux(["kill-server"], { stdio: "pipe", server: socket });
       } catch {}
     }
     rmSync(home, { recursive: true, force: true });
@@ -922,8 +960,9 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
   } finally {
     for (const session of sessions) await session.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], {
+      tmux(["kill-server"], {
         stdio: "pipe",
+        server: socketName,
       });
     } catch {}
     if (previous === undefined) delete process.env.FX_HOME;
@@ -1764,10 +1803,9 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
   // The start command names its own session in the exit-status path, so the
   // name is masked before the default launch and the explicit launch compare.
   const startCommand = (session: TmuxSession) =>
-    execFileSync(
-      "tmux",
-      ["-L", socketName, ...TMUX_NO_CONFIG, "display-message", "-p", "-t", session.name, "#{pane_start_command}"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    tmux(
+      [...TMUX_NO_CONFIG, "display-message", "-p", "-t", session.name, "#{pane_start_command}"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], server: socketName },
     ).trim().replaceAll(session.name, "SESSION");
   try {
     const defaulted = await TmuxSession.create({ startupWaitMs: 0, socketName, env });
@@ -1781,7 +1819,7 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
   } finally {
     for (const session of sessions) await session.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
     } catch {}
     rmSync(home, { recursive: true, force: true });
   }
@@ -1825,6 +1863,92 @@ test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large wor
   expect(built.sessionEnvArgs).toEqual(["-e", `AI_GATEWAY_API_KEY=${secret}`]);
   expect(built.launchScript).toContain("RUNNER_VAR_119=");
   expect(built.launchScript).toContain("FX_TEST_GEMINI_BASE_URL=http://127.0.0.1:51167");
+});
+
+// A pane's launch with `env`, with `inherited` as this process's environment.
+function launchWith(env: Record<string, string | undefined>, inherited: Record<string, string | undefined>) {
+  return buildTmuxLaunchCommand({
+    cmd: shellQuote(FX_BIN),
+    cwd: "/tmp/fx-env-rule",
+    env,
+    exitStatusPath: "/tmp/fx-env-rule.exit-status",
+    launchScriptPath: "/tmp/fx-env-rule.launch.sh",
+    inheritedEnv: inherited,
+  });
+}
+
+test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environment", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const copies: Record<string, Record<string, string | undefined>> = {
+    spread: { ...inherited },
+    assign: Object.assign({}, inherited),
+    clone: structuredClone(inherited),
+    spreadWithOwnValues: { ...inherited, HOME: "/Users/example", FX_AUTO_UPGRADE: "0" },
+  };
+  for (const [form, env] of Object.entries(copies)) {
+    expect(() => launchWith(env, inherited), form).toThrow(
+      "TmuxSession env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.",
+    );
+  }
+});
+
+test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
+  const own = { FX_DEBUG_RECORD: "1", FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "auto" };
+  const inherited = { PATH: "/usr/bin", ...own, FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ HOME: "/Users/example", ...own }, inherited);
+  for (const [key, value] of Object.entries(own)) {
+    expect(built.launchScript).toContain(shellQuote(`${key}=${value}`));
+  }
+});
+
+test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
+  const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_TEST_RUNNER_CANARY")}`);
+  expect(built.launchScript).toContain(shellQuote("FOO=1"));
+});
+
+test("buildTmuxLaunchCommand takes a test's own FX_MODEL over the runner's", () => {
+  const inherited = { FX_MODEL: "runner/model", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_MODEL: "test/model" }, inherited);
+  expect(built.launchScript).toContain(shellQuote("FX_MODEL=test/model"));
+});
+
+test("buildTmuxLaunchCommand passes a credential at the runner's value", () => {
+  const inherited = { AI_GATEWAY_API_KEY: "runner-key", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ AI_GATEWAY_API_KEY: "runner-key" }, inherited);
+  expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=runner-key"]);
+});
+
+test("buildTmuxLaunchCommand takes an explicit unset of a runner's name", () => {
+  const inherited = { FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
+  const built = launchWith({ FX_DEBUG_RECORD: undefined }, inherited);
+  expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
+});
+
+test("TmuxSession.create refuses a copy of process.env before it starts tmux", async () => {
+  const socketName = `fx-env-copy-${process.pid}-${Date.now()}`;
+  try {
+    await expect(
+      TmuxSession.create({ cmd: "true", socketName, startupWaitMs: 0, env: { ...process.env } }),
+    ).rejects.toThrow("FX_TEST_RUNNER_CANARY");
+    expect(tmuxStatus(["list-sessions"], { server: socketName })).not.toBe(0);
+  } finally {
+    tmuxStatus(["kill-server"], { server: socketName });
+  }
+});
+
+test("a process that loads tmux-helpers holds FX_TEST_RUNNER_CANARY, and fxChildEnv drops it", () => {
+  const helpers = join(import.meta.dirname, "tmux-helpers.ts");
+  const child = spawnSync(
+    process.execPath,
+    ["--eval", `await import(${JSON.stringify(helpers)}); console.log(process.env.FX_TEST_RUNNER_CANARY ?? "unset");`],
+    { env: fxChildEnv(), encoding: "utf8" },
+  );
+  expect(child.stdout.trim(), child.stderr).toBe("1");
+  expect(process.env.FX_TEST_RUNNER_CANARY).toBe("1");
+  expect(fxChildEnv()).not.toHaveProperty("FX_TEST_RUNNER_CANARY");
 });
 
 tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch environment and removes its launch script on kill", async () => {
@@ -2060,7 +2184,11 @@ test("the custom provider fixture's close ends a held reply, closes its connecti
 // read as code. A template literal, and the code in its `${...}`, may span
 // lines and nest, and that code stays code. A `/` starts a regex literal
 // where a value can start: at the start of the code, after an operator or an
-// opening bracket, or after a keyword such as `return`.
+// opening bracket, or after a keyword such as `return` or `else`. After
+// `x++`, `x--`, or a non-null `x!` a value ends, so a `/` there divides, and
+// a keyword after a `.` is a property name. A regex right after a control
+// statement's `)`, as in `if (x) /re/`, is read as a division: telling that
+// `)` from a call's needs a parser, and no file this scan reads has one.
 function codeLines(text: string): string[] {
   let inBlock = false;
   // The last code before here, across lines, to tell a regex from a division.
@@ -2069,7 +2197,9 @@ function codeLines(text: string): string[] {
   const frames: Array<{ kind: "template" } | { kind: "expr"; depth: number }> = [];
   const regexMayStart = () => {
     const before = last.trimEnd();
-    return before === "" || /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /\b(return|typeof|case|in|of|delete|void|throw|new|yield|await)$/.test(before);
+    if (before === "") return true;
+    if (/(\+\+|--)$/.test(before) || /[\w$)\]]!$/.test(before)) return false;
+    return /[(,=:[!&|?{};+\-*%<>~^]$/.test(before) || /(?<![.\w$])(return|typeof|case|in|of|delete|void|throw|new|yield|await|else|do)$/.test(before);
   };
   return text.split("\n").map((line) => {
     let code = "";
@@ -2272,6 +2402,20 @@ test("heldReplyProblems reads a regex literal as one token, also with quotes, ba
   }
   // A slash after a value is a division, not a regex.
   expect(heldReplyProblems("a.ts", heldSource("const half = total / 2; const third = total / 3;", serverWith("pending"), "server.stop(true);", "endPending(pending);")).problems).toEqual([]);
+  // A regex after `else` or `do`.
+  for (const regex of ["if (a) b(); else /[/*]/.test(s);", "do /[/*]/.test(s); while (false);"]) {
+    expect(heldReplyProblems("a.ts", heldSource(regex, serverWith("pending"))).problems).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
+  // A division after a name, a non-null assertion, an increment or a
+  // decrement, or a property named like a keyword, one form to a line: a slash read as a
+  // regex would end at the comment and leave its endPending as code.
+  for (const division of ["total / 2", "count! / 2", "fn()! / 2", "arr[0]! / 2", "i++ / 2", "i-- / 2", "a.of / 2"]) {
+    expect(heldReplyProblems("a.ts", heldSource(`const x = ${division}; // endPending(pending)`, serverWith("pending"))).problems, division).toEqual([
+      "a.ts:2: the server that holds replies in pending never ends them after a stop",
+    ]);
+  }
 });
 
 test("heldReplyProblems gives each stop to one endPending, also across lines", () => {
@@ -2332,4 +2476,194 @@ test("every test server that holds replies through untilStopped ends them after 
   }
   expect(problems).toEqual([]);
   expect(servers).toBeGreaterThanOrEqual(18);
+});
+
+// Every tmux command a test runs names a server of the test's own, never the
+// default server or the one TMUX names, so a test never touches the
+// developer's tmux (FXC-3256).
+test("a test's tmux commands name a server of its own and never tmux's default", () => {
+  expect(TEST_TMUX_SERVER).toBe(`fx-e2e-${process.pid}`);
+  expect(tmuxArgv(["list-sessions"])).toEqual(["tmux", "-L", TEST_TMUX_SERVER, "list-sessions"]);
+  expect(tmuxArgv(["list-sessions"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "list-sessions"]);
+  expect(tmuxShellCommand(["list-sessions"], "fx own")).toBe("tmux -L 'fx own' 'list-sessions'");
+  for (const server of ["default", ""]) {
+    expect(() => tmuxArgv(["kill-server"], server)).toThrow("a test's tmux server needs a name of its own");
+    expect(() => tmuxShellCommand(["kill-server"], server)).toThrow("a test's tmux server needs a name of its own");
+    expect(() => tmux(["kill-server"], { server })).toThrow("a test's tmux server needs a name of its own");
+  }
+});
+
+tmuxTest("a TmuxSession never reaches the tmux server that TMUX names", async () => {
+  // A server of the test's own stands in for the developer's.
+  const standIn = `fx-stand-in-${process.pid}-${Date.now()}`;
+  const savedTmux = process.env.TMUX;
+  const savedPane = process.env.TMUX_PANE;
+  let session: TmuxSession | undefined;
+  try {
+    tmux([...TMUX_NO_CONFIG, "new-session", "-d", "-s", "developer", "sleep 60"], { server: standIn, stdio: "pipe" });
+    const socketPath = tmux(["display-message", "-p", "#{socket_path}"], { server: standIn, encoding: "utf8" }).trim();
+    const serverPid = tmux(["display-message", "-p", "#{pid}"], { server: standIn, encoding: "utf8" }).trim();
+    process.env.TMUX = `${socketPath},${serverPid},0`;
+    process.env.TMUX_PANE = "%0";
+
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0 });
+
+    expect(session.server).toBe(TEST_TMUX_SERVER);
+    expect(tmuxStatus(["has-session", "-t", session.name], { stdio: "pipe" })).toBe(0);
+    expect(tmux(["list-sessions", "-F", "#{session_name}"], { server: standIn, encoding: "utf8" }).trim()).toBe("developer");
+  } finally {
+    if (savedTmux === undefined) delete process.env.TMUX;
+    else process.env.TMUX = savedTmux;
+    if (savedPane === undefined) delete process.env.TMUX_PANE;
+    else process.env.TMUX_PANE = savedPane;
+    await session?.kill();
+    tmuxStatus(["kill-server"], { server: standIn, stdio: "pipe" });
+  }
+});
+
+test("the tmux call scan finds each form of a tmux command a test runs itself", () => {
+  const found = directTmuxCalls;
+  for (const source of [
+    'execFileSync("tmux", ["kill-server"]);',
+    'spawnSync("tmux", ["has-session", "-t", name]);',
+    'execSync(`tmux capture-pane -t ${name} -p`);',
+    'Bun.spawn(["tmux", "attach-session", "-t", name]);',
+    'const script = ["exec tmux send-keys -t x -H 1b"];',
+    'run("a && tmux wait-for done");',
+    'TMUX_TMPDIR="$dir" tmux kill-server',
+    "tmux -L x list-sessions",
+    // By path, with no command, after a pipe, command, or env, and by an
+    // alias or a prefix tmux takes.
+    'execFileSync("/usr/bin/tmux", ["list-sessions"]);',
+    'Bun.spawn(["/opt/homebrew/bin/tmux", "ls"]);',
+    'Bun.spawn(["tmux"]);',
+    'run("printf x | tmux load-buffer -");',
+    'run("command tmux ls");',
+    'run("env TMUX_TMPDIR=/tmp/x tmux kill-ser");',
+    "`tmux capturep -p -t ${name}`",
+    // The forms the #4499 deep review found missed: an option that is a
+    // digit, attached, or in a cluster, and tmux after a wrapper.
+    'execSync("tmux -2 kill-server");',
+    'execSync("tmux -Ldefault kill-server");',
+    'execSync("tmux -uS /tmp/tmux-1000/default kill-server");',
+    'execSync("env -u TMUX tmux kill-server");',
+    "TMUX_TMPDIR=/tmp/x tmux kill-server",
+    'Bun.spawn(["env", "-u", "TMUX", "tmux", "kill-server"]);',
+    "timeout 10 tmux ls",
+  ]) {
+    expect(found(source), source).toEqual([1]);
+  }
+  expect(found('first();\nexecFileSync(\n  "tmux",\n  ["send-keys", "-t", name],\n);')).toEqual([2]);
+  for (const source of [
+    // A version query reaches no server, in each form.
+    'execFileSync("tmux", ["-V"], { stdio: "ignore" });',
+    'execSync("tmux -V");',
+    'Bun.spawnSync(["tmux", "-V"]);',
+    // The helpers name the test's own server.
+    'tmux(["kill-server"], { server: socketName });',
+    // A TERM value, a test's name, and prose.
+    'expect(hasSemanticSymbol(text, "tmux", "linux")).toBe(true);',
+    'test("tmux path-source Vision approval names the image", () => {});',
+    "// `tmux capture-pane` reads the whole pane.",
+    'throw new Error("tmux session did not exit");',
+    'throw new Error("tmux has no clipboard here");',
+    'const term = "tmux-256color";',
+    '"2. resize the window to 70x24",',
+  ]) {
+    expect(found(source), source).toEqual([]);
+  }
+});
+
+test("the tmux call scan catches the cases the tmux-door rule catches", () => {
+  // scripts/tests/test_check_boundaries.py runs the same cases through the
+  // tmux-door rule of scripts/check_boundaries.py.
+  const cases = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/tmux_scan_cases.json"), "utf8")) as {
+    shell: { catch: string[]; pass: string[] };
+    argv: { catch: string[][]; pass: string[][] };
+  };
+  const shell = (text: string) => `run(${JSON.stringify(text)});`;
+  const argv = (words: string[]) => `Bun.spawn(${JSON.stringify(words)});`;
+  for (const source of [...cases.shell.catch.map(shell), ...cases.argv.catch.map(argv)]) {
+    expect(directTmuxCalls(source), source).toEqual([1]);
+  }
+  for (const source of [...cases.shell.pass.map(shell), ...cases.argv.pass.map(argv)]) {
+    expect(directTmuxCalls(source), source).toEqual([]);
+  }
+});
+
+// The files that run tmux themselves: the helpers and their own tests, which
+// check the commands the helpers build, and the CI runner, which names only
+// the sockets under each file's own TMUX_TMPDIR.
+const TMUX_DOORS = new Set(["tests/e2e/tmux-helpers.ts", "tests/e2e/tmux-helpers.test.ts", "tests/e2e/ci-run-files.sh"]);
+
+test("the helpers refuse a server that is not the caller's own, however a call names it", () => {
+  for (const server of ["", "default", "../tmux-1000/default", "/tmp/tmux-1000/default"]) {
+    expect(() => tmuxArgv(["list-sessions"], server), server).toThrow("needs a name of its own");
+  }
+  for (const args of [
+    ["-L", "default", "list-sessions"],
+    ["-S", "/tmp/tmux-1000/default", "list-sessions"],
+    ["-f", "/dev/null", "-Ldefault", "list-sessions"],
+    ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
+    // A value option at the end of a cluster takes the next word, so the
+    // option after it is still read (#4499 deep review).
+    ["-uf", "/dev/null", "-L", "default", "list-sessions"],
+    ["-2", "-L", "default", "list-sessions"],
+  ]) {
+    expect(() => tmuxArgv(args), args.join(" ")).toThrow("server option");
+    expect(() => tmux(args, { stdio: "pipe" }), args.join(" ")).toThrow("server option");
+  }
+  // A value attached to its option is the value, even one with an L or S in it.
+  expect(tmuxArgv(["-fList.conf", "list-sessions"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-fList.conf", "list-sessions"]);
+  expect(tmuxArgv(["-f", "-S", "new-session"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-f", "-S", "new-session"]);
+  // An option after the command is the command's own, such as capture-pane's
+  // start line.
+  expect(tmuxArgv(["capture-pane", "-p", "-S", "-"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "capture-pane", "-p", "-S", "-"]);
+  expect(tmuxArgv(["-f", "/dev/null", "new-session", "-d"], "fx-own")).toEqual(["tmux", "-L", "fx-own", "-f", "/dev/null", "new-session", "-d"]);
+});
+
+test("a tmux shell command takes its whole command as words, and only its command's own words may be shell text", () => {
+  // tmuxShell() gave only the start of a command, so text after it could
+  // name another server (FXC-3282).
+  expect(tmuxShellCommand(["wait-for", "-S", "done"], "fx-own")).toBe("tmux -L 'fx-own' 'wait-for' '-S' 'done'");
+  expect(tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], "fx-own")).toBe(
+    `tmux -L 'fx-own' 'send-keys' '-t' "$target" '-H' "$@"`,
+  );
+  expect(tmuxShellCommand(["-f", "/dev/null", "new-session", "-d"], "fx-own")).toBe("tmux -L 'fx-own' '-f' '/dev/null' 'new-session' '-d'");
+  for (const args of [
+    ["-L", "default", "list-sessions"],
+    ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
+    [shellWord("-L default list-sessions")],
+    [shellWord("list-sessions")],
+    ["-f", "/dev/null", shellWord("-L default list-sessions")],
+    ["-uf", "/dev/null", shellWord("-L default list-sessions")],
+    ["-f", shellWord("$conf"), "list-sessions"],
+    ["--", shellWord("-L default list-sessions")],
+    [],
+  ]) {
+    expect(() => tmuxShellCommand(args), JSON.stringify(args)).toThrow();
+  }
+  // The shell runs the command on the helper's server: the words reach tmux
+  // as written.
+  const shown = execFileSync("/bin/sh", ["-c", `printf '%s\\n' ${tmuxShellCommand(["display-message", "-p", "#{pane_width}x#{pane_height}"], "fx own").slice("tmux ".length)}`], {
+    encoding: "utf8",
+  });
+  expect(shown.split("\n")).toEqual(["-L", "fx own", "display-message", "-p", "#{pane_width}x#{pane_height}", ""]);
+});
+
+test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.ts", () => {
+  const found: string[] = [];
+  const walk = (folder: string) => {
+    for (const name of readdirSync(join(REPO_ROOT, folder))) {
+      if (name === "node_modules") continue;
+      const path = `${folder}/${name}`;
+      if (statSync(join(REPO_ROOT, path)).isDirectory()) walk(path);
+      else if (/\.(?:[cm]?[jt]s|tsx|sh)$/.test(name) && !TMUX_DOORS.has(path)) {
+        for (const line of directTmuxCalls(readFileSync(join(REPO_ROOT, path), "utf8"))) found.push(`${path}:${line}`);
+      }
+    }
+  };
+  walk("tests");
+  walk("benchmarks");
+  expect(found).toEqual([]);
 });

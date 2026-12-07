@@ -1553,6 +1553,160 @@ describe("/mcp in the shell", () => {
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: an approval shows a long target whole where the terminal has room, and a short terminal names the lines it hides", async () => {
+    // 120 words: at 40 columns the question takes 2 lines and the target 18,
+    // more than the menu's own 14 rows hold.
+    const words = Array.from({ length: 120 }, (_, i) => `x${String(i + 1).padStart(3, "0")}`);
+    const root = createRoot(undefined, { mcpServers: { proj: { command: "node", args: ["proj.js", ...words] } } });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 40,
+      height: 44,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForText(/proj +waiting/, 10_000);
+    // At 40 columns the server's screen leaves out each choice's command.
+    const approveRow = /^ {2}Approve\s*$/m;
+    await tui.sendKeys("Enter");
+    await tui.waitForText(approveRow, 10_000);
+    await tui.sendKeys("Enter");
+
+    // The question and the target, wrapped at spaces to 38 and 36 bytes.
+    const lines = ["  Approve proj for this project? It", "  runs:", `    node proj.js ${words.slice(0, 4).join(" ")}`];
+    for (let i = 4; i < words.length; i += 7) lines.push(`    ${words.slice(i, i + 7).join(" ")}`);
+    expect(lines.length).toBe(20);
+    const rows = (pane: string) => pane.split("\n").map((row) => row.trimEnd());
+    const whole = (pane: string) => {
+      const r = rows(pane);
+      const at = r.indexOf(lines[0]);
+      return at >= 0 && lines.every((line, i) => r[at + i] === line) && !pane.includes("hidden");
+    };
+    await tui.waitForPane(whole, 5_000);
+
+    // A short terminal keeps what fits, in order, and its last row names the
+    // rest: what it shows and what it hides add up to every line.
+    await tui.resizeWindow(40, 16);
+    await tui.waitForPane((pane) => /⋯ \d+ lines hidden · resize to review/.test(pane) && !pane.includes(lines[19]), 5_000);
+    const short = rows(await tui.capturePane());
+    const hidden = Number(/⋯ (\d+) lines hidden/.exec(short.join("\n"))![1]);
+    const shown = lines.filter((line) => short.includes(line));
+    expect(shown).toEqual(lines.slice(0, shown.length));
+    expect(shown.length + hidden).toBe(lines.length);
+
+    // Growing again shows it whole; Esc leaves it unapproved.
+    await tui.resizeWindow(40, 44);
+    await tui.waitForPane(whole, 5_000);
+    await tui.sendKeys("Escape");
+    await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+    expect(await tui.capturePane()).toMatch(approveRow);
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: an approval wraps control bytes and bidi overrides as it draws them, so they hide no part of the command", async () => {
+    // Drawn as visible escapes, each \x01 takes 4 columns and each U+202E 8.
+    // An approval that wrapped its target by bytes did not fit them in the
+    // row, which cut the command after them with "…".
+    const cases = [
+      { command: "sh", args: ["-c", `#${"\u0001".repeat(20)}\ntouch /tmp/fx-approval-payload`], payload: "touch /tmp/fx-approval-payload", escape: "\\x01", escapes: 20 },
+      { command: "node", args: ["-e", `//${"\u202e".repeat(10)} BIDI_HIDDEN_PAYLOAD`], payload: "BIDI_HIDDEN_PAYLOAD", escape: "\\u{202e}", escapes: 10 },
+    ];
+    for (const c of cases) {
+      const root = createRoot(undefined, { mcpServers: { proj: { command: c.command, args: c.args } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 80,
+        height: 30,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/proj +waiting/, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/^ {2}Approve\b/m, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("enter confirm", 5_000);
+
+      // The target's rows, joined at their wrap points, show the whole
+      // command, each escape whole.
+      const rows = (await tui.capturePane()).split("\n").map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith(`    ${c.command} `) || row === `    ${c.command}`);
+      expect(first).toBeGreaterThan(0);
+      let end = first;
+      while (end < rows.length && rows[end].startsWith("    ")) end += 1;
+      const target = rows.slice(first, end).map((row) => row.trim()).join(" ");
+      expect(target).not.toContain("…");
+      expect(target).toContain(c.payload);
+      expect(target.split(c.escape).length - 1).toBe(c.escapes);
+      expect(rows.join("\n")).not.toContain("hidden");
+
+      await tui.sendKeys("Escape");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.kill();
+      tui = null;
+      gateway.stop();
+      gateway = null;
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: an approval draws a line full of zero-width characters whole, and shows tag characters as escapes", async () => {
+    // 30 combining marks on each of 68 letters take 68 columns but more than
+    // 4096 bytes. The approval cut such a line at 4096 bytes behind "...",
+    // which hid the command after the marks, and Enter ran it. Tag characters
+    // draw nothing at all, so they show as escapes.
+    const marks = `a${"\u0301".repeat(30)}`.repeat(68);
+    const tags = `x${"\u{e0020}".repeat(16)}`.repeat(8);
+    // tmux keeps only a few marks in a cell, so the pane cannot count them;
+    // the unit test "an approval draws every target line whole, however many
+    // bytes its zero-width characters take" in
+    // src/ui/footer/mcp_host_menu_presentation.zig does.
+    const cases = [
+      { script: `#${marks}\ntouch /tmp/fx-4542-payload`, escapes: 0 },
+      { script: `#${tags}\ntouch /tmp/fx-4542-payload`, escapes: 8 * 16 },
+    ];
+    for (const c of cases) {
+      const root = createRoot(undefined, { mcpServers: { proj: { command: "sh", args: ["-c", c.script] } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 40,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/proj +waiting/, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/^ {2}Approve\b/m, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("enter confirm", 5_000);
+
+      const rows = (await tui.capturePane()).split("\n").map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith("    sh "));
+      expect(first).toBeGreaterThan(0);
+      let end = first;
+      while (end < rows.length && rows[end].startsWith("    ")) end += 1;
+      const target = rows.slice(first, end).map((row) => row.trim()).join(" ");
+      expect(target).not.toContain("...");
+      expect(target).not.toContain("…");
+      expect(target).toContain("/tmp/fx-4542-payload");
+      expect(target.split("\\u{e0020}").length - 1).toBe(c.escapes);
+      expect(rows.join("\n")).not.toContain("hidden");
+
+      await tui.sendKeys("Escape");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.kill();
+      tui = null;
+      gateway.stop();
+      gateway = null;
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws, and a tool filter after it grows shows the server's facts", async () => {
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
     try {
@@ -1567,10 +1721,29 @@ describe("/mcp in the shell", () => {
       });
       const session = tui;
       // The server screen's rows between its title and the hint line, and
-      // which tool is highlighted.
+      // which tool is highlighted (drawn bold). tmux writes an attribute only
+      // where it changes, also across lines, so a row's style is the one in
+      // force where its text starts.
+      const boldAfter = (escapes: string, bold: boolean) => {
+        for (const match of escapes.matchAll(/\x1b\[([0-9;]*)m/g)) {
+          const params = match[1] === "" ? ["0"] : match[1]!.split(";");
+          for (let i = 0; i < params.length; i += 1) {
+            const param = Number(params[i]);
+            if (param === 38 || param === 48 || param === 58) i += params[i + 1] === "5" ? 2 : 4;
+            else if (param === 0 || param === 22) bold = false;
+            else if (param === 1) bold = true;
+          }
+        }
+        return bold;
+      };
       const serverRows = (escapes: string) => {
         const lines = escapes.split("\n");
         const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\][^\x1b]*\x1b\\/g, ""));
+        const boldAtStart: boolean[] = [];
+        lines.reduce((bold, line, index) => {
+          boldAtStart[index] = bold;
+          return boldAfter(line, bold);
+        }, false);
         const bottom = plain.findIndex((line) => line.includes("esc back"));
         const top = plain.slice(0, Math.max(bottom, 0)).findLastIndex((line) => line.trim() === "many");
         const rows: Array<{ text: string; selected: boolean }> = [];
@@ -1578,8 +1751,8 @@ describe("/mcp in the shell", () => {
           if (!/^ {2}\S/.test(plain[index]!)) continue;
           const text = plain[index]!.trim();
           const raw = lines[index]!;
-          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : "";
-          rows.push({ text, selected: tool !== "" && /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(tool) });
+          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : null;
+          rows.push({ text, selected: tool !== null && boldAfter(tool, boldAtStart[index]!) });
         }
         return rows;
       };

@@ -46,6 +46,90 @@ pub const ResolvedProviderOptions = struct {
     effort_updates: ?EffortUpdates = null,
 };
 
+/// A session's AI Gateway provider routing: the `provider_order` and
+/// `provider_strict` settings. `apply` is the one rule for what each request
+/// sends.
+pub const GatewayRouting = struct {
+    order: []const []const u8 = &.{},
+    strict: bool = false,
+
+    /// Who a request is for.
+    pub const Purpose = enum {
+        /// The agent's own requests: its turns, a compaction's summary, and
+        /// a subagent's turns.
+        agent,
+        /// Every other AI Gateway request that carries the session's data,
+        /// such as a session title, a safety review, or an image's
+        /// description.
+        side,
+    };
+
+    /// The session's routing for requests to `provider`: none off AI Gateway.
+    pub fn on(provider: model_provider.ProviderId, order: []const []const u8, strict: bool) GatewayRouting {
+        if (provider != .gateway) return .{};
+        return .{ .order = order, .strict = strict };
+    }
+
+    /// `options` with the routing a request for `purpose` sends. The agent's
+    /// own requests send the order, as the hard `only` list when strict.
+    /// `provider_strict` keeps every AI Gateway request with the listed
+    /// providers, so any other request sends the list only when strict; the
+    /// order alone is a preference for the agent's model.
+    pub fn apply(self: GatewayRouting, options: ResolvedProviderOptions, purpose: Purpose) ResolvedProviderOptions {
+        var routed = options;
+        const sends = purpose == .agent or self.strict;
+        routed.provider_order = if (sends) self.order else &.{};
+        routed.provider_strict = sends and self.strict;
+        return routed;
+    }
+
+    /// Whether the routing keeps AI Gateway requests with the listed
+    /// providers: `provider_strict` with a list, which `apply` sends as the
+    /// `only` list. A request that cannot carry the list, such as a
+    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint, must not
+    /// go. Strict with no list restricts nothing, as `apply` then sends none.
+    pub fn restricts(self: GatewayRouting) bool {
+        return self.strict and self.order.len > 0;
+    }
+};
+
+test "only a strict routing with a list restricts a request" {
+    const order = [_][]const u8{"azure"};
+    try std.testing.expect((GatewayRouting{ .order = &order, .strict = true }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .order = &order }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .strict = true }).restricts());
+    try std.testing.expect(!GatewayRouting.on(.codex, &order, true).restricts());
+}
+
+test "the agent's requests send the order, and other requests send only a strict list" {
+    const order = [_][]const u8{ "azure", "anthropic" };
+    const preferred: GatewayRouting = .{ .order = &order };
+    const strict: GatewayRouting = .{ .order = &order, .strict = true };
+    const base: ResolvedProviderOptions = .{ .fast = true, .prompt_caching = true };
+
+    const agent_preferred = preferred.apply(base, .agent);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &order), agent_preferred.provider_order);
+    try std.testing.expect(!agent_preferred.provider_strict);
+    const side_preferred = preferred.apply(base, .side);
+    try std.testing.expectEqual(@as(usize, 0), side_preferred.provider_order.len);
+    try std.testing.expect(!side_preferred.provider_strict);
+
+    for ([_]GatewayRouting.Purpose{ .agent, .side }) |purpose| {
+        const routed = strict.apply(base, purpose);
+        try std.testing.expectEqualDeep(@as([]const []const u8, &order), routed.provider_order);
+        try std.testing.expect(routed.provider_strict);
+        // The rest of the options stay as they were.
+        try std.testing.expect(routed.fast and routed.prompt_caching);
+    }
+
+    // Off AI Gateway nothing is routed, and a request sends no list.
+    const elsewhere = GatewayRouting.on(.codex, &order, true);
+    const routed = elsewhere.apply(base, .side);
+    try std.testing.expectEqual(@as(usize, 0), routed.provider_order.len);
+    try std.testing.expect(!routed.provider_strict);
+    try std.testing.expectEqualDeep(strict, GatewayRouting.on(.gateway, &order, true));
+}
+
 pub const EffortUpdates = struct {
     /// The efforts the model lists. A saved update to any other is left out,
     /// as the provider rejects it.
@@ -313,8 +397,34 @@ test "request output limit bounds full-window catalog limits" {
     }
 }
 
+/// Whether a model's levels can refuse `effort`. The default effort names no
+/// level, so every model takes it: no host checks it against a catalog, or
+/// waits for one to check it.
+pub fn effortNeedsCatalog(effort: types.ReasoningEffort) bool {
+    return !effort.isDefault();
+}
+
+/// The mark a launch `--effort` puts on a session's turn settings
+/// (`AgentTurnSettings.effort_if_unlisted`): `own`, the effort the session
+/// runs at without the flag, which the turn that checks `launch` runs at
+/// when the model does not list it. Null when `launch` needs no check
+/// (`effortNeedsCatalog`), so no turn waits for the catalog.
+pub fn launchEffortMark(launch: types.ReasoningEffort, own: types.ReasoningEffort) ?types.ReasoningEffort {
+    return if (effortNeedsCatalog(launch)) own else null;
+}
+
+test "only a launch effort that names a level marks the turn's check" {
+    const low = types.ReasoningEffort.literal("low");
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), launchEffortMark(.literal("xhigh"), low));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), launchEffortMark(low, low));
+    // `--effort default`, `auto`, and `adaptive` all parse to the default.
+    for ([_][]const u8{ "default", "auto", "adaptive" }) |name| {
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), launchEffortMark(types.ReasoningEffort.parse(name).?, low));
+    }
+}
+
 pub fn reasoningEffortSupported(capabilities: Capabilities, effort: types.ReasoningEffort) bool {
-    if (effort.isDefault()) return true;
+    if (!effortNeedsCatalog(effort)) return true;
     for (capabilities.reasoning_efforts.slice()) |option| {
         if (option.eql(effort)) return true;
     }
@@ -417,6 +527,15 @@ pub const EffortVerdict = union(enum) {
 pub const CatalogRead = struct {
     capabilities: Capabilities,
     catalog_read: bool,
+};
+
+/// What the turn that checked a launch effort settled: the effort it runs
+/// at, and whether the model refused the launch effort, which no later
+/// session of the launch tries again. A refused effort can equal the one
+/// the turn runs at, such as a launch effort equal to the session's own.
+pub const SettledLaunchEffort = struct {
+    effort: types.ReasoningEffort,
+    refused: bool,
 };
 
 /// The one decision on an effort the person chose: `catalog_read` says

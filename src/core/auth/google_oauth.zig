@@ -588,7 +588,7 @@ pub fn runLoginWithOptions(
     url_opener: host.UrlOpener,
     options: SignInOptions,
 ) ![]u8 {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login google with stdin hung up and stdout captured prints no address and makes no request").
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer {

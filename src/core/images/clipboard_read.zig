@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
 
 const Allocator = std.mem.Allocator;
 const CaptureBudget = image_attachments.CaptureBudget;
@@ -96,6 +97,8 @@ pub const Runtime = struct {
     timeout: std.Io.Clock.Duration = default_timeout,
     mutex: std.Io.Mutex = .init,
     phase: Phase = .idle,
+    /// Signaled under `mutex` when the read's task finishes (`waitFinished`).
+    finished: std.Io.Condition = .init,
     outcome: ?Outcome = null,
     cancel: std.atomic.Value(bool) = .init(false),
     /// The running read's task, which `take` and `deinit` await. Loop
@@ -161,6 +164,23 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io);
         self.outcome = outcome;
         self.phase = .done;
+        self.finished.broadcast(io);
+    }
+
+    /// Waits until no read runs, a started one having finished, or until
+    /// `limit` passes, counted from this call. For a test that takes the
+    /// read once it is done.
+    pub fn waitFinished(self: *Runtime, limit: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const NotReading = struct {
+            runtime: *const Runtime,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.phase != .reading;
+            }
+        };
+        if (!try cond_wait.waitUntil(io, &self.finished, &self.mutex, limit, NotReading{ .runtime = self })) return error.Timeout;
     }
 
     /// The finished read, once; null while one runs or none was started.
@@ -224,6 +244,8 @@ pub const Runtime = struct {
 /// Blocks until released or cancelled, then ends as `verdict` says.
 const ScriptedLoader = struct {
     entered: std.atomic.Value(u32) = .init(0),
+    /// Set as the read first enters the loader (`waitEntered`).
+    entered_once: std.Io.Event = .unset,
     release: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(u32) = .init(0),
     verdict: std.atomic.Value(u8) = .init(@backingInt(Verdict.no_image)),
@@ -244,6 +266,7 @@ const ScriptedLoader = struct {
     fn load(ctx: ?*anyopaque, _: Allocator, budget: CaptureBudget) anyerror!ClipboardImageAttachment {
         const self: *ScriptedLoader = @ptrCast(@alignCast(ctx.?));
         _ = self.entered.fetchAdd(1, .seq_cst);
+        self.entered_once.set(io_mod.getIo());
         var waited_ms: u32 = 0;
         while (!self.release.load(.seq_cst)) : (waited_ms += 1) {
             budget.check() catch |err| {
@@ -262,25 +285,35 @@ const ScriptedLoader = struct {
     }
 };
 
+/// How long a test here waits for the read or its loader to reach a state.
+const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+
 fn waitEntered(loader: *ScriptedLoader) !void {
-    var waited_ms: usize = 0;
-    while (loader.entered.load(.seq_cst) == 0) : (waited_ms += 1) {
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    loader.entered_once.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.ReadNeverEnteredTheLoader;
 }
 
+/// Waits on the runtime's own signal for the read to finish, then takes it.
 fn waitTake(runtime: *Runtime) !Finished {
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        if (runtime.take()) |finished| return finished;
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
+    return runtime.take() orelse error.ReadNeverStarted;
 }
 
 const agent_a: u8 = 'a';
 const agent_b: u8 = 'b';
+
+test "a wait for the read to finish counts its limit from the call, not from each wake" {
+    // A read that never finishes, and a waker that wakes the wait each time
+    // it waits again without finishing it. A limit counted from each wake
+    // would not run out while the wakes come.
+    var runtime: Runtime = .{ .phase = .reading };
+    defer runtime.phase = .idle;
+    var waker: cond_wait.TestWaker = .{ .condition = &runtime.finished, .mutex = &runtime.mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectError(error.Timeout, runtime.waitFinished(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
+}
 
 test "a clipboard read returns at once while the export blocks, refuses a second start, and is taken once with what it was started for" {
     var scripted: ScriptedLoader = .{};
@@ -350,15 +383,7 @@ test "a finished clipboard image nobody took is freed at shutdown" {
     };
     var runtime: Runtime = .{ .loader = .{ .load = ImageLoader.load } };
     try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        runtime.mutex.lockUncancelable(std.testing.io);
-        const done = runtime.phase == .done;
-        runtime.mutex.unlock(std.testing.io);
-        if (done) break;
-        try std.testing.expect(waited_ms < 10_000);
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
     const dir = try std.testing.allocator.dupe(u8, runtime.outcome.?.image.source_dir);
     defer std.testing.allocator.free(dir);
 
@@ -556,12 +581,68 @@ const RandomSteps = struct {
 };
 
 test "clipboard reads keep one read at a time on fuzzed step sequences" {
-    try std.testing.fuzz({}, fuzzClipboardRead, .{
-        // Each byte is one step, read with the flag or verdict it needs.
-        .corpus = &(.{ "", "\x00\x01\x01\x00\x02", "\x00\x00\x03\x00\x01\x02\x02", "\x00\x01\x05\x04\x00\x02" } ++
-            @import("fuzz_corpus").clipboard_read.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    const yes: Read = .{ .int = 1 };
+    const no: Read = .{ .int = 0 };
+    const Seed = struct {
+        /// A step: the input goes on, then the step's number. A start then
+        /// reads who asks (yes for agent A) and whether text is pasted when
+        /// there is no image; a finish reads its verdict only while a read
+        /// runs; a forget reads whom (yes for agent A).
+        fn step(comptime number: u8) [2]Read {
+            return .{ .{ .eos = false }, fuzz_seed.value(u8, number) };
+        }
+        fn verdict(comptime index: u8) [1]Read {
+            return .{fuzz_seed.ranged(u8, index)};
+        }
+    };
+    const seeds = [_][]const u8{
+        "",
+        // A starts, the read finds no image, a second finish does nothing,
+        // B's start is refused, and A takes the outcome.
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(0) ++ Seed.step(1) ++ Seed.step(0) ++ [_]Read{ no, no } ++ Seed.step(2))),
+        // A starts, B's start is refused, B is forgotten, A's second start is
+        // refused, the read times out, A takes it, and nothing is left.
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, no } ++ Seed.step(0) ++ [_]Read{ no, yes } ++ Seed.step(3) ++ [_]Read{no} ++ Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(1) ++ Seed.step(2) ++ Seed.step(2))),
+        // A starts, the read fails, step 5 is a start and is refused, the
+        // runtime stops, B starts, and nothing is ready to take yet.
+        fuzz_seed.encode(&(Seed.step(0) ++ [_]Read{ yes, yes } ++ Seed.step(1) ++ Seed.verdict(2) ++ Seed.step(5) ++ [_]Read{ no, no } ++ Seed.step(4) ++ Seed.step(0) ++ [_]Read{ no, yes } ++ Seed.step(2))),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzClipboardRead, seeds[1..]);
+    // The steps each seed plays, in order: a seed that lost or gained a read
+    // plays others.
+    const plays = [_][]const u8{ &.{ 0, 1, 1, 0, 2 }, &.{ 0, 0, 3, 0, 1, 2, 2 }, &.{ 0, 1, 5, 4, 0, 2 } };
+    for (seeds[1..], plays) |seed, play| {
+        var smith: std.testing.Smith = .{ .in = seed };
+        var played: PlayedSteps = .{ .inner = .{ .smith = &smith } };
+        try playSequence(&played);
+        try std.testing.expectEqualSlices(u8, play, played.steps[0..played.len]);
+    }
+    try std.testing.fuzz({}, fuzzClipboardRead, .{ .corpus = &(seeds ++ @import("fuzz_corpus").clipboard_read.*) });
 }
+
+/// `SmithSteps` that keeps the step numbers it reads, for the seeds' test.
+const PlayedSteps = struct {
+    inner: SmithSteps,
+    steps: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn step(self: *PlayedSteps) ?u8 {
+        const number = self.inner.step() orelse return null;
+        if (self.len < self.steps.len) {
+            self.steps[self.len] = number;
+            self.len += 1;
+        }
+        return number;
+    }
+    fn flag(self: *PlayedSteps) bool {
+        return self.inner.flag();
+    }
+    fn pick(self: *PlayedSteps, n: u8) u8 {
+        return self.inner.pick(n);
+    }
+};
 
 fn fuzzClipboardRead(_: void, smith: *std.testing.Smith) !void {
     try playSequence(SmithSteps{ .smith = smith });

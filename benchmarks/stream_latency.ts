@@ -24,6 +24,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   startDynamicFakeGateway,
+  tmuxArgv,
   tmuxAvailable,
   TmuxSession,
 } from "../tests/e2e/tmux-helpers";
@@ -211,7 +212,7 @@ function pacedReply(pieces: string[], deltaTimes: number[]): Response {
 
 // Captured without blocking, so the gateway's timer keeps running while tmux answers.
 async function capturePane(session: TmuxSession): Promise<string> {
-  const proc = Bun.spawn(["tmux", "capture-pane", "-t", session.name, "-p", "-S", "-"], {
+  const proc = Bun.spawn(tmuxArgv(["capture-pane", "-t", session.name, "-p", "-S", "-"], session.server), {
     stdout: "pipe",
     stderr: "ignore",
   });

@@ -45,6 +45,16 @@ const Options = struct {
     /// The index is rewritten with one line per id past this size, once at
     /// least half its lines are stale.
     index_compact_bytes: u64 = 1 << 20,
+    /// The item types that are messages, such as fx's `user`, `assistant`
+    /// and `steering`. A session's `updated_ms` is the time of its newest
+    /// item of one of these types (D110). The host names them; the manager
+    /// only compares names (D17). Must outlive the manager.
+    message_types: []const []const u8 = &.{},
+    /// The item types that mark a turn as continuing an earlier one, such
+    /// as fx's `turn_continued`. The list counts the earlier turn and not
+    /// the turn that continues it (D111). The host names them; the manager
+    /// only compares names (D17). Must outlive the manager.
+    continuation_types: []const []const u8 = &.{},
 };
 
 /// What every Session of one manager shares. Owned by L4; outlives them.
@@ -230,13 +240,18 @@ pub const Session = struct {
     /// `ts` of line 1: set by an import, else by the first publish or fork,
     /// or read back on resume.
     created_ms: ?u64 = null,
-    /// `ts` of the newest activity line (`isActivity`), never before
-    /// `created_ms`; 0 until the first write (D20, D104). Under `mutex`.
+    /// `ts` of the newest message (`isMessage`), never before `created_ms`;
+    /// the created time from the publish until the first message, and 0
+    /// before the publish (D20, D110). Under `mutex`.
     updated_ms: u64 = 0,
     /// This handle wrote an activity line, or created the session with
     /// one: the host using it worked in it. An import's held lines do not
     /// count (D104). Under `mutex`.
     worked: bool = false,
+    /// The open turn has a message the index has seen: its start's batch
+    /// held one, or a later batch did and wrote the index (D110). Under
+    /// `mutex`.
+    turn_said: bool = false,
     /// The log's stamp as the close left it, taken while its file was still
     /// open. The entry a close writes describes the log after the close's own
     /// lines, so it carries this and not a stamp read once the file is gone
@@ -368,24 +383,25 @@ pub const Session = struct {
         return copy;
     }
 
-    /// Activity lines stamped `ts` reached the log through this handle.
+    /// Created the session at `ts` through this handle, with its first
+    /// turn or as a fork: the host worked in it, and its time starts there.
     fn wrote(session: *Session, ts: u64) void {
         session.moveTime(ts);
         session.worked = true;
     }
 
-    /// Activity lines stamped `ts` reached the log, as by an import, which
-    /// is no host's work (D104).
+    /// A message stamped `ts` reached the log (D110).
     fn moveTime(session: *Session, ts: u64) void {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
     }
 
-    /// `wrote`, when `bodies` hold an activity line that the host wrote.
-    /// The manager's own lines, such as the close that interrupts an
-    /// imported turn, move the time but are no host's work (D104).
+    /// A batch stamped `ts` reached the log. A message in it moves the
+    /// time (D110). An activity line the host wrote credits the host for
+    /// `-c`; the manager's own lines, such as the close that interrupts an
+    /// imported turn, are no host's work (D104).
     fn wroteBodies(session: *Session, bodies: []const schema.Body, ts: u64, cause: Cause) void {
-        if (!hasActivity(bodies)) return;
-        if (cause == .host) session.wrote(ts) else session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
+        if (cause == .host and hasActivity(bodies)) session.worked = true;
     }
 
     /// Appends a batch and returns the seq of its last line. The batch is
@@ -405,10 +421,15 @@ pub const Session = struct {
         /// The batch starts a turn in a published session.
         turn_started: bool,
         /// The batch ended a turn in a published session, so the list's turn
-        /// count and time are final for it. Read from the state's own counts,
-        /// not from the batch's kinds, so a counted interruption and a commit
-        /// read the same (D104).
+        /// count and time are final for it: it holds a turn's end, or it
+        /// moved a count, so a counted interruption and a commit read the
+        /// same (D104), and counts at the top of the range still do.
         turn_ended: bool,
+        /// The batch holds the open turn's first message, after a start
+        /// that held none, as a prompt too large to inline is written. The
+        /// index takes it once, so `-c` credits the host with the message's
+        /// time even if fx dies before the turn ends (D104, D110).
+        first_message: bool,
     };
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
@@ -421,20 +442,37 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
-            const turns_before = session.state.committed + session.state.interrupted;
+            const committed_before = session.state.committed;
+            const interrupted_before = session.state.interrupted;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
             const last = try session.appendLocked(events, &sync_through);
             session.observe(.mutex_releasing);
             const live = session.phase == .live;
+            const starts = startsTurn(events);
+            // Walked in order, as a batch may end one turn and start the
+            // next; a held import's batches credit no host, so only a
+            // published session tracks it (D104, D110).
+            var first_message = false;
+            if (live) for (events) |event| switch (event) {
+                .turn_started => session.turn_said = false,
+                .item => |piece| if (!session.turn_said and isMessageType(session.env.options.message_types, piece.type)) {
+                    session.turn_said = true;
+                    if (!starts) first_message = true;
+                },
+                else => {},
+            };
             break :blk Appended{
                 .last_seq = last,
                 .published = was_held and live,
                 // Only a published session is in the index.
                 .listing_changed = live and changesListing(events),
-                .turn_started = live and startsTurn(events),
-                .turn_ended = live and session.state.committed + session.state.interrupted != turns_before,
+                .turn_started = live and starts,
+                // A turn's end in the batch, or a count the batch moved, even
+                // when the counts sit at the top of the range (R3.1).
+                .turn_ended = live and (endsTurn(events) or session.state.committed != committed_before or session.state.interrupted != interrupted_before),
+                .first_message = first_message,
             };
         };
         if (sync_through) |seq| try session.syncThrough(seq);
@@ -504,7 +542,7 @@ pub const Session = struct {
             try session.frame(&session.held, 2 + session.held_lines + i, ts, body);
         }
         for (bodies, 0..) |body, i| {
-            try fold.apply(gpa, &session.state, 0, .{ .seq = 2 + session.held_lines + i, .offset = 0, .body = body });
+            try fold.apply(gpa, &session.state, 0, .{ .seq = 2 + session.held_lines + i, .offset = 0, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
         }
         session.held_lines += bodies.len;
     }
@@ -535,9 +573,10 @@ pub const Session = struct {
                 .seq = first + 1 + i,
                 .offset = session.bounds.items[first + i - 1],
                 .body = body,
+                .continues = continuesTurn(session.env.options.continuation_types, body),
             });
         }
-        if (hasActivity(bodies)) session.moveTime(ts);
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
     }
 
     /// Import only (D59): writes every held line through the staged publish
@@ -560,8 +599,8 @@ pub const Session = struct {
         session.setSyncFile(live.log.file, session.state.last_seq);
         // At the newest batch's time, so the log's times never go back.
         try session.maybeSnapshot(&session.phase.live, &.{}, session.timestamp());
-        // With no turn, the session's time is its created time, as a read
-        // of the log gives it (D104).
+        // With no message, the session's time is its created time, as a
+        // read of the log gives it (D110).
         if (session.updated_ms == 0) session.updated_ms = session.created_ms orelse 0;
     }
 
@@ -613,10 +652,14 @@ pub const Session = struct {
                 .seq = first_batch_seq + i,
                 .offset = session.bounds.items[line_index - 1],
                 .body = body,
+                .continues = continuesTurn(session.env.options.continuation_types, body),
             });
         }
         session.phase = .{ .live = live };
-        session.wrote(ts);
+        session.worked = true;
+        // A first turn with no message lists at the created time, as an
+        // import and a resume give it (D20, D110).
+        if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts) else session.updated_ms = created;
         session.held.clearAndFree(gpa);
         session.held_lines = 0;
         session.written_seq.store(session.env.s.io, session.state.last_seq);
@@ -826,6 +869,10 @@ pub const Session = struct {
     fn writeBodies(session: *Session, live: *Live, bodies: []const schema.Body, ts: u64, cause: Cause) AppendError!void {
         const gpa = session.env.gpa;
         const first_seq = live.log.next_seq;
+        // Every line written must read back, so the batch's last seq stays
+        // at most `max_seq`; a log with no room left takes no more lines
+        // (R3.1).
+        if (first_seq > schema.max_seq or bodies.len > schema.max_seq - first_seq + 1) return error.TooLarge;
         const base = live.log.end;
         session.batch.clearRetainingCapacity();
         session.bounds.clearRetainingCapacity();
@@ -838,7 +885,7 @@ pub const Session = struct {
         const fork_seq = session.identity.forkSeq();
         for (bodies, 0..) |body, i| {
             const offset = base + if (i == 0) 0 else session.bounds.items[i - 1];
-            try fold.apply(gpa, &session.state, fork_seq, .{ .seq = first_seq + i, .offset = offset, .body = body });
+            try fold.apply(gpa, &session.state, fork_seq, .{ .seq = first_seq + i, .offset = offset, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
         }
         session.wroteBodies(bodies, ts, cause);
         session.written_seq.store(session.env.s.io, session.state.last_seq);
@@ -930,7 +977,7 @@ pub const Session = struct {
     fn frameFolded(session: *Session, seq: u64, ts: u64, body: schema.Body, fork_seq: u64) AppendError!void {
         const start = session.batch.items.len;
         try session.frameMarked(seq, ts, body);
-        try fold.apply(session.env.gpa, &session.state, fork_seq, .{ .seq = seq, .offset = start, .body = body });
+        try fold.apply(session.env.gpa, &session.state, fork_seq, .{ .seq = seq, .offset = start, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
     }
 
     /// Returns once every line through `seq` is synced. Runs outside
@@ -1219,8 +1266,8 @@ fn copyBlob(env: *const Env, source: storage.Dir, target: storage.Dir, name: []c
 
 /// Whether a line records work in the session: a turn's start or end, or an
 /// item in a turn. `closed`, snapshots, settings, and the crash repair a
-/// later open writes are not, so opening a session and leaving it moves
-/// neither its time in the list nor its place there (D104).
+/// later open writes are not. It credits the host that wrote it for `-c`
+/// (D104); only a message moves the session's time (D110).
 fn isActivity(body: schema.Body) bool {
     return switch (body) {
         .turn_interrupted => |interrupted| interrupted.reason != .crash,
@@ -1244,10 +1291,52 @@ fn changesListing(events: []const fold.Event) bool {
     return false;
 }
 
+/// Whether a line is a message: an item whose type the host named as one
+/// (D110). Turn lines, tool calls, recovery notes, the crash repair and the
+/// `turn_started` a resume writes to send a cut-off turn again are not, so
+/// none of them moves a session's time or its place in the list.
+fn isMessage(message_types: []const []const u8, body: schema.Body) bool {
+    return switch (body) {
+        .item => |piece| isMessageType(message_types, piece.type),
+        else => false,
+    };
+}
+
+/// Whether a line is an item that marks its turn as continuing an earlier
+/// one (D111).
+fn continuesTurn(continuation_types: []const []const u8, body: schema.Body) bool {
+    return switch (body) {
+        .item => |piece| isMessageType(continuation_types, piece.type),
+        else => false,
+    };
+}
+
+fn isMessageType(message_types: []const []const u8, item_type: []const u8) bool {
+    for (message_types) |name| {
+        if (std.mem.eql(u8, name, item_type)) return true;
+    }
+    return false;
+}
+
+fn hasMessage(message_types: []const []const u8, bodies: []const schema.Body) bool {
+    for (bodies) |body| {
+        if (isMessage(message_types, body)) return true;
+    }
+    return false;
+}
+
 fn hasActivity(bodies: []const schema.Body) bool {
     for (bodies) |body| {
         if (isActivity(body)) return true;
     }
+    return false;
+}
+
+fn endsTurn(events: []const fold.Event) bool {
+    for (events) |event| switch (event) {
+        .turn_committed, .turn_interrupted => return true,
+        else => {},
+    };
     return false;
 }
 
@@ -1475,7 +1564,8 @@ const Loaded = struct {
     state: fold.State,
     /// Log offset just past the newest snapshot, or 0.
     snapshot_end: u64,
-    /// `ts` of line 1 and of the newest activity line.
+    /// `ts` of line 1 and of the newest message, or of the newest turn line
+    /// when damage behind the snapshot hides it (D110).
     created_ms: u64,
     updated_ms: u64,
 
@@ -1505,32 +1595,52 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     // Lines parsed one at a time, in the scan and the tail.
     var line_arena = std.heap.ArenaAllocator.init(gpa);
     defer line_arena.deinit();
-    // The newest snapshot and the newest activity line, scanning back from
-    // the end. When only lines such as `closed` follow the snapshot, the
-    // scan goes on past it to the session's last turn (D104).
+    // The newest snapshot and the newest message, scanning back from the
+    // end. When no message follows the snapshot, the scan goes on past it
+    // to the session's last message (D110).
     var snapshot: ?struct { seq: u64, end: u64, state: []const u8 } = null;
+    var message_ms: ?u64 = null;
+    // The newest turn line, the time a session lists at when damage behind
+    // its snapshot hides its last message.
     var activity_ms: ?u64 = null;
+    // Damage behind the snapshot ended the scan before it found a message.
+    var scan_cut = false;
     {
         var back = log_mod.BackwardReader.init(gpa, env.s, file, end);
         defer back.deinit();
-        while (back.next() catch |err| {
-            damaged_at.* = back.damaged_at orelse 0;
-            return mapRead(err);
-        }) |line| {
+        while (true) {
+            const line = (back.next() catch |err| {
+                // Behind the snapshot, open never reads the log, so a damaged
+                // frame there only ends the search for the last message (D37).
+                if (snapshot != null and err == error.Corrupt) {
+                    scan_cut = true;
+                    break;
+                }
+                damaged_at.* = back.damaged_at orelse 0;
+                return mapRead(err);
+            }) orelse break;
             if (line.offset < line1_end) break;
             const kind = line.header.kind orelse continue;
-            if (activity_ms == null) {
-                const activity = if (kind != .turn_interrupted) isActivityKind(kind) else blk: {
-                    _ = line_arena.reset(.retain_capacity);
-                    break :blk isActivity(schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err));
+            if (activity_ms == null and isActivityKind(kind)) activity_ms = line.header.ts_ms;
+            if (message_ms == null and kind == .item) {
+                _ = line_arena.reset(.retain_capacity);
+                const body = schema.parseBody(line_arena.allocator(), .item, line.body()) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Past the snapshot the tail's fold reads this line and
+                    // reports the damage. Before it, open never reads the
+                    // line, so a damaged one is not a message and the scan
+                    // goes on (D37).
+                    error.BadBody => if (snapshot == null) return error.Corrupt else continue,
                 };
-                if (activity) activity_ms = line.header.ts_ms;
+                if (isMessage(env.options.message_types, body)) message_ms = line.header.ts_ms;
             }
             if (snapshot == null and kind == .snapshot) {
                 const body = schema.parseBody(arena, .snapshot, line.body()) catch |err| return corruptBody(err);
                 snapshot = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .state = body.snapshot.state };
             }
-            if (snapshot != null and activity_ms != null) break;
+            // With no message types named, no line is a message, so the
+            // scan ends at the snapshot (D110).
+            if (snapshot != null and (message_ms != null or env.options.message_types.len == 0)) break;
         }
     }
 
@@ -1541,10 +1651,19 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
     var expected: u64 = 2;
     state.last_seq = 1;
     if (snapshot) |snap| {
-        state = fold.decodeState(gpa, arena, snap.state) catch |err| return switch (err) {
+        const decoded = fold.decodeSnapshotState(gpa, arena, snap.state) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.BadBody => error.Corrupt,
         };
+        state = decoded.state;
+        // A snapshot an older fx wrote does not say how many turns continue
+        // earlier ones: count them once from the lines before it (D111).
+        // With no continuation types named, no turn continues another.
+        if (!decoded.counts_continued and env.options.continuation_types.len > 0) {
+            const counted = try countContinued(env, file, line1_end, snap.end);
+            state.continued = counted.continued;
+            state.open_turn_continues = counted.open_turn_continues;
+        }
         // A snapshot copied from a fork's source carries the source's children.
         if (snap.seq <= fork_seq) state.clearChildren(gpa);
         state.last_seq = snap.seq;
@@ -1565,7 +1684,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
             continue;
         };
         const body = schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
-        try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body });
+        try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body, .continues = continuesTurn(env.options.continuation_types, body) });
     }
     return .{
         .identity = identity,
@@ -1573,8 +1692,57 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         .snapshot_end = if (snapshot) |snap| snap.end else 0,
         .created_ms = created_ms,
         // A fork's copied lines keep the source's older times (D20).
-        .updated_ms = @max(activity_ms orelse created_ms, created_ms),
+        // A whole log with no message lists at its created time; only a scan
+        // that damage cut short falls back to the newest turn line (D110).
+        .updated_ms = @max(message_ms orelse (if (scan_cut) activity_ms orelse created_ms else created_ms), created_ms),
     };
+}
+
+/// The ended turns that continue earlier ones, from `from` to `end`, and
+/// whether the turn open at `end` does: for a snapshot an older fx wrote
+/// without the count (D111). Open never reads these lines otherwise, so
+/// damage among them is not the open's: it gives none, which counts such
+/// turns twice, as an older fx did (D37).
+const Continued = struct { continued: u64, open_turn_continues: bool };
+
+fn countContinued(env: *const Env, file: storage.File, from: u64, end: u64) error{OutOfMemory}!Continued {
+    const gpa = env.gpa;
+    const none: Continued = .{ .continued = 0, .open_turn_continues = false };
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    var reader = log_mod.ForwardReader.init(gpa, env.s, file, from, end, 2);
+    defer reader.deinit();
+    var continued: u64 = 0;
+    var open = false;
+    var continues = false;
+    while (true) {
+        const line = (reader.next() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return none,
+        }) orelse break;
+        const kind = line.header.kind orelse continue;
+        switch (kind) {
+            .turn_started => {
+                open = true;
+                continues = false;
+            },
+            .turn_committed, .turn_interrupted => {
+                if (continues) continued += 1;
+                open = false;
+                continues = false;
+            },
+            .item => if (open and !continues) {
+                _ = arena_state.reset(.retain_capacity);
+                const body = schema.parseBody(arena_state.allocator(), .item, line.body()) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.BadBody => return none,
+                };
+                continues = continuesTurn(env.options.continuation_types, body);
+            },
+            else => {},
+        }
+    }
+    return .{ .continued = continued, .open_turn_continues = open and continues };
 }
 
 /// A line whose body does not parse damages its log, but running out of
@@ -2240,7 +2408,7 @@ pub fn stateAt(env: *const Env, source: []const u8, at: ForkPoint) ForkError!fol
         if (line.header.seq == 1 and body == .session_created) {
             if (body.session_created.forked_from) |origin| fork_seq = origin.seq;
         }
-        try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body });
+        try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body, .continues = continuesTurn(env.options.continuation_types, body) });
     }
     if (fork_seq > 0 and point.seq <= fork_seq) try addCopiesAt(env, src, end, point.seq, fork_seq, &state);
     return state;
@@ -2277,7 +2445,7 @@ fn addCopiesAt(env: *const Env, src: storage.File, end: u64, point_seq: u64, for
         _ = line_arena.reset(.retain_capacity);
         const body = schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
         if (seq <= point_seq) {
-            try fold.apply(gpa, &inherited, 0, .{ .seq = seq, .offset = line.offset, .body = body });
+            try fold.apply(gpa, &inherited, 0, .{ .seq = seq, .offset = line.offset, .body = body, .continues = continuesTurn(env.options.continuation_types, body) });
         } else if (body == .child_spawned) {
             try copies.append(arena, .{ .id = try arena.dupe(u8, body.child_spawned.child), .seq = seq });
         }
@@ -2447,7 +2615,7 @@ fn copyFolded(
                 .input_delivered, .input_withdrawn => |r| try settled_ids.put(gpa, r.id, {}),
                 else => {},
             }
-            try fold.apply(gpa, &session.state, fork_seq, .{ .seq = header.seq, .offset = start, .body = body });
+            try fold.apply(gpa, &session.state, fork_seq, .{ .seq = header.seq, .offset = start, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
             if (kind == .snapshot) session.snapshot_base = session.batch.items.len;
         } else {
             session.state.last_seq = header.seq;
@@ -2772,14 +2940,21 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
                 fork_seq = if (c.forked_from) |o| o.seq else 0;
             },
             .snapshot => |snap| {
-                var decoded = fold.decodeState(gpa, arena.allocator(), snap.state) catch |err| switch (err) {
+                const read = fold.decodeSnapshotState(gpa, arena.allocator(), snap.state) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.BadBody => {
                         result.bad_snapshots += 1;
                         continue;
                     },
                 };
+                var decoded = read.state;
                 defer decoded.deinit(gpa);
+                // A snapshot an older fx wrote holds no continued count; open
+                // counts it from the lines before, as this replay did (D111).
+                if (!read.counts_continued) {
+                    decoded.continued = state.continued;
+                    decoded.open_turn_continues = state.open_turn_continues;
+                }
                 decoded.last_seq = state.last_seq;
                 decoded.clean_exit = state.clean_exit;
                 // A snapshot copied from a fork's source carries its children.
@@ -2788,7 +2963,7 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
             },
             else => {},
         }
-        try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body });
+        try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body, .continues = continuesTurn(env.options.continuation_types, body) });
     }
     return result;
 }
@@ -3105,10 +3280,10 @@ const session_tests = struct {
         while (std.Io.Timestamp.now(io, .real).toMilliseconds() == start) try io.sleep(.fromMilliseconds(1), .awake);
     }
 
-    test "only turns and their items move the updated time, read back past a later snapshot (D104)" {
+    test "only messages move the updated time, read back past a later snapshot (D110)" {
         var t: TestEnv = undefined;
-        // A snapshot after every batch, so a resume starts after the last activity.
-        t.init(.{ .snapshot_every_bytes = 1 });
+        // A snapshot after every batch, so a resume starts after the last message.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" } });
         defer t.deinit();
         const s = try newRoot(&t);
         _ = try s.append(&.{ .turn_started, item });
@@ -3119,7 +3294,7 @@ const session_tests = struct {
         crash(&t, s);
 
         // The crash repair, the move to another workspace, a title, and the
-        // close are lines fx writes later; none of them is activity.
+        // close are lines fx writes later; none of them is a message.
         try nextMillisecond();
         const r = try session_mod.openResume(&t.env, .{ .id = id, .workspace = "/x", .host = .app });
         _ = try r.append(&.{.{ .set = .{ .key = .title, .value = "\"later\"" } }});
@@ -3131,7 +3306,7 @@ const session_tests = struct {
         defer listed.deinit(gpa);
         try testing.expectEqual(worked.updated_ms, listed.updated_ms);
 
-        // A new turn is activity.
+        // A new turn's answer is a message.
         try nextMillisecond();
         const again = try resumeRoot(&t, id);
         _ = try again.append(&.{ .turn_started, item, .turn_committed });
@@ -3142,6 +3317,343 @@ const session_tests = struct {
         var relisted = try session_mod.readSummary(&t.env, id);
         defer relisted.deinit(gpa);
         try testing.expectEqual(turned.updated_ms, relisted.updated_ms);
+    }
+
+    test "damage behind the newest snapshot ends the search for the last message, not the open (D37, D110)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        // A snapshot after every batch, so the last turn's lines sit behind one.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" } });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        var said = try s.stateCopy(gpa);
+        defer said.deinit(gpa);
+        try nextMillisecond();
+        _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "tool_call", .data = "{\"name\":\"read\"}" } }, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        // One bit of the tool call's line, which no message follows.
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const at = std.mem.find(u8, bytes, "\"tool_call\"").?;
+        const dir = try t.env.s.openDir(t.env.root, id);
+        defer t.env.s.closeDir(dir);
+        try @import("storage_fault.zig").flipBit(io, dir, "log.jsonl", at + 3, 1);
+
+        // Open reads only the snapshot and the tail after it, so the session
+        // opens; its time is the newest turn line the scan saw.
+        const r = try resumeRoot(&t, id);
+        var reopened = try r.stateCopy(gpa);
+        defer reopened.deinit(gpa);
+        try testing.expectEqual(@as(u64, 2), reopened.committed);
+        try testing.expect(reopened.updated_ms > said.updated_ms);
+        try closeAndDestroy(r);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(reopened.updated_ms, listed.updated_ms);
+    }
+
+    test "a snapshot an older fx wrote without the continued count is counted from the lines before it (D111)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch, so the last line is one.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, item });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+        // fx sends the cut-off turn again.
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, .{ .item = .{ .type = "turn_continued", .data = "{}" } }, item, .turn_committed });
+        crash(&t, r);
+
+        // Write the newest snapshot again as an older fx did, without
+        // `continued`, so its state alone counts the cut-off turn twice.
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const payload = try log_mod.checkFrame(bytes[last_start..]);
+        try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+        const older = try std.mem.replaceOwned(u8, gpa, payload, ",\"continued\":1", "");
+        defer gpa.free(older);
+        try testing.expect(older.len < payload.len);
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        try rewritten.appendSlice(gpa, bytes[0..last_start]);
+        try log_mod.appendFramed(gpa, &rewritten, older);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(@as(u64, 2), listed.state.committed);
+        try testing.expectEqual(@as(u64, 1), listed.state.interrupted);
+        try testing.expectEqual(@as(u64, 1), listed.state.continued);
+        try testing.expectEqual(@as(u64, 2), listed.state.listedTurns());
+    }
+
+    test "with no message types named, damage behind the snapshot still reads the created time (D110)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        // A snapshot after every batch, and no message types.
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        try nextMillisecond();
+        _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "tool_call", .data = "{\"name\":\"read\"}" } }, .turn_committed });
+        try nextMillisecond();
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const at = std.mem.find(u8, bytes, "\"tool_call\"").?;
+        const dir = try t.env.s.openDir(t.env.root, id);
+        defer t.env.s.closeDir(dir);
+        try @import("storage_fault.zig").flipBit(io, dir, "log.jsonl", at + 3, 1);
+
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(listed.created_ms, listed.updated_ms);
+    }
+
+    test "fx doctor reads a snapshot an older fx wrote without the continued counts as whole (D111)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const continued: fold.Event = .{ .item = .{ .type = "turn_continued", .data = "{}" } };
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        // An ended continued turn, then an open one.
+        _ = try s.append(&.{ .turn_started, continued, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, continued });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        // Write every snapshot again as an older fx did, without the counts.
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        var rewrote: usize = 0;
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |text| {
+            if (text.len == 0) continue;
+            if (std.mem.find(u8, text, "\"kind\":\"snapshot\"") == null) {
+                try rewritten.appendSlice(gpa, text);
+                try rewritten.append(gpa, '\n');
+                continue;
+            }
+            const line = try std.mem.concat(gpa, u8, &.{ text, "\n" });
+            defer gpa.free(line);
+            var older = try gpa.dupe(u8, try log_mod.checkFrame(line));
+            defer gpa.free(older);
+            for ([_][]const u8{ ",\"continued\":0", ",\"continued\":1", ",\"open_turn_continues\":true" }) |field| {
+                const next = try std.mem.replaceOwned(u8, gpa, older, field, "");
+                gpa.free(older);
+                older = next;
+            }
+            try testing.expect(std.mem.find(u8, older, "continue") == null);
+            try log_mod.appendFramed(gpa, &rewritten, older);
+            rewrote += 1;
+        }
+        try testing.expect(rewrote >= 3);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+        try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+    }
+
+    test "fx doctor still finds a snapshot whose continued count is wrong or impossible (D111)" {
+        for ([_][]const u8{ ",\"continued\":0", ",\"continued\":9" }) |wrong| {
+            var t: TestEnv = undefined;
+            // A snapshot after every batch.
+            t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+            defer t.deinit();
+            const s = try newRoot(&t);
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "turn_continued", .data = "{}" } }, item, .turn_committed });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            crash(&t, s);
+
+            // The newest snapshot says 1; write it again with a wrong count.
+            var path_buffer: [300]u8 = undefined;
+            const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+            const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+            defer gpa.free(bytes);
+            const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+            const payload = try log_mod.checkFrame(bytes[last_start..]);
+            try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+            const edited = try std.mem.replaceOwned(u8, gpa, payload, ",\"continued\":1", wrong);
+            defer gpa.free(edited);
+            try testing.expect(!std.mem.eql(u8, edited, payload));
+            var rewritten: std.ArrayList(u8) = .empty;
+            defer rewritten.deinit(gpa);
+            try rewritten.appendSlice(gpa, bytes[0..last_start]);
+            try log_mod.appendFramed(gpa, &rewritten, edited);
+            try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+            const verified = try session_mod.verifySession(&t.env, id, .{});
+            try testing.expectEqual(@as(u64, 1), verified.bad_snapshots);
+        }
+    }
+
+    test "a resume of a snapshot whose last turn has no next number is damage, not a crash (R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch, so the last line is one.
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const payload = try log_mod.checkFrame(bytes[last_start..]);
+        try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+        const edited = try std.mem.replaceOwned(u8, gpa, payload, "\"last_turn\":1,", "\"last_turn\":18446744073709551615,");
+        defer gpa.free(edited);
+        try testing.expect(!std.mem.eql(u8, edited, payload));
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        try rewritten.appendSlice(gpa, bytes[0..last_start]);
+        try log_mod.appendFramed(gpa, &rewritten, edited);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+        try testing.expectError(error.Corrupt, resumeRoot(&t, id));
+    }
+
+    test "a batch that ends a turn says so even when the counts sit at the top of the range (D104, R3.1)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        defer closeAndDestroy(s) catch {};
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        s.state.committed = std.math.maxInt(u64);
+        s.state.interrupted = std.math.maxInt(u64);
+        _ = try s.append(&.{ .turn_started, item });
+        const ended = try s.appendReport(&.{.turn_committed}, null);
+        try testing.expect(ended.turn_ended);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64)), s.state.committed);
+        _ = try s.append(&.{.turn_started});
+        const interrupted = try s.appendReport(&.{.{ .turn_interrupted = .cancel }}, null);
+        try testing.expect(interrupted.turn_ended);
+    }
+
+    /// Writes session `id`'s log again as its first line, then `lines`, each
+    /// a payload without its closing brace, framed and sealed.
+    fn rewriteLog(t: *TestEnv, id: []const u8, lines: []const []const u8) !void {
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const line1_end = std.mem.findScalar(u8, bytes, '\n').? + 1;
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        try rewritten.appendSlice(gpa, bytes[0..line1_end]);
+        for (lines) |payload| try log_mod.appendFramed(gpa, &rewritten, payload);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+    }
+
+    test "a session at the largest turn number refuses the next turn and stays readable (R3.1)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        var turn_buffer: [400]u8 = undefined;
+        const snapshot = try std.mem.print(&turn_buffer, "{{\"v\":1,\"seq\":2,\"ts\":5,\"kind\":\"snapshot\",\"covers_seq\":1,\"state\":{{\"open_turn\":null,\"last_turn\":{d},\"committed\":1,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}},\"compaction_offset\":null", .{schema.max_turn});
+        try rewriteLog(&t, id, &.{ snapshot, "{\"v\":1,\"seq\":3,\"ts\":6,\"kind\":\"closed\"" });
+
+        const r = try resumeRoot(&t, id);
+        try testing.expectError(error.InvalidTransition, r.append(&.{ .turn_started, item }));
+        try closeAndDestroy(r);
+        // Nothing fx refuses to read was written.
+        const again = try resumeRoot(&t, id);
+        try closeAndDestroy(again);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(schema.max_turn, listed.state.last_turn);
+    }
+
+    test "a log near the largest seq takes the lines that fit and refuses a batch that does not, staying readable (R3.1)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        // The snapshot sits two below the top, so one more line fits.
+        const top = schema.max_seq - 1;
+        var buffers: [3][400]u8 = undefined;
+        const started = try std.mem.print(&buffers[0], "{{\"v\":1,\"seq\":{d},\"ts\":5,\"kind\":\"turn_started\",\"turn\":1", .{top - 2});
+        const committed = try std.mem.print(&buffers[1], "{{\"v\":1,\"seq\":{d},\"ts\":6,\"kind\":\"turn_committed\",\"turn\":1", .{top - 1});
+        const snapshot = try std.mem.print(&buffers[2], "{{\"v\":1,\"seq\":{d},\"ts\":7,\"kind\":\"snapshot\",\"covers_seq\":{d},\"state\":{{\"open_turn\":null,\"last_turn\":1,\"committed\":1,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}},\"compaction_offset\":null", .{ top, top - 1 });
+        try rewriteLog(&t, id, &.{ started, committed, snapshot });
+
+        const r = try resumeRoot(&t, id);
+        try testing.expectError(error.TooLarge, r.append(&.{ .turn_started, item }));
+        _ = try r.append(&.{.{ .set = .{ .key = .title, .value = "\"last\"" } }});
+        try testing.expectError(error.TooLarge, r.append(&.{.{ .set = .{ .key = .title, .value = "\"past\"" } }}));
+        crash(&t, r);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqualStrings("\"last\"", listed.state.title.?);
+    }
+
+    test "a session whose ended turns sum to the top takes a turn and its next snapshot still reads (R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        var buffer: [400]u8 = undefined;
+        const snapshot = try std.mem.print(&buffer, "{{\"v\":1,\"seq\":2,\"ts\":5,\"kind\":\"snapshot\",\"covers_seq\":1,\"state\":{{\"open_turn\":null,\"last_turn\":1,\"committed\":{d},\"interrupted\":1,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}},\"compaction_offset\":null", .{std.math.maxInt(u64) - 1});
+        try rewriteLog(&t, id, &.{ snapshot, "{\"v\":1,\"seq\":3,\"ts\":6,\"kind\":\"closed\"" });
+
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        // The snapshot that turn left reads, so the session opens again.
+        const again = try resumeRoot(&t, id);
+        try closeAndDestroy(again);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), listed.state.committed);
+        try testing.expectEqual(@as(u64, 1), listed.state.interrupted);
     }
 
     test "a second writer gets Busy while the first holds the session" {
@@ -3221,7 +3733,7 @@ const session_tests = struct {
                 state.clean_exit = false;
                 continue;
             }
-            try fold.apply(gpa, &state, 0, .{ .seq = entry.seq, .offset = entry.offset, .body = body });
+            try fold.apply(gpa, &state, 0, .{ .seq = entry.seq, .offset = entry.offset, .body = body, .continues = continuesTurn(t.env.options.continuation_types, body) });
         }
         return state;
     }
@@ -4280,7 +4792,7 @@ const session_tests = struct {
         _ = try s.append(&.{escapedItem(&tail_buf, 520)});
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
-        // The close interrupts the open turn, the newest activity line.
+        // The close interrupts the open turn.
         try closeAndDestroy(s);
         var listed = try session_mod.readSummary(&t.env, id);
         defer listed.deinit(gpa);
@@ -5344,7 +5856,7 @@ const session_model_tests = struct {
                     .turn_started => .{ .k = "start", .v = "none", .st = empty },
                     .turn_committed => .{ .k = "commit", .v = "none", .st = empty },
                     .snapshot => |snap| blk: {
-                        var state = fold.decodeState(gpa, arena, snap.state) catch return;
+                        var state = (fold.decodeSnapshotState(gpa, arena, snap.state) catch return).state;
                         defer state.deinit(gpa);
                         const pref = if (state.prefs) |p| arena.dupe(u8, unquote(p)) catch return else "none";
                         break :blk .{ .k = "snap", .v = "none", .st = .{ .pref = pref, .turns = state.committed, .open = state.open_turn != null } };

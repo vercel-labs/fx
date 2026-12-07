@@ -8,6 +8,13 @@ const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
 const env_settings = @import("core/config/env_settings.zig");
+const pgso_inflate = @import("core/shared/pgso_inflate.zig");
+
+comptime {
+    if (!build_options.libfx) {
+        _ = &pgso_inflate.__pgso_inflate_once;
+    }
+}
 
 pub const version = "0.0.19";
 
@@ -189,7 +196,6 @@ const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
-const ui_title_status = @import("ui/terminal/title_status.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
@@ -430,6 +436,9 @@ const App = struct {
     pub const input_limits = paste_framing.default_input_limits;
     pub const build_update_channel = compiled_update_channel;
     pub const build_revision = build_options.git_commit;
+    /// fx's own AI Gateway model, for a resume that picks its model as a new
+    /// run does (`config_runtime.settingsModelFor`).
+    pub const default_gateway_model = builtin_gateway.default_model;
     const Self = @This();
     const AgentAppRuntime = app_agent_runtime.Runtime(Self);
     const AuthAppRuntime = app_auth_runtime.Runtime(Self);
@@ -582,8 +591,21 @@ const App = struct {
             host.unavailable_clipboard;
     }
 
+    /// The title goes through the shell's one tty writer, after any bytes a
+    /// busy terminal is still owed (`TranscriptRuntime.writeTerminalTitle`).
     pub fn terminalTitle(self: *const Self) host.TerminalTitle {
-        return ui_render.terminalTitleFor(&self.shell.stdout_file);
+        return .{ .context = @constCast(self), .set_fn = setTerminalTitle, .clear_fn = clearTerminalTitle };
+    }
+
+    fn setTerminalTitle(context: ?*anyopaque, label: []const u8) void {
+        const self: *Self = @ptrCast(@alignCast(context.?));
+        var buffer: ui_render.TerminalTitleBuffer = undefined;
+        self.shell.writeTerminalTitle(&self.metrics, ui_render.terminalTitleSequence(&buffer, label));
+    }
+
+    fn clearTerminalTitle(context: ?*anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(context.?));
+        self.shell.writeTerminalTitle(&self.metrics, ui_render.terminal_title_clear_sequence);
     }
 
     pub fn hasProgramResumeToken() bool {
@@ -630,6 +652,10 @@ const App = struct {
     }
 
     alloc: Allocator,
+    /// Where `init` built the app before it returned a copy; zero for an app
+    /// built any other way. `rebindAfterInit` checks that no field still
+    /// points into that dead local (`checkNoPointerIntoInitLocal`).
+    init_address: usize = 0,
     terminal: TerminalState = .{},
 
     auth: auth_runtime.Runtime = auth_runtime.Runtime.init(
@@ -669,7 +695,6 @@ const App = struct {
     herdr: builtin_hooks.Client = .{},
     program_status: ui_program_status.Reporter = .{},
     terminal_progress: ui_terminal_progress.Reporter = .{},
-    title_status: ui_title_status.Tracker = .{},
     program_resume: ui_program_resume.Reporter = .{},
     rex_rule: rex_rule.Installer = .{},
 
@@ -873,6 +898,7 @@ const App = struct {
             config_runtime.modelEnvOverride(),
             launch_profile.model,
         );
+        app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
         try BootstrapAppRuntime.bootstrap(
             &app,
@@ -960,7 +986,7 @@ const App = struct {
                 SessionAppRuntime.queueInterruptedTurnHint(&app);
             }
         }
-        const env_disabled = if (io_mod.getenv("FX_AUTO_UPGRADE")) |val| env_settings.autoUpgradeOff(val) else false;
+        const env_disabled = env_settings.autoUpgradeEnvOff();
         if (env_disabled or !auto_upgrade.shouldEnableForCurrentExecutable()) {
             app.auto_upgrade_enabled = false;
         }
@@ -991,11 +1017,138 @@ const App = struct {
         // at the app's final address.
         AgentsAppRuntime.shareRestartPhase(self, agent);
         self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
+        // The bootstrap set the one tty writer on `init`'s local app. Left
+        // there, every terminal query, mode, and title would change the
+        // queue of a stack frame that is gone.
+        if (self.terminal.tty_writer != null) {
+            self.terminal.tty_writer = .{ .shell = &self.shell, .metrics = &self.metrics };
+        }
         // The WebAssembly terminal runs `/usage` fetches in its event loop,
         // which they pulse through the app while they wait.
         if (comptime host_target.is_wasm) {
             self.usage_dashboard.host = usage_host.cooperativeHost(App, self, self.usage_dashboard.host.home);
         }
+        self.checkNoPointerIntoInitLocal();
+    }
+
+    /// Debug builds: panics when a word of the app still points into the
+    /// local `init` built it in, which is gone once `init` returns. Each such
+    /// pointer must be set again in `rebindAfterInit`. The check reads only
+    /// the app's own bytes, not memory the app points to.
+    fn checkNoPointerIntoInitLocal(self: *const App) void {
+        if (comptime builtin.optimize != .debug) return;
+        var first: InitLocalPointer = undefined;
+        if (self.pointersIntoInitLocal(&first) == 0) return;
+        std.debug.panic("app field {s} (+{d}) still points into the app init built, at its {s}; rebind it in rebindAfterInit", .{ appFieldAt(first.offset), first.offset, appFieldAt(first.target) });
+    }
+
+    /// A word of the app at `offset` that holds the address of `target`
+    /// bytes into the local `init` built the app in.
+    const InitLocalPointer = struct { offset: usize, target: usize };
+
+    /// Reads a value by its type for addresses inside the old local's
+    /// `old_len` bytes at `old`. It reads each pointer, the pointer of a
+    /// slice, the payload of a non-null optional and of an error union that
+    /// holds no error, the active payload of a tagged union, each element of
+    /// an array, and each field of a struct. Padding and data such as an
+    /// integer are never read, so stale stack bytes in them cannot count
+    /// (FXC-3333). Where the type cannot say which bytes are a live pointer,
+    /// in an untagged or extern union, a packed struct or union, a vector of
+    /// pointers, or an array of bytes or words, it reads every aligned word,
+    /// as the old check read the whole app.
+    const InitLocalScan = struct {
+        base: usize,
+        old: usize,
+        old_len: usize,
+        first: ?*InitLocalPointer,
+        found: usize = 0,
+
+        fn address(scan: *InitLocalScan, at: usize, word: usize) void {
+            if (word < scan.old or word >= scan.old + scan.old_len) return;
+            if (scan.found == 0) if (scan.first) |out| {
+                out.* = .{ .offset = at - scan.base, .target = word - scan.old };
+            };
+            scan.found += 1;
+        }
+
+        fn everyWord(scan: *InitLocalScan, bytes: []const u8) void {
+            const end = @intFromPtr(bytes.ptr) + bytes.len;
+            var at = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), @alignOf(usize));
+            while (at + @sizeOf(usize) <= end) : (at += @sizeOf(usize)) {
+                scan.address(at, @as(*const usize, @ptrFromInt(at)).*);
+            }
+        }
+
+        fn value(scan: *InitLocalScan, comptime T: type, v: *const T) void {
+            if (comptime !mayHoldPointer(T)) return;
+            switch (@typeInfo(T)) {
+                .pointer => |info| {
+                    const word = if (info.size == .slice) @intFromPtr(v.ptr) else @intFromPtr(v.*);
+                    scan.address(@intFromPtr(v), word);
+                },
+                .optional => |info| if (v.*) |*payload| scan.value(info.child, payload),
+                .error_union => |info| if (v.*) |*payload| scan.value(info.payload, payload) else |_| {},
+                .array => |info| {
+                    if (comptime isRawWords(info.child)) return scan.everyWord(std.mem.asBytes(v));
+                    for (v) |*item| scan.value(info.child, item);
+                },
+                .@"struct" => |info| {
+                    if (info.layout == .@"packed") return scan.everyWord(std.mem.asBytes(v));
+                    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                        if (attrs.@"comptime") continue;
+                        scan.value(Field, &@field(v.*, name));
+                    }
+                },
+                .@"union" => |info| {
+                    const Tag = info.tag_type orelse return scan.everyWord(std.mem.asBytes(v));
+                    const active: Tag = v.*;
+                    inline for (info.field_names, info.field_types) |name, Field| {
+                        if (active == @field(Tag, name)) scan.value(Field, &@field(v.*, name));
+                    }
+                },
+                .vector => scan.everyWord(std.mem.asBytes(v)),
+                else => {},
+            }
+        }
+
+        fn mayHoldPointer(comptime T: type) bool {
+            @setEvalBranchQuota(100_000);
+            if (@sizeOf(T) < @sizeOf(usize)) return false;
+            return switch (@typeInfo(T)) {
+                .pointer => true,
+                .optional => |info| mayHoldPointer(info.child),
+                .error_union => |info| mayHoldPointer(info.payload),
+                .array => |info| isRawWords(info.child) or mayHoldPointer(info.child),
+                .vector => |info| @typeInfo(info.child) == .pointer,
+                inline .@"struct", .@"union" => |info| inline for (info.field_types) |Field| {
+                    if (mayHoldPointer(Field)) break true;
+                } else false,
+                else => false,
+            };
+        }
+
+        fn isRawWords(comptime T: type) bool {
+            return T == u8 or T == usize;
+        }
+    };
+
+    /// How many pointers of the app hold an address inside the local `init`
+    /// built it in; `first`, when given, gets the first of them.
+    fn pointersIntoInitLocal(self: *const App, first: ?*InitLocalPointer) usize {
+        const old = self.init_address;
+        if (old == 0 or old == @intFromPtr(self)) return 0;
+        var scan: InitLocalScan = .{ .base = @intFromPtr(self), .old = old, .old_len = @sizeOf(App), .first = first };
+        scan.value(App, self);
+        return scan.found;
+    }
+
+    fn appFieldAt(offset: usize) []const u8 {
+        const info = @typeInfo(App).@"struct";
+        inline for (info.field_names, info.field_types) |name, Field| {
+            const start = @offsetOf(App, name);
+            if (offset >= start and offset < start + @sizeOf(Field)) return name;
+        }
+        return "(padding)";
     }
 
     pub fn setNotificationPreferences(
@@ -1442,10 +1595,9 @@ const App = struct {
     pub fn suspendToJobControl(self: *App) !void {
         try self.flushBeforeBlockingExternalWork();
         // Suspending clears fx's terminal title and status records; report
-        // them again on resume (defer runs LIFO, so sync runs after invalidate).
+        // them again on resume.
         self.terminalTitle().clear();
         defer SessionAppRuntime.syncTerminalTitle(self, agents.screenAgentOf(self));
-        defer self.title_status.invalidate();
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
@@ -1548,6 +1700,11 @@ const App = struct {
                 .input_closed => return error.TerminalInputClosed,
             }
         }
+    }
+
+    pub fn loopOwedOutputHandle(ctx: *anyopaque) ?std.posix.fd_t {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.shell.owedOutputHandle();
     }
 
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
@@ -2941,7 +3098,7 @@ const App = struct {
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
-        const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested);
+        const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }
 
@@ -6238,7 +6395,7 @@ test {
     // compiles them (scripts/unit_test_shards.py).
     _ = @import("unit_test_files.zig");
     _ = @import("core/agent/runtime/journal.zig");
-    _ = @import("acp/libfx_journal.zig");
+    _ = @import("core/session/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
     _ = @import("hooks/hooks.zig");
     _ = @import("core/hooks_host/hooks_host.zig");
@@ -7113,13 +7270,8 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &child.agent, .notice));
     App.AgentsAppRuntime.dropHosted(&app, child);
 
-    var waited_ms: usize = 0;
-    const finished = while (true) : (waited_ms += 1) {
-        if (app.clipboard_read.take()) |taken| break taken;
-        try std.testing.expect(waited_ms < 10_000);
-        io_mod.sleep(std.time.ns_per_ms);
-    };
-    var owned = finished;
+    app.clipboard_read.waitFinished(subagent_tool_host.test_wait_limit) catch return error.ReadNeverFinished;
+    var owned = app.clipboard_read.take() orelse return error.ReadNeverStarted;
     defer owned.outcome.deinit(alloc);
     try std.testing.expect(owned.requester == null);
 }
@@ -7367,6 +7519,40 @@ test "after the first instance closes, any other event left in its slot is dropp
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=closed_first_event_dropped"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=closed_first_event_dropped count=2 kinds=append_agent_message,restore_failed_prompt reason=first_instance_closed"));
+}
+
+test "closing the first instance while its interrupted-turn hint waits drops the hint with one trace line" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "closed-first-hint.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "session");
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    App.SessionAppRuntime.queueInterruptedTurnHint(&app);
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    // The check that runs once the first frame is on screen adds no second line.
+    try std.testing.expect(!app.shell.render_requests.hasReason(.first_frame));
+    App.SessionAppRuntime.collectInterruptedTurnHint(&app);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=interrupted_turn_hint_dropped reason=first_instance_closed"));
 }
 
 // The per-step refresh of a selected MCP tool reads the host's rules through the agent's own deps, in
@@ -8777,6 +8963,35 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
     try std.testing.expect(second.agent.child_run == null);
 }
 
+/// Runs the main loop's pass over the hand-offs until `posts` are all on
+/// the list (`all_queued`) or none is (`all_withdrawn`), waking on the
+/// list's own signal (`Handoffs.changed`), at most `test_wait_limit`.
+/// Returns how many of `posts` it saw on the list, under the list's lock,
+/// so the test checks the state the wait ended on.
+fn waitForHandoffs(app: *App, posts: []app_agents_runtime.Post, want: enum { all_queued, all_withdrawn }) !usize {
+    const io = io_mod.getIo();
+    const deadline = subagent_tool_host.test_wait_limit.toDeadline(io);
+    while (true) {
+        App.AgentsAppRuntime.takePosts(app);
+        app.child_handoffs.mutex.lockUncancelable(io);
+        defer app.child_handoffs.mutex.unlock(io);
+        var queued: usize = 0;
+        for (posts) |*post| {
+            for (app.child_handoffs.posts.items) |item| {
+                if (item == post) queued += 1;
+            }
+        }
+        switch (want) {
+            .all_queued => if (queued == posts.len) return queued,
+            .all_withdrawn => if (queued == 0) return queued,
+        }
+        app.child_handoffs.changed.waitTimeout(io, &app.child_handoffs.mutex, deadline) catch return switch (want) {
+            .all_queued => error.PostsNeverAllQueued,
+            .all_withdrawn => error.PostsNeverAllWithdrawn,
+        };
+    }
+}
+
 test "slot threads that cancel runs held by a pending handoff get them back" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -8823,32 +9038,18 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
         }
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
+        // A check that fails cancels every post first, so each thread
+        // withdraws its own and the joins above end.
+        errdefer for (&cancels) |*cancel| cancel.store(true, .seq_cst);
         for (0..count) |index| {
             threads[index] = try std.Thread.spawn(.{}, Poster.run, .{ &app.child_handoffs, &posts[index], &cancels[index], &results[index] });
             started += 1;
         }
         // The loop holds the runs while the threads post them.
-        for (0..20) |_| {
-            App.AgentsAppRuntime.takePosts(&app);
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        try std.testing.expectEqual(posts.len, try waitForHandoffs(&app, &posts, .all_queued));
         for (&cancels) |*cancel| cancel.store(true, .seq_cst);
         // The loop keeps holding runs while each thread withdraws its own.
-        const deadline = io_mod.milliTimestamp() + 10_000;
-        while (true) {
-            App.AgentsAppRuntime.takePosts(&app);
-            var done = true;
-            for (&posts) |*post| {
-                app.child_handoffs.mutex.lockUncancelable(io_mod.getIo());
-                defer app.child_handoffs.mutex.unlock(io_mod.getIo());
-                for (app.child_handoffs.posts.items) |queued| if (queued == post) {
-                    done = false;
-                };
-            }
-            if (done) break;
-            try std.testing.expect(io_mod.milliTimestamp() < deadline);
-            io_mod.sleep(std.time.ns_per_ms);
-        }
+        try std.testing.expectEqual(@as(usize, 0), try waitForHandoffs(&app, &posts, .all_withdrawn));
         for (threads[0..started]) |thread| thread.join();
         started = 0;
         for (results) |result| try std.testing.expectEqual(@as(?anyerror, error.Cancelled), result);
@@ -11161,19 +11362,22 @@ test "quitting waits for a subagent's slot thread to let go before it frees the 
     const child = try addTestChildAgent(&app, "child-1");
 
     // Stands in for the run's slot thread: it still reads the subagent's
-    // worker as it detaches, and only then lets go.
+    // worker as it detaches, and only then lets go, once shutdown waits for
+    // it.
     const Slot = struct {
-        fn run(held: *app_agents_runtime.ChildAgent, whole: *bool) void {
-            io_mod.sleep(100 * std.time.ns_per_ms);
+        fn run(held: *app_agents_runtime.ChildAgent, whole: *bool, waited: *bool) void {
+            waited.* = if (held.bound.waiting.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit)) |_| true else |_| false;
             whole.* = held.agent.role == .subagent;
             held.bound.release();
         }
     };
     child.bound.hold();
     var whole = false;
-    const thread = try std.Thread.spawn(.{}, Slot.run, .{ child, &whole });
+    var waited = false;
+    const thread = try std.Thread.spawn(.{}, Slot.run, .{ child, &whole, &waited });
     App.AgentsAppRuntime.shutdownChildren(&app);
     thread.join();
+    try std.testing.expect(waited);
     try std.testing.expect(whole);
 }
 
@@ -11974,7 +12178,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
             began.set(io_mod.getIo());
             // The test lets the runs go before it closes the host, so a run
             // still held after 10 s was never let go: it ends as cancelled.
-            release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch return error.Cancelled;
+            release.waitTimeout(io_mod.getIo(), subagent_tool_host.test_hold_limit) catch return error.Cancelled;
             if (cancel.load(.seq_cst)) return error.Cancelled;
             turn.commit(turn.active_work_id.?, .{ .assistant = .{
                 .user = .{ .text = message.content },
@@ -12009,7 +12213,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     var first = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
     defer first.deinit(alloc);
     _ = try subagent_host.executeManaged(arena, &first, options);
-    try Held.began.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try Held.began.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
     var second = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "and this" } });
     defer second.deinit(alloc);
     var second_options = options;
@@ -12037,7 +12241,7 @@ test "Ctrl+G's check names a message that waits in a host for a subagent the app
     try std.testing.expectEqualStrings("reviewer", app.queuedWorkElsewhere(&buf) orelse "");
 
     Held.release.set(io_mod.getIo());
-    try Held.both_ended.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+    try Held.both_ended.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
 }
 
 test "an upgrade's restart waits for a subagent's start that has not reached its worker" {
@@ -12057,7 +12261,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
 
         fn hold(_: []const u8) void {
             held.set(io_mod.getIo());
-            release.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } }) catch {};
+            release.waitTimeout(io_mod.getIo(), subagent_tool_host.test_hold_limit) catch {};
         }
 
         fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -12096,7 +12300,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
         .max_result_bytes = 4096,
         .timestamp_ms = 1,
     });
-    try Held.held.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try Held.held.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
 
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
@@ -12115,7 +12319,7 @@ test "an upgrade's restart waits for a subagent's start that has not reached its
     try std.testing.expect(app.anyTurnRunning());
 
     Held.release.set(io_mod.getIo());
-    try Held.ran.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try Held.ran.waitTimeout(io_mod.getIo(), subagent_tool_host.test_wait_limit);
     try std.testing.expect(!subagent_host.startInFlight());
 }
 
@@ -15950,4 +16154,101 @@ test "an approval in one instance does not revive another instance's older bash 
     const main_grants = try Permission.copyGrants(&app, &app.main_agent, alloc);
     defer types.freePermissionGrantSlice(alloc, main_grants);
     try std.testing.expect(permissions.sessionGrantAllowed(main_grants, "run_command", "echo x"));
+}
+
+test "terminal queries after init go to the queue of the app at its final address" {
+    const transcript_io = @import("ui/transcript/io.zig");
+    const terminal_bytes = @import("ui/terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    // `App.init` bootstraps a local app, which sets the one tty writer on
+    // itself, and then returns a copy of it.
+    const local = try alloc.create(App);
+    defer alloc.destroy(local);
+    local.* = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    local.init_address = @intFromPtr(local);
+    local.terminal.tty_writer = .{ .shell = &local.shell, .metrics = &local.metrics };
+    var app = local.*;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    // The writer's shell and metrics: the words the check finds.
+    try std.testing.expectEqual(@as(usize, 2), app.pointersIntoInitLocal(null));
+    app.rebindAfterInit(&app.main_agent);
+    try std.testing.expectEqual(@as(usize, 0), app.pointersIntoInitLocal(null));
+
+    // A busy terminal takes none of the query, so it waits in the queue.
+    var tty = transcript_io.TestTty{ .file = sink, .budget = 0 };
+    app.shell.test_tty = &tty;
+    try app.terminal.requestThemeBackground();
+    try std.testing.expectEqual(terminal_bytes.theme_background_query_with_fence.len, app.shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(usize, 0), local.shell.terminal_owed.len);
+}
+
+test "the init pointer check reads pointers by type, not stale bytes beside them" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const local = try alloc.create(App);
+    defer alloc.destroy(local);
+    local.* = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    local.init_address = @intFromPtr(local);
+    var app = local.*;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.auth.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), app.pointersIntoInitLocal(null));
+
+    // A resumed launch queues its pending inputs with the sequence it read
+    // up to. The flag byte of that `?u64` is followed by padding, which can
+    // keep the bytes of an old stack address (FXC-3333).
+    const restore = &app.main_agent.session_persistence.pending_input_restore;
+    defer restore.state = .idle;
+    var id = "session".*;
+    restore.state = .{ .queued = .{ .session_id = &id, .reader = .{ .store = undefined, .host = undefined, .up_to_seq = 5 } } };
+    const seq = &restore.state.queued.reader.up_to_seq;
+    comptime std.debug.assert(@sizeOf(?u64) == 2 * @sizeOf(usize));
+    const stale = ((@intFromPtr(local) + 0x100) & ~@as(usize, 0xff)) | 0x01;
+    @as(*usize, @ptrFromInt(@intFromPtr(seq) + @sizeOf(u64))).* = stale;
+    try std.testing.expectEqual(@as(?u64, 5), seq.*);
+    try std.testing.expectEqual(@as(usize, 0), app.pointersIntoInitLocal(null));
+
+    // A pointer in a tagged union's active payload still counts, and stops
+    // counting once that payload is no longer active.
+    restore.state = .{ .running = @ptrFromInt(@intFromPtr(local) + 64) };
+    var first: App.InitLocalPointer = undefined;
+    try std.testing.expectEqual(@as(usize, 1), app.pointersIntoInitLocal(&first));
+    try std.testing.expectEqual(@as(usize, 64), first.target);
+    try std.testing.expectEqual(@intFromPtr(&restore.state.running) - @intFromPtr(&app), first.offset);
+    restore.state = .idle;
+    try std.testing.expectEqual(@as(usize, 0), app.pointersIntoInitLocal(null));
+}
+
+test "the init pointer check reads every word where the type cannot say which is live" {
+    var old: [4]usize = .{ 0, 0, 0, 0 };
+    const Bytes = struct { raw: [16]u8 align(@alignOf(usize)) = @splat(0), seq: u64 = 0 };
+    const Untagged = union { word: usize, at: *const usize };
+    const Holder = struct { bytes: Bytes = .{}, untagged: Untagged = .{ .word = 0 } };
+    var held: Holder = .{};
+    var scan: App.InitLocalScan = .{ .base = @intFromPtr(&held), .old = @intFromPtr(&old), .old_len = @sizeOf(@TypeOf(old)), .first = null };
+    scan.value(Holder, &held);
+    try std.testing.expectEqual(@as(usize, 0), scan.found);
+
+    // An integer field is data, so it never counts, however it looks.
+    held.bytes.seq = @intFromPtr(&old[1]);
+    scan.value(Holder, &held);
+    try std.testing.expectEqual(@as(usize, 0), scan.found);
+
+    // A byte buffer and an untagged union may hold an address.
+    std.mem.writeInt(usize, held.bytes.raw[8..16], @intFromPtr(&old[2]), builtin.target.cpu.arch.endian());
+    held.untagged = .{ .at = &old[3] };
+    scan.value(Holder, &held);
+    try std.testing.expectEqual(@as(usize, 2), scan.found);
 }

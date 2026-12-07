@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from scripts import check_cli_shape
 
@@ -118,7 +119,7 @@ const home = io_mod.getenv("HOME");
 
 ENV_SETTINGS = """\
 pub fn collect(arena: Allocator) ![]Override {
-    if (getenv("FX_MODEL")) |value| try list.append(arena, .{ .variable = "FX_MODEL", .key = "model", .value = value });
+    if (env.modelOverride()) |value| try list.append(arena, .{ .variable = "FX_MODEL", .key = "model", .value = value });
     return list.toOwnedSlice(arena);
 }
 """
@@ -126,7 +127,7 @@ pub fn collect(arena: Allocator) ![]Override {
 
 def registry() -> dict:
     return {
-        "env": {"FX_MODEL": {"job": "setting-override", "stability": "stable"}},
+        "env": {"FX_MODEL": {"job": "setting-override", "stability": "stable", "reader": "src/env.zig"}},
         "not_env": {},
         "external_env": ["HOME"],
         "hand_parsed_flags": {"--json": "picks the error format"},
@@ -308,6 +309,44 @@ class CheckCliShapeTests(unittest.TestCase):
         self.registry["env"]["FX_TEST_GATEWAY_CHAT_URL"]["job"] = "integration"
         self.assertOnly(self.run_check(), "env", "FX_TEST_GATEWAY_CHAT_URL has job 'integration'")
 
+    def test_a_setting_override_is_read_by_name_only_in_its_reader(self) -> None:
+        # Each form of a read counts, in any file but the reader.
+        for read in ('io_mod.getenv("FX_MODEL")', 'io_mod.envOverrideText("FX_MODEL")', 'envBoolOverride("FX_MODEL")'):
+            with self.subTest(read=read):
+                self.files["src/ui/theme.zig"] = f"const raw = {read};\n"
+                problems = self.run_check()
+                self.assertOnly(problems, "env", "FX_MODEL is read here and in its reader src/env.zig")
+                self.assertEqual(("src/ui/theme.zig", 1), (problems[0].path, problems[0].number))
+        # A comment and a test name the variable without reading it.
+        self.files["src/ui/theme.zig"] = '// was io_mod.getenv("FX_MODEL")\ntest "x" {\n    _ = io_mod.getenv("FX_MODEL");\n}\n'
+        self.assertEqual([], self.run_check())
+        # A string that holds // before the read is not a comment.
+        self.files["src/ui/theme.zig"] = 'const url = "http://x"; const raw = io_mod.getenv("FX_MODEL");\n'
+        self.assertOnly(self.run_check(), "env", "FX_MODEL is read here")
+
+    def test_a_reader_reads_its_setting_override_once(self) -> None:
+        self.files["src/env.zig"] += 'const again = io_mod.getenv("FX_MODEL");\n'
+        problems = self.run_check()
+        self.assertOnly(problems, "env", "src/env.zig reads FX_MODEL more than once")
+        self.assertEqual(("src/env.zig", 3), (problems[0].path, problems[0].number))
+
+    def test_a_setting_override_names_a_reader_that_reads_it(self) -> None:
+        del self.registry["env"]["FX_MODEL"]["reader"]
+        self.assertOnly(self.run_check(), "env", "FX_MODEL is a setting override; name the file")
+        self.registry["env"]["FX_MODEL"]["reader"] = "src/ui/theme.zig"
+        self.files["src/ui/theme.zig"] = "const nothing = 0;\n"
+        problems = self.run_check()
+        self.assertEqual(
+            ["FX_MODEL is read here and in its reader src/ui/theme.zig; call the reader, so one rule reads it",
+             "FX_MODEL's reader src/ui/theme.zig does not read it by name"],
+            [problem.message for problem in problems],
+        )
+
+    def test_only_a_setting_override_names_a_reader(self) -> None:
+        self.files["src/env.zig"] += 'const hook = io_mod.getenv("FX_TEST_HOOK");\n'
+        self.registry["env"]["FX_TEST_HOOK"] = {"job": "test", "stability": "internal", "reader": "src/env.zig"}
+        self.assertOnly(self.run_check(), "env", "FX_TEST_HOOK names a reader, but only a setting override has one")
+
     def test_overrides_fx_config_list_reports_are_stable(self) -> None:
         self.registry["env"]["FX_MODEL"]["stability"] = "internal"
         problems = self.run_check()
@@ -444,6 +483,17 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(2, code)
         self.assertIn("cannot find fn parseProfileOnlyFields", stderr.getvalue())
 
+    def test_a_source_error_never_writes_a_control_byte(self) -> None:
+        # The deep review of #4360: main printed a caught error as it was,
+        # and its text can hold a path or a name from the repository.
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(check_cli_shape, "Checker", **{"return_value.run.side_effect": check_cli_shape.ShapeSourceError("src/\x1b[31ma.zig: cannot find fn x")}),
+            redirect_stderr(stderr),
+        ):
+            code = check_cli_shape.main(["--root", str(self.root)])
+        self.assertEqual((2, "check_cli_shape: src/\\x1b[31ma.zig: cannot find fn x\n"), (code, stderr.getvalue()))
+
     def run_check_files_only(self) -> None:
         try:
             self.run_check()
@@ -513,7 +563,7 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertOnly(self.run_check(), "names", "names flag --modle")
 
     def test_run_options_row_must_name_a_setting_override_variable(self) -> None:
-        self.registry["env"]["FX_MODEL"]["job"] = "internal"
+        self.registry["env"]["FX_MODEL"] = {"job": "internal", "stability": "stable"}
         self.assertOnly(self.run_check(), "names", "names FX_MODEL, which the registry doesn't list as a setting-override")
 
 

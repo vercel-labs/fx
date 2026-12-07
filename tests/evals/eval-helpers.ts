@@ -575,6 +575,12 @@ export const CREDENTIAL_ENV_KEYS = [
   "VERCEL_TOKEN",
 ] as const;
 
+/// A name that fx never reads and no test sets. Every test process sets it
+/// below, and fxChildEnv removes it with the rest of DEFAULT_UNSET_ENV_KEYS,
+/// so an environment that carries it is a copy of process.env, which
+/// TmuxSession refuses (buildTmuxLaunchCommand).
+export const RUNNER_CANARY_ENV_KEY = "FX_TEST_RUNNER_CANARY";
+
 /// Names that a developer's shell, or a long-lived tmux server, can hold and
 /// that must reach a test's fx only when the test sets them itself.
 export const DEFAULT_UNSET_ENV_KEYS = [
@@ -639,10 +645,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
   // The fx session that started a developer's tmux server, the subagent in
-  // it, or the fx outside that one, would reach every test's fx.
+  // it, the fx outside that one, or that fx's binary, would reach every
+  // test's fx.
   "FX_SESSION_ID",
   "FX_AGENT",
   "FX_PARENT_SESSION_ID",
+  "FX_BIN",
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
@@ -667,7 +675,10 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT",
   "FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT",
   "FX_TEST_DOCTOR_DEADLINE_MS",
+  "FX_TEST_DOCTOR_SESSIONS_HELD",
+  "FX_TEST_DOCTOR_SESSIONS_RELEASE",
   "FX_TEST_FAIL_ON_DURABLE_MUTATION",
+  "FX_TEST_SESSION_TOOL_CALLS_FAIL",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
   "FX_TEST_INSTANCES",
   "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
@@ -720,7 +731,20 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PROMPT_RELEASE",
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
+  RUNNER_CANARY_ENV_KEY,
+  // The tmux server and pane of the shell that ran the tests. An fx started
+  // with them runs tmux commands on that server, such as the history clear
+  // after a resize (src/ui/shell_runtime.zig clearTmuxScreenAndHistory).
+  "TMUX",
+  "TMUX_PANE",
 ] as const;
+
+/// The names on `DEFAULT_UNSET_ENV_KEYS` that tmux sets for each pane it
+/// starts, naming the pane's own server: a test's private one
+/// (tests/e2e/tmux-helpers.ts TEST_TMUX_SERVER). A pane's command keeps them.
+export const PANE_OWN_ENV_KEYS: readonly string[] = ["TMUX", "TMUX_PANE"];
+
+process.env[RUNNER_CANARY_ENV_KEY] = "1";
 
 /// How a test changes the environment it starts fx with: each name of
 /// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
@@ -769,8 +793,9 @@ export function fxChildEnv(
 /// `FX_SOUND=max`, would give the pane its own values without them.
 export function fxPaneEnvArgs(own: Record<string, string | undefined> = {}): string[] {
   const changes = fxEnvChanges(own);
+  const kept = (key: string) => PANE_OWN_ENV_KEYS.includes(key) && !Object.prototype.hasOwnProperty.call(own, key);
   return [
-    ...changes.unset.flatMap((key) => ["-u", shellQuoteArg(key)]),
+    ...changes.unset.filter((key) => !kept(key)).flatMap((key) => ["-u", shellQuoteArg(key)]),
     ...Object.entries(changes.set).map(([key, value]) => shellQuoteArg(`${key}=${value}`)),
   ];
 }

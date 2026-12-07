@@ -26,6 +26,36 @@ pub fn pathForPeerReexec(alloc: Allocator) ![]u8 {
     return productionPathForPeerReexec(alloc);
 }
 
+/// The path every program and hook that fx starts gets as `FX_BIN`, so it
+/// reaches this same build: `pathForPeerReexec`, resolved on first use and
+/// kept for the life of the process. Null when fx cannot name its own
+/// executable, and on WASI, which starts no programs.
+pub fn programPath() ?[]const u8 {
+    if (comptime builtin.target.os.tag == .wasi) return null;
+    const io = io_mod.getIo();
+    program_path.mutex.lockUncancelable(io);
+    defer program_path.mutex.unlock(io);
+    if (!program_path.resolved) {
+        program_path.resolved = true;
+        var fixed = std.heap.FixedBufferAllocator.init(&program_path.buffer);
+        if (pathForPeerReexec(fixed.allocator())) |path| {
+            program_path.path = path;
+        } else |err| {
+            debug_trace.logf("self_exe", "no path for programs reason={s}", .{@errorName(err)});
+        }
+    }
+    return program_path.path;
+}
+
+/// `programPath`'s value, resolved once and then only read.
+var program_path: struct {
+    mutex: std.Io.Mutex = .init,
+    resolved: bool = false,
+    path: ?[]const u8 = null,
+    // pathForPeerReexec allocates two copies of the path, so twice the path size fits any path fx can hold.
+    buffer: [2 * std.Io.Dir.max_path_bytes]u8 = undefined,
+} = .{};
+
 fn productionPathForPeerReexec(alloc: Allocator) ![]u8 {
     if (comptime builtin.target.os.tag == .linux) {
         const pid = std.c.getpid();
@@ -86,6 +116,17 @@ pub fn requireInstalledForTest() !void {
 fn testProductExe(alloc: Allocator) !?[]u8 {
     if (comptime !builtin.is_test) return null;
     return try io_mod.realpathAlloc(alloc, @import("test_paths").product_exe);
+}
+
+test "programs get one absolute path to fx, the same on every call" {
+    try requireInstalledForTest();
+    const first = programPath() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.Io.Dir.path.isAbsolute(first));
+    const expected = try pathForPeerReexec(std.testing.allocator);
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, first);
+    // Resolved once: a later call returns the same bytes, not a new copy.
+    try std.testing.expectEqual(first.ptr, programPath().?.ptr);
 }
 
 test "linux re-exec paths name the live inode, not the replaced on-disk file" {

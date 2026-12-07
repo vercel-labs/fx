@@ -13,6 +13,7 @@ const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const child_env = @import("../child_env/child_env.zig");
 const session_layout = @import("../session/session_layout.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -184,9 +185,14 @@ pub const Context = struct {
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: types.ReasoningEffort = .auto,
-    /// Borrowed gateway provider routing inherited by subagent turns. Never
-    /// applied to tool-internal provider requests (vision, web search), which
-    /// keep gateway-default routing.
+    /// The session's borrowed AI Gateway routing settings, whatever the
+    /// provider: each request decides on its own provider with
+    /// `GatewayRouting.on`, a subagent's on the child's. The safety review,
+    /// the vision tool, and fx's own web search worker send what
+    /// `GatewayRouting.apply` gives a side request (`gatewayRouting`), which
+    /// is the list only when `provider_strict` is set. The search backends
+    /// (Exa, Parallel, Perplexity) are search engines, not model providers,
+    /// so the list does not cover them.
     provider_order: []const []const u8 = &.{},
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
@@ -306,10 +312,12 @@ pub const Context = struct {
 
     /// The identity of the programs the tools start: `program_identity`, or
     /// else the agent's own session, which is then the chat. Every agent's
-    /// programs also get the outer fx's chat (`session_layout.outerChat`).
+    /// programs also get the outer fx's chat (`session_layout.outerChat`)
+    /// and this fx's own path (`self_exe.programPath`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
-        identity.parent_session_id = session_layout.outerChat();
+        identity.parent_session_id = session_layout.outerChat(null);
+        identity.executable = self_exe.programPath();
         return identity;
     }
 
@@ -392,39 +400,25 @@ pub const Context = struct {
 
     fn admissionAutoClassifier(self: Context) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const provider = self.permission_reviewer_provider orelse
+        const reviewer = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        // The reviewer is the one of `self.provider`, so it gets only a
-        // sign-in that provider takes (R4.8).
-        const reviewer = if (model_provider.authorizesCredential(self.provider, self.credential_source))
-            provider
-        else
-            sign_in_not_for_provider_reviewer;
-        return permission_auto_classifier.Classifier.withProvider(reviewer, .{
+        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
+            .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
     }
+
+    /// The session's AI Gateway routing, for the requests this context makes.
+    pub fn gatewayRouting(self: *const Context) model_capabilities.GatewayRouting {
+        return .on(self.provider, self.provider_order, self.provider_strict);
+    }
 };
-
-/// Stands in for a reviewer whose provider does not take the sign-in at hand.
-/// The review is unavailable, which never approves (R4.2).
-const sign_in_not_for_provider_reviewer: permission_auto_classifier.Provider = .{ .review_fn = refuseSignInNotForProvider };
-
-fn refuseSignInNotForProvider(
-    _: ?*anyopaque,
-    _: Allocator,
-    input: permission_auto_classifier.ProviderInput,
-    _: permission_auto_classifier.ReviewRequest,
-) anyerror!permission_auto_classifier.ParseOutcome {
-    debug_trace.logf("permission", "event=auto_review_refused reason=sign_in_not_for_provider source={?t}", .{input.credential_source});
-    return .{ .invalid = .provider_context_missing };
-}
 
 fn snapshotSessionPermissionState(
     raw_session: *anyopaque,
@@ -1130,6 +1124,13 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_ca
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    // The agent's end stops the check's review and prompt; a call reads its
+    // own cancel (`runBridgeCall`). A review the agent set up holds the
+    // turn's cancel, which no request follows.
+    if (opening.cancel) |cancel| {
+        state.runtime.cancel_flag = cancel;
+        state.runtime.auto_classifier.provider_input.cancel_flag = cancel;
+    }
     return state.capability();
 }
 
@@ -1436,7 +1437,7 @@ fn runBridgeCall(
     };
     if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed, .busy => .failed,
+        .tool_error, .failed, .busy, .too_large => .failed,
     });
     return outcome;
 }
@@ -1582,6 +1583,7 @@ fn callBridgeToolWithin(
         .success => .{ .status = .ok, .bytes = result.model_output },
         .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
+        .too_large => .{ .status = .too_large, .bytes = result.model_output },
     };
 }
 
@@ -2368,6 +2370,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .web_fetch_artifact_error = ctx.web_fetch_artifact_error,
         .tool_capabilities = capabilities,
         .web_search_backend = ctx.web_search_backend,
+        .gateway_routing = ctx.gatewayRouting(),
         .web_search_progress_ctx = ctx.web_search_progress_ctx,
         .on_web_search_progress = ctx.on_web_search_progress,
         .web_fetch_progress_ctx = ctx.web_fetch_progress_ctx,
@@ -2523,6 +2526,7 @@ fn executeVisionRequest(
         .cancel_flag = state.runtime.cancel_flag,
         .trace_ctx = .{},
         .output_limit = state.runtime.context_limits.image_adapter_output_bytes,
+        .gateway_routing = state.runtime.gatewayRouting(),
         // A Token Pass session of a team with Token Pass reads images with a
         // Token Pass model. A custom connection reads images with its own
         // vision_model.
@@ -4185,8 +4189,8 @@ test "a safety review never gets a sign-in its provider does not take" {
     ctx.provider = .gateway;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn != unexpectedTestReview);
     // That review is unavailable, so it never approves (R4.2).
-    const refused = try sign_in_not_for_provider_reviewer.review_fn(null, std.testing.allocator, .{ .credential_source = .chatgpt_subscription }, undefined);
-    try std.testing.expect(refused == .invalid);
+    const refused = try ctx.admissionInput().auto_classifier.review(std.testing.allocator, undefined);
+    try std.testing.expectEqual(permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing }, refused);
 
     // Codex's reviewer takes it.
     ctx.provider = .codex;

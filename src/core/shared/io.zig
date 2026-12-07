@@ -1263,6 +1263,22 @@ pub fn getenv(key: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The text of an `FX_*` override, by `overrideText`, or null when it is
+/// unset. Every reader of an override's text goes through it. Borrows
+/// process environment storage.
+pub fn envOverrideText(name: []const u8) ?[]const u8 {
+    return overrideText(getenv(name) orelse return null);
+}
+
+/// An override's text: `raw` trimmed, or null when it is blank. A blank
+/// override names no value, so it never applies and is never refused. A host
+/// that hands in such a value another way, such as libfx's native `model`
+/// option, reads it by this rule too.
+pub fn overrideText(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
 /// The value of `key` when it is an absolute path, else null. A test control
 /// reads its file path with this: the absolute file calls take no other kind,
 /// and a relative path would crash fx or put a file in the workspace.
@@ -2065,9 +2081,24 @@ pub fn tcgetattr(fd: std.posix.fd_t) std.posix.TermiosGetError!std.posix.termios
     while (true) switch (tcgetattrErrno(fd, &term)) {
         .SUCCESS => return term,
         .INTR => continue,
-        .BADF, .NOTTY => return error.NotATerminal,
-        else => |err| return std.posix.unexpectedErrno(err),
+        else => |err| return tcgetattrError(err),
     };
+}
+
+/// Whether a failed `tcgetattr` or `tcsetattr` says the descriptor is no
+/// terminal, or no terminal any more: EBADF, ENOTTY, and ENOENT, which macOS
+/// answers for the terminal of a window that closed (a tmux window's kill).
+fn isNoTerminal(err: std.posix.E) bool {
+    return switch (err) {
+        .BADF, .NOTTY, .NOENT => true,
+        else => false,
+    };
+}
+
+/// The error of a failed `tcgetattr`.
+fn tcgetattrError(err: std.posix.E) std.posix.TermiosGetError {
+    if (isNoTerminal(err)) return error.NotATerminal;
+    return std.posix.unexpectedErrno(err);
 }
 
 /// Linux issues the kernel ioctl: libc there writes a larger termios than Zig's.
@@ -2086,11 +2117,27 @@ pub fn tcsetattr(
     while (true) switch (tcsetattrErrno(fd, action, &term)) {
         .SUCCESS => return,
         .INTR => continue,
-        .BADF, .NOTTY => return error.NotATerminal,
-        .IO => return error.ProcessOrphaned,
-        .INVAL => return error.Unexpected,
-        else => |err| return std.posix.unexpectedErrno(err),
+        else => |err| return tcsetattrError(err),
     };
+}
+
+/// The error of a failed `tcsetattr`.
+fn tcsetattrError(err: std.posix.E) std.posix.TermiosSetError {
+    if (isNoTerminal(err)) return error.NotATerminal;
+    return switch (err) {
+        .IO => error.ProcessOrphaned,
+        .INVAL => error.Unexpected,
+        else => std.posix.unexpectedErrno(err),
+    };
+}
+
+test "a closed window's terminal is no terminal for tcgetattr and tcsetattr, so nothing prints an unexpected errno" {
+    try std.testing.expectEqual(error.NotATerminal, tcsetattrError(.NOENT));
+    try std.testing.expectEqual(error.NotATerminal, tcsetattrError(.NOTTY));
+    try std.testing.expectEqual(error.ProcessOrphaned, tcsetattrError(.IO));
+    try std.testing.expectEqual(error.NotATerminal, tcgetattrError(.NOENT));
+    try std.testing.expectEqual(error.NotATerminal, tcgetattrError(.BADF));
+    try std.testing.expectEqual(error.NotATerminal, tcgetattrError(.NOTTY));
 }
 
 fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.posix.termios) std.posix.E {

@@ -856,9 +856,15 @@ const Reducer = struct {
     }
 
     fn final_usage(self: *const Reducer) types.Usage {
+        // Gemini counts thought tokens apart from `total_output_tokens`;
+        // `types.Usage` counts them in the output, as every other route does.
+        const output: ?u64 = if (self.counts.output) |visible|
+            visible +| (self.counts.reasoning orelse 0)
+        else
+            self.counts.reasoning;
         return .{
             .input_tokens = self.counts.input,
-            .output_tokens = self.counts.output,
+            .output_tokens = output,
             .cache_read_tokens = self.counts.cache_read,
             .reasoning_tokens = self.counts.reasoning,
         };
@@ -1557,7 +1563,7 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
         try std.testing.expectEqualStrings("completed", completion.finish_reason_raw.slice());
         try std.testing.expect(completion.provider_state_json == null);
         try std.testing.expectEqual(@as(?u64, 11), completion.usage.input_tokens);
-        try std.testing.expectEqual(@as(?u64, 7), completion.usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, 27), completion.usage.output_tokens);
         try std.testing.expectEqual(@as(?u64, 4), completion.usage.cache_read_tokens);
         try std.testing.expectEqual(@as(?u64, null), completion.usage.cache_write_tokens);
         try std.testing.expectEqual(@as(?u64, 20), completion.usage.reasoning_tokens);
@@ -1954,9 +1960,9 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
 test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly" {
     // Each stream read a byte at a time, 7 bytes at a time, and 64 bytes at a time.
     const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 64 }} };
-    try std.testing.fuzz({}, fuzzConsumeStream, .{
-        .corpus = &(@import("fuzz_seed").slicesThen(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }, tails) ++ @import("fuzz_corpus").gemini_interactions_stream.*),
-    });
+    const seeds = @import("fuzz_seed").slicesThen(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzConsumeStream, &seeds);
+    try std.testing.fuzz({}, fuzzConsumeStream, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_interactions_stream.*) });
 }
 
 test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds" {

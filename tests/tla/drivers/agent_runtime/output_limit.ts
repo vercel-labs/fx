@@ -7,7 +7,10 @@
 // unfinished, a reply cut off while its only call, an edit_file, was
 // unfinished, a reply cut off right after its only call, a whole read_file,
 // that fx must not run, a reply cut off while it wrote text, which fx keeps
-// for the model to go on from, and a reply cut off while it only reasoned.
+// for the model to go on from, a reply cut off while it only reasoned, and a
+// reply cut off while it wrote a tool call the provider dropped, as Gemini
+// through AI Gateway does, which shows only a short preamble and usage that
+// counts the call: the model's cut_only.
 // The catalog gives the model an output limit as large as its
 // context window, so fx asks for its own bound of 32768 tokens and may raise
 // it to 65536. The driver runs every script up to --depth replies under every
@@ -29,7 +32,7 @@
 //   bun tests/tla/drivers/agent_runtime/output_limit.ts
 //   bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
 //   bun tests/tla/drivers/agent_runtime/output_limit.ts --depth 2 --random 100 --seed 7 --jobs 8
-//   FX_BIN=/path/to/old/fx bun tests/tla/drivers/agent_runtime/output_limit.ts --no-check
+//   FX_TLA_BIN=/path/to/old/fx bun tests/tla/drivers/agent_runtime/output_limit.ts --no-check
 //
 // Exit codes: 0 every turn accepted (and the self-check rejected), 1 a turn the
 // model cannot produce, 2 a toolchain, build, or harness failure.
@@ -39,6 +42,9 @@ import { binary, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, tlcToolchain, writeJson } from "../lib/tlc";
 
 type Kind = "tool" | "text" | "cut_complete" | "cut_only" | "cut_closed" | "cut_text" | "cut_empty";
+// A reply the gateway serves; each is the model's kind of the same name, but
+// cut_dropped is a cut_only.
+type Served = Kind | "cut_dropped";
 type Carry = "prompt" | "tools" | "ran_note" | "ran_note_again" | "note" | "note_again" | "text_note" | "text_note_again" | "unknown";
 type Outcome = "answered" | "failed_cut" | "step_limit" | "unknown";
 type Observation = {
@@ -60,6 +66,8 @@ type Observation = {
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
 const KINDS: Kind[] = ["tool", "text", "cut_complete", "cut_only", "cut_closed", "cut_text", "cut_empty"];
+const SERVED: Served[] = [...KINDS, "cut_dropped"];
+const modelKind = (served: Served): Kind => (served === "cut_dropped" ? "cut_only" : served);
 // Every kind the model knows, including one the gateway cannot produce: its
 // client gives a call with no id an id of fx's own.
 const MODEL_KINDS = [...KINDS, "cut_bad_id"];
@@ -78,6 +86,11 @@ const CONTINUE = "Continue exactly where it stopped";
 // does the end of a turn whose replies were cut before any tool call.
 const FAILED = "did not run them";
 const STOPPED = "so fx stopped the turn";
+// A cut_dropped reply's preamble, which never joins the final answer, and the
+// note fx sends after a cut tool call, which it must get in place of the
+// note to continue its text.
+const DROPPED_PREAMBLE = "Editing notes.txt in one call.";
+const TOOL_NOTE = "before its tool call was complete";
 const tlaDir = join(TLA_ROOT, "agent_runtime");
 
 function option(name: string, fallback: number): number {
@@ -109,18 +122,18 @@ function generator(seed: number) {
   };
 }
 
-function scripts(): Array<{ limit: number; script: Kind[] }> {
-  const cases: Array<{ limit: number; script: Kind[] }> = [];
-  const grow = (prefix: Kind[]) => {
+function scripts(): Array<{ limit: number; script: Served[] }> {
+  const cases: Array<{ limit: number; script: Served[] }> = [];
+  const grow = (prefix: Served[]) => {
     if (prefix.length > 0) for (const limit of LIMITS) cases.push({ limit, script: prefix });
     if (prefix.length === options.depth) return;
-    for (const kind of KINDS) grow([...prefix, kind]);
+    for (const kind of SERVED) grow([...prefix, kind]);
   };
   grow([]);
   const next = generator(options.seed);
   for (let i = 0; i < options.random; i++) {
     const length = 4 + Math.floor(next() * 4);
-    const script = Array.from({ length }, () => KINDS[Math.floor(next() * KINDS.length)]!);
+    const script = Array.from({ length }, () => SERVED[Math.floor(next() * SERVED.length)]!);
     cases.push({ limit: LIMITS[Math.floor(next() * LIMITS.length)]!, script });
   }
   return cases;
@@ -166,11 +179,12 @@ function carry(bodies: string[], index: number): Carry {
   return "unknown";
 }
 
-async function runTurn(helpers: any, id: string, limit: number, script: Kind[], scratch: string): Promise<Observation> {
+async function runTurn(helpers: any, id: string, limit: number, script: Served[], scratch: string): Promise<Observation> {
   const { fakeGatewaySse } = helpers;
   const served: Kind[] = [];
+  const servedAs: Served[] = [];
   const cutFinish = { type: "finish", finishReason: { unified: "length", raw: "MAX_TOKENS" } };
-  const reply = (kind: Kind, n: number): Response => {
+  const reply = (kind: Served, n: number): Response => {
     switch (kind) {
       case "tool":
         return fakeGatewaySse([
@@ -215,11 +229,20 @@ async function runTurn(helpers: any, id: string, limit: number, script: Kind[], 
           { type: "reasoning-end", id: `r${n}` },
           cutFinish,
         ]);
+      case "cut_dropped":
+        return fakeGatewaySse([
+          { type: "reasoning-start", id: `r${n}` },
+          { type: "reasoning-delta", id: `r${n}`, delta: "planning the edit" },
+          { type: "reasoning-end", id: `r${n}` },
+          { type: "text-delta", id: `t${n}`, delta: DROPPED_PREAMBLE },
+          { ...cutFinish, usage: { outputTokens: { total: BOUND, text: BOUND - 4096, reasoning: 4096 } } },
+        ]);
     }
   };
   const gateway = helpers.startDynamicFakeGateway(() => {
-    const kind: Kind = script[served.length] ?? "text";
-    served.push(kind);
+    const kind: Served = script[served.length] ?? "text";
+    served.push(modelKind(kind));
+    servedAs.push(kind);
     return reply(kind, served.length);
   }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 1_000_000 }] });
   const root = mkdtempSync(join(scratch, `${id}-`));
@@ -265,15 +288,25 @@ async function runTurn(helpers: any, id: string, limit: number, script: Kind[], 
     const combined = `${stdout}\n${stderr}`;
     const bodies: string[] = gateway.requests.map((request: { body: string }) => request.body);
     const limits = bodies.map(maxOutputTokens);
-    const sent = bodies.map((_, index) => {
+    const sent: Carry[] = bodies.map((_, index) => {
       // A request that asks for neither limit is one the model does not know.
       if (limits[index] !== BOUND && limits[index] !== RAISED) return "unknown" as const;
       return carry(bodies, index);
+    });
+    // The request after a cut_dropped reply carries the tool-call note; any
+    // other note is one the model does not know.
+    servedAs.forEach((kind, index) => {
+      const next = sent[index + 1];
+      if (kind !== "cut_dropped" || (next !== "note" && next !== "note_again")) return;
+      const note = messages(bodies[index + 1]!).filter(isNote).at(-1);
+      if (!note || !text(note).includes(TOOL_NOTE)) sent[index + 1] = "unknown";
     });
     let outcome: Outcome = "unknown";
     if (combined.includes("Agent step limit reached")) outcome = "step_limit";
     else if (exit !== 0 && (combined.includes(FAILED) || combined.includes(STOPPED) || combined.includes("ran out of output tokens"))) outcome = "failed_cut";
     else if (exit === 0 && finalOutput.includes(`ANSWER_${id}`)) outcome = "answered";
+    // A dropped call's preamble is a reply of its own, never part of the answer.
+    if (outcome === "answered" && finalOutput.includes(DROPPED_PREAMBLE)) outcome = "unknown";
     // The replies whose text the final answer joined: each cut reply's part,
     // then the answer.
     const answer = outcome === "answered" ? finalOutput.split(`PART_${id}_`).length : 0;

@@ -14,7 +14,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const observation = @import("../agent/runtime/observation.zig");
 const mcp = @import("../../mcp/mcp.zig");
-const owner_client = @import("owner_client.zig");
 const process_door = @import("process_door.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -73,15 +72,6 @@ const refresh_retry_ms: u32 = 20;
 pub fn signalServersForExit() void {
     if (comptime host_target.is_wasm) return;
     mcp.stdio.signalAllForExit(io_mod.getIo());
-}
-
-/// For a close, after its save: every connection to the shared MCP owner
-/// ends, so the owner drops this process's calls and stops each server only
-/// this process held. The servers this process runs itself are the process
-/// door's children, and its stop ends them. Nothing waits.
-pub fn endOwnerConnectionsForClose() void {
-    if (comptime host_target.is_wasm) return;
-    owner_client.endEveryConnection(io_mod.getIo());
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until
@@ -217,9 +207,14 @@ pub const CallResult = union(enum) {
     /// `data_cap`; null when it gave none, gave null, or the error is a -32042.
     failure: struct { code: i64, message: []const u8, data: ?[]const u8 = null },
     /// The call ended without an answer. `why`: the server's failure, when
-    /// the call ended because its start failed.
-    ended: struct { outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, why: ?[]const u8 = null },
+    /// the call ended because its start failed. `too_large`: the server
+    /// answered with more than fx reads in one message, so fx kept none of
+    /// it, and restarted a stdio server or dropped an HTTP reply.
+    ended: struct { outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, why: ?[]const u8 = null, too_large: ?TooLarge = null },
     unknown_server,
+
+    /// What fx did with a reply larger than it reads in one message.
+    pub const TooLarge = enum { restarted, dropped };
 };
 
 /// A question an MCP server asks during a call, for fx's question UI.
@@ -1215,10 +1210,18 @@ pub const Runtime = struct {
 
     /// Signs out: the token is revoked where the server can, and forgotten.
     /// `failed_lease` says what a revocation the server refuses does with
-    /// its kept sign-out's lease.
-    pub fn logout(r: *Runtime, server: []const u8, failed_lease: kept_sign_outs.FailedLease) Error!Logout {
+    /// its kept sign-out's lease. Once `cancel` is set, the logout stops
+    /// waiting for its revocation: the sign-out stays done here, and its
+    /// revocation stays kept to send again. A logout still queued then ends
+    /// with `error.Cancelled` and changes nothing.
+    pub fn logout(r: *Runtime, server: []const u8, failed_lease: kept_sign_outs.FailedLease, cancel: ?*const std.atomic.Value(bool)) Error!Logout {
         var req: Request = .{ .kind = .{ .logout = server }, .alloc = r.gpa, .logout_failed_lease = failed_lease };
-        try r.submitOk(&req);
+        try r.submit(&req, cancel);
+        switch (req.result) {
+            .ok => {},
+            .failed => |err| return err,
+            else => unreachable,
+        }
         return .{ .kept = req.logout_kept, .revocation = req.logout_revocation, .retry_later = req.logout_retry_later };
     }
 
@@ -2046,6 +2049,7 @@ pub const Runtime = struct {
                     "its reply was larger than fx reads in one message, so fx restarted the server"
                 else
                     "its reply was larger than fx reads in one message, so fx dropped it";
+                result.ended.too_large = if (s.transport == .stdio) .restarted else .dropped;
             }
             if (result == .ended and result.ended.outcome == .transport_failed) {
                 const down = if (r.enginePhase(index)) |p| explainsFailure(p) else false;
@@ -5571,7 +5575,7 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expect((try r.tools(a, "nope", null)) == .unknown_server);
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false));
-    try testing.expectError(error.UnknownServer, r.logout("nope", .hold));
+    try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
 }
 
 test "a logout's revocation is confirmed by a 2xx, refused once nothing sends it, and unanswered while it is on its way" {

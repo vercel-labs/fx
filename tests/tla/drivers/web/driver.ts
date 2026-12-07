@@ -8,7 +8,7 @@
 //     NAT64 addresses that wrap private ones, the RFC 8215 local-use prefix,
 //     IPv4-compatible and IPv4-mapped forms, answer sets that mix them) and
 //     seeded random sets drawn from a pool that covers every address form.
-//   - The built fx binary (FX_BIN, or zig-out/bin/fx) runs `fx ask` against a
+//   - The built fx binary (FX_TLA_BIN, or zig-out/bin/fx) runs `fx ask` against a
 //     local fake gateway that asks for web_fetch on IP literals. The run goes
 //     through `env -i` and, on macOS, `sandbox-exec` with outbound connections
 //     allowed only to localhost, so an admitted address fails at its dial on

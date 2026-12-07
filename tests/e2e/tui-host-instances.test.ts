@@ -2938,6 +2938,66 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "/launch <profile> under fx --profile fits a saved effort the model does not list without a notice, as no launch --effort",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-saved-effort-")));
+      try {
+        writeProfile(home, "first", { description: "The launch profile", model: "other/model", effort: "low" });
+        writeProfile(home, "plain", { description: "Sets no model or effort" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--profile first", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "xhigh" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_PROFILE");
+          await session.sendText("/launch plain");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "PLAIN_LAUNCH");
+          expect(await session.captureFullScrollback()).not.toContain("is not available for model");
+        });
+        expect(preferencesOf(requests, "FIRST_PROFILE")).toMatchObject({ model: "other/model", reasoning: "low" });
+        // The plain instance runs in the saved model at the saved xhigh,
+        // which its requests fit to high, the model's highest level, as a
+        // saved effort always does.
+        expect(preferencesOf(requests, "PLAIN_LAUNCH")).toMatchObject({ model: "openai/gpt-5", reasoning: "high" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "/launch <profile> under a launch --effort its model does not list falls back to the profile's effort, not the saved one",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-unlisted-effort-")));
+      try {
+        writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "medium" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--effort xhigh", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "low" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_UNLISTED");
+          await session.sendText("/launch chooser");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "CHOOSER_LAUNCH");
+          // The launched instance says the level is not listed; its notice
+          // goes on to the effort it uses instead.
+          await session.waitForText('Reasoning effort "xhigh" is not available for model "profile/model"', 15_000);
+        });
+        // No model lists xhigh: the first instance falls back to the saved
+        // effort, and the launched one to its profile's.
+        expect(preferencesOf(requests, "FIRST_UNLISTED")).toMatchObject({ model: "openai/gpt-5", reasoning: "low" });
+        expect(preferencesOf(requests, "CHOOSER_LAUNCH")).toMatchObject({ model: "profile/model", reasoning: "medium" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "a group started in profiles resumes each instance in its own profile and every session at the run's --effort, but not in the launch profile",
     async () => {
       const home = createIsolatedTestHome();

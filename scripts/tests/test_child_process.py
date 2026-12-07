@@ -5,7 +5,11 @@ another way."""
 
 from __future__ import annotations
 
+import argparse
 import ast
+import contextlib
+import gc
+import io
 import os
 import pathlib
 import select
@@ -14,11 +18,15 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+import warnings
 from unittest import mock
 
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
+from scripts.pgso import distributed
+from scripts.zig_imports import display
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
@@ -37,6 +45,7 @@ SPAWNERS = {
     "subprocess": {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"},
     "os": {"system", "popen", "fork", "forkpty", "posix_spawn", "posix_spawnp"},
     "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+    "asyncio.subprocess": {"create_subprocess_exec", "create_subprocess_shell"},
     "pty": {"fork", "spawn"},
 }
 
@@ -45,22 +54,60 @@ def spawns(module: str, name: str) -> bool:
     return name in SPAWNERS.get(module, ()) or (module == "os" and name.startswith(("exec", "spawn")))
 
 
+def dotted(node: ast.AST) -> str | None:
+    """`a.b.c` for a name or a chain of attributes on one, else None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute) and (base := dotted(node.value)) is not None:
+        return f"{base}.{node.attr}"
+    return None
+
+
+def imported_modules(tree: ast.AST) -> dict[str, str]:
+    """Each name `tree` binds to a module, and that module: `import a.b`
+    binds `a`, `import a.b as c` binds `c` to `a.b`, and `from a import b`
+    binds `b` when `a.b` is a module that starts programs."""
+    modules = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                head = alias.name.split(".")[0]
+                modules[alias.asname or head] = alias.name if alias.asname else head
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                if f"{node.module}.{alias.name}" in SPAWNERS:
+                    modules[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return modules
+
+
 def starts(source: bytes, shown: str) -> list[str]:
     """Each place in `source` that names a way to start another program,
-    outside a type annotation, as `shown:line: module.name`."""
+    outside a type annotation, as `shown:line: module.name`. A wildcard
+    import of a module that starts programs counts too."""
     tree = ast.parse(source, filename=shown)
-    modules = {alias.asname or alias.name: alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
+    modules = imported_modules(tree)
     annotations = [node.annotation for node in ast.walk(tree) if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation]
     annotations += [node.returns for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns]
     typed = {id(part) for annotation in annotations for part in ast.walk(annotation)}
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module in SPAWNERS:
-            found += [f"{shown}:{node.lineno}: {node.module}.{alias.name}" for alias in node.names if spawns(node.module, alias.name)]
-        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules and id(node) not in typed:
-            if spawns(modules[node.value.id], node.attr):
-                found.append(f"{shown}:{node.lineno}: {modules[node.value.id]}.{node.attr}")
+            found += [f"{shown}:{node.lineno}: {node.module}.{alias.name}" for alias in node.names if alias.name == "*" or spawns(node.module, alias.name)]
+        elif isinstance(node, ast.Attribute) and id(node) not in typed and (base := dotted(node.value)) is not None:
+            head, _, rest = base.partition(".")
+            if head in modules:
+                module = f"{modules[head]}.{rest}" if rest else modules[head]
+                if spawns(module, node.attr):
+                    found.append(f"{shown}:{node.lineno}: {module}.{node.attr}")
     return found
+
+
+def to_main(signum: int) -> None:
+    """Sends `signum` to this process's main thread, as the system gives a
+    signal to a script that has no other thread. A test process can hold
+    threads that other tests left, and one of them could take a signal sent
+    to the whole process while the main thread holds the signals."""
+    signal.pthread_kill(threading.main_thread().ident, signum)
 
 
 def alive(pid: int) -> bool:
@@ -154,9 +201,71 @@ class ChildProcessTests(Scratch):
             child_process.run(["sh", "-c", "echo out; exit 4"], timeout_s=10, check=True)
         self.assertEqual((4, b"out\n"), (failed.exception.returncode, failed.exception.output))
 
+    def test_text_that_is_not_utf8_is_kept_and_shown_as_bytes(self) -> None:
+        # A strict decode would raise UnicodeDecodeError here, in the caller,
+        # and the text would be lost.
+        done = child_process.run(["sh", "-c", r"printf 'out \376\n'; printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True)
+        named = child_process.run(["sh", "-c", r"printf 'bad \377 byte\n' >&2"], timeout_s=10, text=True, errors="replace")
+        self.assertEqual(("out \udcfe\n", "bad \udcff byte\n"), (done.stdout, done.stderr))
+        self.assertEqual("bad \\xff byte", display(done.stderr.strip()))
+        # A caller that names its own `errors` keeps them.
+        self.assertEqual("bad \ufffd byte\n", named.stderr)
+
+    def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
+        # As `subprocess.run` refuses it.
+        with self.assertRaises(TypeError):
+            child_process.run(["cat"], timeout_s=10, input="in")
+
+    def test_a_feed_to_a_child_with_no_stdin_pipe_says_so_for_text_and_bytes(self) -> None:
+        # The #4559 gate (N3): a str gave a TypeError about text mode.
+        for data in ("in", b"in"):
+            with self.subTest(data=data), child_process.started(["true"], stdout=subprocess.PIPE) as child:
+                with self.assertRaisesRegex(ValueError, "no stdin pipe"):
+                    child.feed(data)
+                child.read("stdout", lambda chunk: None)
+                self.assertTrue(child.wait(10))
+                child.finish()
+
+    def test_a_refused_feed_leaves_the_stdin_pipe_to_a_later_feed(self) -> None:
+        # The #4586 gate (M1): the refused str took the pipe, so the bytes
+        # that followed were refused too and cat never saw its input end.
+        # Then (run 2): a number or a list took the pipe before memoryview
+        # refused it.
+        seen = []
+        with child_process.started(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            for refused in ("in", 123, ["x"]):
+                with self.subTest(refused=refused), self.assertRaises(TypeError):
+                    child.feed(refused)
+            child.feed(b"in")
+            child.read("stdout", seen.append)
+            self.assertTrue(child.wait(10))
+            child.finish()
+        self.assertEqual(b"in", b"".join(seen))
+
     def test_run_needs_a_time_limit(self) -> None:
         with self.assertRaises(TypeError):
             child_process.run(["true"])
+
+    def test_text_read_from_one_child_goes_to_another_unchanged(self) -> None:
+        # The deep review of #4577: `read` kept the byte as a surrogate, but
+        # `feed` encoded with the pipe's strict errors and raised
+        # UnicodeEncodeError.
+        read = child_process.run(["sh", "-c", r"printf 'bad \377\n'"], timeout_s=10, text=True).stdout
+        self.assertEqual("bad \udcff\n", read)
+        fed = child_process.run(["od", "-An", "-tx1"], timeout_s=10, text=True, input=read)
+        self.assertEqual(["62", "61", "64", "20", "ff", "0a"], fed.stdout.split())
+        # A caller that names its own `errors` keeps them for the input too.
+        named = child_process.run(["od", "-An", "-tx1"], timeout_s=10, text=True, input=read, errors="replace")
+        self.assertEqual(["62", "61", "64", "20", "3f", "0a"], named.stdout.split())
+
+    def test_an_empty_errors_name_is_the_caller_s_as_subprocess_takes_it(self) -> None:
+        # The deep review of #4577: "" counted as no name, so the output was
+        # decoded with "surrogateescape" where `subprocess` refuses the name.
+        argv = ["sh", "-c", r"printf 'bad \377\n'"]
+        with self.assertRaises(LookupError):
+            subprocess.run(argv, capture_output=True, text=True, errors="", timeout=10)
+        with self.assertRaises(LookupError):
+            child_process.run(argv, timeout_s=10, text=True, errors="")
 
     def test_a_time_limit_stops_a_grandchild_that_holds_the_pipes(self) -> None:
         pid_file = self.folder / "pid"
@@ -232,89 +341,654 @@ class ChildProcessTests(Scratch):
         self.assertEqual((0, "pipeline cancelled by SIGTERM\n"), (script.returncode, output))
         self.assertTrue(gone(pid), "the child still runs")
 
-    def test_ctrl_c_is_not_held_by_a_pipe_that_a_process_outside_the_group_holds(self) -> None:
-        # The gate of #4410: leaving the block closed the pipes, and a close
-        # waits for a read that another thread is in, which a process that
-        # left the group can hold open for as long as it runs.
-        fifo = self.fifo()
-        script = self.script(
-            """
-            import subprocess, sys, threading
-            from scripts import child_process
-            outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(20)"
-            # The outside process keeps only the child's stdout, the pipe
-            # under test, and none of the test's own.
-            child = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
-            with child_process.started([sys.executable, "-c", child, sys.argv[1]], stdout=subprocess.PIPE) as process:
-                process.wait()
-                reader = threading.Thread(target=process.stdout.read, daemon=True)
-                reader.start()
-                print("reading", flush=True)
-                reader.join()
-            """,
-            str(fifo),
-        )
-        self.watch(read_pid(fifo))
-        self.assertEqual("reading\n", script.stdout.readline())
-        time.sleep(0.3)
-        script.send_signal(signal.SIGINT)
-        sent = time.monotonic()
-        try:
-            output, _ = script.communicate(timeout=END_SECONDS)
-        except subprocess.TimeoutExpired:
-            self.fail(f"the script still runs {END_SECONDS} s after Ctrl-C")
-        self.assertLess(time.monotonic() - sent, child_process.STOP_GRACE_SECONDS)
-        self.assertIn("KeyboardInterrupt", output)
+    def test_run_refuses_a_time_limit_that_is_not_some_seconds(self) -> None:
+        for limit in (None, 0, -1, float("nan"), float("inf")):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                child_process.run(["true"], timeout_s=limit)
 
     def test_leaving_the_block_stops_what_is_left_of_the_group(self) -> None:
         pid_file = self.folder / "pid"
         # The grandchild ignores SIGTERM, and its parent ends at once.
         left = "(trap '' TERM; exec sleep 20) & echo $! > \"$1\""
-        with child_process.started(["sh", "-c", left, "sh", str(pid_file)]) as process:
-            process.wait()
+        with child_process.started(["sh", "-c", left, "sh", str(pid_file)]) as child:
+            self.assertTrue(child.wait(10))
             pid = self.watch(int(pid_file.read_text()))
             self.assertTrue(alive(pid))
         self.assertTrue(gone(pid), "the grandchild still runs")
 
-    def test_ctrl_c_while_the_child_starts_stops_it_once_the_wait_begins(self) -> None:
-        start = child_process.start
-        pids = []
+    def test_leaving_the_block_never_waits_for_threads_whose_work_ended(self) -> None:
+        # A reader is still alive for a moment after its wake. The wait for
+        # the readers looked at whether they were alive, so 2 to 5 children
+        # in 100 waited out THREAD_GRACE_SECONDS.
+        slowest = 0.0
+        for _ in range(300):
+            began = time.monotonic()
+            child_process.run(["true"], timeout_s=10)
+            slowest = max(slowest, time.monotonic() - began)
+        self.assertLess(slowest, 1, f"the slowest of 300 children took {slowest:.2f} s")
 
-        def start_then_ctrl_c(*args: object, **options: object) -> subprocess.Popen:
-            process = start(*args, **options)
-            pids.append(self.watch(process.pid))
-            signal.raise_signal(signal.SIGINT)
-            return process
+    def test_a_child_whose_end_cannot_be_watched_is_killed_at_once(self) -> None:
+        # In a script of its own, so a block that waits for the child forever
+        # fails at the limit instead of hanging the tests.
+        script = self.script(
+            """
+            from unittest import mock
+            from scripts import child_process
 
-        with mock.patch.object(child_process, "start", start_then_ctrl_c):
+            start_child = child_process.Child._start
+            processes = []
+
+            def refuse_the_watch(child):
+                raise OSError("no watch")
+
+            def kept(child, argv, options):
+                try:
+                    start_child(child, argv, options)
+                finally:
+                    processes.append(child.process)
+
+            with mock.patch.object(child_process.Child, "_watch_exit", refuse_the_watch), mock.patch.object(child_process.Child, "_start", kept):
+                try:
+                    with child_process.started(["sleep", "20"]):
+                        print("the block ran with no watch")
+                except OSError as error:
+                    print("raised:", error)
+            print("returncode:", processes[0].returncode)
+            """
+        )
+        began = time.monotonic()
+        try:
+            output, _ = script.communicate(timeout=child_process.STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the block still waited for the child after {child_process.STOP_GRACE_SECONDS} s")
+        self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
+        self.assertEqual(["raised: no watch", f"returncode: {-signal.SIGKILL}"], output.splitlines())
+
+
+class OneOwnerTests(Scratch):
+    """The Child starts no thread, so nothing it holds is shared or left: the
+    deep review of #4503 found a pipe leaked when a reader thread could not
+    start (B3), and a capture read and written by two threads (B4)."""
+
+    def test_a_block_starts_no_thread_and_its_takes_run_on_its_own_thread(self) -> None:
+        takers: set[int] = set()
+        threads = threading.active_count()
+        seen = []
+        with child_process.started(["sh", "-c", "cat; echo err >&2"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            child.read("stdout", lambda chunk: takers.add(threading.get_ident()) or seen.append(chunk))
+            child.read("stderr", lambda chunk: takers.add(threading.get_ident()))
+            child.feed(b"x" * 300_000)
+            seen_threads = threading.active_count()
+            self.assertTrue(child.wait(10))
+            child.finish()
+        self.assertEqual(threads, seen_threads, "the block started a thread")
+        self.assertEqual({threading.get_ident()}, takers)
+        self.assertEqual(300_000, len(b"".join(seen)))
+
+    def test_a_thread_that_cannot_start_leaks_no_pipe(self) -> None:
+        # Every thread but the old watcher fails to start, as when the system
+        # has no more threads to give.
+        start = threading.Thread.start
+
+        def refuse(thread: threading.Thread) -> None:
+            if getattr(getattr(thread, "_target", None), "__name__", "") == "_watch":
+                return start(thread)
+            raise RuntimeError("can't start new thread")
+
+        fds = set(os.listdir("/dev/fd"))
+        with mock.patch.object(threading.Thread, "start", refuse):
+            done = child_process.run(["sh", "-c", "cat; echo out"], timeout_s=10, input="in\n", text=True)
+        self.assertEqual("in\nout\n", done.stdout)
+        gc.collect()
+        self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
+    def test_every_way_out_of_a_block_leaves_no_file_and_no_child(self) -> None:
+        class Failed(Exception):
+            pass
+
+        def raises(_chunk: object) -> None:
+            raise Failed
+
+        def fails(_child: child_process.Child) -> None:
+            raise Failed
+
+        ways = {
+            "the end": lambda child: child.wait(10),
+            "an error in the block": fails,
+            "a take that raises": lambda child: child.read("stderr", raises) or child.wait(10),
+            "a stream read to its end": lambda child: child.stream("stderr", 10).read(),
+        }
+        # The child ends at once and leaves a grandchild in its group.
+        left = "echo err >&2; sleep 20 </dev/null >/dev/null 2>&1 & echo $! > \"$1\""
+        for name, way in ways.items():
+            with self.subTest(way=name):
+                pid_file = self.folder / name.replace(" ", "-")
+                fds = set(os.listdir("/dev/fd"))
+                with contextlib.suppress(Failed):
+                    with child_process.started(["sh", "-c", left, "sh", str(pid_file)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                        child.collect("stdout")
+                        child.feed(b"in")
+                        way(child)
+                if pid_file.exists() and pid_file.read_text().strip():
+                    self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+                self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
+    def test_the_group_is_never_signalled_once_the_child_is_reaped(self) -> None:
+        # A reaped child's group id can name another group, so a signal to it
+        # could stop processes that are not the script's.
+        late = []
+        killpg = os.killpg
+
+        def checked(pgid: int, signum: int) -> None:
+            try:
+                os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                late.append(signal.Signals(signum).name)
+            killpg(pgid, signum)
+
+        with mock.patch.object(child_process.os, "killpg", checked):
+            child_process.run(["true"], timeout_s=10)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child_process.run(["sleep", "20"], timeout_s=0.2)
+            with child_process.started(["true"]) as child:
+                child.stop()
+                child.stop()
+        self.assertEqual([], late)
+
+
+class SignalTests(Scratch):
+    """A signal at each step of a child's life, sent by `_step_hook` at that
+    exact step: it is acted on once, by the handler the script had, and the
+    child's group, its pipes, its threads, and the handlers are all as they
+    were before, in a bounded time."""
+
+    STEPS = (
+        "swapping SIGINT",
+        "swapping SIGTERM",
+        "swapping SIGHUP",
+        "starting",
+        "started",
+        "waiting",
+        "stopping",
+        "draining",
+        "closing",
+        "restoring SIGINT",
+        "restoring SIGTERM",
+        "restoring SIGHUP",
+        # After the close took the held signals, while it still holds them.
+        "closed",
+    )
+    # How long a block waits for a child that only a signal ends.
+    WAIT_SECONDS = 0.5
+
+    def setUp(self) -> None:
+        super().setUp()
+        for name, seconds in (("STOP_GRACE_SECONDS", 1), ("DRAIN_GRACE_SECONDS", 1)):
+            patch = mock.patch.object(child_process, name, seconds)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in self.originals.items()])
+
+    @contextlib.contextmanager
+    def signals_at(self, *plan: tuple[str, int]):
+        """Sends each signal of `plan` to this process at its step, in order,
+        and fails unless each one was sent."""
+        pending = list(plan)
+
+        def hook(step: str) -> None:
+            while pending and pending[0][0] == step:
+                to_main(pending.pop(0)[1])
+
+        with mock.patch.object(child_process, "_step_hook", hook):
+            yield
+        self.assertEqual([], pending, "a step never came")
+
+    def block(self, pid_file: pathlib.Path) -> None:
+        """A child that only a signal ends, with every pipe, as a script
+        uses one: its output read while the block waits, and its input
+        left to close. A pipe the Child leaves open fails it, though the
+        garbage collector would close it."""
+        child = None
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            try:
+                with child_process.started(["sh", "-c", GRANDCHILD, "sh", str(pid_file)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                    child.collect("stdout")
+                    child.wait(self.WAIT_SECONDS)
+            finally:
+                child = None
+                gc.collect()
+                self.assertEqual([], [str(warning.message) for warning in caught if issubclass(warning.category, ResourceWarning)])
+
+    def quiet_block(self, pid_file: pathlib.Path, seconds: float) -> None:
+        """A child that only a signal ends, with no pipe of the Child's: the
+        end reads no output, so a signal whose number waits in the wake pipe
+        waits there until the close."""
+        with child_process.started(["sh", "-c", GRANDCHILD, "sh", str(pid_file)]) as child:
+            child.wait(seconds)
+
+    def assert_nothing_left(self, pid_file: pathlib.Path, fds: set[str]) -> None:
+        if pid_file.exists() and pid_file.read_text().strip():
+            self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+        self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
+        self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
+    def test_a_signal_at_each_step_is_acted_on_once_and_leaves_nothing(self) -> None:
+        class Stopped(Exception):
+            pass
+
+        def stop(signum: int, _frame: object) -> None:
+            raise Stopped(signum)
+
+        for step in self.STEPS:
+            for kind, signum in (("ctrl-c", signal.SIGINT), ("raising", signal.SIGTERM), ("non-raising", signal.SIGHUP)):
+                with self.subTest(step=step, kind=kind):
+                    calls: list[int] = []
+                    signal.signal(signal.SIGINT, signal.default_int_handler)
+                    signal.signal(signal.SIGTERM, stop)
+                    signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+                    self.originals = {number: signal.getsignal(number) for number in self.originals}
+                    pid_file = self.folder / f"{step}-{kind}"
+                    fds = set(os.listdir("/dev/fd"))
+                    began = time.monotonic()
+                    raised = None
+                    try:
+                        with self.signals_at((step, signum)):
+                            self.block(pid_file)
+                    except (KeyboardInterrupt, Stopped) as error:
+                        raised = type(error)
+                    expected = {"ctrl-c": KeyboardInterrupt, "raising": Stopped, "non-raising": None}[kind]
+                    self.assertIs(expected, raised)
+                    self.assertEqual([signal.SIGHUP] if kind == "non-raising" else [], calls)
+                    self.assertLess(time.monotonic() - began, self.WAIT_SECONDS + 3)
+                    self.assert_nothing_left(pid_file, fds)
+
+    def test_a_signal_with_its_default_action_at_each_step_ends_the_script_and_its_group(self) -> None:
+        for step in self.STEPS:
+            with self.subTest(step=step):
+                pid_file = self.folder / step
+                script = self.script(
+                    """
+                    import os, signal, subprocess, sys
+                    from scripts import child_process
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    sent = []
+                    def hook(step):
+                        if step == sys.argv[1] and not sent:
+                            sent.append(step)
+                            os.kill(os.getpid(), signal.SIGTERM)
+                    child_process._step_hook = hook
+                    with child_process.started(["sh", "-c", sys.argv[2], "sh", sys.argv[3]], stdout=subprocess.PIPE) as child:
+                        child.collect("stdout")
+                        child.wait(0.5)
+                    print("the script went on")
+                    """,
+                    step,
+                    GRANDCHILD,
+                    str(pid_file),
+                )
+                output, _ = script.communicate(timeout=END_SECONDS)
+                self.assertEqual(-signal.SIGTERM, script.returncode, output)
+                if pid_file.exists() and pid_file.read_text().strip():
+                    self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
+
+    def test_a_handler_that_does_not_raise_drops_no_later_signal(self) -> None:
+        # The deep review of #4410: a second signal while the first one's
+        # handler ran stayed kept, and every signal after it was dropped.
+        calls: list[int] = []
+        signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        pid_file = self.folder / "pid"
+        fds = set(os.listdir("/dev/fd"))
+        began = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            with self.signals_at(("waiting", signal.SIGHUP), ("stopping", signal.SIGINT)):
+                self.block(pid_file)
+        self.assertEqual([signal.SIGHUP], calls)
+        self.assertLess(time.monotonic() - began, 3)
+        self.assert_nothing_left(pid_file, fds)
+
+    def test_a_second_signal_while_the_group_stops_kills_it_at_once(self) -> None:
+        fifo = self.fifo()
+        stubborn = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        with mock.patch.object(child_process, "STOP_GRACE_SECONDS", 10):
             with self.assertRaises(KeyboardInterrupt):
-                child_process.run(["sleep", "20"], timeout_s=60)
-        self.assertTrue(gone(pids[0]), "the child still runs")
-        self.assertIs(signal.default_int_handler, signal.getsignal(signal.SIGINT))
+                with child_process.started([sys.executable, "-c", stubborn, str(fifo)], stdout=subprocess.PIPE, text=True) as child:
+                    # The child ignores SIGTERM before the first signal comes.
+                    self.watch(read_pid(fifo))
+                    began = time.monotonic()
+                    with self.signals_at(("waiting", signal.SIGINT), ("stopping", signal.SIGINT)):
+                        child.wait(30)
+        self.assertLess(time.monotonic() - began, 2, "the stop waited for its grace")
+        self.assertTrue(gone(child.process.pid))
 
-    def test_a_signal_is_kept_while_the_child_starts_or_stops(self) -> None:
-        calls = []
-        handlers = {signal.SIGINT: lambda signum, _frame: calls.append(signum), signal.SIGTERM: signal.SIG_DFL}
-        signals = child_process._Signals(handlers)
-        signals.receive(signal.SIGINT, None)
-        self.assertEqual([], calls)
-        signals.arm()
-        self.assertEqual([signal.SIGINT], calls)
-        # A handler that does not raise leaves the wait armed.
-        signals.receive(signal.SIGINT, None)
-        self.assertEqual([signal.SIGINT, signal.SIGINT], calls)
-        signals.disarm()
-        signals.receive(signal.SIGTERM, None)
-        self.assertEqual((signal.SIGTERM, None), (signals.kept, signals.ended))
-        armed = child_process._Signals(handlers)
-        armed.arm()
-        with self.assertRaises(child_process._Ended):
-            armed.receive(signal.SIGTERM, None)
-        armed.receive(signal.SIGINT, None)
-        self.assertEqual((None, signal.SIGTERM, 2), (armed.kept, armed.ended, len(calls)))
+    def test_signals_are_raised_again_in_the_order_they_came(self) -> None:
+        # One that comes while the Child puts the handlers back waits until
+        # they are back, and still comes after the ones before it.
+        calls: list[int] = []
+        signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
+        signal.signal(signal.SIGINT, lambda number, _frame: calls.append(number))
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        pid_file = self.folder / "pid"
+        fds = set(os.listdir("/dev/fd"))
+        with self.signals_at(("waiting", signal.SIGHUP), ("restoring SIGTERM", signal.SIGINT)):
+            self.block(pid_file)
+        self.assertEqual([signal.SIGHUP, signal.SIGINT], calls)
+        self.assert_nothing_left(pid_file, fds)
+
+    def test_a_signal_still_in_the_wake_pipe_is_raised_before_one_the_close_holds(self) -> None:
+        # The deep review of #4559 (B2): SIGTERM at draining, then SIGINT at
+        # closing, raised SIGINT first, since the close took the held signal
+        # before the one still in the wake pipe.
+        class Stopped(Exception):
+            pass
+
+        def stop(signum: int, _frame: object) -> None:
+            raise Stopped(signum)
+
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, stop)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        pid_file = self.folder / "pid"
+        fds = set(os.listdir("/dev/fd"))
+        raised = None
+        try:
+            with self.signals_at(("draining", signal.SIGTERM), ("closing", signal.SIGINT)):
+                self.quiet_block(pid_file, self.WAIT_SECONDS)
+        except (Stopped, KeyboardInterrupt) as error:
+            # Caught here, so a SIGINT raised first fails this test alone.
+            raised = type(error).__name__
+        self.assertEqual("Stopped", raised, "SIGTERM came first, so its handler runs first")
+        self.assert_nothing_left(pid_file, fds)
+
+    # The steps that run with the signals held, each set in one hold that the
+    # Child takes them in: two signals that both come in one hold are raised
+    # in number order, since the system keeps no order for signals it holds.
+    # One that comes at "closed", after the close took them, waits until the
+    # ones before it have run; two that both come there go in the system's
+    # order.
+    HELD_TOGETHER = (
+        frozenset({"swapping SIGINT", "swapping SIGTERM", "swapping SIGHUP"}),
+        frozenset({"closing", "restoring SIGINT", "restoring SIGTERM", "restoring SIGHUP"}),
+    )
+
+    def test_two_signals_at_every_pair_of_steps_are_raised_again_in_the_order_they_came(self) -> None:
+        # One signal at each step could not show the order that the deep
+        # review of #4559 (B2) found reversed, nor one that comes after the
+        # close took the held signals, which ran before them (the #4595 gate).
+        calls: list[int] = []
+        for number in self.originals:
+            signal.signal(number, lambda signum, _frame: calls.append(signum))
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        waiting = self.STEPS.index("waiting")
+        for first_at, first_step in enumerate(self.STEPS):
+            for second_step in self.STEPS[first_at:]:
+                # A signal before the wait ends it before its first look.
+                if second_step == "waiting" and first_at < waiting:
+                    continue
+                if first_step == second_step == "closed":
+                    continue
+                for first, second in ((signal.SIGHUP, signal.SIGINT), (signal.SIGINT, signal.SIGHUP)):
+                    with self.subTest(first=f"{first.name} at {first_step}", second=f"{second.name} at {second_step}"):
+                        calls.clear()
+                        pid_file = self.folder / f"{first_step}-{second_step}-{first.name}"
+                        fds = set(os.listdir("/dev/fd"))
+                        with self.signals_at((first_step, first), (second_step, second)):
+                            self.quiet_block(pid_file, 0.2)
+                        held = any(first_step in steps and second_step in steps for steps in self.HELD_TOGETHER)
+                        expected = sorted((first, second)) if held else [first, second]
+                        self.assertEqual([number.name for number in expected], [signal.Signals(number).name for number in calls])
+                        self.assert_nothing_left(pid_file, fds)
+
+    def test_a_swap_in_that_fails_keeps_the_wakeup_fd_the_script_had(self) -> None:
+        # The deep review of #4559 (follow-up 2): a swap in whose wake pipe
+        # the system refused set the script's wakeup fd to none as it backed
+        # out.
+        theirs = os.pipe()
+        os.set_blocking(theirs[1], False)
+        # Left blocking, which set_wakeup_fd refuses.
+        refused = os.pipe()
+        self.addCleanup(lambda: [os.close(fd) for fd in (*theirs, *refused)])
+        before = signal.set_wakeup_fd(theirs[1])
+        try:
+            with self.assertRaises(ValueError):
+                with child_process.Handlers({signal.SIGHUP: lambda *_: None}, wakeup_fd=refused[1]):
+                    pass
+            self.assertEqual(self.originals[signal.SIGHUP], signal.getsignal(signal.SIGHUP))
+        finally:
+            kept = signal.set_wakeup_fd(before)
+        self.assertEqual(theirs[1], kept)
+
+    def test_two_signals_before_the_stop_kill_the_group_at_once(self) -> None:
+        # The deep review of #4503 (follow-up 3): two signals that came before
+        # the stop began still waited STOP_GRACE_SECONDS.
+        fifo = self.fifo()
+        stubborn = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+
+        def twice(step: str) -> None:
+            if step == "waiting" and not sent:
+                sent.append(step)
+                to_main(signal.SIGINT)
+                to_main(signal.SIGINT)
+
+        sent: list[str] = []
+        with mock.patch.object(child_process, "STOP_GRACE_SECONDS", 10):
+            with self.assertRaises(KeyboardInterrupt):
+                with child_process.started([sys.executable, "-c", stubborn, str(fifo)], stdout=subprocess.PIPE, text=True) as child:
+                    self.watch(read_pid(fifo))
+                    began = time.monotonic()
+                    with mock.patch.object(child_process, "_step_hook", twice):
+                        child.wait(30)
+        self.assertLess(time.monotonic() - began, 2, "the stop waited for its grace")
+        self.assertTrue(gone(child.process.pid))
+
+    def test_a_signal_in_the_middle_of_the_swap_back_leaves_nothing_swapped(self) -> None:
+        # The deep review of #4503 (B1): Ctrl-C right after the script's
+        # SIGINT handler was put back raised in the middle of the swap back,
+        # and left SIGTERM and SIGHUP with the Child, the wake pipe set, and
+        # its two ends open.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        real = signal.signal
+        armed: list[bool] = []
+
+        def then_ctrl_c(signum: int, handler: object) -> object:
+            previous = real(signum, handler)
+            if armed and signum == signal.SIGINT and handler is signal.default_int_handler:
+                armed.clear()
+                to_main(signal.SIGINT)
+            return previous
+
+        fds = set(os.listdir("/dev/fd"))
+        raised = 0
+        with mock.patch.object(signal, "signal", then_ctrl_c):
+            try:
+                with child_process.started(["true"]) as child:
+                    self.assertTrue(child.wait(10))
+                    armed.append(True)
+            except KeyboardInterrupt:
+                raised += 1
+        self.assertEqual([], armed, "the swap back never put SIGINT's handler back")
+        self.assertEqual(1, raised)
+        self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
+        self.assertEqual(-1, signal.set_wakeup_fd(-1), "the wake pipe is still set")
+        self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
+
+    def test_a_pipe_that_a_process_outside_the_group_holds_waits_a_bounded_time_and_a_signal_ends_the_wait(self) -> None:
+        # The deep review of #4410: a second Ctrl-C while the script waited
+        # for a reader that such a pipe held was swallowed.
+        outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(20)"
+        # The child's own stdout is the pipe under test, and the outside
+        # process holds it; the child ends at once, or waits for a signal.
+        holder = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {outside!r}, sys.argv[1]], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL); sys.argv[2] == 'wait' and time.sleep(20)"
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.originals = {number: signal.getsignal(number) for number in self.originals}
+        # With no signal, the read of what is left ends at its bound; with a
+        # signal before it, it does not begin; with one in it, it ends at
+        # once. A long bound shows a read that a signal does not end.
+        cases = (
+            ("end", "end", (), 1),
+            ("a signal in the read", "end", (("draining", signal.SIGINT),), 10),
+            ("a signal before the read", "wait", (("waiting", signal.SIGINT),), 10),
+        )
+        for name, mode, plan, grace in cases:
+            with self.subTest(case=name), mock.patch.object(child_process, "DRAIN_GRACE_SECONDS", grace):
+                fifo = self.fifo(name.replace(" ", "-"))
+                with contextlib.ExitStack() as raised:
+                    if plan:
+                        raised.enter_context(self.assertRaises(KeyboardInterrupt))
+                    with child_process.started([sys.executable, "-c", holder, str(fifo), mode], stdout=subprocess.PIPE, text=True) as child:
+                        output = child.collect("stdout")
+                        # The outside process left the group before any
+                        # signal comes.
+                        outside_pid = self.watch(read_pid(fifo))
+                        began = time.monotonic()
+                        with self.signals_at(*plan):
+                            child.wait(END_SECONDS)
+                            child.finish()
+                waited = time.monotonic() - began
+                self.assertEqual("", output())
+                self.assertLess(waited, grace + 2 if not plan else 2)
+                self.assertTrue(alive(outside_pid))
+                os.kill(outside_pid, signal.SIGKILL)
+                self.assertTrue(gone(outside_pid))
+                self.assertEqual(self.originals, {signum: signal.getsignal(signum) for signum in self.originals})
+
+
+def line_within(process: subprocess.Popen, seconds: float) -> str:
+    """The next line `process` writes, or "" when none comes within
+    `seconds`."""
+    ready, _, _ = select.select([process.stdout], [], [], seconds)
+    return process.stdout.readline() if ready else ""
+
+
+class SnapshotTests(Scratch):
+    """pgso's `repository_copy._extract` reads git's output itself. The deep
+    review of #4503 (B2) found that Ctrl-C, even twice, never ended it when
+    git, or a grandchild that holds its stdout, ignored SIGTERM."""
+
+    CODE = """
+        import pathlib, sys
+        from scripts import child_process
+        from scripts.pgso import repository_copy
+        from scripts.pgso.model import PgsoError
+        from scripts.pgso.runner import cancellation_guard
+        child_process.STOP_GRACE_SECONDS = float(sys.argv[2])
+        child_process._step_hook = lambda step: step == "stopping" and print("stopping", flush=True)
+        folder = pathlib.Path(sys.argv[1])
+        try:
+            with cancellation_guard():
+                repository_copy._extract(folder, "HEAD", folder / "tree")
+        except PgsoError as error:
+            print(error)
+        """
+    GITS = {
+        "git ignores SIGTERM": "trap '' TERM; echo $$ > \"$FX_TEST_FIFO\"; exec sleep 30",
+        "a grandchild that holds stdout ignores SIGTERM": "(trap '' TERM; exec sleep 30) & echo $! > \"$FX_TEST_FIFO\"; wait",
+    }
+
+    def test_ctrl_c_ends_the_snapshot_once_the_stop_has_its_grace_and_twice_at_once(self) -> None:
+        for name, body in self.GITS.items():
+            self.fake("git", body)
+            for count, grace in ((1, 1), (2, 30)):
+                with self.subTest(git=name, ctrl_c=count):
+                    fifo = self.fifo(f"{len(self.pids)}")
+                    with mock.patch.dict(os.environ, {"FX_TEST_FIFO": str(fifo)}):
+                        script = self.script(self.CODE, str(self.folder), str(grace))
+                    pid = self.watch(read_pid(fifo))
+                    began = time.monotonic()
+                    script.send_signal(signal.SIGINT)
+                    if count == 2:
+                        self.assertEqual("stopping\n", line_within(script, END_SECONDS), "the first Ctrl-C did not stop git")
+                        script.send_signal(signal.SIGINT)
+                    try:
+                        output, _ = script.communicate(timeout=END_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        self.fail(f"the snapshot still read after {END_SECONDS} s")
+                    self.assertIn("pipeline cancelled by SIGINT", output)
+                    self.assertLess(time.monotonic() - began, (grace if count == 1 else 0) + 3)
+                    self.assertTrue(gone(pid), "git's group still runs")
+
+    def test_a_snapshot_whose_git_never_ends_fails_at_its_limit(self) -> None:
+        self.fake("git", "exec sleep 30")
+        began = time.monotonic()
+        script = self.script(self.CODE.replace("try:", "repository_copy.GIT_TIMEOUT_S = 0.5\n        try:"), str(self.folder), "1")
+        try:
+            output, _ = script.communicate(timeout=END_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the snapshot still read after {END_SECONDS} s")
+        self.assertIn("did not end within its time limit", output)
+        self.assertLess(time.monotonic() - began, 0.5 + 1 + 3)
 
 
 class TimeLimitTests(Scratch):
+    def test_a_gh_whose_reason_is_not_utf8_keeps_it(self) -> None:
+        self.fake("gh", r"printf 'HTTP 401: Bad \377credentials\n' >&2; exit 4")
+        with self.assertRaises(fuzz_nightly.FuzzNightlyError) as raised:
+            fuzz_nightly.run_gh(["issue", "list"], None)
+        self.assertEqual("gh issue failed with status 4: HTTP 401: Bad \udcffcredentials", str(raised.exception))
+        self.assertEqual("gh issue failed with status 4: HTTP 401: Bad \\xffcredentials", display(str(raised.exception)))
+
+    def test_a_wait_and_a_stream_refuse_a_time_that_is_not_some_seconds(self) -> None:
+        # The deep review of #4503 (follow-up 2).
+        with child_process.started(["true"], stdout=subprocess.PIPE) as child:
+            for seconds in (None, True, -1, float("nan"), float("inf")):
+                with self.subTest(wait=seconds), self.assertRaises(ValueError):
+                    child.wait(seconds)
+            for seconds in (None, 0, -1, float("nan"), float("inf")):
+                with self.subTest(stream=seconds), self.assertRaises(ValueError):
+                    child.stream("stdout", seconds)
+            # Zero looks without a wait.
+            self.assertTrue(child.wait(10))
+            self.assertTrue(child.wait(0))
+
+    def test_a_stream_ends_at_its_limit_while_the_child_writes_all_the_time(self) -> None:
+        # The deep review of #4559 (B1): a pipe that stayed readable was read
+        # past the limit, 1.50 s against 0.25 s.
+        with child_process.started(["yes"], stdout=subprocess.PIPE) as child:
+            stream = child.stream("stdout", 0.25)
+            began = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "did not end within its time limit"):
+                while time.monotonic() - began < 5:
+                    stream.read(4096)
+                    # A reader slower than the child, as tarfile writing to
+                    # disk is slower than git archive: `yes` fills the pipe
+                    # again, so it is readable at every look.
+                    time.sleep(0.01)
+            self.assertLess(time.monotonic() - began, 0.25 + 1)
+
+    def test_a_poll_sees_a_child_that_has_ended(self) -> None:
+        with child_process.started(["true"]) as child:
+            # Waits for the child to end and leaves it for the Child to reap.
+            os.waitid(os.P_PID, child.process.pid, os.WEXITED | os.WNOWAIT)
+            self.assertTrue(child.wait(0))
+
+    def test_every_time_limit_option_takes_only_some_seconds(self) -> None:
+        # The deep review of #4559 (follow-up 1): pgso's measure and
+        # fuzz_nightly's options took NaN and infinity.
+        for text in ("0", "-1", "nan", "inf", "x"):
+            with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
+                child_process.time_limit_option(text)
+        self.assertEqual(1.5, child_process.time_limit_option("1.5"))
+        for option in ("--budget-seconds", "--round-timeout-seconds"):
+            for text in ("0", "nan", "inf"):
+                with self.subTest(option=option, text=text), contextlib.redirect_stderr(io.StringIO()) as shown, self.assertRaises(SystemExit):
+                    fuzz_nightly.main(["run", "--target", "t", "--out", str(self.folder), option, text])
+                self.assertIn("a time limit must be some seconds", shown.getvalue())
+        for text in ("0", "nan", "inf"):
+            arguments = ["measure", "--candidate-dir", "c", "--output-dir", "o", "--kind", "startup", "--name", "n", "--timeout-seconds", text]
+            with self.subTest(measure=text), contextlib.redirect_stderr(io.StringIO()) as shown, self.assertRaises(SystemExit):
+                distributed._parser().parse_args(arguments)
+            self.assertIn("a time limit must be some seconds", shown.getvalue())
+
     def test_check_boundaries_fails_when_git_does_not_end(self) -> None:
         self.fake("git", "exec sleep 20")
         with mock.patch.object(check_boundaries, "GIT_SECONDS", 0.5):
@@ -364,6 +1038,26 @@ class OneWayTests(unittest.TestCase):
         ).encode()
         self.assertEqual(
             ["x.py:5: subprocess.check_output", "x.py:8: subprocess.run", "x.py:9: os.posix_spawn"],
+            sorted(starts(source, "x.py"), key=lambda line: int(line.split(":")[1])),
+        )
+
+    def test_the_check_finds_a_wildcard_import_and_a_submodule(self) -> None:
+        # The deep review of #4410: a wildcard import of subprocess and the
+        # asyncio.subprocess module were not found.
+        source = textwrap.dedent(
+            """
+            from subprocess import *
+            import asyncio.subprocess as asp
+            import asyncio.subprocess
+            from asyncio import subprocess as sub
+            asp.create_subprocess_exec("true")
+            asyncio.subprocess.create_subprocess_shell("true")
+            sub.create_subprocess_exec("true")
+            asyncio.subprocess.PIPE
+            """
+        ).encode()
+        self.assertEqual(
+            ["x.py:2: subprocess.*", "x.py:6: asyncio.subprocess.create_subprocess_exec", "x.py:7: asyncio.subprocess.create_subprocess_shell", "x.py:8: asyncio.subprocess.create_subprocess_exec"],
             sorted(starts(source, "x.py"), key=lambda line: int(line.split(":")[1])),
         )
 

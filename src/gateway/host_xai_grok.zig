@@ -8,7 +8,6 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const responses_protocol = @import("responses_protocol.zig");
-const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
 const xai_grok = @import("xai_grok.zig");
@@ -92,7 +91,8 @@ fn buildRequest(_: ?*anyopaque, alloc: Allocator, request: stream_provider.Reque
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
     if (host_stream.deadlineExpired(request.deadline)) return error.Timeout;
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    if (!xai_grok.acceptsCredential(request.credential)) {
+    // The host adds the account's token and id, so a direct lease would go out with neither.
+    if (request.credential.credentialSource() != .host_managed) {
         return stream_provider.failResult(error.GrokSubscriptionCredentialRequired);
     }
     // The model travels in a header too.
@@ -118,14 +118,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0 .. extra.len + 1], payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-        return .{ .failed = .{
-            .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body),
-            .http_status = opened.status,
-            .detail = body,
-            .retry_after_seconds = opened.retry_after_seconds,
-            .ownership = .owned,
-        } };
+        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
@@ -208,6 +201,37 @@ test "host Grok stream returns the error body of a rejected request" {
     try std.testing.expectEqualStrings("{\"error\":\"token expired\"}", result.failed.detail.?);
     try std.testing.expectEqual(@as(usize, 0), fake.consumed);
     try std.testing.expectEqual(fake.calls, fake.closed);
+}
+
+test "host Grok stream refuses a direct Grok lease before it opens a request" {
+    // The host adds the account's token and id, so a direct lease would go out
+    // with neither. Its token never reaches a request, so no refusal can quote it.
+    var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 401, .body = "{\"error\":\"token SECRET_MARK was refused\"}" }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription } };
+    try std.testing.expectError(
+        error.GrokSubscriptionCredentialRequired,
+        provider(&context).stream(std.testing.allocator, fake.request(lease)),
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "host Grok stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The marker is not the token, so only wipes keep it out of freed blocks.
+    for (FakeTransport.quoting_refusals) |refusal| {
+        var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{refusal} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+        // The detail keeps the body's own text; every other block went back wiped.
+        try scan.expectWiped();
+    }
 }
 
 test "host Grok stream refuses a Gateway credential and a header-unsafe model without sending" {

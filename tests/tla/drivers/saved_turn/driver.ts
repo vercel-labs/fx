@@ -22,13 +22,13 @@
 //   --self-check   the built binary, which must be ACCEPTED by the design in every
 //                  scenario, and REJECTED by the old model in the order-sensitive
 //                  ones
-//   --planted      a binary that has the bug (FX_BIN, such as one built before the
+//   --planted      a binary that has the bug (FX_TLA_BIN, such as one built before the
 //                  change), which the design must REJECT in the order-sensitive
 //                  scenarios, where the old model ACCEPTS it
 //
 // Usage (from the repository root, after zig build):
 //   bun tests/tla/drivers/saved_turn/driver.ts --self-check
-//   FX_BIN=/path/to/older/fx bun tests/tla/drivers/saved_turn/driver.ts --planted
+//   FX_TLA_BIN=/path/to/older/fx bun tests/tla/drivers/saved_turn/driver.ts --planted
 //
 // Exit codes: 0 every verdict as expected, 1 a verdict that is not, 2 a
 // toolchain, build, or harness failure.

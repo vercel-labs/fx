@@ -145,9 +145,12 @@ import argparse
 import bisect
 import ctypes as C
 import json
+import os
 import pathlib
 import re
 import sys
+import zlib
+from collections.abc import Callable
 
 OUT_OF_LINE_HELPERS = (
     r"mem\.Allocator\.free(?:__func_\d+)?",
@@ -180,6 +183,8 @@ OVERLAY_MAX_NONZERO_SHARE = 0.25
 OVERLAY_GUARD_BYTES = 64
 OVERLAY_MAX_ALIGN = 16
 OVERLAY_BLOB = b"pgso.overlaid_constants"
+INFLATE_ONCE_SYMBOL = b"__pgso_inflate_once"
+COMPRESS_MIN_SAVINGS_BYTES = 128
 # zero-fill-globals: writable globals at least this large whose nonzero
 # defined bytes fit in ZERO_FILL_MAX_STORED_BYTES move to zero-fill.
 ZERO_FILL_MIN_BYTES = 4096
@@ -203,6 +208,8 @@ FUNCTION_INDEX = 0xFFFFFFFF
 GET_ELEMENT_PTR = 29
 PTR_TO_INT, INT_TO_PTR = 39, 40
 GLOBAL_UNNAMED_ADDR = 2
+ATOMIC_ORDERING_ACQUIRE = 4
+INT_EQ = 32
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 OUTLINED_PREFIX = "outlined_ir_func"
 
@@ -239,6 +246,7 @@ class _Skip(Exception):
 
 class Llvm:
     def __init__(self, library: pathlib.Path) -> None:
+        self.library = library
         self.lib = C.CDLL(str(library))
         f = self._fn
         self.ContextCreate = f("LLVMContextCreate", P)
@@ -370,6 +378,10 @@ class Llvm:
         self.BuildLoad2 = f("LLVMBuildLoad2", P, P, P, P, C.c_char_p)
         self.BuildSub = f("LLVMBuildSub", P, P, P, P, C.c_char_p)
         self.BuildRet = f("LLVMBuildRet", P, P, P)
+        self.BuildBr = f("LLVMBuildBr", P, P, P)
+        self.BuildCondBr = f("LLVMBuildCondBr", P, P, P, P, P)
+        self.SetOrdering = f("LLVMSetOrdering", None, P, C.c_int)
+        self.VoidTy = f("LLVMVoidTypeInContext", P, P)
         self.PositionAtEnd = f("LLVMPositionBuilderAtEnd", None, P, P)
         self.AppendBlock = f("LLVMAppendBasicBlockInContext", P, P, P, C.c_char_p)
         self.AddFunction = f("LLVMAddFunction", P, P, C.c_char_p, P)
@@ -412,7 +424,12 @@ class Llvm:
         self.DeleteFunction = f("LLVMDeleteFunction", None, P)
 
     def _fn(self, name, res, *args):
-        fn = getattr(self.lib, name)
+        # A library that is not libLLVM, or an LLVM without this function,
+        # has no such symbol; say so, not with a traceback.
+        try:
+            fn = getattr(self.lib, name)
+        except AttributeError as error:
+            raise PassError(f"{self.library} has no {name}; it is not the libLLVM this pass needs") from error
         fn.restype = res
         fn.argtypes = list(args)
         return fn
@@ -420,14 +437,14 @@ class Llvm:
     def load(self, path: pathlib.Path):
         ctx = self.ContextCreate()
         buf, msg, mod = P(), C.c_char_p(), P()
-        if self.CreateMemBuf(str(path).encode(), C.byref(buf), C.byref(msg)):
+        if self.CreateMemBuf(os.fsencode(path), C.byref(buf), C.byref(msg)):
             raise PassError(f"cannot read {path}")
         if self.ParseBC(ctx, buf, C.byref(mod)):
             raise PassError(f"cannot parse bitcode {path}")
         return ctx, mod
 
     def save(self, mod, path: pathlib.Path) -> None:
-        if self.WriteBC(mod, str(path).encode()):
+        if self.WriteBC(mod, os.fsencode(path)):
             raise PassError(f"cannot write bitcode {path}")
 
     def name(self, value) -> str:
@@ -803,6 +820,115 @@ def _pack(members: list) -> tuple[bytearray, list[int]]:
     return blob, offsets
 
 
+def _resolve_inflate_once(llvm: Llvm, mod):
+    """Returns `(fn, alias_or_none)` for `__pgso_inflate_once` (directly or
+    through Zig's export alias) if defined in `mod`, else `(None, None)`."""
+    fn = llvm.GetNamedFunction(mod, INFLATE_ONCE_SYMBOL)
+    if fn and not llvm.IsDeclaration(fn):
+        return fn, None
+    alias = llvm.GetNamedAlias(mod, INFLATE_ONCE_SYMBOL, len(INFLATE_ONCE_SYMBOL))
+    if alias:
+        target = llvm.AliasTarget(alias)
+        if target and llvm.IsAFunction(target) and not llvm.IsDeclaration(target):
+            return target, alias
+    return None, None
+
+
+def _find_inflate_once(llvm: Llvm, ctx, mod):
+    """Returns `(fn, fn_type)` for `__pgso_inflate_once` if defined in `mod`
+    with its expected 5-argument C signature, else `None`."""
+    fn, _ = _resolve_inflate_once(llvm, mod)
+    if not fn or llvm.CountParams(fn) != 5:
+        return None
+    ptr, i64 = llvm.PointerType(ctx, 0), llvm.Int64Ty(ctx)
+    fn_type = llvm.FunctionType(llvm.VoidTy(ctx), (P * 5)(ptr, ptr, i64, ptr, i64), 5, 0)
+    return fn, fn_type
+
+
+def _mark_inflate_once_cold(llvm: Llvm, ctx, mod) -> None:
+    """Marks `__pgso_inflate_once`'s implementation `minsize`/`optsize`/`cold`
+    while keeping its external linkage intact so `public-symbols-before` and
+    `public-symbols-after` match across the IR pass pipeline."""
+    fn, _ = _resolve_inflate_once(llvm, mod)
+    if not fn:
+        return
+    for attribute in ("minsize", "optsize", "cold"):
+        llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
+
+
+def _emit_compressed_blob(
+    llvm: Llvm,
+    ctx,
+    mod,
+    raw: bytes,
+    compressed: bytes,
+    buf_name: bytes,
+    z_name: bytes,
+    state_name: bytes,
+    align: int,
+    unnamed_buf: bool = False,
+):
+    """Creates a zero-initialized `.bss` destination buffer, its raw-deflate
+    compressed rodata payload, and its 1-byte atomic state flag."""
+    i8 = llvm.Int8Ty(ctx)
+    buf_ty = llvm.ArrayType2(i8, len(raw))
+    buf = llvm.AddGlobal(mod, buf_ty, buf_name)
+    llvm.SetInitializer(buf, llvm.ConstNull(buf_ty))
+    llvm.SetLinkage(buf, INTERNAL_LINKAGE)
+    llvm.SetAlignment(buf, align)
+    if unnamed_buf:
+        llvm.SetUnnamedAddress(buf, GLOBAL_UNNAMED_ADDR)
+
+    z_glob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(compressed)), z_name)
+    llvm.SetInitializer(z_glob, llvm.ConstString(ctx, compressed, len(compressed), 1))
+    llvm.SetGlobalConstant(z_glob, 1)
+    llvm.SetLinkage(z_glob, INTERNAL_LINKAGE)
+    llvm.SetUnnamedAddress(z_glob, GLOBAL_UNNAMED_ADDR)
+    llvm.SetAlignment(z_glob, 1)
+
+    state = llvm.AddGlobal(mod, i8, state_name)
+    llvm.SetInitializer(state, llvm.ConstInt(i8, 0, 0))
+    llvm.SetLinkage(state, INTERNAL_LINKAGE)
+    llvm.SetAlignment(state, 1)
+    return buf, z_glob, state
+
+
+def _emit_inflate_guard(
+    llvm: Llvm,
+    ctx,
+    builder,
+    fn,
+    inflate_fn,
+    inflate_fn_type,
+    state_glob,
+    buf_glob,
+    raw_len: int,
+    z_glob,
+    z_len: int,
+    ready_block,
+) -> None:
+    """Emits an acquire-load fast path and cold `__pgso_inflate_once` call
+    branching to `ready_block`."""
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    inflate_block = llvm.AppendBlock(ctx, fn, b"inflate")
+    state_val = llvm.BuildLoad2(builder, i8, state_glob, b"")
+    llvm.SetAlignment(state_val, 1)
+    llvm.SetOrdering(state_val, ATOMIC_ORDERING_ACQUIRE)
+    ready = llvm.BuildICmp(builder, INT_EQ, state_val, llvm.ConstInt(i8, 2, 0), b"")
+    llvm.BuildCondBr(builder, ready, ready_block, inflate_block)
+
+    llvm.PositionAtEnd(builder, inflate_block)
+    args = (P * 5)(
+        state_glob,
+        buf_glob,
+        llvm.ConstInt(i64, raw_len, 0),
+        z_glob,
+        llvm.ConstInt(i64, z_len, 0),
+    )
+    llvm.BuildCall2(builder, inflate_fn_type, inflate_fn, args, 5, b"")
+    llvm.BuildBr(builder, ready_block)
+
+
 def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
@@ -816,10 +942,10 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
         "blob_bytes": 0,
     }
     if members:
-        blob_bytes, offsets = _pack(members)
-        summary["blob_bytes"] = len(blob_bytes)
-        blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob_bytes)), OVERLAY_BLOB)
-        llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(blob_bytes), len(blob_bytes), 1))
+        packed, offsets = _pack(members)
+        summary["blob_bytes"] = len(packed)
+        blob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(packed)), OVERLAY_BLOB)
+        llvm.SetInitializer(blob, llvm.ConstString(ctx, bytes(packed), len(packed), 1))
         llvm.SetGlobalConstant(blob, 1)
         llvm.SetLinkage(blob, INTERNAL_LINKAGE)
         llvm.SetUnnamedAddress(blob, GLOBAL_UNNAMED_ADDR)
@@ -1232,7 +1358,10 @@ def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     """`pgso.error_name(index)` returns the same (pointer, length) pair as the
     table entry. The names share one blob, each still NUL-terminated, and an
-    entry's length is the distance to the next name minus its NUL."""
+    entry's length is the distance to the next name minus its NUL. When
+    `__pgso_inflate_once` is linked in the module and raw deflate shrinks the
+    blob enough to pay for the helper, the blob lives compressed in rodata and
+    inflates lazily once into zero-filled `.bss` on first cold use."""
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     blob = b"".join(name + b"\x00" for name in names)
     offsets = [0]
@@ -1242,12 +1371,44 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     values = (P * len(offsets))(*[llvm.ConstInt(width, offset, 0) for offset in offsets])
     offset_table = llvm.AddGlobal(mod, llvm.ArrayType2(width, len(offsets)), b"pgso.error_name_offsets")
     llvm.SetInitializer(offset_table, llvm.ConstArray2(width, values, len(offsets)))
-    blob_global = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob)), b"pgso.error_names")
-    llvm.SetInitializer(blob_global, llvm.ConstString(ctx, blob, len(blob), 1))
-    for glob in (offset_table, blob_global):
-        llvm.SetGlobalConstant(glob, 1)
-        llvm.SetLinkage(glob, INTERNAL_LINKAGE)
-        llvm.SetUnnamedAddress(glob, GLOBAL_UNNAMED_ADDR)
+    llvm.SetGlobalConstant(offset_table, 1)
+    llvm.SetLinkage(offset_table, INTERNAL_LINKAGE)
+    llvm.SetUnnamedAddress(offset_table, GLOBAL_UNNAMED_ADDR)
+
+    inflate = _find_inflate_once(llvm, ctx, mod)
+    compressed = zlib.compress(blob, level=9, wbits=-15) if inflate is not None else None
+    use_compressed = (
+        inflate is not None
+        and compressed is not None
+        and len(compressed) + COMPRESS_MIN_SAVINGS_BYTES <= len(blob)
+    )
+    if use_compressed:
+        blob_global, z_global, state_global = _emit_compressed_blob(
+            llvm,
+            ctx,
+            mod,
+            blob,
+            compressed,
+            b"pgso.error_names",
+            b"pgso.error_names.z",
+            b"pgso.error_names.state",
+            1,
+            unnamed_buf=False,
+        )
+        blob_info = {
+            "compressed": True,
+            "raw_blob_bytes": len(blob),
+            "compressed_blob_bytes": len(compressed),
+            "saved_blob_bytes": len(blob) - len(compressed),
+        }
+    else:
+        blob_global = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(blob)), b"pgso.error_names")
+        llvm.SetInitializer(blob_global, llvm.ConstString(ctx, blob, len(blob), 1))
+        llvm.SetGlobalConstant(blob_global, 1)
+        llvm.SetLinkage(blob_global, INTERNAL_LINKAGE)
+        llvm.SetUnnamedAddress(blob_global, GLOBAL_UNNAMED_ADDR)
+        z_global = state_global = None
+        blob_info = {}
 
     pointer = llvm.PointerType(ctx, 0)
     pair = llvm.StructType(ctx, (P * 2)(pointer, i64), 2, 0)
@@ -1257,7 +1418,25 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     for attribute in ("noinline", "minsize", "optsize", "nounwind"):
         llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, llvm.kind(attribute), 0))
     builder = llvm.CreateBuilder(ctx)
-    llvm.PositionAtEnd(builder, llvm.AppendBlock(ctx, fn, b"entry"))
+    entry_bb = llvm.AppendBlock(ctx, fn, b"entry")
+    llvm.PositionAtEnd(builder, entry_bb)
+    if use_compressed:
+        lookup_bb = llvm.AppendBlock(ctx, fn, b"lookup")
+        _emit_inflate_guard(
+            llvm,
+            ctx,
+            builder,
+            fn,
+            inflate[0],
+            inflate[1],
+            state_global,
+            blob_global,
+            len(blob),
+            z_global,
+            len(compressed),
+            lookup_bb,
+        )
+        llvm.PositionAtEnd(builder, lookup_bb)
     index = llvm.GetParam(fn, 0)
     start_at = llvm.BuildGEP2(builder, width, offset_table, (P * 1)(index), 1, b"")
     end_at = llvm.BuildGEP2(builder, width, start_at, (P * 1)(llvm.ConstInt(i64, 1, 0)), 1, b"")
@@ -1268,7 +1447,7 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     result = llvm.BuildInsertValue(builder, llvm.GetPoison(pair), name, 0, b"")
     result = llvm.BuildInsertValue(builder, result, length, 1, b"")
     llvm.BuildRet(builder, result)
-    return fn, fn_type
+    return fn, fn_type, blob_info
 
 
 def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
@@ -1620,7 +1799,9 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         summary["skipped"] = str(reason)
         return summary
 
-    fn, fn_type = _error_name_function(llvm, ctx, mod, names)
+    fn, fn_type, blob_info = _error_name_function(llvm, ctx, mod, names)
+    summary.update(blob_info)
+    _mark_inflate_once_cold(llvm, ctx, mod)
     builder = llvm.CreateBuilder(ctx)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     pair = llvm.StructType(ctx, (P * 2)(llvm.PointerType(ctx, 0), i64), 2, 0)
@@ -2067,8 +2248,18 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return {"pass": "minsize-functions", "defined_functions": len(defined), "minsize_functions": len(small)}
 
 
+def _function_names(functions: pathlib.Path) -> set[str]:
+    """The function names listed in `functions`, one to a line. A file that is
+    not UTF-8 is a PassError, which main reports, not a traceback."""
+    try:
+        text = functions.read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise PassError(f"{functions} is not UTF-8: {error}") from error
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
 def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    names = _function_names(functions)
     ctx, mod = llvm.load(source)
     marked = 0
     fn = llvm.FirstFunction(mod)
@@ -2084,7 +2275,7 @@ def no_outline(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions
 
 
 def opt_size(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = {line.strip() for line in functions.read_text(encoding="utf-8").splitlines() if line.strip()}
+    names = _function_names(functions)
     ctx, mod = llvm.load(source)
     optsize = llvm.kind("optsize")
     marked = 0
@@ -2424,6 +2615,21 @@ def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -
     }
 
 
+def _display_rule() -> Callable[[str], str]:
+    """The rule for showing outside text on one line, `zig_imports.display`.
+    The error names outside text, such as the --libllvm path, and the pipeline
+    copies this script's stderr to the terminal as it comes, so a line break
+    in it must not start a line of its own. The script runs by its path, so it
+    finds the `scripts` package from its own place, and only on the error
+    path, which keeps a normal run's imports as they are."""
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.zig_imports import display
+
+    return display
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -2488,7 +2694,8 @@ def main(argv: list[str] | None = None) -> int:
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:
-        sys.stderr.write(f"ir_size: {error}\n")
+        display = _display_rule()
+        sys.stderr.write(f"ir_size: {display(str(error))}\n")
         return 1
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
     return 0

@@ -47,8 +47,9 @@ fn writeOneLine(w: *std.Io.Writer, json: []const u8) !void {
     try w.writeAll(rest);
 }
 
+/// The codes fx answers with. A code that ACP's schema defines keeps ACP's
+/// meaning, and its name is ACP's title.
 pub const ErrorCode = struct {
-    pub const request_frame_too_large: i64 = -32000;
     pub const parse_error: i64 = -32700;
     pub const invalid_request: i64 = -32600;
     pub const method_not_found: i64 = -32601;
@@ -106,6 +107,9 @@ pub const RpcError = struct {
         model: ?[]const u8 = null,
         capability: ?[]const u8 = null,
     } = null,
+    /// The process that holds a busy session, written as
+    /// `data._meta.fx.holderPid` beside any `data` fields.
+    holder_pid: ?i64 = null,
 };
 
 /// What parseFrame makes of one line: a message to dispatch, or a frame that the
@@ -317,16 +321,23 @@ pub const Writer = struct {
                     try w.print("{d}", .{response.err.code});
                     try w.writeAll(",\"message\":");
                     try writeJsonStr(response.err.message, w);
-                    if (response.err.data) |data| {
-                        try w.writeAll(",\"data\":{\"code\":");
-                        try writeJsonStr(data.code, w);
-                        if (data.model) |model| {
-                            try w.writeAll(",\"model\":");
-                            try writeJsonStr(model, w);
+                    if (response.err.data != null or response.err.holder_pid != null) {
+                        try w.writeAll(",\"data\":{");
+                        if (response.err.data) |data| {
+                            try w.writeAll("\"code\":");
+                            try writeJsonStr(data.code, w);
+                            if (data.model) |model| {
+                                try w.writeAll(",\"model\":");
+                                try writeJsonStr(model, w);
+                            }
+                            if (data.capability) |capability| {
+                                try w.writeAll(",\"capability\":");
+                                try writeJsonStr(capability, w);
+                            }
                         }
-                        if (data.capability) |capability| {
-                            try w.writeAll(",\"capability\":");
-                            try writeJsonStr(capability, w);
+                        if (response.err.holder_pid) |pid| {
+                            if (response.err.data != null) try w.writeByte(',');
+                            try w.print("\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}", .{pid});
                         }
                         try w.writeByte('}');
                     }
@@ -636,6 +647,30 @@ const ChunkedTestSource = struct {
 test "the crash-loop error code is an implementation-defined server error, not invalid params" {
     try std.testing.expect(ErrorCode.crash_loop >= -32099 and ErrorCode.crash_loop <= -32000);
     try std.testing.expect(ErrorCode.crash_loop != ErrorCode.invalid_params);
+}
+
+test "an error code that ACP defines means in fx what ACP names it, and no two fx names share a code" {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, @embedFile("../protocol/spec/acp/v1/schema.json"), .{});
+    defer parsed.deinit();
+    const defined = parsed.value.object.get("$defs").?.object.get("ErrorCode").?.object.get("anyOf").?.array.items;
+    const fx_names = comptime std.meta.declarations(ErrorCode);
+    var codes: [fx_names.len]i64 = undefined;
+    inline for (fx_names, 0..) |fx_name, index| {
+        const code: i64 = @field(ErrorCode, fx_name);
+        for (codes[0..index]) |earlier| try std.testing.expect(earlier != code);
+        codes[index] = code;
+        for (defined) |entry| {
+            const value = entry.object.get("const") orelse continue;
+            if (value.integer != code) continue;
+            // ACP's title in snake case, such as `invalid_request` for "Invalid request".
+            const title = entry.object.get("title").?.string;
+            var name_buf: [64]u8 = undefined;
+            const name = name_buf[0..title.len];
+            for (title, name) |char, *out| out.* = if (char == ' ') '_' else std.ascii.toLower(char);
+            try std.testing.expectEqualStrings(name, fx_name);
+        }
+    }
 }
 
 test "Reader accepts an exact fragmented frame" {
@@ -951,6 +986,32 @@ test "Writer Frame formats protocol lines" {
         } }).write(&out.writer);
         try std.testing.expectEqualStrings(
             "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32001,\"message\":\"This turn crashed fx three times, so fx stopped it. Send a message to go on.\",\"data\":{\"code\":\"crash_loop\"}}}\n",
+            out.writer.buffered(),
+        );
+    }
+
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try (Writer.Frame{ .error_response = .{
+            .id = .{ .integer = 9 },
+            .err = .{ .code = ErrorCode.internal_error, .message = "Session is busy", .holder_pid = 4242 },
+        } }).write(&out.writer);
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{\"_meta\":{\"fx\":{\"holderPid\":4242}}}}}\n",
+            out.writer.buffered(),
+        );
+    }
+
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try (Writer.Frame{ .error_response = .{
+            .id = .{ .integer = 10 },
+            .err = .{ .code = ErrorCode.internal_error, .message = "Session is busy", .data = .{ .code = "busy" }, .holder_pid = 7 },
+        } }).write(&out.writer);
+        try std.testing.expectEqualStrings(
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"error\":{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{\"code\":\"busy\",\"_meta\":{\"fx\":{\"holderPid\":7}}}}}\n",
             out.writer.buffered(),
         );
     }

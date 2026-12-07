@@ -27,6 +27,22 @@ pub const max_history_turns: usize = 8;
 /// instance or another subagent started.
 pub const Role = enum { instance, subagent };
 
+/// A cancel whose "Cancelled" waits until the turn's durable cancel mark is
+/// synced, or the turn's own end is saved (D108,
+/// `tests/tla/recovery/Resume.tla` ShownCancelKept): the turn it cancelled,
+/// and where its "Cancelling…" shows.
+pub const CancelNotice = struct {
+    turn_id: u64,
+    shown_on: enum {
+        /// A line of its own, after the turn's text.
+        line,
+        /// The turn's running tools' rows.
+        tool_rows,
+        /// The question the turn waited on, as its resolution.
+        question,
+    },
+};
+
 pub const Agent = struct {
     /// The app that owns this agent, opaque because this folder never
     /// imports the app. Set when the app creates the agent; null for the
@@ -37,6 +53,8 @@ pub const Agent = struct {
     worker_thread: ?std.Thread = null,
     worker: worker_runtime.WorkerRuntime = .{},
     stream: types.StreamState = .{},
+    /// The cancel whose transcript still says "Cancelling…", or null.
+    cancel_notice: ?CancelNotice = null,
     approval_prompt: approval_prompt.ApprovalPrompt = .{},
     question_prompt: question_prompt.QuestionPrompt = .{},
     /// The card a view shows for a wait only the person can continue, while
