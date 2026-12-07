@@ -34,6 +34,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const picker_state = @import("../input/picker_state.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const types = @import("../shared/types.zig");
+const wait = @import("../wait/wait.zig");
 
 fn oauthAuthEnabled(comptime App: type) bool {
     return runtime_profile.allows(App, .native_auth) or
@@ -396,8 +397,9 @@ test "a loaded team list says when no team can serve and no sign-in can help" {
     try std.testing.expectEqual(@as(?[]u8, null), try noUsableTeamText(alloc, &.{}));
 }
 
-pub const PendingPromptCredentialReadiness = enum {
-    pending,
+pub const PendingPromptCredentialReadiness = union(enum) {
+    /// Not ready yet: the prompt waits, and the activity row says for what.
+    pending: wait.Name,
     current,
     rejected,
 };
@@ -3131,9 +3133,9 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
-            if (startupCredentialPending(app)) return .pending;
+            if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
             if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .pending;
+                if (app.auth.providerPreparationPending()) return .{ .pending = .switching_provider };
             }
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
@@ -3149,12 +3151,12 @@ pub fn Runtime(comptime App: type) type {
             switch (refresh) {
                 .idle => {
                     return switch (app.auth.beginPromptCredentialRefresh()) {
-                        .started, .pending => .pending,
+                        .started, .pending => .{ .pending = .refreshing_sign_in },
                         .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
                         .failed => return refreshTaskUnavailable(app, agent),
                     };
                 },
-                .pending => return .pending,
+                .pending => return .{ .pending = .refreshing_sign_in },
                 .failed => |failure| {
                     _ = try recoverCredentialFailure(app, agent, failure.source, failure.err);
                     return .rejected;
@@ -3164,7 +3166,7 @@ pub fn Runtime(comptime App: type) type {
                     defer owned.deinit(app.alloc);
                     const change = app.auth.adoptPreparedCredential(app.alloc, &owned);
                     applyCredentialRefreshChange(app, change);
-                    return if (app.auth.gatewayCredential() != null) .current else .pending;
+                    return if (app.auth.gatewayCredential() != null) .current else .{ .pending = .refreshing_sign_in };
                 },
             }
         }
@@ -3173,9 +3175,9 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
-            if (startupCredentialPending(app)) return .pending;
+            if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
             if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .pending;
+                if (app.auth.providerPreparationPending()) return .{ .pending = .switching_provider };
             }
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
@@ -3196,7 +3198,7 @@ pub fn Runtime(comptime App: type) type {
             }
             app.auth.cancelPromptCredentialRefresh();
             return switch (app.auth.beginPromptCredentialRefresh()) {
-                .started, .pending => .pending,
+                .started, .pending => .{ .pending = .refreshing_sign_in },
                 .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
                 .failed => refreshTaskUnavailable(app, agent),
             };
@@ -3963,6 +3965,11 @@ const TestAuth = struct {
     inventory_refresh_fails: bool = false,
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
+    provider_preparation_pending: bool = false,
+
+    pub fn providerPreparationPending(self: *const TestAuth) bool {
+        return self.provider_preparation_pending;
+    }
 
     fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
         for (&self.revocation_outcomes) |*slot| {
@@ -5522,7 +5529,7 @@ test "retrying a refreshable source after a non-retryable failure refreshes in t
         app.auth.prompt_refresh_start = .started;
 
         try std.testing.expectEqual(
-            PendingPromptCredentialReadiness.pending,
+            PendingPromptCredentialReadiness{ .pending = .refreshing_sign_in },
             try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()),
         );
         try std.testing.expectEqual(@as(usize, 0), app.auth.refresh_count);
@@ -5636,14 +5643,28 @@ const StartupCredentialApp = struct {
     }
 };
 
+test "a prompt waits while a provider switch the person started prepares its sign-in" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.active_source = null;
+    app.auth.provider_preparation_pending = true;
+
+    const switching: PendingPromptCredentialReadiness = .{ .pending = .switching_provider };
+    try std.testing.expectEqual(switching, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expect(!app.auth.picker_opened);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+}
+
 test "prompts wait while the launch credential is still loading" {
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.active_source = null;
     app.auth.startup_pending = true;
 
-    try std.testing.expectEqual(PendingPromptCredentialReadiness.pending, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
-    try std.testing.expectEqual(PendingPromptCredentialReadiness.pending, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+    const reading: PendingPromptCredentialReadiness = .{ .pending = .reading_keychain };
+    try std.testing.expectEqual(reading, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expectEqual(reading, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
     try std.testing.expect(!app.auth.picker_opened);
     try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
 }
