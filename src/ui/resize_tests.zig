@@ -11218,8 +11218,8 @@ test "a resumed history fill keeps its laws for fuzzed histories and steps" {
     });
 }
 
-test "the resumed history fill's saved inputs are slices" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").resumed_history_fill);
+test "every saved input of the resumed_history_fill fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").resumed_history_fill, resumed_history_fill_buffer_bytes);
 }
 
 /// The bytes one fuzzed fill reads in order; reads past the end give zeros.
@@ -11429,6 +11429,10 @@ fn dumpFillScreen(screen: *FillScrollback, live: *const FillLive) !void {
     }
 }
 
+/// The most bytes of an input that `fuzzResumedHistoryFill` reads. A saved input past it
+/// reads as empty.
+const resumed_history_fill_buffer_bytes = 512;
+
 /// One fuzzed resumed history fill over the real transcript runtime, as
 /// `tests/tla/flow_ledger/FlowLedger.tla` models it. The bytes pick the
 /// terminal's size, the byte budget of one history slice, and a history of
@@ -11454,7 +11458,7 @@ fn dumpFillScreen(screen: *FillScrollback, live: *const FillLive) !void {
 /// screen equal the store's flow fed to a fresh terminal, and every marker
 /// shows exactly once, in order.
 fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [resumed_history_fill_buffer_bytes]u8 = undefined;
     var in = FillBytes{ .bytes = buffer[0..smith.slice(&buffer)] };
     const alloc = std.testing.allocator;
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
