@@ -7,6 +7,7 @@ import os
 import pathlib
 import shutil
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -593,6 +594,7 @@ class PgsoCorpusTests(unittest.TestCase):
         *,
         fail_scenario: str | None = None,
         omit_profile_for: str | None = None,
+        on_scenario_run=None,
         **run_options,
     ):
         output = self.root / "output"
@@ -615,6 +617,8 @@ class PgsoCorpusTests(unittest.TestCase):
                     "allowed_returncodes": tuple(kwargs.get("allowed_returncodes", (0,))),
                 }
             )
+            if on_scenario_run is not None:
+                on_scenario_run(environment)
             if scenario_name == fail_scenario:
                 raise PgsoError(f"failed scenario: {scenario_name}")
             if scenario_name != omit_profile_for:
@@ -801,7 +805,7 @@ class PgsoCorpusTests(unittest.TestCase):
         fake_bin.mkdir()
         tmux = fake_bin / "tmux"
         tmux.write_text(
-            "#!/bin/sh\nprintf '%s' \"$TMUX_TMPDIR\" > \"$PGSO_TMUX_MARKER\"\n"
+            "#!/bin/sh\nprintf '%s %s' \"$TMUX_TMPDIR\" \"$*\" > \"$PGSO_TMUX_MARKER\"\n"
         )
         tmux.chmod(0o755)
         scenario = dataclasses_replace_env(
@@ -810,17 +814,26 @@ class PgsoCorpusTests(unittest.TestCase):
         )
         corpus = self.make_corpus(scenario)
 
+        def start_default_server(environment) -> None:
+            servers = pathlib.Path(environment["TMUX_TMPDIR"]) / f"tmux-{os.getuid()}"
+            servers.mkdir(mode=0o700)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(servers / "default"))
+            listener.close()
+
         with mock.patch.dict(
             os.environ,
             {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"},
             clear=False,
         ):
-            self.run_fixture(corpus)
+            self.run_fixture(corpus, on_scenario_run=start_default_server)
 
-        tmux_tmp = pathlib.Path(marker.read_text())
+        tmux_tmp_text, stop = marker.read_text().split(" ", 1)
+        tmux_tmp = pathlib.Path(tmux_tmp_text)
         self.assertEqual(pathlib.Path("/tmp"), tmux_tmp.parent)
         self.assertTrue(tmux_tmp.name.startswith("fxp-tmux-"))
         self.assertLess(len(f"{tmux_tmp}/tmux-501/default".encode()), 104)
+        self.assertEqual(f"-S {tmux_tmp}/tmux-{os.getuid()}/default kill-server", stop)
         self.assertFalse(tmux_tmp.exists())
 
     def test_cleanup_stops_each_tmux_server_under_the_folder_by_its_socket(self) -> None:
@@ -849,7 +862,7 @@ class PgsoCorpusTests(unittest.TestCase):
         corpus_module._cleanup_tmux(environment, tmux_dir)
 
         self.assertEqual(
-            [f"-S {path} kill-server" for path in sorted(sockets)] + ["kill-server"],
+            [f"-S {path} kill-server" for path in sorted(sockets)],
             log.read_text().splitlines(),
         )
         self.assertFalse(tmux_dir.exists())
@@ -872,11 +885,13 @@ class PgsoCorpusTests(unittest.TestCase):
         tmux_dir = corpus_module._new_tmux_dir()
         servers = tmux_dir / f"tmux-{os.getuid()}"
         servers.mkdir(mode=0o700)
-        own = servers / "default"
+        own = servers / f"fx-e2e-{os.getpid()}"
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(own))
         listener.close()
-        (servers / "link").symlink_to(outside_socket)
+        # The deep review of #4605: a linked default socket is the one a bare
+        # `tmux kill-server` under TMUX_TMPDIR reaches.
+        (servers / "default").symlink_to(outside_socket)
         (tmux_dir / "tmux-linked").symlink_to(outside, target_is_directory=True)
         environment = {
             "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -886,7 +901,7 @@ class PgsoCorpusTests(unittest.TestCase):
 
         corpus_module._cleanup_tmux(environment, tmux_dir)
 
-        self.assertEqual([f"-S {own} kill-server", "kill-server"], log.read_text().splitlines())
+        self.assertEqual([f"-S {own} kill-server"], log.read_text().splitlines())
         self.assertFalse(tmux_dir.exists())
         self.assertTrue(outside_socket.is_socket())
 
@@ -979,8 +994,10 @@ class PgsoCorpusTests(unittest.TestCase):
         def cleanup_tmux(_environment, tmux_dir):
             tmux_dir.rmdir()
 
+        stderr = io.StringIO()
         with (
             mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux),
+            contextlib.redirect_stderr(stderr),
             self.assertRaises(CorpusRunError),
         ):
             run_behavior_corpus(
@@ -991,6 +1008,10 @@ class PgsoCorpusTests(unittest.TestCase):
             )
 
         self.assertEqual(2, calls)
+        # The deep review of #4790: the behavior corpus path writes the same
+        # one retry line as the profile path, and the test kept it off the
+        # test run's own stderr.
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails\n", stderr.getvalue())
 
     def test_non_tmux_e2e_failure_is_not_retried(self) -> None:
         scenario = dataclasses_replace_test_file(
@@ -1270,12 +1291,52 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
         from scripts.pgso import corpus
 
         tmux_dir = corpus._new_tmux_dir()
-        self.addCleanup(lambda: tmux_dir.exists() and tmux_dir.rmdir())
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(servers / "default"))
+        listener.close()
         with mock.patch.object(corpus.child_process, "run", side_effect=PermissionError(13, "Permission denied")):
             with self.assertRaises(PgsoError) as raised:
                 corpus._cleanup_tmux({}, tmux_dir)
         self.assertEqual("cannot run tmux: Permission denied", str(raised.exception))
         self.assertFalse(tmux_dir.exists())
+
+    @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+    def test_a_linked_default_socket_never_stops_the_server_it_leads_to(self) -> None:
+        # The deep review of #4605: with tmux-<uid>/default linked to another
+        # server's socket, the cleanup's bare `tmux kill-server` stopped it.
+        from scripts.pgso import corpus
+
+        tmux_environment = {
+            key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")
+        }
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="fxp-out-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        outside_socket = outside / "server"
+
+        def outside_tmux(*arguments: str) -> int:
+            return subprocess.run(
+                ["tmux", "-S", str(outside_socket), "-f", "/dev/null", *arguments],
+                env=tmux_environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+            ).returncode
+
+        self.assertEqual(0, outside_tmux("new-session", "-d", "-s", "outside"))
+        self.addCleanup(outside_tmux, "kill-server")
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        (servers / "default").symlink_to(outside_socket)
+
+        corpus._cleanup_tmux({**tmux_environment, "TMUX_TMPDIR": str(tmux_dir)}, tmux_dir)
+
+        self.assertFalse(tmux_dir.exists())
+        self.assertEqual(0, outside_tmux("has-session", "-t", "outside"))
 
 
 class PgsoCorpusListErrorTests(unittest.TestCase):

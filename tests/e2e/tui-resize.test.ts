@@ -3311,6 +3311,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     width: number;
     height: number;
     surfaceMarker: string;
+    edit?: string;
     editedInput: string;
     fakeModels?: boolean;
     openSurface(active: TmuxSession): Promise<void>;
@@ -3390,7 +3391,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       width: 120,
       height: 36,
       surfaceMarker: "AGENTS.md",
-      editedInput: "@AGx",
+      edit: " x",
+      editedInput: "@AG x",
       async openSurface(active) {
         await active.sendLiteral("@AG");
         await active.waitForText("AGENTS.md", TIMEOUT);
@@ -3437,7 +3439,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         const releasedGrid = await waitForSettledFooter(session);
         const releasedFooter = findFooter(releasedGrid)!;
 
-        await session.sendLiteral("x");
+        await session.sendLiteral(surfaceCase.edit ?? "x");
         await session.waitForPane(
           (pane) =>
             pane.split("\n").some((line) =>

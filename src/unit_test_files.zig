@@ -365,10 +365,7 @@ test {
     _ = @import("core/mcp_host/kept_sign_outs.zig");
     _ = @import("core/mcp_host/login.zig");
     _ = @import("core/mcp_host/login_words.zig");
-    _ = @import("core/mcp_host/mcp_call.zig");
-    _ = @import("core/mcp_host/mcp_call_bridge.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
-    _ = @import("core/mcp_host/mcp_call_wire.zig");
     _ = @import("core/mcp_host/menu.zig");
     _ = @import("core/mcp_host/model.zig");
     _ = @import("core/mcp_host/owner.zig");
@@ -624,6 +621,10 @@ test {
     _ = @import("core/themes/catalog.zig");
     _ = @import("core/themes/source.zig");
     _ = @import("core/themes/themes.zig");
+    _ = @import("core/tool_bridge/bridge.zig");
+    _ = @import("core/tool_bridge/capability.zig");
+    _ = @import("core/tool_bridge/core.zig");
+    _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/tooling/capability_retrieval.zig");
     _ = @import("core/tooling/captured_command.zig");
     _ = @import("core/tooling/command_output_content.zig");
@@ -633,7 +634,6 @@ test {
     _ = @import("core/tooling/file_mutation_contract.zig");
     _ = @import("core/tooling/file_mutation_execution.zig");
     _ = @import("core/tooling/host_tool_runtime.zig");
-    _ = @import("core/tooling/mcp_call_capability.zig");
     _ = @import("core/tooling/model_request_budget.zig");
     _ = @import("core/tooling/model_tool_schema.zig");
     _ = @import("core/tooling/read_tool_result_presentation.zig");
@@ -662,6 +662,7 @@ test {
     _ = @import("core/upgrade/update_target.zig");
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/upgrade/upgrade_runtime.zig");
+    _ = @import("core/wait/wait.zig");
     _ = @import("core/workspace/auto_review_metrics.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/capture_store.zig");

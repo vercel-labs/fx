@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { spawnFxSync } from "./fx-spawn";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -27,7 +28,7 @@ function makeRoot(settings: Record<string, unknown> = {}): Root {
 /** Runs fx with only the theme variables the test names. */
 function fx(r: Root, args: string[], theme_env: { COLORFGBG?: string; FX_THEME?: string } = {}) {
   const env = fxChildEnv({ HOME: r.home, FX_DISABLE_KEYCHAIN: "1", COLORFGBG: theme_env.COLORFGBG, FX_THEME: theme_env.FX_THEME });
-  const result = spawnSync(FX_BIN, args, { env, cwd: r.workspace, encoding: "utf8", timeout: 20_000 });
+  const result = spawnFxSync(args, { env, cwd: r.workspace, encoding: "utf8", timeout: 20_000 });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -306,5 +307,32 @@ describe("fx theme check", () => {
     const doctor = fx(r, ["doctor"]);
     expect(doctor.stdout).toMatch(/^  ! themes +~\/\.fx\/themes\/xmas\.json has 2 keys fx ignores$/m);
     expect(doctor.stdout).toContain("fix: fx theme check xmas names them");
+  });
+});
+
+describe("fx theme check on a VS Code theme", () => {
+  test("a type fx can't read is an error on its key, by path and by name, and config set names the broken sibling", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.workspace, "vscode-bad.json"), JSON.stringify({ type: "bogus", tokenColors: [] }));
+    const path = fx(r, ["theme", "check", "./vscode-bad.json", "--json"]);
+    expect(path.status).toBe(1);
+    expect(path.stderr).toBe("");
+    const check = JSON.parse(path.stdout);
+    expect(check).toMatchObject({ outcome: "broken", errors: 1 });
+    expect(check.problems).toEqual([expect.objectContaining({ key: "type", level: "error", issue: "bad_type", value: "bogus" })]);
+
+    writeFileSync(join(r.workspace, "vscode-num.json"), JSON.stringify({ type: 123, colors: { "editor.background": "#000" } }));
+    const num = fx(r, ["theme", "check", "./vscode-num.json"]);
+    expect(num.status).toBe(1);
+    expect(num.stdout).toContain("  error    type must be");
+
+    writeFileSync(join(r.themes, "vsbad.json"), JSON.stringify({ type: "bogus", tokenColors: [] }));
+    expect(fx(r, ["theme", "check", "vsbad"]).status).toBe(1);
+
+    writeFileSync(join(r.themes, "vspair-dark.json"), JSON.stringify({ type: "dark" }));
+    writeFileSync(join(r.themes, "vspair-light.json"), JSON.stringify({ type: "bogus", tokenColors: [] }));
+    const set = fx(r, ["config", "set", "theme", "vspair-dark"]);
+    expect(set.status).toBe(0);
+    expect(set.stderr).toContain("~/.fx/themes/vspair-light.json does not load");
   });
 });

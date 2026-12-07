@@ -105,7 +105,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn slashCompletionQueryActive(app: *App, agent: *AppAgent) bool {
-            if (app.input_runtime.picker.isInlinePickerSuppressed(.slash)) return false;
+            if (app.input_runtime.picker.isInlinePickerHidden(&app.input_runtime.edit_state)) return false;
             if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .slash) return false;
             // Model query always owns this slot. Mid-turn bare `/model` does too;
             // idle bare `/model` still surfaces slash rows.
@@ -145,7 +145,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Escaping the picker abandons the columns it had opened, so the
             // next `/provider` starts from the provider column again.
             if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
-            app.input_runtime.picker.dismissInlinePicker(kind);
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, kind);
             return true;
         }
 
@@ -1452,7 +1452,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const model = try app.alloc.dupe(u8, query.model);
                     defer app.alloc.free(model);
                     const raw = query.capabilities;
-                    const effort = exactEffortCompletionFrom(raw, query.query) orelse return false;
+                    const effort = exactEffortCompletionFrom(query.command, raw, query.query) orelse return false;
                     const capabilities = pickerCapabilitiesFrom(model, raw);
                     if (!capabilities.supports_fast_mode and !capabilities.supports_ultrafast_mode) return false;
 
@@ -1502,7 +1502,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     // Read before the composer changes: a level the person
                     // moved to or typed is their own.
                     const untouched = app.input_runtime.picker.effort_highlight == null and isBlank(query.query);
-                    if (capabilities.supports_fast_mode) {
+                    if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                         // The speed column starts on the speed in use.
                         try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.displayLabel() });
                         if (untouched) app.input_runtime.picker.untouched_effort = effort;
@@ -1858,13 +1858,27 @@ pub fn CompletionRuntime(comptime App: type) type {
             return count;
         }
 
-        /// The level the query names exactly, when `capabilities` offers it.
-        fn exactEffortCompletionFrom(capabilities: model_capabilities.Capabilities, raw_query: []const u8) ?types.ReasoningEffort {
-            if (capabilities.reasoning_efforts.len == 0) return null;
+        /// The level the query names exactly, when the column `command` opens
+        /// lists it for a model with `capabilities`.
+        fn exactEffortCompletionFrom(
+            command: picker_state.ModelPickerCommand,
+            capabilities: model_capabilities.Capabilities,
+            raw_query: []const u8,
+        ) ?types.ReasoningEffort {
             const query = std.mem.trim(u8, raw_query, " \t");
-            const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
-            if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
-            return effort;
+            return switch (command) {
+                // The same rule that tells whether the effort word is picked
+                // (`modelPickerQuery`), so a model without levels takes
+                // `default` and `auto`, the row its column lists.
+                .model => modelLevelNamed(capabilities, query),
+                // `/effort ` lists no row for a model without levels.
+                .effort => {
+                    if (capabilities.reasoning_efforts.len == 0) return null;
+                    const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
+                    if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
+                    return effort;
+                },
+            };
         }
 
         fn selectedEffortCompletion(app: *App, query: picker_state.ModelPickerQuery) ?types.ReasoningEffort {
@@ -1877,7 +1891,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn selectedEffortCompletionFrom(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
             if (query.stage != .effort) return null;
 
-            if (exactEffortCompletionFrom(capabilities, query.query)) |effort| return effort;
+            if (exactEffortCompletionFrom(query.command, capabilities, query.query)) |effort| return effort;
             return effortColumnFrom(app, query, capabilities).highlighted();
         }
 
@@ -2769,12 +2783,12 @@ test "root slash query is dismissible only while candidates are visible" {
 
     try std.testing.expectEqual(@as(usize, 0), rt.visibleSlashCompletionCount(&app, (&app).agent()));
     try std.testing.expect(!rt.dismissVisibleInlinePicker(&app, (&app).agent()));
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 
     try app.input_runtime.textReplacementState().replace(alloc, "/he");
     try std.testing.expect(rt.visibleSlashCompletionCount(&app, (&app).agent()) > 0);
     try std.testing.expect(rt.dismissVisibleInlinePicker(&app, (&app).agent()));
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "root slash completion follows multiline and command argument ownership" {

@@ -4586,6 +4586,7 @@ describe("cli: status", () => {
         ).toEqual([
           {
             name: "mcp_config",
+            area: "mcp",
             status: "fail",
             detail: "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
             fix: "fix or remove ~/.fx/mcp.json, then run fx doctor again",
@@ -4772,7 +4773,7 @@ describe("cli: status", () => {
         expect(doctor.mcp.configuration_issues).toEqual([note]);
         expect(doctor.mcp.inspection_error).toBeNull();
         const configChecks = doctor.checks.filter((check: { name: string }) => check.name === "mcp_config");
-        expect(configChecks).toEqual([{ name: "mcp_config", status: "fail", detail: note, fix }]);
+        expect(configChecks).toEqual([{ name: "mcp_config", area: "mcp", status: "fail", detail: note, fix }]);
         expect(doctorJson.code, doctorJson.stderr).toBe(1);
         expect(doctorText.stdout).toContain(`  \u2717 mcp_config ${note}\n               fix: ${fix}\n`);
         expect(doctorText.stdout).not.toContain("failed to load");
@@ -5285,6 +5286,7 @@ describe("cli: status", () => {
         });
         expect(doctorJson.checks).toContainEqual({
           name: "auth",
+          area: "auth",
           status: "fail",
           detail: MISSING_AUTH_MESSAGE,
           fix: "fx login",
@@ -5343,7 +5345,7 @@ describe("cli: status", () => {
               expect(value.auth_help).toBe(scenario.help);
             } else {
               expect(value.checks).toContainEqual({
-                name: "auth", status: "fail", detail: scenario.help, fix: scenario.fix ?? "fx login",
+                name: "auth", area: "auth", status: "fail", detail: scenario.help, fix: scenario.fix ?? "fx login",
               });
             }
           }
@@ -5408,6 +5410,7 @@ describe("cli: status", () => {
       expect(await skillChecks()).toEqual([
         {
           name: "skills",
+          area: "skills",
           status: "warn",
           detail: `${skills} could not be read, so some skills may be missing`,
           fix: "fix access to that folder",
@@ -6149,7 +6152,7 @@ describe("cli: fx ask --resume works in the session's folder", () => {
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     });
     const raw: RawRun = async (cwd, args, extraEnv = {}) => {
-      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const proc = bunSpawnFx(args, { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
       return { code: await proc.exited, stdout, stderr };
     };
@@ -7134,6 +7137,7 @@ describe("cli: doctor", () => {
         expect(json).toHaveProperty("fail_count");
         expect(json.checks).toContainEqual({
           name: "auth",
+          area: "auth",
           status: "fail",
           detail: MISSING_AUTH_MESSAGE,
           fix: "fx login",
@@ -13073,7 +13077,7 @@ describe("cli: MCP profile", () => {
       expect(doctor.code).toBe(1);
       const doctorJson = JSON.parse(doctor.stdout.trim());
       expect(doctorJson.mcp.connection_check).toBe("checked");
-      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
+      expect(doctorJson.checks).toContainEqual({ name: "mcp", area: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
       expect(existsSync(pidPath)).toBe(true);
 
       const shown = await runFx(
