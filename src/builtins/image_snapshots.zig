@@ -9,8 +9,27 @@ const images = @import("../libfx/images/images.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 
 const Allocator = std.mem.Allocator;
+const build_options = @import("build_options");
 
-pub const host: images.SnapshotHost = .{
+/// fx-core.wasm, the SDK's WebAssembly core. The Node addon's build options
+/// name no surface, so it gets the full host.
+const core_wasm = @hasDecl(build_options, "wasm_surface") and build_options.wasm_surface == .core;
+
+/// The host fx gives the engine. The core wasm fills only the functions that
+/// a path in the core calls; a function it leaves empty answers as a missing
+/// snapshot (`lib.images.SnapshotHost`). Each function the host names is
+/// compiled in, so filling the rest would add their file code to the wasm.
+pub const host: images.SnapshotHost = if (core_wasm) core_wasm_host else full_host;
+
+const core_wasm_host: images.SnapshotHost = .{
+    .load_verified = loadVerified,
+    .inline_captured = inlineCaptured,
+    .delete_unreferenced = image_attachments.deleteUnreferencedImageSnapshots,
+    .encoded_bytes = image_attachments.attachmentEncodedBytes,
+    .measure_file = image_attachments.measureFile,
+};
+
+const full_host: images.SnapshotHost = .{
     .load_verified = loadVerified,
     .verify_file = image_attachments.verifySnapshotFile,
     .capture_snapshot = capture,
