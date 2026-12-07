@@ -7110,6 +7110,7 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       },
       width: 110,
       height: 30,
+      stderrPath: fixture.stderrPath,
     });
     await session.waitForComposer(10_000);
     await session.sendLiteralText("/model opus");
