@@ -313,7 +313,9 @@ SESSION_LOG_NAMES = (
     r"\bswitch\s*\([^()]*\bsink\s*\)",
     # A host import declared here, such as the snapshot store's own
     # `fx_session_load`, reaches a store with no import of its file at all.
-    r"\bextern\s+\"fx\"",
+    # Any `extern`, since a string escape can spell the library's name
+    # (`"\x66x"`); src/acp declares none.
+    r"\bextern\b",
     r"@extern\s*\(",
 )
 
