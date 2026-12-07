@@ -255,6 +255,9 @@ pub const Notice = union(enum) {
     signed_in_unchecked: []const u8,
     sign_in_failed: struct { server: []const u8, reason: []const u8 },
     needs_login: []const u8,
+    /// A login this process held dropped (`login_words.Reason.Kind.dropped`): sent once, after
+    /// `needs_login`, so the shell says so once. `reason` borrows the runtime for the call.
+    login_dropped: struct { server: []const u8, reason: login_words.Reason },
     /// A new login couldn't be saved: it works in this process only.
     not_saved: struct { server: []const u8, reason: []const u8 },
 };
@@ -2146,13 +2149,15 @@ pub const Runtime = struct {
                         return r.endToolWaiters(i, .failed);
                     }
                 }
+                // The login worked until now, and this answer refused it: a drop, said once.
+                const seen = reasonOf(required, io_mod.milliTimestamp());
+                const dropped = !r.flags[i].needs_login and seen.kind.dropped();
                 r.flags[i].needs_login = true;
                 // Only a step-up keeps the login working for what it had;
                 // otherwise the saved one, if any, doesn't sign anything in.
                 if (!required.step_up) r.flags[i].signed_in = false;
                 // A 401 to a request that carried no login says nothing new: the reason this process
                 // saw, or the record of the fx that dropped the login (`restoreCredentials`), stays.
-                const seen = reasonOf(required, io_mod.milliTimestamp());
                 if (seen.kind != .none or r.flags[i].login.kind == .none) r.flags[i].login.set(seen);
                 const reason = r.flags[i].login.view();
                 if (required.refused) |refused| {
@@ -2164,6 +2169,7 @@ pub const Runtime = struct {
                     debug_trace.logf("mcp", "MCP login needed server={s} reason={s}", .{ name, if (required.step_up) "more scopes" else "sign-in required" });
                 }
                 r.signInEnded(.{ .needs_login = name }, .{ .login = reason.kind });
+                if (dropped) r.notify(.{ .login_dropped = .{ .server = name, .reason = reason } });
                 // Nothing comes until someone logs in.
                 r.endToolWaiters(i, .needs_login);
             },
@@ -3331,7 +3337,10 @@ pub const Runtime = struct {
             if (f.lock) |*l| l.release();
             f.lock = null;
             try r.engine.signOut(s.name);
+            const was_working = !r.flags[f.server].needs_login;
             r.flags[f.server] = flagsAfterLoginGone(record);
+            const now = r.flags[f.server].login.view();
+            if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
             return;
         }
         // Nothing goes out once a saved login replaced the refresh.
@@ -3550,6 +3559,8 @@ fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_event
         .signed_in_unchecked => |server| .{ .server = server, .kind = .signed_in_unchecked },
         .sign_in_failed => |failed| .{ .server = failed.server, .kind = .sign_in_failed },
         .needs_login => |server| .{ .server = server, .kind = .needs_login },
+        // Its `needs_login` came just before and left the event.
+        .login_dropped => null,
         .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
     };
 }
@@ -3593,7 +3604,7 @@ test "a saved login taken back counts as the one from before a refusal only for 
     try std.testing.expect(!refusalRecent(5_000, 5_000 + 3 * 60 * 60 * 1000));
 }
 
-test "every notice but the address to sign in at leaves an event of its own kind for the server it names" {
+test "every notice but the address to sign in at and a drop leaves an event of its own kind for the server it names" {
     const pairs = [_]struct { Notice, sign_in_events.Kind }{
         .{ .{ .signed_in = "a" }, .signed_in },
         .{ .{ .signed_in_unchecked = "a" }, .signed_in_unchecked },
@@ -3607,6 +3618,7 @@ test "every notice but the address to sign in at leaves an event of its own kind
         try std.testing.expectEqual(pair[1], event.kind);
     }
     try std.testing.expect(signInEvent(.{ .authorize = .{ .server = "a", .url = "https://as.example/authorize" } }) == null);
+    try std.testing.expect(signInEvent(.{ .login_dropped = .{ .server = "a", .reason = .{ .kind = .refresh_refused } } }) == null);
 }
 
 test "a notice's words never reach the event it leaves" {

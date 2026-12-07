@@ -908,6 +908,41 @@ describe("fx ask presentation", () => {
     expect(result.stderr).toContain("Reading fallback.txt");
   }, TIMEOUT);
 
+  // A failed call's row says why only when the turn ended on it, as in the
+  // TUI (R1.4); `fx ask` marks its turn's end when it finishes.
+  test.skipIf(!tmuxAvailable())(
+    "a shell request that fails last in the turn says why on its row",
+    async () => {
+      const root = createRoot();
+      // A run that sets both tty and a shell is refused before it runs.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("refused_run", "shell", {
+          command: "ls -l . 2>/dev/null && printf ok | head -1",
+          profile: "clean",
+          tty: true,
+          shell: { kind: "executable", path: "/bin/sh", clean_start: true },
+        }),
+        fakeGatewayFinalText("I could not list the folder."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "List the folder."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 120,
+        height: 30,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const pane = await session.capturePane();
+      expect(pane).toMatch(/^● Couldn't run ls, printf · 3 invalid fields ✗$/m);
+      expect(pane).toContain("I could not list the folder.");
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "TTY stdout uses the Minimal transcript and compact tool group",
     async () => {
@@ -3124,6 +3159,9 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
     { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/p#http://[redacted]@other.com/x" },
     { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
+    // A url that is not a string shows none of it, and its error names no URL (FXC-3432).
+    { id: "fetch_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: "[redacted URL]", errorNamesUrl: false },
+    { id: "fetch_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: "[redacted URL]", errorNamesUrl: false },
     // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
     // `&` never show their secret (FXC-3429).
     { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
@@ -3175,7 +3213,7 @@ describe("fx ask web_fetch URLs", () => {
         expect(start?.target, call.id).toBe(call.shown);
         const end = events.find((event) => event.type === "tool_end" && event.call_id === call.id);
         expect(end, call.id).toBeDefined();
-        if (end.error !== undefined) expect(end.error, call.id).toContain(call.shown);
+        if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(call.shown);
       }
     }
   }, TIMEOUT * 2);

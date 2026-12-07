@@ -345,6 +345,12 @@ pub const TurnContext = struct {
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
     live_metrics: ?*live_metrics.LiveMetrics = null,
+    /// The flag that a stop, a cancel, or a close of this turn's work sets,
+    /// never a shutdown. No turn's start clears it, as each clears the
+    /// worker's own. The child's log keeps the cancel by it (D108). Borrowed
+    /// from the work's slot, which outlives the turn and the child's session;
+    /// null where no slot owns the turn.
+    durable_cancel: ?*const std.atomic.Value(bool) = null,
     /// This child's event queue, which only the main loop drains.
     /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
