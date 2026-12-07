@@ -569,6 +569,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // again; the gateway answers a second request with its final text only.
       language_retries: (trace().match(/response_language_mismatch/g) ?? []).length,
       second_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${SECOND}`).length,
+      // Each rewrite of an entry that kept the rows the fill still owed, such
+      // as Esc's "Cancelled" replacing "Cancelling…" during the fill.
+      kept_owed_rewrites: trace().split("transcript_anchor_live_rewrite_keeps_owed_rows").length - 1,
       frames,
       partial_frames: partialFrames(trace()),
       key_shown: keyShown,
