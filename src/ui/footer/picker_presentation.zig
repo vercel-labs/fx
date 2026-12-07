@@ -634,6 +634,9 @@ fn composeSignInPickerRow(
         return row;
     }
     var label_buf: [512]u8 = undefined;
+    // The address and the code come from the sign-in server, so as text they
+    // draw with visible escapes and never reach the terminal as sequences
+    // (R4.6).
     const label = switch (row_index) {
         0 => if (source == .chatgpt_subscription)
             "   Sign in with Codex"
@@ -646,8 +649,8 @@ fn composeSignInPickerRow(
         1, 4 => "",
         2 => if (snapshot.preparing) "" else vercelOpenLabel(&label_buf, snapshot.verification_uri, width) orelse std.mem.print(
             &label_buf,
-            "   Open   {s}",
-            .{snapshot.verification_uri},
+            "   Open   {f}",
+            .{text_utils.terminalSafe(snapshot.verification_uri)},
         ) catch if (source == .chatgpt_subscription)
             "   Open the Codex authorization page"
         else if (source == .grok_subscription)
@@ -661,8 +664,8 @@ fn composeSignInPickerRow(
         else
             std.mem.print(
                 &label_buf,
-                "   Code   {s}",
-                .{snapshot.user_code},
+                "   Code   {f}",
+                .{text_utils.terminalSafe(snapshot.user_code)},
             ) catch "   Code unavailable",
         5 => if (snapshot.preparing) "   Preparing sign-in…" else switch (snapshot.state) {
             .idle => "   Preparing sign-in…",
@@ -2905,9 +2908,44 @@ test "each subscription's sign-in action links its address only while a terminal
         }
         // An address that can't be a link target draws the action unlinked,
         // however short it is.
-        for ([_][]const u8{ head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
             try expectSignInAction(alloc, provider.source, odd, provider.label, null);
         }
+    }
+}
+
+test "a sign-in address or code drawn as text shows its escapes and starts no sequence" {
+    // From #4762's review: when the Vercel address could not be a link, its
+    // row drew the address as the sign-in server sent it, and the code row
+    // drew the code the same way, so their escape sequences reached the
+    // terminal (R4.6).
+    const alloc = std.testing.allocator;
+    const sequences = "\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\\x07\x1b[2J";
+    const snapshot: login_flow.SignInSnapshot = .{
+        .state = .polling,
+        .verification_uri = "https://vercel.com/oauth/device?user_code=a" ++ sequences,
+        .user_code = "ABCD" ++ sequences,
+    };
+    const Row = struct { source: credentials.Source, index: u16, text: []const u8 };
+    for ([_]Row{
+        .{ .source = .fx_login, .index = 2, .text = "   Open   https://vercel.com/oauth/device?user_code=a\\x1b]8;;https://evil.example\\x1b\\click" },
+        .{ .source = .fx_login, .index = 3, .text = "   Code   ABCD\\x1b]8;;https://evil.example\\x1b\\click" },
+        // Codex draws its code on the same row.
+        .{ .source = .chatgpt_subscription, .index = 3, .text = "   Code   ABCD\\x1b]8;;https://evil.example\\x1b\\click" },
+    }) |case| {
+        var row = try composeSignInPickerRow(alloc, snapshot, case.source, false, 0, case.index, 200);
+        defer row.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b]") == null);
+        try std.testing.expect(std.mem.findScalar(u8, row.items, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+        var grid = try vt_emulator.Grid.init(alloc, 200, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try grid.rowTextTrimmed(1, &text);
+        try std.testing.expect(std.mem.startsWith(u8, text.items, case.text));
+        for (1..201) |col| try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, @intCast(col)).?.style.hyperlink_id);
     }
 }
 
