@@ -2053,10 +2053,14 @@ fn handleManualCompact(
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
-    // The summary request takes the session's settings from the builder its
-    // prompts use, so it sends their routing too.
+    // The summary request takes the session's turn settings, as its prompts
+    // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
-    const provider_options = turn_config.requestProviderOptions(model_capabilities.resolveProviderOptionsForCapabilities(capabilities, turn_config.effort, turn_config.fast_mode));
+    const settings = &session.turn_settings;
+    const provider_options = turn_config.requestProviderOptions(
+        model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode),
+        settings.gatewayRouting(session.provider),
+    );
 
     var compact_usage: types.Usage = .{};
     defer {
@@ -3016,14 +3020,7 @@ fn buildAgentConfig(
         .provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities,
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
-        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
-        .auto_compact_percent = session.turn_settings.auto_compact_percent,
         .cancel_flag = &session.cancel_flag,
-        .fast_mode = session.turn_settings.fast_mode,
-        .ultrafast_mode = session.turn_settings.ultrafast_mode,
-        .effort = session.turn_settings.effort,
-        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
-        .first_call_tool_choice = session.turn_settings.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .enforce_response_language = !state.cfg.minimalKernel(),
@@ -7946,9 +7943,11 @@ test "a gateway turn's request and tool context carry the session's provider rou
     const sign_in = ToolSignIn{ .api_key = "route-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null };
     const session = &state.active_session.?;
 
-    const gateway_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.gateway_routing.order);
-    try std.testing.expect(gateway_config.gateway_routing.strict);
+    // A turn's requests take the routing from the job's settings, which are
+    // the session's (`AgentTurnSettings.gatewayRouting`).
+    const gateway_routing = session.turn_settings.gatewayRouting(session.provider);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_routing.order);
+    try std.testing.expect(gateway_routing.strict);
     const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.gatewayRouting().order);
     try std.testing.expect(gateway_tools.gatewayRouting().strict);
@@ -7957,9 +7956,9 @@ test "a gateway turn's request and tool context carry the session's provider rou
     // Another provider's requests send no gateway routing, as in the
     // terminal and `fx ask`.
     session.provider = .codex;
-    const codex_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqual(@as(usize, 0), codex_config.gateway_routing.order.len);
-    try std.testing.expect(!codex_config.gateway_routing.strict);
+    const codex_routing = session.turn_settings.gatewayRouting(session.provider);
+    try std.testing.expectEqual(@as(usize, 0), codex_routing.order.len);
+    try std.testing.expect(!codex_routing.strict);
     const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqual(@as(usize, 0), codex_tools.gatewayRouting().order.len);
     try std.testing.expect(!codex_tools.gatewayRouting().strict);
@@ -9739,6 +9738,7 @@ test "ACP prompt agent config carries request options from active session" {
         .value = .{ .bytes = 17 },
         .source = .command_line,
     };
+    // The tool context takes them from the session's turn settings.
     state.active_session.?.turn_settings.fast_mode = true;
     state.active_session.?.turn_settings.ultrafast_mode = true;
     state.active_session.?.turn_settings.effort = types.ReasoningEffort.literal("high");
@@ -9750,9 +9750,6 @@ test "ACP prompt agent config carries request options from active session" {
         .custom_tool_guidance = "acp custom tool guidance",
     });
 
-    try std.testing.expect(config.fast_mode);
-    try std.testing.expect(config.ultrafast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), config.effort);
     try std.testing.expectEqual(@as(usize, 17), config.context_limits.project_instruction_file_bytes.effectiveBytes());
     try std.testing.expectEqual(config_runtime.context_limits.Source.command_line, config.context_limits.project_instruction_file_bytes.source);
     try std.testing.expect(tool_projection_mod.containsName(config.advertised_tool_names, "read_file"));
