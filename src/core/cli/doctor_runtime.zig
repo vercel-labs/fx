@@ -971,13 +971,16 @@ fn appendThemeChecks(checks: *std.ArrayList(Check), alloc: Allocator, user_theme
         try appendModClashCheck(checks, alloc, .themes, "theme", clash.name, clash.mods, "disable or remove one of those mods, or place the theme in ~/.fx/themes");
     }
     for (theme_list.entries) |*entry| {
-        var broken = themes.brokenOf(entry) orelse continue;
+        var broken = themes.brokenOf(entry) orelse {
+            if (entry.kind == .file) try appendIgnoredThemeKeysCheck(checks, alloc, user_themes, entry.name);
+            continue;
+        };
         if (broken.problem == .in_two_mods) continue;
         var detail: std.Io.Writer.Allocating = .init(alloc);
         errdefer detail.deinit();
         try themes.writeBroken(&detail.writer, &broken);
         try detail.writer.writeAll(", so /theme can't use it");
-        try appendCheckOwnedStaticFix(checks, alloc, .themes, .warn, try detail.toOwnedSlice(), "fix the file, or remove it");
+        try appendCheckPrintedFix(checks, alloc, .themes, .warn, try detail.toOwnedSlice(), "fx theme check {s} says where; fix the file, or remove it", .{entry.name});
     }
     if (checks.items.len == found) try appendCheck(checks, alloc, .themes, .ok, "every theme file loads");
 }
@@ -1033,6 +1036,20 @@ pub fn appendCheckOwnedStaticFix(checks: *std.ArrayList(Check), alloc: Allocator
 }
 
 /// Like `appendCheckOwnedFix`, for a fix written from `fmt`. `detail` is freed when the fix can't be allocated either.
+/// Warns about a theme file in `themes_dir` that loads but holds keys fx
+/// ignores, such as a misspelled slot.
+fn appendIgnoredThemeKeysCheck(checks: *std.ArrayList(Check), alloc: Allocator, themes_dir: []const u8, name: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try arena.print("{s}/{s}.json", .{ themes_dir, name });
+    const checked = try themes.checkPath(arena, path);
+    const ignored = checked.report.warningCount();
+    if (ignored == 0) return;
+    const detail = try fmt_rt.allocPrint(alloc, "{s}/themes/{s}.json has {d} {s} fx ignores", .{ profile_paths.displayRoot(), name, ignored, if (ignored == 1) "key" else "keys" });
+    try appendCheckPrintedFix(checks, alloc, .themes, .warn, detail, "fx theme check {s} names them", .{name});
+}
+
 inline fn appendCheckPrintedFix(checks: *std.ArrayList(Check), alloc: Allocator, name: CheckName, status: CheckStatus, detail: []u8, comptime fmt: []const u8, args: anytype) !void {
     const fix = fmt_rt.allocPrint(alloc, fmt, args) catch |err| {
         alloc.free(detail);

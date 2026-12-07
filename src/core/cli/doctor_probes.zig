@@ -43,6 +43,7 @@ const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const child_status = @import("doctor_child_status.zig");
+const status_words = @import("../mcp_host/status_words.zig");
 
 const Allocator = std.mem.Allocator;
 const Check = doctor_runtime.Check;
@@ -847,33 +848,34 @@ fn serverChildCheck(checks: *std.ArrayList(Check), alloc: Allocator, c: *const P
     const word = std.meta.stringToEnum(ChildWord, parsed.status) orelse return wordFailure(checks, alloc, c.name, parsed.status, parsed.err);
     switch (word) {
         .ready => {
-            try appendCheck(checks, alloc, .mcp, .ok, try fmt_rt.allocPrint(alloc, "{s} ready, {d} tool{s}", .{ c.name, parsed.tools, if (parsed.tools == 1) "" else "s" }), null);
+            try appendCheck(checks, alloc, .mcp, .ok, try alloc.print("{s} {f}", .{ c.name, status_words.ready(parsed.tools) }), null);
             return .{ .connection = .ready, .authentication = .ok };
         },
         .needs_login => {
             try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} needs sign-in", .{c.name}), "login", c.name);
             return .{ .connection = .failed, .authentication = .needs_login };
         },
-        .connecting, .retrying, .not_started => {
-            try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} did not start", .{c.name}), "show", c.name);
-            return failed;
-        },
         // Not connected yet, with a login saved: an idle server whose sign-in is in order gets no line (`statusLine`).
-        .saved_login => return .{ .connection = .not_checked },
+        .idle => if (parsed.saved_login) return .{ .connection = .not_checked } else return didNotStart(checks, alloc, c.name),
+        .connecting, .retrying => return didNotStart(checks, alloc, c.name),
         .failed => return wordFailure(checks, alloc, c.name, parsed.status, parsed.err),
         // Doctor starts a check only for an idle server, so these mean the config changed after doctor read it.
         .disabled, .waiting_for_approval, .rejected, .not_supported, .missing_env, .invalid_env => return wordFailure(checks, alloc, c.name, parsed.status, parsed.err),
     }
 }
 
-/// The `status` words `fx mcp show NAME --json` writes: `statusToken` in `src/core/mcp_host/verbs.zig`, which a test here walks.
+fn didNotStart(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8) !Found {
+    try appendMcpCheck(checks, alloc, .fail, try fmt_rt.allocPrint(alloc, "{s} did not start", .{name}), "show", name);
+    return .{ .connection = .failed };
+}
+
+/// The `status` words `fx mcp show NAME --json` writes: `token` in `src/core/mcp_host/status_words.zig`, which a test here walks.
 const ChildWord = enum {
     ready,
     needs_login,
     connecting,
     retrying,
-    not_started,
-    saved_login,
+    idle,
     failed,
     disabled,
     waiting_for_approval,
@@ -1395,6 +1397,7 @@ test "doctor reads each status word that fx mcp show can write" {
     // A row with only a word is a failed check with no sign-in finding.
     const Row = struct {
         word: []const u8,
+        login: []const u8 = "null",
         check: ?CheckStatus = .fail,
         connection: ServerResult.Connection = .failed,
         authentication: ServerResult.Authentication = .not_checked,
@@ -1404,10 +1407,11 @@ test "doctor reads each status word that fx mcp show can write" {
         .{ .word = "needs_login", .authentication = .needs_login },
         .{ .word = "connecting" },
         .{ .word = "retrying" },
-        .{ .word = "not_started" },
+        // Idle with no saved login: the check did not start it.
+        .{ .word = "idle" },
         .{ .word = "failed" },
         // Not connected yet, with a login saved: nothing is wrong, so there is no line.
-        .{ .word = "saved_login", .check = null, .connection = .not_checked },
+        .{ .word = "idle", .login = "\"saved\"", .check = null, .connection = .not_checked },
         .{ .word = "disabled" },
         .{ .word = "waiting_for_approval" },
         .{ .word = "rejected" },
@@ -1417,7 +1421,7 @@ test "doctor reads each status word that fx mcp show can write" {
         .{ .word = "a_word_from_a_newer_fx" },
     };
     for (rows) |row| {
-        const body = try alloc.print("{{\"status\":\"{s}\",\"error\":null,\"tools\":[]}}", .{row.word});
+        const body = try alloc.print("{{\"status\":\"{s}\",\"login\":{s},\"error\":null,\"tools\":[]}}", .{ row.word, row.login });
         defer alloc.free(body);
         var reader: ChildStatusReader = undefined;
         answer(&reader, body);
@@ -1542,12 +1546,11 @@ test "the gh check that runs out of memory at any allocation leaks nothing, howe
 }
 
 test "doctor knows every status word that fx mcp list and show can write" {
-    const mcp_verbs = @import("../mcp_host/verbs.zig");
     for (std.enums.values(mcp_runtime.State)) |state| {
         for ([_]bool{ false, true }) |needs_login| {
             for ([_]bool{ false, true }) |signed_in| {
                 const status: mcp_runtime.Status = .{ .name = "x", .source = .profile, .transport = .http, .state = state, .needs_login = needs_login, .signed_in = signed_in };
-                const word = mcp_verbs.statusToken(status);
+                const word = status_words.token(status);
                 std.testing.expect(std.meta.stringToEnum(ChildWord, word) != null) catch |err| {
                     std.debug.print("doctor does not know the status word {s}\n", .{word});
                     return err;

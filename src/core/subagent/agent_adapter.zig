@@ -45,18 +45,6 @@ const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 
 const Allocator = std.mem.Allocator;
 
-// A parent disable caps resumed children too; durable child opt-ins cannot bypass it.
-fn childUltrafastMode(parent_requested: bool, child_preference: bool) bool {
-    return parent_requested and child_preference;
-}
-
-test "Ultrafast parent disable caps durable child opt-ins" {
-    try std.testing.expect(childUltrafastMode(true, true));
-    try std.testing.expect(!childUltrafastMode(false, true));
-    try std.testing.expect(!childUltrafastMode(true, false));
-    try std.testing.expect(!childUltrafastMode(false, false));
-}
-
 fn childModelCapabilityResolver(
     parent: ?model_capabilities.Resolver,
 ) ?model_capabilities.Resolver {
@@ -345,10 +333,19 @@ pub fn run(
         routed_config.tool_context.credential_source = credential.source;
         routed_config.tool_context.account_id = credential.accountId();
     }
-    const ultrafast_mode = childUltrafastMode(config.tool_context.ultrafast_mode, admission.ultrafast_mode);
+    // The child's turn starts from its parent's settings, with the effort its
+    // admission chose; it has no fast mode of its own here, so it keeps its
+    // parent's. A parent without ultrafast caps a resumed child's saved
+    // choice of it. The copy owns its lists, in the run's arena.
+    const parent_settings = config.tool_context.agent_settings;
+    const child_settings = try worker_runtime.AgentTurnSettings.forChild(arena, parent_settings, .{
+        .effort = admission.effort,
+        .fast_mode = parent_settings.fast_mode,
+        .ultrafast_allowed = admission.ultrafast_mode,
+    });
     routed_config.tool_context.model = admission.model;
     routed_config.tool_context.provider = admission.provider;
-    routed_config.tool_context.ultrafast_mode = ultrafast_mode;
+    routed_config.tool_context.agent_settings = child_settings;
     routed_config.tool_context.provider_capabilities = config.provider_set.select(admission.provider).capabilities;
     debug_trace.logf(
         "subagent",
@@ -406,6 +403,8 @@ pub fn run(
         .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
         .model = try arena.dupe(u8, admission.model),
+        // The child's own provider decides its routing, not its parent's
+        // (`AgentTurnSettings.gatewayRouting`).
         .provider = admission.provider,
         .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
@@ -421,16 +420,7 @@ pub fn run(
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
-        .agent_settings = .{
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            .provider_order = config.tool_context.provider_order,
-            .provider_strict = config.tool_context.provider_strict,
-        },
+        .agent_settings = child_settings,
     };
     // The profile the child started in, cached when its admission resolved.
     // The child is shown only the built-in tools it allows, the ones its live
@@ -519,15 +509,7 @@ pub fn run(
             .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
             .cancel_flag = cancel,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            // The child's own provider decides, not its parent's.
-            .gateway_routing = .on(admission.provider, config.tool_context.provider_order, config.tool_context.provider_strict),
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,

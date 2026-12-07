@@ -706,7 +706,7 @@ pub fn streamPrepared(
     }
 
     var transfer_buffer: [stream_transfer_buffer_bytes]u8 = undefined;
-    var result = gemini_interactions_protocol.consume_stream(
+    const consumed = gemini_interactions_protocol.consume_stream(
         alloc,
         response.reader(&transfer_buffer),
         request.data(),
@@ -715,18 +715,35 @@ pub fn streamPrepared(
         request.cancel_flag,
         watch.progress(),
     ) catch |err| return watch.failure(err);
-    if (watch.finish()) |err| {
+    return finishConsumedStream(alloc, consumed, watch.finish(), request.credential.secret());
+}
+
+/// Ends a stream that `consume_stream` read whole. `watch_error`, the watch's
+/// cause when it closed the connection first, wins over the stream's own
+/// result. A failure the stream reported is masked before it leaves. Takes
+/// ownership of `consumed`; caller owns the result.
+fn finishConsumedStream(
+    alloc: Allocator,
+    consumed: stream_provider.Result,
+    watch_error: ?anyerror,
+    credential: ?[]const u8,
+) anyerror!stream_provider.Result {
+    var result = consumed;
+    if (watch_error) |err| {
+        // The failure is not masked yet and can quote the credential.
+        if (result == .failed and result.failed.ownership == .owned) {
+            if (result.failed.detail) |detail| {
+                result.failed.detail = null;
+                secret.zeroAndFree(alloc, detail);
+            }
+        }
         result.deinit(alloc);
         return err;
     }
     if (result == .failed) {
         if (result.failed.detail) |detail| {
             result.failed.detail = null;
-            result.failed.detail = chat_completions_protocol.redactOwnedErrorBody(
-                alloc,
-                detail,
-                request.credential.secret(),
-            ) catch |err| {
+            result.failed.detail = chat_completions_protocol.redactOwnedErrorBody(alloc, detail, credential) catch |err| {
                 result.deinit(alloc);
                 return err;
             };
@@ -1669,7 +1686,10 @@ test "Google Gemini wipes a refusal's messages when it runs out of memory readin
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The token is not the marker, so masking keeps the body's text in each
     // message; an allocation that fails partway frees them on error paths.
-    for ([_][]const u8{ daily_limit_quoting_body, plan_link_quoting_body }, [_][]const u8{ "429 Too Many Requests", "402 Payment Required" }) |body, status_line| {
+    for (
+        [_][]const u8{ daily_limit_quoting_body, zero_quota_quoting_body, plan_link_quoting_body },
+        [_][]const u8{ "429 Too Many Requests", "429 Too Many Requests", "402 Payment Required" },
+    ) |body, status_line| {
         var failed_runs: usize = 0;
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
@@ -1695,6 +1715,18 @@ test "Google Gemini wipes a refusal's messages when it runs out of memory readin
         }
         try std.testing.expect(failed_runs > 0);
     }
+}
+
+test "Google Gemini wipes a stream's unmasked failure detail when a cancel or deadline ends the stream first" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The stream's own error is masked only after the watch lets the result
+    // through, so the watch's error drops it as the server sent it.
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const detail = try scan.allocator().dupe(u8, "{\"error\":{\"message\":\"refused SECRET_MARK\"}}");
+    const consumed: stream_provider.Result = .{ .failed = .{ .kind = .unauthorized, .detail = detail, .ownership = .owned } };
+    try std.testing.expectError(error.Cancelled, finishConsumedStream(scan.allocator(), consumed, error.Cancelled, "SECRET_MARK"));
+    try std.testing.expectEqual(@as(usize, 1), scan.released);
+    try scan.expectWiped();
 }
 
 test "Google Gemini cancel stops an open stream fast" {

@@ -488,8 +488,12 @@ test "read_tool_result decodes a request sent as JSON text" {
 
 const max_fuzz_request_text_bytes: usize = 16 * 1024;
 
+/// The most bytes of an input that `fuzzRequestText` reads. A saved input past it
+/// reads as empty.
+const read_tool_result_request_text_buffer_bytes = max_fuzz_request_text_bytes + 1;
+
 fn fuzzRequestText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_fuzz_request_text_bytes + 1]u8 = undefined;
+    var buffer: [read_tool_result_request_text_buffer_bytes]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
     try expectBoundedOpenedRecord(text);
     // Text that is not UTF-8 fails the argument parse before request is read.
@@ -581,8 +585,8 @@ test "read_tool_result requests sent as JSON text decode and label alike" {
     });
 }
 
-test "every saved input of the read_tool_result_request_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").read_tool_result_request_text);
+test "every saved input of the read_tool_result_request_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").read_tool_result_request_text, read_tool_result_request_text_buffer_bytes);
 }
 
 /// The same bytes read as the head of a saved record a call reopens

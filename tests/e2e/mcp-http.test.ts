@@ -315,7 +315,7 @@ describe("modern MCP Streamable HTTP", () => {
 
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("status     ready, 1 tool");
+    expect(result.stdout).toContain("status     ready · 1 tool");
     expect(result.stdout).toContain("version    2025-11-25");
     expect(result.stdout).toContain("echo  MongoDB managed compatibility fixture");
     expect(fixture.requests.map((entry) => entry.message.method)).toEqual([
@@ -348,7 +348,7 @@ describe("modern MCP Streamable HTTP", () => {
 
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
-    expect(result.stdout).toContain("status     ready, 1 tool");
+    expect(result.stdout).toContain("status     ready · 1 tool");
     expect(result.stdout).toContain("version    2025-03-26");
     expect(fixture.requests.map((entry) => entry.message.method)).toEqual([
       "server/discover",

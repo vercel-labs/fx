@@ -3271,6 +3271,33 @@ describe("a custom connection as a run's choice", () => {
     } finally { f.close(); }
   });
 
+  test.skipIf(!tmuxAvailable())("the terminal app's launch says, as fx ask does, that it keeps neither a --model under FX_PROVIDER nor a --provider with no model of its own", async () => {
+    const f = fixture();
+    let tui: TmuxSession | null = null;
+    try {
+      const launch = async (args: string, extraEnv: Record<string, string>, note: string) => {
+        tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}`, cwd: f.workspace, env: { ...f.env, ...extraEnv, TMPDIR: f.home }, width: 220, height: 40 });
+        await tui.waitForComposer(30000);
+        await tui.waitForText(note, 15000);
+        await tui.sendText("/quit");
+        expect(await tui.waitForSessionEnd()).toBe(true);
+        await tui.kill();
+        tui = null;
+      };
+      // FX_PROVIDER moves this run to remote, so the session keeps the settings' pair.
+      await launch("--model remote-model", { FX_PROVIDER: "remote" },
+        "--model remote-model is not kept for this session: it ran on remote from FX_PROVIDER, which applies to this run only");
+      // `remote` has no saved model, so this run's model comes from FX_MODEL alone.
+      delete (f.settings.models as Record<string, string>).remote;
+      f.save();
+      await launch("--provider remote", { FX_MODEL: "remote-model" },
+        "--provider remote is not kept for this session: no remote model is set outside FX_MODEL");
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
+
   test("fx ask under FX_PROVIDER keeps neither the provider nor its --model, says so, and the session goes on with its own pair, new or resumed", async () => {
     const f = fixture();
     try {

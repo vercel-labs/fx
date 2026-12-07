@@ -14,6 +14,7 @@ const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const env_settings = @import("../config/env_settings.zig");
 const picker_state = @import("../input/picker_state.zig");
+const effort_menu = @import("../input/effort_menu.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const model_cache_runtime = @import("model_cache_runtime.zig");
@@ -440,6 +441,9 @@ fn buildSteeringProjection(comptime App: type, app: *App) !SteeringProjection {
     if (comptime @hasDecl(@TypeOf(agents.screenAgentOf(app).worker), "snapshotSteeringPresentation")) {
         var snapshot = try agents.screenAgentOf(app).worker.snapshotSteeringPresentation(app.alloc);
         defer snapshot.deinit(app.alloc);
+        if (comptime agents.hasAgentField(App, "submission")) {
+            try agents.screenAgentOf(app).submission.addHeldToSteering(app.alloc, &snapshot);
+        }
         projection.waits_for_boundary = snapshot.waits_for_boundary;
         projection.messages = snapshot.messages;
         snapshot.messages = &.{};
@@ -742,9 +746,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         var model_completions_buf: [32][]const u8 = undefined;
-        var effort_picker_values_buf: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = undefined;
+        // The frame's columns: the footer borrows their labels until the next frame.
+        var effort_picker_column: input_completion_runtime.CompletionRuntime(App).EffortColumn = .{};
         var effort_picker_labels_buf: [types.ReasoningEffort.max_options + 1][]const u8 = undefined;
-        var fast_picker_labels_buf: [3][]const u8 = undefined;
+        var speed_picker_column: input_completion_runtime.CompletionRuntime(App).SpeedColumn = .{};
         var provider_picker_column: provider_picker_runtime.ColumnBuffer = .{};
         noinline fn footerContext(
             app: *App,
@@ -755,14 +760,21 @@ pub fn Runtime(comptime App: type) type {
             steering: *const SteeringProjection,
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
-            const model_query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state);
-            // `/effort ` lists the current model's levels, whatever a `/model`
-            // flow left pending.
+            const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
+            // `/effort ` lists the current model's levels.
             const effort_command = if (model_query) |query| query.command == .effort else false;
-            const pending_model = if (!effort_command and app.input_runtime.picker.hasPendingModelPickerSelection()) app.input_runtime.picker.model_picker_pending_model.items else null;
+            // The model the open `/model` column picked in the text, which the
+            // footer previews; none once the column is hidden or gone.
+            const pending_model: ?[]const u8 = if (model_query) |query|
+                (if (query.command == .model and query.stage != .model) query.model else null)
+            else
+                null;
             // Read once for the whole frame: the model the footer shows, which is the pending pick's when one is open.
             const visible_model = pending_model orelse provider_runtime.modelOf(app, agent);
-            const visible_capabilities = model_capabilities.resolveForApp(App, app, visible_model);
+            const visible_capabilities = if (pending_model != null)
+                model_query.?.capabilities
+            else
+                model_capabilities.resolveForApp(App, app, visible_model);
             // The level the `/effort ` column highlights, which the status line
             // shows until the column applies or closes.
             var effort_command_preview: ?types.ReasoningEffort = null;
@@ -779,40 +791,34 @@ pub fn Runtime(comptime App: type) type {
             if (model_query) |picker_query| {
                 model_picker_stage = picker_query.stage;
                 picker_anchor = picker_query.token_start;
+                const columns = input_completion_runtime.CompletionRuntime(App);
                 switch (picker_query.stage) {
                     .model => {
-                        const count = input_completion_runtime.CompletionRuntime(App).modelPickerCompletions(app, picker_query.query, &model_completions_buf);
-                        picker_items = model_completions_buf[0..count];
-                        picker_index = input_completion_runtime.CompletionRuntime(App).modelPickerIndex(app, picker_items);
-                        picker_window_start = input_completion_runtime.CompletionRuntime(App).modelPickerWindowStart(app, count, picker_index);
+                        const column = columns.modelColumn(app, picker_query.query, &model_completions_buf);
+                        picker_items = column.rows;
+                        picker_index = column.index;
+                        picker_window_start = column.window_start;
                     },
                     .effort => {
-                        const effort_count = model_capabilities.reasoningEffortOptionCount(visible_capabilities);
-                        effort_command_without_levels = effort_command and effort_count == 0;
-                        for (0..effort_count) |i| {
-                            effort_picker_values_buf[i] = model_capabilities.reasoningEffortAtIndex(visible_capabilities, i);
-                            effort_picker_labels_buf[i] = effort_picker_values_buf[i].displayLabel();
+                        var levels: [effort_menu.max_options]types.ReasoningEffort = undefined;
+                        const level_count = columns.effortColumnLevels(picker_query.command, visible_capabilities, &levels);
+                        effort_command_without_levels = effort_command and level_count == 0;
+                        effort_picker_column = columns.effortColumnFrom(app, picker_query, visible_capabilities);
+                        for (effort_picker_column.values[0..effort_picker_column.count], 0..) |*level, i| {
+                            effort_picker_labels_buf[i] = level.displayLabel();
                         }
-                        const count = picker_state.filterCompletionLabels(picker_query.query, effort_picker_labels_buf[0..effort_count], effort_picker_labels_buf[0..]);
-                        picker_items = effort_picker_labels_buf[0..count];
-                        picker_index = app.input_runtime.picker.model_picker_effort_index;
-                        picker_window_start = app.input_runtime.picker.model_picker_effort_window_start;
-                        if (effort_command and count > 0) {
-                            effort_command_preview = types.ReasoningEffort.parseDisplayLabel(picker_items[picker_index % count]);
+                        picker_items = effort_picker_labels_buf[0..effort_picker_column.count];
+                        picker_index = effort_picker_column.index;
+                        picker_window_start = effort_picker_column.window_start;
+                        if (effort_command) {
+                            effort_command_preview = columns.selectedEffortCompletionFrom(app, picker_query, visible_capabilities);
                         }
                     },
                     .fast => {
-                        const count = input_completion_runtime.CompletionRuntime(App).speedPickerLabelsFrom(
-                            visible_capabilities,
-                            picker_query.query,
-                            &fast_picker_labels_buf,
-                        );
-                        picker_items = fast_picker_labels_buf[0..count];
-                        picker_index = input_completion_runtime.CompletionRuntime(App).speedPickerIndex(
-                            app,
-                            picker_items,
-                        );
-                        picker_window_start = app.input_runtime.picker.model_picker_fast_window_start;
+                        speed_picker_column = columns.speedColumn(app, picker_query, visible_capabilities);
+                        picker_items = speed_picker_column.rows();
+                        picker_index = speed_picker_column.index;
+                        picker_window_start = speed_picker_column.window_start;
                     },
                 }
             }
@@ -899,7 +905,7 @@ pub fn Runtime(comptime App: type) type {
             const visible_effort = if (effort_command_preview) |effort|
                 effort
             else if (pending_model != null and model_supports_effort)
-                pendingPickerEffort(visible_capabilities, model_query, app.input_runtime.picker.model_picker_effort_index)
+                pickerEffortPreview(app, model_query.?, visible_capabilities) orelse model_capabilities.effectiveEffort(visible_capabilities, agent.effort)
             else if (active_capabilities_pending)
                 agent.effort
             else
@@ -910,7 +916,7 @@ pub fn Runtime(comptime App: type) type {
                 true;
             const fast_indicator_active = if (pending_model != null)
                 visible_capabilities.intrinsic_fast or
-                    (model_supports_fast and pendingPickerFastMode(model_query, app.input_runtime.picker.model_picker_fast_index))
+                    (model_supports_fast and pickerSpeedPreview(app, model_query.?, visible_capabilities).fast_mode)
             else
                 visible_capabilities.intrinsic_fast or
                     (session_commands.Commands(App).fastModeOf(app, agent) and active_fast_mode_model_bound);
@@ -957,7 +963,7 @@ pub fn Runtime(comptime App: type) type {
 
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             statusline.ultrafast_indicator_active = if (pending_model != null)
-                visible_capabilities.supports_ultrafast_mode and std.mem.eql(u8, pendingPickerSpeed(model_query, app.input_runtime.picker.model_picker_fast_index), "ultrafast")
+                visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
             else if (comptime @hasDecl(@TypeOf(agent.worker), "ultrafastMode"))
                 agent.worker.ultrafastMode()
             else
@@ -1136,16 +1142,11 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn pendingPickerEffort(capabilities: model_capabilities.Capabilities, query: ?picker_state.ModelPickerQuery, effort_index: usize) types.ReasoningEffort {
-            if (query) |picker_query| {
-                if (picker_query.stage == .effort) {
-                    const typed = std.mem.trim(u8, picker_query.query, " \t");
-                    if (types.ReasoningEffort.parseDisplayLabel(typed)) |effort| {
-                        if (model_capabilities.reasoningEffortSupported(capabilities, effort)) return effort;
-                    }
-                }
-            }
-            return model_capabilities.reasoningEffortAtIndex(capabilities, effort_index);
+        /// The level the open `/model` column previews: the one the text
+        /// picked, or the one Enter would pick in the effort column.
+        fn pickerEffortPreview(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
+            if (query.stage == .fast) return query.effort;
+            return input_completion_runtime.CompletionRuntime(App).selectedEffortCompletionFrom(app, query, capabilities);
         }
 
         fn buildStatuslineItems(
@@ -1179,20 +1180,18 @@ pub fn Runtime(comptime App: type) type {
             return items;
         }
 
-        fn pendingPickerSpeed(query: ?picker_state.ModelPickerQuery, speed_index: usize) []const u8 {
-            if (query) |picker_query| {
-                if (picker_query.stage == .fast) {
-                    const typed = std.mem.trim(u8, picker_query.query, " \t");
-                    for (picker_state.model_picker_speed_options) |speed| {
-                        if (std.ascii.eqlIgnoreCase(typed, speed)) return speed;
-                    }
-                }
+        /// The speed the open `/model` column previews: the one Enter would
+        /// pick in the speed column, else the speed in use.
+        fn pickerSpeedPreview(
+            app: *App,
+            query: picker_state.ModelPickerQuery,
+            capabilities: model_capabilities.Capabilities,
+        ) input_completion_runtime.CompletionRuntime(App).SpeedSelection {
+            const columns = input_completion_runtime.CompletionRuntime(App);
+            if (query.stage == .fast) {
+                if (columns.selectedSpeedCompletion(app, query, capabilities)) |speed| return speed;
             }
-            return picker_state.model_picker_speed_options[speed_index % picker_state.model_picker_speed_options.len];
-        }
-
-        fn pendingPickerFastMode(query: ?picker_state.ModelPickerQuery, speed_index: usize) bool {
-            return std.mem.eql(u8, pendingPickerSpeed(query, speed_index), "fast");
+            return columns.speedSelection(columns.speedInUse(app)).?;
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
@@ -3958,6 +3957,108 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
     }
 }
 
+test "prompts held behind a waiting prompt show as queued rows under its card, with their escapes made safe" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "held-prompts.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    const rows: u16 = 24;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    var physical = try vt_emulator.Grid.init(alloc, 80, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+    app.shell.render_requests.request(.first_frame);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(first);
+    try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
+    try app.agent().submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "the second prompt"), .images = &.{}, .skill_display_spans = &.{} });
+    try app.agent().submission.held.append(alloc, .{ .turn_id = 3, .prompt = try alloc.dupe(u8, "the third \x1b[31mprompt"), .images = &.{}, .skill_display_spans = &.{} });
+
+    // The card painted before adoption, then the card the transcript wrote.
+    for ([_]@import("input_submit_runtime.zig").PendingPhase{ .awaiting_frame, .adopted }) |phase| {
+        if (phase == .adopted) {
+            app.agent().submission.pending.?.phase = .adopted;
+            _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        }
+        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        const card = (try findGridRow(alloc, &physical, "┃ the waiting prompt")) orelse return error.PendingCardNotPainted;
+        const second = (try findGridRow(alloc, &physical, "┋ the second prompt")) orelse return error.HeldPromptNotPainted;
+        const third = (try findGridRow(alloc, &physical, "┋ the third")) orelse return error.HeldPromptNotPainted;
+        try std.testing.expect(card < second);
+        try std.testing.expectEqual(second + 1, third);
+        // The escape shows as text instead of reaching the terminal (R4.6).
+        try std.testing.expectEqual(@as(?u16, third), try findGridRow(alloc, &physical, "[31mprompt"));
+    }
+}
+
+test "a long list of held prompts shows its newest few and a count, so the card and the notices above it stay" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tall-held-prompts.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    const rows: u16 = 40;
+    var app = CoordinatorTestApp{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    };
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    var physical = try vt_emulator.Grid.init(alloc, 80, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+    app.shell.render_requests.request(.first_frame);
+    app.shell.render_requests.consecutive_input_pending_aborts = render_request.max_consecutive_input_pending_aborts;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(first);
+    try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+    const held_count = 45;
+    for (0..held_count) |index| {
+        const prompt = try alloc.print("held prompt {d:0>2}", .{index + 1});
+        try app.agent().submission.held.append(alloc, .{ .turn_id = index + 2, .prompt = prompt, .images = &.{}, .skill_display_spans = &.{} });
+    }
+    try app.shell.writeNotice(alloc, &app.metrics, .{ .topic = "prompt", .tone = .@"error", .body = "64 prompts already wait behind one that has not started, so this one stays in the composer." }, true);
+
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    const card = (try findGridRow(alloc, &physical, "┃ the waiting prompt")) orelse return error.PendingCardNotPainted;
+    const notice = (try findGridRow(alloc, &physical, "64 prompts already wait")) orelse return error.NoticeNotPainted;
+    const count_text = std.fmt.comptimePrint("┋ … {d} more queued", .{held_count - render_input.max_banner_messages});
+    const count = (try findGridRow(alloc, &physical, count_text)) orelse return error.HeldCountNotPainted;
+    const newest = (try findGridRow(alloc, &physical, "┋ held prompt 45")) orelse return error.HeldPromptNotPainted;
+    try std.testing.expect(card < notice);
+    try std.testing.expect(notice < count);
+    try std.testing.expect(count < newest);
+    // Only the newest few show: the oldest of them is right under the count.
+    const oldest_shown = std.fmt.comptimePrint("┋ held prompt {d:0>2}", .{held_count - render_input.max_banner_messages + 1});
+    try std.testing.expectEqual(@as(?u16, count + 1), try findGridRow(alloc, &physical, oldest_shown));
+    try std.testing.expectEqual(@as(?u16, null), try findGridRow(alloc, &physical, "┋ held prompt 01"));
+}
+
 /// Shows `messages` as pending steering above the thinking row in the frame
 /// that resets the terminal. The reset puts the shell's cursor back at 1,1,
 /// as a resize or Ctrl+L does, while the transcript it reprints ends mid-row.
@@ -5327,6 +5428,7 @@ const CoordinatorTestApp = struct {
 
     fn deinit(self: *CoordinatorTestApp) void {
         if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
+        self.agent().submission.freeHeld(self.alloc);
         self.shell.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
@@ -5352,6 +5454,12 @@ const CoordinatorTestApp = struct {
 
     pub fn modelCompletions(_: *CoordinatorTestApp, _: []const u8, _: [][]const u8) usize {
         return 0;
+    }
+
+    /// The catalog knows every model, so a `/model` pick in the text opens
+    /// its effort and speed columns.
+    pub fn catalogModelCompletion(_: *CoordinatorTestApp, model: []const u8) ?[]const u8 {
+        return model;
     }
 
     pub fn fileCompletions(
@@ -6093,14 +6201,16 @@ test "core.app_render_runtime reads the active model's capabilities once for the
 
 test "core.app_render_runtime reads the visible model's capabilities once for the effort picker" {
     const alloc = std.testing.allocator;
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     var app = CoordinatorTestApp{
         .alloc = alloc,
         .shell = .{},
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .gateway_metadata = .{ .reasoning_efforts = .fromSlice(&levels), .supports_fast_mode = true },
     };
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 ");
-    try app.input_runtime.picker.beginModelPickerFlow(alloc, "anthropic/claude-opus-4.8", 0, false, false, .effort);
 
     var upgrade_status_buf: [64]u8 = undefined;
     var waiting_note_buf: [128]u8 = undefined;
@@ -6119,14 +6229,16 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
 
 test "core.app_render_runtime reads the visible model's capabilities once for the speed picker" {
     const alloc = std.testing.allocator;
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     var app = CoordinatorTestApp{
         .alloc = alloc,
         .shell = .{},
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .gateway_metadata = .{ .reasoning_efforts = .fromSlice(&levels), .supports_fast_mode = true },
     };
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 high ");
-    try app.input_runtime.picker.beginModelPickerFlow(alloc, "anthropic/claude-opus-4.8", 0, false, false, .fast);
 
     var upgrade_status_buf: [64]u8 = undefined;
     var waiting_note_buf: [128]u8 = undefined;
@@ -6154,7 +6266,6 @@ test "core.app_render_runtime keeps the screen model's fast support in the setti
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model zai/glm-5.3 ");
-    try app.input_runtime.picker.beginModelPickerFlow(alloc, "zai/glm-5.3", 0, false, false, .effort);
 
     var upgrade_status_buf: [64]u8 = undefined;
     var waiting_note_buf: [128]u8 = undefined;
@@ -6627,7 +6738,7 @@ test "core.app_render_runtime consolidation rebases before publishing followup r
     try std.testing.expectEqualStrings(text, quiet);
 }
 
-test "core.app_render_runtime paints a rebased terminal status after cancellation pin cleanup" {
+test "core.app_render_runtime keeps a cancelled row painted through its late end and pin cleanup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6653,14 +6764,14 @@ test "core.app_render_runtime paints a rebased terminal status after cancellatio
         .reconciles_provisional_call_id = null,
         .tool_name = "mcp_fixture_echo",
         .activity_kind = .command,
+        .cancelled_summary = "Cancelled mcp_fixture_echo",
     } });
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     try std.testing.expect(try app.shell.presentActiveToolCancellation(alloc));
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     const cancelled = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(cancelled);
-    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled") != null);
-    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled mcp_fixture_echo") == null);
+    try std.testing.expect(std.mem.find(u8, cancelled, "Cancelled mcp_fixture_echo") != null);
 
     _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
         .id = id,
@@ -6671,12 +6782,11 @@ test "core.app_render_runtime paints a rebased terminal status after cancellatio
         .outcome = .interrupted,
     } });
     try app.shell.finishLifecycleBatch(alloc);
-    try std.testing.expect(!app.shell.transcript_commit_state.stable.flow_materialized);
-    try std.testing.expectEqual(offset, try file.length(std.testing.io));
-    try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
+    // The late end and the pin cleanup leave the row the cancel showed.
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     const finished = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(finished);
-    try std.testing.expect(std.mem.find(u8, finished, "Cancelled mcp_fixture_echo") != null);
+    try std.testing.expectEqualStrings(cancelled, finished);
     try std.testing.expect(app.shell.transcript_commit_state.stable.flow_materialized);
     try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
     const quiet = try rewritePublicationText(alloc, &physical, history.items);

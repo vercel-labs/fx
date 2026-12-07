@@ -367,8 +367,10 @@ const refusal_buffer_len = 4 * longest_written_refusal;
 
 /// A refresh the token endpoint refused for good: its HTTP status and the
 /// error it named. `code` is one of `refresh_refusals`, never the server's
-/// own bytes, so it can be logged anywhere.
-pub const Refusal = struct { status: u16, code: []const u8 };
+/// own bytes, so it can be logged anywhere. `resent`: the refused refresh
+/// token went out before in a refresh that got no answer (a timeout or a lost
+/// connection), so the server may have taken it and rotated it then.
+pub const Refusal = struct { status: u16, code: []const u8, resent: bool = false };
 
 /// Whether a token endpoint's answer to a refresh refuses it for good, so
 /// the refresh token is dropped: an answer at 200 or a 4xx other than 429

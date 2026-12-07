@@ -17,8 +17,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, display_text, hermetic_environment, run_checked, show, show_result
-from scripts.zig_imports import display
+from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -310,9 +309,11 @@ def load_corpus(
     repo_root: pathlib.Path | None = None,
 ) -> Corpus:
     path = path.resolve()
-    if not path.is_file():
-        raise PgsoError(f"corpus manifest does not exist: {path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not path.is_file():
+            raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error
@@ -723,10 +724,9 @@ def _run_scenarios(
                                 environment,
                                 state,
                             )
-                            show(
-                                sys.stderr,
-                                f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {display(scenario.name)}\n",
+                            emit_progress(
+                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}",
+                                sink=sys.stderr,
                             )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
@@ -884,6 +884,23 @@ def run_behavior_corpus(
     )
 
 
+def _list_line(*fields: str) -> str:
+    """One line of `--list`: the fields joined by tabs, each made safe with
+    `display_line`. CI prints this list in its log, and a manifest field,
+    such as an exclusion's reason, is text that any change can set: a line
+    break or a "##[" in it must not start a workflow command, and a tab in it
+    must not start a column of its own. GitHub Actions also reads a line that
+    starts with "::", after leading white space, as a command, and a field
+    such as an E2E file name can start the line with it: its first ":" is
+    written as \\x3a, as display() writes a byte it escapes."""
+    line = "\t".join(display_line(field) for field in fields)
+    command = line.lstrip()
+    if command.startswith("::"):
+        start = len(line) - len(command)
+        line = f"{line[:start]}\\x3a{line[start + 1:]}"
+    return line
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect the fx PGSO corpus")
     parser.add_argument(
@@ -899,13 +916,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         # A manifest that is missing or wrong is an error that names
         # outside text, such as its path, not a traceback (the gate of #4639).
         corpus = load_corpus(arguments.manifest)
-        lines = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
-        lines += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+        lines = [_list_line("training", scenario.name, scenario.test_file or "direct") for scenario in corpus.scenarios]
+        lines += [_list_line("verification", scenario.name, scenario.test_file or "direct") for scenario in corpus.verification_scenarios]
         lines.append("intentional exclusions:")
-        lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
+        lines += [_list_line(test_file, reason) for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))
-    except PgsoError as error:
-        show(sys.stderr, f"{display_text(str(error))}\n")
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
+        show(sys.stderr, f"PGSO corpus failed: {entry_text(str(error))}\n")
         return 1
     return 0
 

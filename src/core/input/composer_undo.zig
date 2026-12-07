@@ -137,7 +137,6 @@ pub const State = struct {
         }
         _ = self.edit.setCursor(transition.cursor_after);
         self.vertical_navigation.reset();
-        self.picker.clearModelPickerFlow();
         self.picker.reconcileInlinePickerAfterEdit(self.edit);
         self.picker.resetActiveCompletionIndex();
         self.picker.resetFilePickerIndex();
@@ -201,7 +200,8 @@ test "composer undo and redo apply the recorded transition and reset edit policy
 
     try fixture.edit.setText(alloc, "ab ");
     try fixture.record(alloc, 1, "", "b", 1, 2);
-    try fixture.picker.beginModelPickerFlow(alloc, "provider/model", 2, true, false, .effort);
+    fixture.picker.effort_highlight = .auto;
+    fixture.picker.speed_highlight = "fast";
     fixture.picker.file_completion_index = 3;
     fixture.picker.file_completion_window_start = 1;
     fixture.entities.markFileCompletionSeparator(
@@ -224,7 +224,7 @@ test "composer undo and redo apply the recorded transition and reset edit policy
     try std.testing.expect(fixture.history.peekRedo() != null);
     try std.testing.expect(fixture.entities.pending_auto_separator == null);
     try std.testing.expect(fixture.vertical_navigation.preferredColumn() == null);
-    try std.testing.expect(!fixture.picker.hasPendingModelPickerSelection());
+    try std.testing.expect(fixture.picker.effort_highlight == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_window_start);
     try std.testing.expect(fixture.input_limit_rejection.owner == null);
