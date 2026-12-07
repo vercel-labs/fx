@@ -7023,6 +7023,50 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(0);
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("fx ask on a terminal exits at once while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-ask-prompt-exit", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The turn ends only once the call's prompt shows, or after a long safety limit, so a run that waits for the
+    // answer shows as a slow exit instead of a hung test.
+    let promptShown: () => void = () => {};
+    const shown = new Promise<void>((resolve) => { promptShown = resolve; });
+    const valve = setTimeout(promptShown, 20_000);
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_0", "shell", {
+        action: "run",
+        tty: true,
+        yield_time_ms: 0,
+        command: `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"held"}' > held.txt 2> held-err.txt`,
+      }),
+      async () => {
+        await shown;
+        return fakeGatewayFinalText("BRIDGE_TTY_PROMPT_EXIT");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      // The command's own safety review clears it; the call's rule asks the person.
+      classifierResponses: Array.from({ length: 4 }, () => fakeGatewayPermissionDecision("clear")),
+    });
+    const stdoutPath = join(root.root, "ask.stdout");
+    try {
+      tui = await TmuxSession.create({
+        // A tty command needs a saved session.
+        cmd: `${shellQuote(FX_BIN)} ask --json --auto --prompt-permissions "Run the command." > ${shellQuote(stdoutPath)}`,
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+      });
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      promptShown();
+      // The prompt stays unanswered: the run's end stops it.
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      const result = JSON.parse(readFileSync(stdoutPath, "utf8"));
+      expect({ exit_code: result.exit_code, output: result.output }).toEqual({ exit_code: 0, output: "BRIDGE_TTY_PROMPT_EXIT" });
+    } finally {
+      clearTimeout(valve);
+      promptShown();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");
     const seen = shellOutput(await runBridgeCommand(root, [
