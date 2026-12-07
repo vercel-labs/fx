@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { FX_BIN, fxChildEnv } from '../evals/eval-helpers';
 import { runUntilTerminalHangsUp } from './fixtures/pty-hangup';
+import { bunSpawnFx } from "./fx-spawn";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -51,7 +52,7 @@ function fixture() {
   const env = fxChildEnv({ HOME: home, FX_NO_OPEN_BROWSER: '1', FX_TEST_SLACK_ORIGIN: origin, FX_DISABLE_KEYCHAIN: '1', FX_AUTO_UPGRADE: '0', FX_TEST_SKIP_ONBOARDING: '1', FX_SOUND: '0' });
   const file = join(home, '.fx/slack/installation.json');
   function spawn(action: string) {
-    const proc = Bun.spawn([FX_BIN, 'slack', action, '--json'], { env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    const proc = bunSpawnFx(['slack', action, '--json'], { env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
     cleanup.push(() => { try { proc.kill(); } catch {} });
     let stderr = '';
     const reading = (async () => { for await (const chunk of proc.stderr) stderr += new TextDecoder().decode(chunk); })();
@@ -245,7 +246,7 @@ test('a Slack config whose fields are lists of bytes is refused before fx waits 
       return new Response('Not found', { status: 404 });
     } });
     cleanup.push(() => server.stop(true));
-    const proc = Bun.spawn([FX_BIN, 'slack', 'install', '--json'], { env: slackHangupEnv(home, `http://127.0.0.1:${server.port}`), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+    const proc = bunSpawnFx(['slack', 'install', '--json'], { env: slackHangupEnv(home, `http://127.0.0.1:${server.port}`), stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
     cleanup.push(() => { try { proc.kill(); } catch {} });
     let stderr = '';
     const reading = (async () => { for await (const chunk of proc.stderr) stderr += new TextDecoder().decode(chunk); })();
