@@ -173,6 +173,9 @@ jobs:
       - name: Check toolbox name boundary
         run: ./scripts/check-toolbox-boundary.sh
 
+      - name: Check tool bridge boundary
+        run: ./scripts/check-tool-bridge-boundary.sh
+
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
 
@@ -1794,6 +1797,7 @@ jobs:
             scripts/check-team-readiness-boundary.sh
             scripts/check-thread-start-boundary.sh
             scripts/check-tmux-door-boundary.sh
+            scripts/check-tool-bridge-boundary.sh
             scripts/check-toolbox-boundary.sh
             scripts/check-turn-settings-boundary.sh
             scripts/check-unused-imports.sh
