@@ -2064,6 +2064,39 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
+    // A cancel closes the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
+    // worker's profile listing, which the same locks hold, still runs.
+    const f = fixture(body => completion(body.model, "never sent"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const first = f.requests.length;
+      await sendAndWaitForAdoption(held.session, tracePath, "cancel me while starting");
+      await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      await held.session.sendInterruptEscapePair();
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("cancel requested processing=true"), TIMEOUT_MS)).toBe(true);
+      // The bullet blinks, so a row without it counts too.
+      const busyRow = /^[• ] ?(Starting|Thinking|Loading skills|Loading models)\b/m;
+      expect(await waitForPane(held.session, p => !busyRow.test(p), 1_000)).not.toMatch(busyRow);
+      // Until the turn ends, no frame says the turn starts or thinks.
+      const ended = () => readFileSync(tracePath, "utf8").includes("event=processing_finished");
+      const deadline = Date.now() + TIMEOUT_MS;
+      while (!ended() && Date.now() < deadline) {
+        expect(await held.session.capturePane()).not.toMatch(busyRow);
+        await Bun.sleep(50);
+      }
+      expect(ended()).toBe(true);
+      expect(await held.session.capturePane()).not.toMatch(busyRow);
+      expect(chatMessagesSince(f, first).length).toBe(0);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("a second Ctrl+C quits with the prompt that took the first one's place, and fx says it was not sent", async () => {
     // Each Ctrl+C arms the exit, so the second one quits while the promoted prompt waits. It never reached the
     // worker, so fx says so after the terminal is restored, next to the resume line (R3.8).

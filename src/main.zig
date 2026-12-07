@@ -3164,28 +3164,29 @@ const App = struct {
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         {
-            const before = noteModelListWait(self, agent);
-            defer _ = agent.worker.swapTurnWait(before);
+            const hold = holdModelListWait(self, agent);
+            defer agent.worker.releaseTurnWait(hold);
             _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
         }
         return self.resolvedModelCapabilitiesOf(agent, model);
     }
 
-    /// While the model cache fetches the list, the turn's wait for it takes
-    /// over the row (`WorkerRuntime.swapTurnWait`) until the caller puts back
-    /// what it returns. A read that does not wait publishes nothing.
-    fn noteModelListWait(self: *App, agent: *agents.Agent) ?wait.Wait {
-        const current = agent.worker.turnWait();
-        if (!self.model_cache.fetchPending()) return current;
-        return agent.worker.swapTurnWait(.{ .name = .loading_models, .started_ms = io_mod.milliTimestamp() });
+    /// While the model cache fetches the list, the turn's wait for it shows
+    /// over the turn's row (`WorkerRuntime.holdTurnWait`) until the caller
+    /// gives back the hold it returns. A subagent's model check on a tool's
+    /// thread holds it too, and holds given back in any order leave no wait
+    /// behind. A read that does not wait holds nothing.
+    fn holdModelListWait(self: *App, agent: *agents.Agent) ?wait.TurnWait.Hold {
+        if (!self.model_cache.fetchPending()) return null;
+        return agent.worker.holdTurnWait(.loading_models);
     }
 
     /// `model`'s capabilities for a turn that checks a launch `--effort`,
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
         const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
-        const before = noteModelListWait(self, agent);
-        defer _ = agent.worker.swapTurnWait(before);
+        const hold = holdModelListWait(self, agent);
+        defer agent.worker.releaseTurnWait(hold);
         const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
     }

@@ -68,16 +68,17 @@ pub const Waits = [2]?wait.Wait;
 
 /// The waits `agent` publishes now. A queued prompt can wait behind a turn
 /// the worker started first, and that turn shows its own row, so the
-/// prompt's wait counts only while no turn runs.
+/// prompt's wait counts only while no turn runs, and the worker's only
+/// while its turn is on screen.
 pub fn waitsOf(agent: anytype) Waits {
     const AgentType = @TypeOf(agent.*);
     var waits: Waits = .{ null, null };
+    const turn_runs = if (comptime @hasField(AgentType, "stream")) agent.stream.active else false;
     if (comptime @hasField(AgentType, "submission")) {
-        const turn_runs = if (comptime @hasField(AgentType, "stream")) agent.stream.active else false;
         if (!turn_runs) waits[0] = agent.submission.wait();
     }
     if (comptime @hasField(AgentType, "worker") and @hasDecl(@FieldType(AgentType, "worker"), "turnWait")) {
-        waits[1] = agent.worker.turnWait();
+        if (turn_runs) waits[1] = agent.worker.turnWait();
     }
     return waits;
 }
@@ -134,8 +135,11 @@ test "an agent's waits are its waiting prompt's and its worker's" {
     // The worker's wait, such as its start before the first request, counts while its turn runs.
     agent.worker.published = .{ .name = .starting_turn, .started_ms = 5_000 };
     try std.testing.expectEqual(Waits{ null, .{ .name = .starting_turn, .started_ms = 5_000 } }, waitsOf(&agent));
+    // Once the turn leaves the screen, as a cancel ends it there, its wait no longer counts.
     agent.stream.active = false;
-    try std.testing.expectEqual(Waits{ .{ .name = .loading_skills, .started_ms = 4_000 }, .{ .name = .starting_turn, .started_ms = 5_000 } }, waitsOf(&agent));
+    try std.testing.expectEqual(Waits{ .{ .name = .loading_skills, .started_ms = 4_000 }, null }, waitsOf(&agent));
+    agent.submission.pending = null;
+    try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
 }
 
 test "an agent's totals are stored, loaded, and added to saturating" {
