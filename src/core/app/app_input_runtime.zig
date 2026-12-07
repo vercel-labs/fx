@@ -6225,7 +6225,9 @@ test "app_input_runtime command skills navigation uses the inline composer windo
         .hint_row = 16,
     };
     app.skills.items = @constCast(&skills);
-    try app.input_runtime.textReplacementState().replace(alloc, "one\ntwo\nthree\nfour\nfive\nsix\nseven");
+    // Seven blank lines make the composer tall, and a blank search lists
+    // every skill.
+    try app.input_runtime.textReplacementState().replace(alloc, "\n\n\n\n\n\n");
     app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
 
     try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
@@ -7462,7 +7464,7 @@ test "app_input_runtime the /settings model list opens on an empty composer and 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    try openRoutingModelMenu(&app, &.{ "alpha/one", "beta/two" });
+    try openRoutingModelMenu(&app, &.{ "anthropic/one", "openai/two" });
 
     // Typing filters the model list and leaves the Model row highlighted.
     try feedRoutingBytes(&app, "two");
@@ -7475,14 +7477,14 @@ test "app_input_runtime the /settings model list opens on an empty composer and 
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqual(settings_catalog.Category.all, app.input_runtime.settings_menu.category);
-    try std.testing.expect(app.model_cache.menu.providerFilter() != .all);
+    try std.testing.expectEqual(model_cache_runtime.ModelProviderFilter.anthropic, app.model_cache.menu.providerFilter());
 
     // Closing the list gives the setting rows an empty search again.
     app.model_cache.menu.provider_index = 0;
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expect(app.input_runtime.settings_menu.active);
-    try std.testing.expectEqualStrings("beta/two", app.selected_model.items);
+    try std.testing.expectEqualStrings("openai/two", app.selected_model.items);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     const after = app_commands.settingsCatalogSnapshot(&app);
     try std.testing.expectEqual(settings_catalog.SettingId.model, app.input_runtime.settings_menu.selectedItem(&after, "").?.id);
@@ -13328,7 +13330,7 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
     try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
 }
 
-test "app_input_runtime image attach is skipped while ctrl+p inline stages borrow the composer" {
+test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borrow the composer, and says the clipboard is empty" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -13339,9 +13341,10 @@ test "app_input_runtime image attach is skipped while ctrl+p inline stages borro
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
-    // Skipped before the clipboard is read: no image and no clipboard notice.
+    // Only the clipboard text is read, and an empty clipboard says so (R3.8).
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
-    try std.testing.expectEqual(notices_before, app.notice_write_count);
+    try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+    try std.testing.expectEqualStrings("no image or text found on clipboard", app.notice_body.items);
     try std.testing.expectEqualStrings("/model " ++ routing_staged_model ++ " ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(picker_state.ModelPickerStage.effort, modelPickerStageForTest(&app));
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
@@ -15389,7 +15392,7 @@ test "app_input_runtime ctrl+v rejects clipboard text with invalid utf-8" {
     );
 }
 
-test "app_input_runtime ctrl+v keeps the clipboard untouched while the model picker borrows the composer" {
+test "app_input_runtime ctrl+v reads only the clipboard text while the model picker borrows the composer" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15400,8 +15403,10 @@ test "app_input_runtime ctrl+v keeps the clipboard untouched while the model pic
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
-    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
     try std.testing.expect(app.clipboard_read.phase == .idle);
+    try std.testing.expectEqualStrings("/model " ++ routing_staged_model ++ " clip", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.model_picker_draft != null);
 }
 
 test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty clipboard" {

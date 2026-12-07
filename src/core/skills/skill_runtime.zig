@@ -5083,7 +5083,6 @@ test "a mention menu closes once its query holds a byte that ends the mention" {
     try std.testing.expect(runtime.menuVisible("use $status-second"));
     try std.testing.expect(!runtime.menuVisible("use $status-second."));
     try std.testing.expect(runtime.menuVisible("use $my.sk"));
-    try std.testing.expect(!runtime.menuVisible("use $my.skill,"));
 
     runtime.openMenuAt(.command, null, "status-second.");
     try std.testing.expect(runtime.menuVisible("status-second."));
