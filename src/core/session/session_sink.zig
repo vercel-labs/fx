@@ -170,7 +170,49 @@ const SnapshotStored = struct {
     revision: ?[]u8,
     /// Owns `state`, `revision`, and this struct.
     alloc: Allocator,
+    /// The host's store, which each save goes to.
+    door: *const SnapshotDoor,
 };
+
+/// The way to a wasm host's snapshot store, which the connection's edge
+/// gives (`src/wasm_core_main.zig`, as `snapshotDoor`), as `JournalWire`
+/// reaches a journal's host. It is opaque, as the cases are, and the wire's
+/// type is not exported here, so code that holds a door can only hand it to
+/// the sink, and no build but fx-core.wasm links the host's imports.
+pub const SnapshotDoor = opaque {
+    fn wire(self: *const SnapshotDoor) *const js_host_session_store.Wire {
+        return @ptrCast(@alignCast(self));
+    }
+};
+
+/// The door to the snapshot store `wire` reaches, for the connection's edge.
+pub fn snapshotDoor(wire: *const js_host_session_store.Wire) *const SnapshotDoor {
+    return @ptrCast(wire);
+}
+
+/// What a test's snapshot store does with a save (`snapshotDoorForTest`).
+pub const TestCommit = *const fn (alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8;
+
+var test_snapshot_wire: js_host_session_store.Wire = undefined;
+
+/// A door to a snapshot store whose saves go to `commit`, for the host
+/// connection's tests; it lasts until the next call. Its other calls fail.
+pub fn snapshotDoorForTest(commit: TestCommit) *const SnapshotDoor {
+    if (comptime !builtin.is_test) @compileError("snapshotDoorForTest is for tests only");
+    const Unavailable = struct {
+        fn load(_: Allocator, _: []const u8) anyerror!?js_host_session_store.Loaded {
+            return error.SessionStoreUnavailable;
+        }
+        fn list(_: Allocator) anyerror![]SnapshotListed {
+            return error.SessionStoreUnavailable;
+        }
+        fn remove(_: []const u8) anyerror!void {
+            return error.SessionStoreUnavailable;
+        }
+    };
+    test_snapshot_wire = .{ .load_fn = Unavailable.load, .commit_fn = commit, .list_fn = Unavailable.list, .remove_fn = Unavailable.remove };
+    return snapshotDoor(&test_snapshot_wire);
+}
 
 /// The sink's snapshot store case, opaque as `JournalHandle` is.
 const SnapshotHandle = opaque {
@@ -197,6 +239,16 @@ pub const LiveSession = struct {
     fast_mode: session_codec.Sourced(bool),
     ultrafast_mode: session_codec.Sourced(bool),
     now_ms: i64,
+};
+
+/// A preference the client chose for the session (`preferenceChosen`).
+pub const PreferenceChange = union(enum) {
+    /// A provider, with the model the session runs on it.
+    provider: struct { id: model_provider.ProviderId, model: []const u8 },
+    model: []const u8,
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
 };
 
 /// A session a wasm host's snapshot store keeps, as its list gives it.
@@ -625,6 +677,68 @@ pub const SessionSink = union(enum) {
         };
     }
 
+    /// The client chose `change` for the session, which runs as `live`
+    /// before it, and the store keeps it: the session log writes the
+    /// session's preferences with it, and a snapshot store saves the whole
+    /// session with `runtime`, the change being the session's own choice
+    /// (`takeLive`). A snapshot session never changes its provider, and a
+    /// journal or no store keeps no preferences. The caller holds the
+    /// session's write lock and sets the live value only once this returns,
+    /// on every host.
+    pub fn preferenceChosen(
+        self: SessionSink,
+        alloc: Allocator,
+        runtime: *session_runtime.SessionRuntime,
+        live: LiveSession,
+        change: PreferenceChange,
+    ) !void {
+        switch (self) {
+            .none, .journal => return error.SessionPersistenceUnavailable,
+            .v2 => |log| {
+                var stored = try log.currentPreferences(alloc);
+                defer stored.deinit(alloc);
+                // A provider, a model, or an effort is written with what the
+                // session runs on beside it; Fast and Ultrafast change only
+                // their own field of what the log keeps.
+                var next: session_codec.DurableSessionPreferences = .{
+                    .provider = live.provider.value,
+                    .model = @constCast(live.model.value),
+                    .effort = live.effort.value,
+                    .fast_mode = live.fast_mode.value,
+                    .ultrafast_mode = stored.ultrafast_mode,
+                };
+                switch (change) {
+                    .provider => |chosen| {
+                        next.provider = chosen.id;
+                        next.model = @constCast(chosen.model);
+                    },
+                    .model => |model| next.model = @constCast(model),
+                    .effort => |effort| next.effort = effort,
+                    .fast_mode => |fast| {
+                        next = stored;
+                        next.fast_mode = fast;
+                    },
+                    .ultrafast_mode => |ultrafast| {
+                        next = stored;
+                        next.ultrafast_mode = ultrafast;
+                    },
+                }
+                try log.setPreferences(next);
+            },
+            .snapshot_store => {
+                var next = live;
+                switch (change) {
+                    .provider => return error.SessionPersistenceUnavailable,
+                    .model => |model| next.model = .{ .value = model, .source = .flag },
+                    .effort => |effort| next.effort = .{ .value = effort, .source = .flag },
+                    .fast_mode => |fast| next.fast_mode = .{ .value = fast, .source = .flag },
+                    .ultrafast_mode => |ultrafast| next.ultrafast_mode = .{ .value = ultrafast, .source = .flag },
+                }
+                try self.wholeSessionChanged(runtime, next);
+            },
+        }
+    }
+
     // -- inputs -------------------------------------------------------------
 
     /// The host accepted `text` as an input of `kind`, which a libfx host
@@ -987,47 +1101,51 @@ pub const SessionSink = union(enum) {
     //
     // A wasm host's snapshot store keeps a session as one snapshot, which each
     // save writes again whole and names the revision the last save returned.
-    // These calls reach the host's imports, so only a wasm build calls them,
-    // or a test that gives the commit import.
+    // These calls reach the host through the door its connection gives, and
+    // fail with no door: only fx-core.wasm's entry gives one.
 
     /// A new session in a wasm host's snapshot store, saved first as `state`,
     /// as its sink. The sink owns `state` once this returns; on an error the
     /// caller still does. `alloc` owns the store's state from then on.
-    pub fn createSnapshot(alloc: Allocator, state: session_codec.DurableSessionState) !SessionSink {
+    pub fn createSnapshot(alloc: Allocator, door: ?*const SnapshotDoor, state: session_codec.DurableSessionState) !SessionSink {
+        const host = door orelse return error.SessionStoreUnavailable;
         const stored = try alloc.create(SnapshotStored);
         errdefer alloc.destroy(stored);
-        const revision = try js_host_session_store.commit(alloc, state, null);
-        stored.* = .{ .state = state, .revision = revision, .alloc = alloc };
+        const revision = try host.wire().commit_fn(alloc, state, null);
+        stored.* = .{ .state = state, .revision = revision, .alloc = alloc, .door = host };
         return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
     /// The session `session_id` from a wasm host's snapshot store, as its
     /// sink, or null when the host has no such session.
-    pub fn loadSnapshot(alloc: Allocator, session_id: []const u8) !?SessionSink {
-        var loaded = (try js_host_session_store.load(alloc, session_id)) orelse return null;
+    pub fn loadSnapshot(alloc: Allocator, door: ?*const SnapshotDoor, session_id: []const u8) !?SessionSink {
+        const host = door orelse return error.SessionStoreUnavailable;
+        var loaded = (try host.wire().load_fn(alloc, session_id)) orelse return null;
         errdefer loaded.deinit(alloc);
         const stored = try alloc.create(SnapshotStored);
-        stored.* = .{ .state = loaded.state, .revision = loaded.revision, .alloc = alloc };
+        stored.* = .{ .state = loaded.state, .revision = loaded.revision, .alloc = alloc, .door = host };
         return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
-    /// A session in a wasm host's snapshot store that no save wrote yet, as
-    /// its sink, for the host connection's tests. The sink owns `state` once
-    /// this returns; on an error the caller still does.
-    pub fn snapshotForTest(alloc: Allocator, state: session_codec.DurableSessionState) !SessionSink {
+    /// A session in the snapshot store behind `door` that no save wrote yet,
+    /// as its sink, for the host connection's tests. The sink owns `state`
+    /// once this returns; on an error the caller still does.
+    pub fn snapshotForTest(alloc: Allocator, door: *const SnapshotDoor, state: session_codec.DurableSessionState) !SessionSink {
         const stored = try alloc.create(SnapshotStored);
-        stored.* = .{ .state = state, .revision = null, .alloc = alloc };
+        stored.* = .{ .state = state, .revision = null, .alloc = alloc, .door = door };
         return .{ .snapshot_store = SnapshotHandle.of(stored) };
     }
 
     /// The sessions a wasm host's snapshot store keeps, owned by `alloc`.
-    pub fn listSnapshots(alloc: Allocator) ![]SnapshotListed {
-        return js_host_session_store.list(alloc);
+    pub fn listSnapshots(alloc: Allocator, door: ?*const SnapshotDoor) ![]SnapshotListed {
+        const host = door orelse return error.SessionStoreUnavailable;
+        return host.wire().list_fn(alloc);
     }
 
     /// Removes the session `session_id` from a wasm host's snapshot store.
-    pub fn removeSnapshot(session_id: []const u8) !void {
-        return js_host_session_store.remove(session_id);
+    pub fn removeSnapshot(door: ?*const SnapshotDoor, session_id: []const u8) !void {
+        const host = door orelse return error.SessionStoreUnavailable;
+        return host.wire().remove_fn(session_id);
     }
 
     /// The session as a snapshot store's last save wrote it, or null for
@@ -1202,7 +1320,7 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
 /// it keeps its last save, and the caller still owns `next`.
 fn saveWhole(stored: *SnapshotStored, next: session_codec.DurableSessionState) !void {
     const alloc = stored.alloc;
-    const revision = try js_host_session_store.commit(alloc, next, stored.revision);
+    const revision = try stored.door.wire().commit_fn(alloc, next, stored.revision);
     if (stored.revision) |old| alloc.free(old);
     stored.revision = revision;
     stored.state.deinit(alloc);
@@ -1271,7 +1389,12 @@ test "a snapshot sink keeps only the whole session, as the session's one store, 
         .total_input_tokens = 0,
         .total_output_tokens = 0,
     };
-    var sink = try SessionSink.snapshotForTest(alloc, state);
+    const NoSaves = struct {
+        fn commit(_: Allocator, _: session_codec.DurableSessionState, _: ?[]const u8) anyerror![]u8 {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var sink = try SessionSink.snapshotForTest(alloc, snapshotDoorForTest(NoSaves.commit), state);
     defer sink.close();
     for (std.enums.values(Fact)) |fact| {
         try std.testing.expectEqual(fact == .whole_session, sink.keeps(fact));

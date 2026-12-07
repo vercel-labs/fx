@@ -7,6 +7,7 @@ const gateway_provider = @import("../gateway/gateway_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const host = @import("../hosts/host.zig");
 const host_attachments = @import("../hosts/host_attachments.zig");
+const session_sink = @import("../session/session_sink.zig");
 const credentials = @import("../auth/credentials.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
@@ -81,6 +82,9 @@ pub const Config = struct {
     /// Raw prompt image and checkpoint bytes from a libfx host. Null for
     /// hosts that only speak standard ACP, such as `fx acp`.
     host_attachments: ?host_attachments.Store = null,
+    /// The door to a wasm host's snapshot store, which fx-core.wasm's
+    /// `session/*` keep each session in. Null for every other host.
+    snapshot_door: ?*const session_sink.SnapshotDoor = null,
 
     /// libfx's kernel: fx-core.wasm and the Node addon. `fx acp` runs the full one.
     pub inline fn minimalKernel(self: *const Config) bool {

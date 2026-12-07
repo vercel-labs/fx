@@ -5074,27 +5074,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         const speeds_kept: anyerror!bool = blk: {
             state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
             defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-            if (host_target.is_wasm) {
-                const next_model = alloc.dupe(u8, value) catch
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.internal_error,
-                        .message = "Failed to update session model",
-                    });
-                const previous_model = session.model;
-                const previous_source = session.run_sources.model;
-                session.model = next_model;
-                session.run_sources.model = .flag;
-                sessions.commitWasmSession(session) catch {
-                    session.model = previous_model;
-                    session.run_sources.model = previous_source;
-                    alloc.free(next_model);
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.internal_error,
-                        .message = "Failed to persist session model",
-                    });
-                };
-                alloc.free(previous_model);
-            } else commitActiveSessionModel(
+            commitActiveSessionModel(
                 alloc,
                 session,
                 value,
@@ -5449,31 +5429,10 @@ fn commitActiveSessionProvider(
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const staged_model = try alloc.dupe(u8, model);
     errdefer alloc.free(staged_model);
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    try setStoredPreferences(alloc, session, provider, model, session.turn_settings.effort);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .provider = .{ .id = provider, .model = model } });
     alloc.free(session.model);
     session.model = staged_model;
     session.provider = provider;
-}
-
-/// The store keeps a session's preferences as one value, so every change
-/// writes the whole set.
-fn setStoredPreferences(
-    alloc: Allocator,
-    session: *const ActiveSessionState,
-    provider: model_provider.ProviderId,
-    model: []const u8,
-    effort: types.ReasoningEffort,
-) !void {
-    var durable = try session.sink.currentPreferences(alloc);
-    defer durable.deinit(alloc);
-    try session.sink.preferencesChanged(.{
-        .provider = provider,
-        .model = @constCast(model),
-        .effort = effort,
-        .fast_mode = session.turn_settings.fast_mode,
-        .ultrafast_mode = durable.ultrafast_mode,
-    });
 }
 
 fn commitActiveSessionModel(
@@ -5483,15 +5442,12 @@ fn commitActiveSessionModel(
 ) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (session.sink.keeps(.preferences)) {
-        const staged_model = try alloc.dupe(u8, value);
-        errdefer alloc.free(staged_model);
-        try setStoredPreferences(alloc, session, session.provider, value, session.turn_settings.effort);
-        alloc.free(session.model);
-        session.model = staged_model;
-        return;
-    }
-    return error.SessionPersistenceUnavailable;
+    const staged_model = try alloc.dupe(u8, value);
+    errdefer alloc.free(staged_model);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .model = value });
+    alloc.free(session.model);
+    session.model = staged_model;
+    session.run_sources.model = .flag;
 }
 
 fn commitActiveSessionEffort(
@@ -5499,23 +5455,11 @@ fn commitActiveSessionEffort(
     session: *ActiveSessionState,
     effort: types.ReasoningEffort,
 ) !void {
-    if (host_target.is_wasm) {
-        const previous = session.turn_settings.effort;
-        const previous_source = session.run_sources.effort;
-        session.turn_settings.effort = effort;
-        session.run_sources.effort = .flag;
-        sessions.commitWasmSession(session) catch |err| {
-            session.turn_settings.effort = previous;
-            session.run_sources.effort = previous_source;
-            return err;
-        };
-        return;
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    try setStoredPreferences(alloc, session, session.provider, session.model, effort);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .effort = effort });
     session.turn_settings.effort = effort;
+    session.run_sources.effort = .flag;
 }
 
 fn parseConfigBool(value: []const u8) ?bool {
@@ -5656,26 +5600,11 @@ fn storeSessionFast(
 }
 
 fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast: bool) !void {
-    if (host_target.is_wasm) {
-        const previous = session.turn_settings.fast_mode;
-        const previous_source = session.run_sources.fast_mode;
-        session.turn_settings.fast_mode = fast;
-        session.run_sources.fast_mode = .flag;
-        sessions.commitWasmSession(session) catch |err| {
-            session.turn_settings.fast_mode = previous;
-            session.run_sources.fast_mode = previous_source;
-            return err;
-        };
-        return;
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    var preferences = try session.sink.currentPreferences(alloc);
-    defer preferences.deinit(alloc);
-    preferences.fast_mode = fast;
-    try session.sink.preferencesChanged(preferences);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .fast_mode = fast });
     session.turn_settings.fast_mode = fast;
+    session.run_sources.fast_mode = .flag;
 }
 
 fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
@@ -5788,22 +5717,16 @@ test "ACP effort changes send the TUI's ConfigChange fields" {
     try std.testing.expectEqualStrings("high", fields.new_value);
 }
 
-fn commitActiveSessionUltrafast(
+pub fn commitActiveSessionUltrafast(
     alloc: Allocator,
     session: *ActiveSessionState,
     ultrafast: bool,
 ) !void {
-    if (comptime host_target.is_wasm) {
-        return sessions.commitWasmUltrafastPreference(session, ultrafast);
-    }
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    if (!session.sink.keeps(.preferences)) return error.SessionPersistenceUnavailable;
-    var preferences = try session.sink.currentPreferences(alloc);
-    defer preferences.deinit(alloc);
-    preferences.ultrafast_mode = ultrafast;
-    try session.sink.preferencesChanged(preferences);
+    try session.sink.preferenceChosen(alloc, &session.session_rt, sessions.liveSession(session), .{ .ultrafast_mode = ultrafast });
     session.turn_settings.ultrafast_mode = ultrafast;
+    session.run_sources.ultrafast_mode = .flag;
 }
 
 /// Handles the older `session/set_mode`, modeled with the `mode` option in
