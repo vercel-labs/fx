@@ -10132,9 +10132,13 @@ test "the agent list's highlight and the agent on screen hold for fuzzed steps" 
     });
 }
 
-test "every saved input of the agents_menu_selection fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").agents_menu_selection);
+test "every saved input of the agents_menu_selection fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").agents_menu_selection, agents_menu_selection_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzAgentsMenu` reads. A saved input past it
+/// reads as empty.
+const agents_menu_selection_buffer_bytes = 96;
 
 /// One fuzzed run of the agent list over the real runtime, as
 /// tests/tla/agents_menu/spec/AgentsMenu.tla models it. Each input byte is a
@@ -10152,7 +10156,7 @@ test "every saved input of the agents_menu_selection fuzz target starts with the
 /// dropped, even when a new agent took the dropped one's address
 /// (BackToOrigin).
 fn fuzzAgentsMenu(_: void, smith: *std.testing.Smith) !void {
-    var input: [96]u8 = undefined;
+    var input: [agents_menu_selection_buffer_bytes]u8 = undefined;
     const bytes = input[0..smith.slice(&input)];
     var at: usize = 0;
     const alloc = std.testing.allocator;

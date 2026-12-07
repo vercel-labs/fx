@@ -688,9 +688,13 @@ test "canonical equality distinguishes transforms from literal projections" {
     try std.testing.expect(eql(literal_live, literal_result));
 }
 
+/// The most bytes of an input that `fuzzCommandOutputContent` reads. A saved input past it
+/// reads as empty.
+const command_output_content_buffer_bytes = 4096;
+
 fn fuzzCommandOutputContent(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var input_buffer: [4096]u8 = undefined;
+    var input_buffer: [command_output_content_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     const split = input.len / 2;
@@ -717,6 +721,6 @@ test "fuzz command output content" {
     });
 }
 
-test "every saved input of the command_output_content fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_output_content);
+test "every saved input of the command_output_content fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").command_output_content, command_output_content_buffer_bytes);
 }
