@@ -62,8 +62,8 @@
     },
     {
       "step": "prompt 4",
-      "ok": true,
-      "error": null
+      "ok": false,
+      "error": "Ultrafast mode requires a verified compatible Gateway model"
     },
     {
       "step": "remove",
@@ -161,9 +161,9 @@
       "op": "commit",
       "expected": null,
       "refused": false,
-      "sha256": "0ec7b48107f183fa15395e63a8c3314410e7fcbfd1e6bd35175b7d81c0cd97a5",
+      "sha256": "e7dca90ea4d5cae063d9b808770d6b7de540d491be8a467f010e1a7a9789cd28",
       "preferences": {
-        "model": "sdk/store-model",
+        "model": "google/gemini-4-neon",
         "effort": "auto",
         "fast_mode": false,
         "provider": "gateway"
@@ -174,9 +174,9 @@
       "op": "commit",
       "expected": "r1",
       "refused": false,
-      "sha256": "ccf4f08145dc6e6b2d77d2eef521b776044001e0f01f3c4dc47c1eeff1fc564b",
+      "sha256": "d39549f1f4f9b6a8af33f65ffd61cedd07da0e79920b42a1124e65503bac1d15",
       "preferences": {
-        "model": "sdk/store-model",
+        "model": "google/gemini-4-neon",
         "effort": "auto",
         "fast_mode": false,
         "provider": "gateway"
@@ -287,9 +287,9 @@
       "op": "commit",
       "expected": null,
       "refused": false,
-      "sha256": "4ab23a454c09cc84b12d38b13a07fbebc2c8e9b73b0a568306ba52376524d69f",
+      "sha256": "ac40a99f8760ef831f8a95825d303b9476de33410d913cb01f69c9275663e43d",
       "preferences": {
-        "model": "sdk/store-model",
+        "model": "google/gemini-4-neon",
         "effort": "auto",
         "fast_mode": false,
         "provider": "gateway"
@@ -304,25 +304,6 @@
       "id": "<session>"
     },
     {
-      "op": "commit",
-      "expected": "r7",
-      "refused": false,
-      "sha256": "cf7eb71f872315c2dd41fa1a4bfedc80bde364cc23165a4a2716bee6ed2e6d53",
-      "preferences": {
-        "model": "openai/store-ultrafast",
-        "effort": "auto",
-        "fast_mode": false,
-        "ultrafast_mode": true,
-        "provider": "gateway"
-      },
-      "history": [
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant"
-      ]
-    },
-    {
       "op": "remove",
       "id": "<other session>"
     },
@@ -331,9 +312,9 @@
     },
     {
       "op": "commit",
-      "expected": "r9",
+      "expected": "r7",
       "refused": false,
-      "sha256": "a3f383fa1ceb57222cc576cfd3e15843a8e534dba1683a8af72c9605d26b3651",
+      "sha256": "8caa444196c0f8e97204826e5f69fa50620b5ccfb1e705f370fca2f44e90e3bb",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -344,6 +325,22 @@
       "history": [
         "assistant",
         "assistant",
+        "assistant"
+      ]
+    },
+    {
+      "op": "commit",
+      "expected": "r9",
+      "refused": false,
+      "sha256": "12fec11c25a6e6a91457dd08c6e7eadb1be637a58d0858582d13b79be5980c4e",
+      "preferences": {
+        "model": "sdk/compact-model",
+        "effort": "auto",
+        "fast_mode": false,
+        "provider": "gateway"
+      },
+      "history": [
+        "assistant",
         "assistant",
         "assistant"
       ]
@@ -352,7 +349,7 @@
       "op": "commit",
       "expected": "r10",
       "refused": false,
-      "sha256": "4734256befadc24cb3f07319653c5cff070134d516eef27acd6d9e774211bbd1",
+      "sha256": "7c0704d8ed85d452dcb04ff0585587263548ab7160b0719f290beed5621d411d",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -370,7 +367,7 @@
       "op": "commit",
       "expected": "r11",
       "refused": false,
-      "sha256": "43a78c2f25b0fbf39c9079c947416bfafee77a094d9d7a26dda78035fb6853f2",
+      "sha256": "57a0650f58a0a6d4c32ce316fea453ccb4f65196e5a4281d41c8f8c9168abef1",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -389,7 +386,7 @@
       "op": "commit",
       "expected": "r12",
       "refused": false,
-      "sha256": "352a58b3fb6e3860ceb663641ba393fffd44309dd6f1d4584fe33b08d15f2733",
+      "sha256": "7a4ff85ef457b6eadd82f09b33d77e52f76aa70d6bc6d18e05e7f0dd7ec761a9",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -409,7 +406,7 @@
       "op": "commit",
       "expected": "r13",
       "refused": false,
-      "sha256": "a6e6cf48f34a75522afe29530ebbabe2ff2c5f235eadac37f718602a99e89ee3",
+      "sha256": "a58c3ef6168c85714019e0b7eae593ada6046af75cab1f0b026c04fe8199f5ff",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -430,7 +427,7 @@
       "op": "commit",
       "expected": "r14",
       "refused": false,
-      "sha256": "598f49ad2ed25bf8b5ee83774cfdd8805538d125600d261968905a183b6f65df",
+      "sha256": "9f8ef2ec4ea4ad8bddec6a151600490072d31d8dc5ca68a00aa43869db181516",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -452,7 +449,7 @@
       "op": "commit",
       "expected": "r15",
       "refused": false,
-      "sha256": "3cc37935b30e89ce7b242e1eb956a0bf8eea381c43bced9a840860a66cf419cb",
+      "sha256": "8d381b4c91c4c3589e77875771896fee1f2b07b13ccefa1a71778fc075e6381f",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -475,7 +472,7 @@
       "op": "commit",
       "expected": "r16",
       "refused": false,
-      "sha256": "d1c018d5f1c51d6ef1482a258ee843967a2fc01243803fa6df1a595220ffdb88",
+      "sha256": "e45e0233bda49667235cd7b460e4f7f999fd71f0946fffbce748389285c01f95",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -499,7 +496,7 @@
       "op": "commit",
       "expected": "r17",
       "refused": false,
-      "sha256": "ca399014938837052e6943e27e9e56896ce3069b0aea894ed760757f91e9b1ba",
+      "sha256": "d1badc6989a2da299f7ba8816ee6b533e98b6c08fb7b583dd53f32ee356e31ba",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -524,7 +521,7 @@
       "op": "commit",
       "expected": "r18",
       "refused": false,
-      "sha256": "8608fcc6dd43336e955a63f4d09040333eff39e1bb01b2a8071b8698d99ceac2",
+      "sha256": "e19ed70b263270612a8173451001574a58210b04a4ed1225803c9b5d04d38c01",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -550,7 +547,7 @@
       "op": "commit",
       "expected": "r19",
       "refused": false,
-      "sha256": "f689f23cb643cd9bf150025efd60fbc99fb64d411d3607f443e22f02f81153a8",
+      "sha256": "de1ef2cf3e8a98360f81823611e375111a3c87aaffff705a1909aeef3d794b23",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -577,7 +574,7 @@
       "op": "commit",
       "expected": "r20",
       "refused": false,
-      "sha256": "858bf979fd2f8eb244ea8e69311edd4bacc92f0cd36e2e2bd512169c21a7bf71",
+      "sha256": "ddf5a0806c5f3cbe5a106150628ebe575b6fe41c34fe69860d68ef88be49e396",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -605,7 +602,7 @@
       "op": "commit",
       "expected": "r21",
       "refused": false,
-      "sha256": "522fbf46c03de85883c027a4d94bb4239c7701e6e22e32c74ca660c305d8b8ab",
+      "sha256": "f915400265876f837bad7b1d08d87830bd8c1eeb1a244fbd6b6fc92752097e2e",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -634,7 +631,7 @@
       "op": "commit",
       "expected": "r22",
       "refused": false,
-      "sha256": "e85b18583330483f4674ffcfe195292d47ff12754acd9c4cfd5c953975e3dba6",
+      "sha256": "d6b7a7f149ca7d9c556ada0b301926341cbcfce88530681edd55d0dd9c1b2b60",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -664,7 +661,7 @@
       "op": "commit",
       "expected": "r23",
       "refused": false,
-      "sha256": "fa40eaaa7616a8294a33ab94e0cec094836686310af52a446aaa178af092da3a",
+      "sha256": "62cddc35a700c479c5c60f5c539c793acc811d860c005135255a454ae7e02442",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -672,22 +669,7 @@
         "provider": "gateway"
       },
       "history": [
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
-        "assistant",
+        "compacted_summary",
         "assistant"
       ]
     },
@@ -695,23 +677,7 @@
       "op": "commit",
       "expected": "r24",
       "refused": false,
-      "sha256": "58ebfd6b64fc502e0b966e0fc5dfb69ee4e4e2ea4cf7bebc415ff5c5dafae9cd",
-      "preferences": {
-        "model": "sdk/compact-model",
-        "effort": "auto",
-        "fast_mode": false,
-        "provider": "gateway"
-      },
-      "history": [
-        "compacted_summary",
-        "assistant"
-      ]
-    },
-    {
-      "op": "commit",
-      "expected": "r25",
-      "refused": false,
-      "sha256": "4ee6f053600b0c5407fd7dc536eb5548101e01c2fb937d9fc07557f9ee6bec3a",
+      "sha256": "931b829fba5cdda326cffecf551a3fa9e92a9870e363872868a67470bc556dbc",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
@@ -726,9 +692,9 @@
     },
     {
       "op": "commit",
-      "expected": "r26",
+      "expected": "r25",
       "refused": false,
-      "sha256": "f94e5b2755bda6e5599546b1c70b7e0a9a76598932c7b2100f055b3fcd7e76ff",
+      "sha256": "0b28e940ebecb32d57efa9bfa5cc56dd6007caf7ac95a15f7839477e81078aec",
       "preferences": {
         "model": "sdk/compact-model",
         "effort": "auto",
