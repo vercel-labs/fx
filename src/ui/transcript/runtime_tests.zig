@@ -14495,6 +14495,93 @@ test "late starts and progress leave a row the cancel key showed cancelled as it
     }
 }
 
+test "a late start and the names it brings leave a row that shows its end as it is" {
+    const alloc = std.testing.allocator;
+    const late = struct {
+        const arguments = "{\"command\":\"sleep 30\"}";
+        fn start(call_id: []const u8) @FieldType(types.ToolLifecycleEvent, "authoritative_started") {
+            return .{
+                .id = lifecycleId(1, call_id),
+                .reconciles_provisional_call_id = null,
+                .tool_name = "run_command",
+                .activity_kind = .command,
+                .arguments_json = arguments,
+                .mcp_tool = .{ .server = "late_server", .tool = "late_tool" },
+                .cancelled_summary = "Cancelled late",
+            };
+        }
+    };
+
+    // The control: a running row takes the command's name.
+    {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = late.start("live") });
+        runtime.nameStartedCommand(alloc, .{}, "/tmp", null, late.start("live"));
+        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(lifecycleId(1, "live")).?.entry_id).?;
+        try std.testing.expect(detail.command_display != null);
+    }
+
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    for ([_][]const u8{ "ended", "cancelled" }) |call_id| {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = lifecycleId(1, call_id),
+            .reconciles_provisional_call_id = null,
+            .tool_name = "run_command",
+            .activity_kind = .command,
+            .arguments_json = late.arguments,
+        } });
+    }
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = lifecycleId(1, "ended"),
+        .outcome = .{ .kind = .completed, .summary = "Ran sleep 30" },
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    var before = try runtime.prepareTranscriptSource(alloc, null);
+    defer before.deinit(alloc);
+    const before_bytes = try alloc.dupe(u8, before.bytes);
+    defer alloc.free(before_bytes);
+
+    for ([_][]const u8{ "ended", "cancelled" }) |call_id| {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = late.start(call_id) });
+        runtime.nameStartedCommand(alloc, .{}, "/tmp", null, late.start(call_id));
+        errdefer std.debug.print("row={s}\n", .{call_id});
+        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(lifecycleId(1, call_id)).?.entry_id).?;
+        try std.testing.expect(detail.command_display == null);
+        try std.testing.expect(detail.command_action_label == null);
+        try std.testing.expect(detail.mcp_server == null);
+        try std.testing.expect(detail.cancelled_summary == null);
+    }
+    var after = try runtime.prepareTranscriptSource(alloc, null);
+    defer after.deinit(alloc);
+    try std.testing.expectEqualStrings(before_bytes, after.bytes);
+}
+
+test "a late start that renames a nameless cancelled row keeps the name the row shows" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    const streamed = lifecycleId(1, "streamed");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = streamed,
+        .tool_name = null,
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    const started = lifecycleId(1, "call");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = started,
+        .reconciles_provisional_call_id = streamed.call_id,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+    } });
+    const record = runtime.toolActivityRecord(started).?;
+    const detail = runtime.toolDetailForEntry(record.entry_id).?;
+    try std.testing.expectEqualStrings(detail.tool_name, record.tool_name.?);
+}
+
 fn rawEntryBytesForTest(runtime: *const TranscriptRuntime, entry_id: u32) []const u8 {
     for (runtime.notebook.entries.items) |entry| {
         if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return entry.raw_bytes.bytes;
