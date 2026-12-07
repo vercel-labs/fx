@@ -2,7 +2,7 @@
   { "file": "slack-install.test.ts", "weight": 2 },
   { "file": "auto-mode-reliability.test.ts", "weight": 14 },
   { "file": "review-model-override.test.ts", "weight": 1 },
-  { "file": "acp.test.ts", "weight": 321 },
+  { "file": "acp.test.ts", "weight": 322 },
   { "file": "ask-presentation.test.ts", "weight": 76 },
   { "file": "auth-refresh.test.ts", "weight": 19 },
   { "file": "ci-shards.test.ts", "weight": 1 },
