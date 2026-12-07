@@ -311,6 +311,11 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 SESSION_LOG_NAMES = (
     r"@field\s*\([^,]*,\s*\"v2\"",
     r"\bswitch\s*\([^()]*\bsink\s*\)",
+    # The build target's store pick, which the sink's case types make once
+    # (`v2` is `noreturn` where a host keeps no session logs). The sink's own
+    # test finds an `is_wasm` pick beside store work in src/acp.
+    r"\bhas_v2_session_store\b",
+    r"\bdurable_sessions\b",
 )
 
 
@@ -586,8 +591,8 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "src/acp",
             SESSION_LOG_NAMES,
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink and no @field of its session log here, so no code holds the session log past the sink "
-            "(RULES.md R6.6). Call the sink:",
+            "over the sink, no @field of its session log, and no pick of the store by the build target here, which "
+            "the sink's case types make once (RULES.md R6.6). Call the sink:",
             view="code_and_strings",
             outside_tests=True,
             multiline=True,

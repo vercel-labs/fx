@@ -987,6 +987,8 @@ class SessionStoreTests(unittest.TestCase):
                     'test "t" {\n'
                     "    switch (session.sink) {}\n"
                     "}\n"
+                    "const store_pick = server.has_v2_session_store;\n"
+                    "const log_pick = runtime_profile.host.durable_sessions;\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1003,7 +1005,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
-        for line in (3, 6):
+        for line in (3, 6, 16, 17):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
         # keeps, and the sink itself are not. Nor is a reach into the

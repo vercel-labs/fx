@@ -1600,6 +1600,93 @@ fn isOneOf(name: []const u8, names: []const []const u8) bool {
     return false;
 }
 
+/// The sink's calls and the `session/*` handlers whose store depends on the
+/// build target: a whole session's save, a store's constructor, a preference
+/// the store keeps, and fx-core.wasm's own session handlers.
+const target_store_calls = [_][]const u8{
+    "wholeSessionChanged",   "wholeSessionCompacted",  "commitWasmSession",       "commitWasmSessionLocked",
+    "createSnapshot",        "loadSnapshot",           "listSnapshots",           "removeSnapshot",
+    "createLog",             "openLog",                "preferenceChosen",        "handleNewWasmSession",
+    "handleLoadWasmSession", "handleListWasmSessions", "handleRemoveWasmSession",
+};
+
+/// The lines of the functions above `source`'s top-level tests that name
+/// `is_wasm` beside one of `target_store_calls`, but `allowed_function`'s:
+/// each picks the build target beside store work, which the sink's case
+/// types pick once instead. Zig's own parser reads the file, so a comment or
+/// a string is never counted.
+fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_function: ?[]const u8, found: *std.ArrayList(usize)) !void {
+    var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
+    defer tree.deinit(alloc);
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) != .fn_decl) continue;
+        var buffer: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, decl) orelse continue;
+        const name_token = proto.name_token orelse continue;
+        if (allowed_function) |allowed| if (std.mem.eql(u8, tree.tokenSlice(name_token), allowed)) continue;
+        var picks = false;
+        var stores = false;
+        var token = tree.firstToken(decl);
+        while (token <= tree.lastToken(decl)) : (token += 1) {
+            if (tree.tokenTag(token) != .identifier) continue;
+            const name = tree.tokenSlice(token);
+            if (std.mem.eql(u8, name, "is_wasm")) picks = true;
+            if (isOneOf(name, &target_store_calls)) stores = true;
+        }
+        if (picks and stores) try found.append(alloc, tree.tokenLocation(0, name_token).line + 1);
+    }
+}
+
+test "a build target pick beside store work is found in a function, but not in the allowed one, a test, a comment, or a string" {
+    const alloc = std.testing.allocator;
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(alloc);
+    try targetPicksBesideStore(alloc,
+        \\fn save(session: anytype) !void {
+        \\    if (comptime host_target.is_wasm) try sessions.commitWasmSession(session);
+        \\}
+        \\fn dispatch(method: anytype) void {
+        \\    if (comptime host_target.is_wasm) return handleNewWasmSession(method);
+        \\}
+        \\fn hostKind() bool {
+        \\    return host_target.is_wasm;
+        \\}
+        \\fn store(sink: anytype) !void {
+        \\    // host_target.is_wasm
+        \\    _ = "is_wasm";
+        \\    try sink.wholeSessionChanged(undefined, undefined);
+        \\}
+        \\test "x" {
+        \\    if (host_target.is_wasm) try sink.createSnapshot(undefined, undefined, undefined);
+        \\}
+    , "dispatch", &found);
+    try std.testing.expectEqualSlices(usize, &.{1}, found.items);
+}
+
+const TargetPickCheck = struct {
+    alloc: Allocator,
+    found: *std.ArrayList(usize),
+
+    fn visit(self: TargetPickCheck, path: []const u8, source: [:0]const u8) !void {
+        self.found.clearRetainingCapacity();
+        // The `session/*` dispatch picks fx-core.wasm's handler set, which
+        // differs from the native one in far more than the store (hooks,
+        // MCP, the client's system prompt, catalogs): host kind.
+        const allowed: ?[]const u8 = if (std.mem.eql(u8, path, "server.zig")) "dispatch" else null;
+        try targetPicksBesideStore(self.alloc, source, allowed, self.found);
+        for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} picks the build target beside store work; the sink's case types pick it once\n", .{ path, line });
+        if (self.found.items.len != 0) return error.BoundaryViolation;
+    }
+};
+
+test "src/acp picks the build target beside store work only in its session dispatch" {
+    const alloc = std.testing.allocator;
+    var found: std.ArrayList(usize) = .empty;
+    defer found.deinit(alloc);
+    const checked = try visitSources(alloc, "acp", TargetPickCheck{ .alloc = alloc, .found = &found }, TargetPickCheck.visit);
+    try std.testing.expect(checked > 10);
+}
+
 /// The calls that return an `Unstored` mark.
 const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord" };
 

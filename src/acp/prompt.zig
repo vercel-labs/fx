@@ -5223,7 +5223,7 @@ fn persistAcpHistoryTurn(
     if (session.sink.keeps(.turns)) {
         if (testCommitFails()) return error.NoSpaceLeft;
         try session.sink.prepareTurn(&prepared);
-        if (comptime !host_target.is_wasm) capture_token = session.turn_capture.token();
+        capture_token = session.turn_capture.token();
         const committed = if (capture_token) |token|
             session.sink.commitTurnWithCaptures(prepared, session.session_rt.languageSnapshot(), token)
         else
@@ -5234,20 +5234,15 @@ fn persistAcpHistoryTurn(
             return err;
         };
     }
-    if (comptime host_target.is_wasm) {
-        session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
-        prepared_owned = false;
-        if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
-        try keepImageWindow(alloc, session);
-        if (session.sink.keeps(.whole_session)) try sessions.commitWasmSessionLocked(session);
-        return;
-    }
     session.turn_capture.committed(capture_token);
     session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
     prepared_owned = false;
     if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
-    // A turn that only memory or a journal keeps stays within its image window.
+    // A turn that only memory, a journal, or a snapshot store keeps stays
+    // within its image window.
     try keepImageWindow(alloc, session);
+    // A wasm host's snapshot store saves the whole session again, with the turn.
+    if (session.sink.keeps(.whole_session)) try sessions.commitWasmSessionLocked(session);
 }
 
 /// Keeps a libfx session within its image window once a turn enters its
@@ -5286,12 +5281,10 @@ fn commitContextCompaction(
     }
     // A wasm host's snapshot store saves the whole session again, with the
     // history the compaction leaves.
-    if (comptime host_target.is_wasm) {
-        if (session.sink.keeps(.whole_session)) {
-            try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session));
-            if (active_prefix != null) {
-                if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
-            }
+    if (session.sink.keeps(.whole_session)) {
+        try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session));
+        if (active_prefix != null) {
+            if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
         }
     }
     session.session_rt.commitCompactedHistory(ctx.alloc, prepared);
