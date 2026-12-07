@@ -3696,6 +3696,17 @@ pub fn Runtime(comptime App: type) type {
             return if (child) |value| value.id else "main";
         }
 
+        /// Drops the prompts each child agent, instance or subagent, waited to send, which no worker had, and
+        /// returns how many, for the exit line that says they were not sent (R3.8). Runs before
+        /// `shutdownChildren`, whose teardown then finds none.
+        pub fn discardChildSubmissions(app: *App) usize {
+            var dropped: usize = 0;
+            for (app.child_agents.items) |child| {
+                dropped += input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, &child.agent, "shutdown");
+            }
+            return dropped;
+        }
+
         /// Stops every child agent and closes its session, each in its own
         /// context: its worker stops and is joined, its last finished turns are
         /// saved, its session closes, and its state is freed. Runs before main's
@@ -4440,7 +4451,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Drops the prompts `agent` waited to send, which its worker never had, and says how many on the agent
         /// that stays on screen (R3.8). It runs outside `agent`'s own screen, so the notice is not written into the
-        /// transcript that closes. At exit, `shutdownChildren` drops them in `freeInContext` instead.
+        /// transcript that closes. At exit, `discardChildSubmissions` counts them for the exit line instead.
         fn dropUnsentPrompts(app: *App, agent: *AppAgent) void {
             const dropped = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
             app_session_runtime.Runtime(App).noteUnsentPrompts(app, dropped);

@@ -2115,6 +2115,34 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("/quit counts another instance's prompts that had not started in the exit line", async () => {
+    // Every agent's prompts that no worker had are counted, not only the first instance's (RULES.md R3.8).
+    const f = fixture(body => completion(body.model, "locked reply"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { remainOnExit: true });
+      const session = held.session;
+      const first = f.requests.length;
+      await session.sendText("/launch");
+      await waitForPane(session, p => p.includes("fx 2/2"));
+      await session.waitForComposer(TIMEOUT_MS);
+      await sendAndWaitForAdoption(session, tracePath, "first on the second instance");
+      await session.sendText("second on the second instance");
+      await waitForPane(session, p => p.includes("┋ second on the second instance"));
+
+      await session.sendText("/quit");
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT_MS)).toBe(true);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(printed).toContain("2 prompts had not started, so they were not sent.");
+      expect(f.requests.length).toBe(first);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("/close on an instance whose prompts wait for a skill refresh says on the instance left that they were not sent", async () => {
     // The worker never had them, so no session keeps them (RULES.md R3.8).
     const f = fixture(body => completion(body.model, "locked reply"));
