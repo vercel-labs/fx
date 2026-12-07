@@ -1447,17 +1447,25 @@ const RemoteRevocationTask = struct {
 /// Revokes, on a worker, the sign-outs that earlier logouts kept because their
 /// provider did not confirm them (`pending_revocation`). The TUI starts one at
 /// launch, and shutdown cancels it: what it did not revoke stays kept, and so
-/// does what it found dropped and the TUI did not tell yet.
+/// does what it found dropped and the TUI did not tell yet. The records keep
+/// the dropped counts until the TUI told them, so a TUI killed first leaves
+/// them for the next start (`tests/tla/auth/KeptDropped.tla` `NeverLost`).
 const KeptSignOutRetryTask = struct {
     transport: oauth_transport.Provider,
     future: std.Io.Future(void) = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
     /// Sign-outs of every source that were dropped before fx could revoke
-    /// them, set by the worker when it ends and taken once by the main
-    /// thread (`takeDropped`).
+    /// them, set by the worker when its retries end and taken once by the
+    /// main thread (`takeDropped`), which tells them.
     dropped: std.atomic.Value(u32) = .init(0),
-    /// Each source's outcome, in `sources` order. The worker writes them
-    /// before it ends, and `stop` reads them after it joins the worker.
+    /// Set once the main thread took `dropped` to tell it.
+    told: std.atomic.Value(bool) = .init(false),
+    /// Wakes the worker, which waits after its retries to end its holds on
+    /// the dropped counts, once they were told or the TUI stops. The worker
+    /// writes the records, so the main thread never waits on them (R2.1).
+    told_or_stopping: std.Io.Event = .unset,
+    /// Each source's outcome, in `sources` order. Only the worker reads and
+    /// writes them.
     outcomes: [sources.len]pending_revocation.RetryOutcome = @splat(.{}),
 
     const sources = [_]pending_revocation.Source{ .codex, .grok, .google, .fx_login, .mcp };
@@ -1499,6 +1507,18 @@ const KeptSignOutRetryTask = struct {
             failed,
             dropped,
         });
+        if (dropped == 0) return;
+        // `stop` sets the event too, so this wait ends with the TUI.
+        self.told_or_stopping.waitUncancelable(io_mod.getIo());
+        const end: pending_revocation.DroppedEnd = if (self.told.load(.acquire)) .told else .not_told;
+        for (sources, self.outcomes) |source, outcome| endDropped(alloc, source, outcome, end);
+    }
+
+    fn endDropped(alloc: Allocator, source: pending_revocation.Source, outcome: pending_revocation.RetryOutcome, end: pending_revocation.DroppedEnd) void {
+        switch (source) {
+            .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.endDropped(alloc, home, outcome, end),
+            else => pending_revocation.endDropped(alloc, source, outcome, end),
+        }
     }
 
     fn retrySource(alloc: Allocator, source: pending_revocation.Source, transport: oauth_transport.Provider) pending_revocation.RetryOutcome {
@@ -1511,27 +1531,24 @@ const KeptSignOutRetryTask = struct {
         };
     }
 
-    /// The sign-outs the worker found dropped, once: 0 before it ends and
-    /// after the first call.
+    /// The sign-outs the worker found dropped, once: 0 before its retries end
+    /// and after the first call. The caller tells them; the worker then takes
+    /// them out of their records.
     fn takeDropped(self: *KeptSignOutRetryTask) u32 {
-        return self.dropped.swap(0, .acq_rel);
+        const dropped = self.dropped.swap(0, .acq_rel);
+        if (dropped != 0) {
+            self.told.store(true, .release);
+            self.told_or_stopping.set(io_mod.getIo());
+        }
+        return dropped;
     }
 
+    /// A count the TUI did not tell yet stays in its record for the next
+    /// retry to tell.
     fn stop(self: *KeptSignOutRetryTask) void {
         self.cancel.store(true, .seq_cst);
+        self.told_or_stopping.set(io_mod.getIo());
         self.future.await(io_mod.getIo());
-        // The retry took these counts from their records; the TUI quit
-        // before it told them, so they go back for the next retry to tell.
-        if (self.takeDropped() != 0) {
-            const alloc = std.heap.c_allocator;
-            for (sources, self.outcomes) |source, outcome| {
-                if (outcome.dropped == 0) continue;
-                switch (source) {
-                    .mcp => if (io_mod.homeDir()) |home| mcp_kept_sign_outs.restoreDropped(alloc, home, outcome.dropped),
-                    else => pending_revocation.restoreDropped(alloc, source, outcome.dropped),
-                }
-            }
-        }
         std.heap.c_allocator.destroy(self);
     }
 };

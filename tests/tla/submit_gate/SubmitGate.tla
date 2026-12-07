@@ -13,7 +13,9 @@
 (*   - a command that sends a prompt itself, such as /sandbox setup, which *)
 (*     goes through `installPendingSubmission`;                            *)
 (*   - a command that changes the session, such as /new, which clears the  *)
-(*     waiting prompt (`clearPendingSubmissionForSessionTransition`).      *)
+(*     waiting prompt (`clearPendingSubmissionForSessionTransition`);      *)
+(*   - /close, which closes the agent with its waiting prompt              *)
+(*     (src/core/app/app_agents_runtime.zig `dropUnsentPrompts`).          *)
 (* Ctrl+C, or a failure before the worker has it, takes the pending prompt *)
 (* away (`cancelPendingSubmission`, `finishPendingSubmissionFailure`), and *)
 (* so does a cancelled sign-in (`cancelPromptRetryAfterAuth`).             *)
@@ -34,7 +36,8 @@
 (* takes its place with the hold (`promoteHeldPrompt`), except when the   *)
 (* person cancels the sign-in it waits for: then the held prompts, which   *)
 (* need the same sign-in, leave with it, with a notice. It runs a local    *)
-(* command in every phase and says when a session change drops prompts.   *)
+(* command in every phase and says when a session change or a close      *)
+(* drops prompts.                                                          *)
 (* Mutant plants one bug in the design.                                    *)
 (*                                                                         *)
 (* Rules:                                                                  *)
@@ -66,7 +69,8 @@ CONSTANTS
 
 Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "flush_after_release", "flush_before_finalize",
-            "drop_held_on_cancel", "no_cap", "promote_on_sign_in_cancel"}
+            "drop_held_on_cancel", "no_cap", "close_silently",
+            "promote_on_sign_in_cancel"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -263,17 +267,28 @@ EnterPromptCommand ==
 (* stays in the session log.                                               *)
 SaysDrop == Design = "design" /\ Mutant # "drop_silently"
 
-EnterSessionChange ==
-  /\ Routes(phase)
+(* The waiting prompt and the ones held behind it leave, with a notice     *)
+(* when `says`.                                                            *)
+DropWaiting(says) ==
   /\ phase' = "idle"
   /\ pendingCount' = 0
   /\ pendingId' = 0
   /\ heldPrompts' = <<>>
-  /\ silentDrop' = (silentDrop \/ (phase \in BeforeWorker /\ ~SaysDrop))
-  /\ accounted' = IF phase \in BeforeWorker /\ SaysDrop
+  /\ silentDrop' = (silentDrop \/ (phase \in BeforeWorker /\ ~says))
+  /\ accounted' = IF phase \in BeforeWorker /\ says
                     THEN accounted \cup {pendingId} \cup Range(heldPrompts)
                     ELSE accounted
   /\ UNCHANGED <<held, sent, arrived, cancelledSignIn>>
+
+EnterSessionChange == Routes(phase) /\ DropWaiting(SaysDrop)
+
+(* /close, or the close of the first instance while another runs, takes    *)
+(* the agent's waiting prompt and the ones held behind it, and the agent   *)
+(* left on screen says how many. Its next prompt is the model's next       *)
+(* Enter. Before this, the close freed them with only a trace line.        *)
+SaysCloseDrop == Design = "design" /\ Mutant # "close_silently"
+
+EnterClose == Routes(phase) /\ DropWaiting(SaysCloseDrop)
 
 Next ==
   \/ Advance
@@ -287,6 +302,7 @@ Next ==
   \/ EnterLocalCommand
   \/ EnterPromptCommand
   \/ EnterSessionChange
+  \/ EnterClose
 
 Spec == Init /\ [][Next]_vars
 

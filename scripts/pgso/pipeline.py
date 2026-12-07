@@ -385,7 +385,14 @@ def parse_llvm_function_name(line: str) -> str:
 
 
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
-    if not path.is_file() or path.stat().st_size == 0:
+    # Before Python 3.14, is_file() raises PermissionError for a file in a
+    # folder without search permission, and stat() can fail too: an error
+    # that names the file, not a traceback.
+    try:
+        missing = not path.is_file() or path.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
+    if missing:
         raise PgsoError(f"{label} is missing or empty: {path}")
 
 
