@@ -225,19 +225,17 @@ fn drawnAddress(arena: Allocator, url: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ drawn.bytes, "..." });
 }
 
+/// The waiting address's link parameters.
+const sign_in_link_params = "id=fx-mcp-sign-in";
 /// What opens the waiting address's link, before the address.
-const sign_in_link_open = "\x1b]8;id=fx-mcp-sign-in;";
-
-/// The longest address the screen links. The footer's rows go through the
-/// terminal engine, which reads an OSC payload, everything after `ESC ]`, of
-/// at most `vt_emulator.max_string_bytes`, and fails the frame on a longer one.
-const max_linked_address_bytes = vt_emulator.max_string_bytes - (sign_in_link_open.len - "\x1b]".len);
+const sign_in_link_open = "\x1b]8;" ++ sign_in_link_params ++ ";";
 
 /// Whether the screen links the waiting address: it can be a link target,
-/// and its link fits the terminal engine (`max_linked_address_bytes`), which
-/// also keeps the link on each of its rows small.
+/// and its link fits the terminal engine (`vt_emulator.linkFits`). The
+/// footer's rows go through the engine, which fails the frame on a longer
+/// link, and the check also keeps the link on each of its rows small.
 fn linksAddress(url: []const u8) bool {
-    return url.len <= max_linked_address_bytes and text_utils.isLinkTarget(url);
+    return vt_emulator.linkFits(sign_in_link_params, url) and text_utils.isLinkTarget(url);
 }
 
 /// The indent, the transcript's label, and its period.
@@ -2151,11 +2149,14 @@ test "the screen links a waiting address only as long as the terminal engine rea
     linear.needs_login = true;
     const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
     const head = "https://linear.app/oauth/authorize?state=";
+    // The engine reads `8;`, the parameters, `;`, and the address as one
+    // payload.
+    const longest = vt_emulator.max_string_bytes - "8;id=fx-mcp-sign-in;".len;
     const Case = struct { len: usize, linked: bool };
     for ([_]Case{
-        .{ .len = max_linked_address_bytes, .linked = true },
+        .{ .len = longest, .linked = true },
         // One byte more and the engine would fail the frame on the link.
-        .{ .len = max_linked_address_bytes + 1, .linked = false },
+        .{ .len = longest + 1, .linked = false },
         .{ .len = 180_000, .linked = false },
     }) |case| {
         const url = try testRepeated(head, "a", case.len - head.len);

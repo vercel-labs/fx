@@ -6,6 +6,7 @@ const std = @import("std");
 const question_prompt = @import("../core/agent/question_prompt.zig");
 const wait_card = @import("../core/agent/wait_card.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const diagnostics = @import("../core/workspace/diagnostics.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -12771,6 +12772,24 @@ test "Esc's Cancelled with no rows owed keeps every row when rows land before th
         .{ .frame = 4, .cancel = .cancelled },
         .{ .frame = 4, .live_rows = 3 },
     });
+}
+
+test "the /trace report shows that a rewrite kept the anchor and the rows owed behind the view" {
+    // From #4724's review: a preserve and a reset each left a breadcrumb in
+    // the report, and the keep left none.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .cancel = .cancelled },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    const count = diagnostics.snapshotRenderEvents(&events);
+    var kept: usize = 0;
+    for (events[0..count]) |*event| {
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep ")) kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept);
 }
 
 test "a frame cut inside its history append keeps every owed row owed" {

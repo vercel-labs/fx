@@ -9716,8 +9716,9 @@ pub const TranscriptRuntime = struct {
 
     /// Moves the reset a settled resize queued, which has not committed
     /// yet, to the current layout and `history_row_delta`. It stays the one
-    /// reset that resize requested, so it commits once, and the start of a
-    /// cut paint it kept stays (FXC-3360).
+    /// reset that resize requested, so it commits once (FXC-3360). The resize
+    /// signal that led here already dropped any kept paint
+    /// (`resize_runtime.admitResizeSignal`).
     pub fn rebaseTerminalResetAfterResize(
         self: *TranscriptRuntime,
         metrics: *Metrics,
@@ -10185,14 +10186,21 @@ pub const TranscriptRuntime = struct {
                         if (self.owedRowsRewriteBlocker(anchor.*, rendered_flow)) |blocker| {
                             debug_trace.logf(
                                 "scroll",
-                                "transcript_anchor_rewrite_cannot_keep_owed_rows owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
+                                "transcript_anchor_rewrite_cannot_keep_anchor owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
                                 .{ anchor.visual_offset -| anchor.history_visual_offset, anchor.history_visual_offset, blocker, reason },
                             );
                         } else {
                             debug_trace.logf(
                                 "scroll",
-                                "transcript_anchor_live_rewrite_keeps_owed_rows stable_start={d} visual_offset={d} history_visual_offset={d} owed_rows={d} reason={s}",
+                                "transcript_anchor_live_rewrite_keeps_anchor stable_start={d} visual_offset={d} history_visual_offset={d} owed_rows={d} reason={s}",
                                 .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset -| anchor.history_visual_offset, reason },
+                            );
+                            // The `/trace` report shows each outcome of a
+                            // rewrite: a preserve and a reset record theirs too.
+                            diagnostics.recordRenderEvent(
+                                .source_rewrite,
+                                "action=keep reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
+                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset -| anchor.history_visual_offset, anchor.selection.start_line },
                             );
                             // The rewritten entry's bytes on screen are no
                             // longer the flow's, even when the new flow
@@ -13506,6 +13514,10 @@ pub const TranscriptRuntime = struct {
         alternate_screen_owner_change,
         /// The terminal was reset.
         terminal_reset,
+        /// The terminal was resized: it reflowed or cut what the kept bytes
+        /// painted, even when it is back at the size they were painted at
+        /// (`tests/tla/resize_runtime/ResizeLifecycle.tla` CutValid).
+        resize,
     };
 
     /// Ends the kept start of a cut screen paint. Every end but a whole paint
