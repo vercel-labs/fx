@@ -3711,6 +3711,9 @@ fn initAcpSessionTestState(
     errdefer alloc.free(selected_model);
     const configured_model = try alloc.dupe(u8, "test/model");
     errdefer alloc.free(configured_model);
+    // What a new session keeps, as `initialize` sets it from startup.
+    const seed_model = try alloc.dupe(u8, "test/model");
+    errdefer alloc.free(seed_model);
 
     return .{
         .alloc = alloc,
@@ -3721,6 +3724,7 @@ fn initAcpSessionTestState(
         .credential_source = .ai_gateway_api_key,
         .selected_model = selected_model,
         .configured_model = configured_model,
+        .seed_model = seed_model,
         .agent_step_limit = 8,
     };
 }
