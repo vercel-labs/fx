@@ -399,3 +399,25 @@ describe("fx theme check on a VS Code theme", () => {
     expect(set.stderr).toContain("~/.fx/themes/vspair-light.json does not load");
   });
 });
+
+describe("fx theme show with a long file name", () => {
+  test("a file /theme cannot pick, whose escaped name is over 256 bytes, gets the reason and the full name list gives", () => {
+    const stem = `${"a".repeat(240)}\t\t\t\t\t`;
+    const escaped = `${"a".repeat(240)}${"\\x09".repeat(5)}`;
+    const r = makeRoot({ theme: stem });
+    writeFileSync(join(r.themes, `${stem}.json`), JSON.stringify({ type: "dark" }));
+    const row = JSON.parse(fx(r, ["theme", "list", "--json"]).stdout).themes.find((t: { name: string }) => t.name === escaped);
+    expect(row.problem).toBe(`~/.fx/themes/${escaped}.json has a name /theme can't take`);
+    const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
+    expect(shown.problems).toHaveLength(1);
+    expect(shown.problems[0].file).toBe(`~/.fx/themes/${escaped}.json`);
+    expect(shown.problems[0].why).toContain(`~/.fx/themes/${escaped}.json has a name /theme can't take`);
+
+    // A path to check is named whole too.
+    const long = `${"b".repeat(250)}.json`;
+    writeFileSync(join(r.workspace, long), JSON.stringify({ type: "dark", colors: { divider: "red" } }));
+    const check = JSON.parse(fx(r, ["theme", "check", `./${long}`, "--json"]).stdout);
+    expect(check.files[0].file).toBe(`./${long}`);
+    expect(check.problems[0].file).toBe(`./${long}`);
+  });
+});
