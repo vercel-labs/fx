@@ -2467,3 +2467,47 @@ test "the color slots are the style fields a theme sets, and no derived one" {
     // Every slot a VS Code theme maps to is one a file may set too.
     for (vscode_slot_map) |mapping| try std.testing.expect(isColorSlot(mapping.key));
 }
+
+test "a theme file loads the same with and without a report on fuzzed bytes" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00ff00\"}}",
+        "{\"type\":\"dark\",\"colors\":{\"statusLine\":\"#f00\",\"divider\":\"red\",\"accentColor\":7}}",
+        "{\"type\":\"light\",\"syntax\":{\"comment\":{\"fg\":\"#888\",\"italic\":true},\"nope\":1}}",
+        "{\"type\":\"dark\",\"syntax\":false,\"colors\":{\"agent_1\":{\"fg\":\"#123\",\"bold\":\"yes\"}}}",
+        "{\"colors\":{\"editor.background\":\"#000000\"},\"tokenColors\":[]}",
+        "[1,2]",
+        "{",
+    });
+    try std.testing.fuzz({}, fuzzThemeParse, .{ .corpus = &(seeds ++ @import("fuzz_corpus").theme_parse.*) });
+}
+
+test "every saved input of the theme_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").theme_parse, theme_parse_buffer_bytes);
+}
+
+/// The most bytes of a theme file that `fuzzThemeParse` reads. A saved
+/// input past it reads as empty.
+const theme_parse_buffer_bytes = 2048;
+
+/// A report only records what a parse finds: a file loads with one exactly
+/// when it loads without one, a reported error always fails the load, and
+/// the report keeps at most `Report.max_findings`.
+fn fuzzThemeParse(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [theme_parse_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const loads_plain = if (parse(arena, bytes, .{})) |_| true else |err| switch (err) {
+        error.InvalidTheme => false,
+        error.OutOfMemory => return err,
+    };
+    var report: Report = .{ .arena = arena };
+    const loads_reported = if (parse(arena, bytes, .{ .report = &report })) |_| true else |err| switch (err) {
+        error.InvalidTheme => false,
+        error.OutOfMemory => return err,
+    };
+    try std.testing.expectEqual(loads_plain, loads_reported);
+    if (report.errorCount() > 0) try std.testing.expect(!loads_reported);
+    try std.testing.expect(report.findings.items.len <= Report.max_findings);
+}
