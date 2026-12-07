@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, profile_evidence, sha256_file
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, profile_evidence, sha256_file
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -69,9 +69,9 @@ def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
 def load_read_only_manifest(path: pathlib.Path) -> Mapping[str, object]:
     manifest_path = path.resolve() / "manifest.json"
     try:
-        # is_file() is inside: before Python 3.14 it raises PermissionError
-        # for a file in a folder without search permission.
-        if not manifest_path.is_file():
+        # A manifest in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(manifest_path):
             raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:

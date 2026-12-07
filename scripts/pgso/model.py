@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import os
 import pathlib
 
 from scripts.zig_imports import display
@@ -37,6 +38,43 @@ class ArtifactEvidence:
     preferred_headroom_met: bool
 
 
+def present(path: pathlib.Path) -> bool:
+    """Whether something is at `path`, following links. Only a path that is
+    not there, or has a missing folder or a file on its way, is not present.
+    Any other OSError raises, such as PermissionError for a path in a folder
+    without search permission: Path.is_file(), is_dir() and exists() raise
+    it before Python 3.14, but on 3.14 they return False, as if nothing were
+    there. A NUL byte in the path is not there, as is_file() says too."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    return True
+
+
+def checked_is_file(path: pathlib.Path) -> bool:
+    """Path.is_file(), except that a path that is there and cannot be checked
+    raises its OSError on every Python (`present`)."""
+    return present(path) and path.is_file()
+
+
+def checked_is_dir(path: pathlib.Path) -> bool:
+    """Path.is_dir(), except that a path that is there and cannot be checked
+    raises its OSError on every Python (`present`)."""
+    return present(path) and path.is_dir()
+
+
+def path_error(path: pathlib.Path, error: OSError) -> str:
+    """`path` and why `error` failed, escaped, for "could not read <what>: ".
+    When the error names another file or folder, such as a locked folder
+    inside `path`, that one is named after `path`."""
+    failed = error.filename
+    inside = ""
+    if failed is not None and pathlib.Path(os.fsdecode(failed)) != path:
+        inside = f"{display(os.fsdecode(failed))}: "
+    return f"{display(str(path))}: {inside}{error.strerror or error}"
+
+
 def sha256_file(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -51,10 +89,9 @@ def profile_evidence(
     merged_raw_profiles: int,
 ) -> dict[str, object]:
     try:
-        # Before Python 3.14, is_file() raises PermissionError for a file in a
-        # folder without search permission, and a profile that cannot be read
-        # for its hash fails too: an error that names the profile.
-        size = path.stat().st_size if path.is_file() else 0
+        # A profile in a folder without search permission, or one that cannot
+        # be read for its hash, is an error that names it.
+        size = path.stat().st_size if checked_is_file(path) else 0
         digest = sha256_file(path) if size else ""
     except OSError as error:
         raise PgsoError(f"could not read profile: {display(str(path))}: {error.strerror or error}") from error

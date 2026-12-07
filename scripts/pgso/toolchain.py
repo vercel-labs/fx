@@ -10,7 +10,7 @@ import subprocess
 from typing import Any
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error
 
 
 REQUIRED_ZIG_VERSION = "0.17.1"
@@ -119,8 +119,14 @@ class Toolchain:
                 f"zig reported {zig_version}"
             )
 
+        # A folder, tool, or library that is there and cannot be checked is
+        # an error that names it, not a missing one (`checked_is_file`).
         llvm_root = pathlib.Path(llvm_bin).expanduser().resolve()
-        if not llvm_root.is_dir():
+        try:
+            found = checked_is_dir(llvm_root)
+        except OSError as error:
+            raise PgsoError(f"could not read LLVM bin root: {path_error(llvm_root, error)}") from error
+        if not found:
             raise PgsoError(f"LLVM bin root does not exist: {llvm_root}")
 
         llvm_tools: dict[str, pathlib.Path] = {}
@@ -135,7 +141,11 @@ class Toolchain:
             "clang",
         ):
             candidate = llvm_root / name
-            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            try:
+                usable = checked_is_file(candidate) and os.access(candidate, os.X_OK)
+            except OSError as error:
+                raise PgsoError(f"could not read LLVM tool: {path_error(candidate, error)}") from error
+            if not usable:
                 raise PgsoError(f"missing executable: {name}")
             resolved = candidate.resolve()
             if resolved.parent != llvm_root:
@@ -151,7 +161,11 @@ class Toolchain:
         llvm_version = versions["opt"]
 
         libllvm = (llvm_root.parent / "lib" / host.LIBLLVM_NAME).resolve()
-        if not libllvm.is_file() or libllvm.stat().st_size == 0:
+        try:
+            missing = not checked_is_file(libllvm) or libllvm.stat().st_size == 0
+        except OSError as error:
+            raise PgsoError(f"could not read LLVM C library: {path_error(libllvm, error)}") from error
+        if missing:
             raise PgsoError(f"missing LLVM C library: {libllvm}")
         if not IR_SIZE_SCRIPT.is_file():
             raise PgsoError(f"missing IR size passes: {IR_SIZE_SCRIPT}")

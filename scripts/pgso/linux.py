@@ -24,7 +24,7 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, sha256_file
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -185,10 +185,9 @@ def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
     for item, digest in inputs.items():
         input_path = pathlib.Path(item)
         try:
-            # Before Python 3.14, is_file() raises PermissionError for a file
-            # in a folder without search permission, and the hash read can
-            # fail too: an error that names the input, not a traceback.
-            changed = not input_path.is_file() or sha256_file(input_path) != digest
+            # An input in a folder without search permission, or one the hash
+            # read fails on, is an error that names it, not a changed input.
+            changed = not checked_is_file(input_path) or sha256_file(input_path) != digest
         except OSError as error:
             raise PgsoError(f"could not read control link input: {display(str(item))}: {error.strerror or error}") from error
         if changed:
