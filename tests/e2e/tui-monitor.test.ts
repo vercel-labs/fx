@@ -222,23 +222,27 @@ scenario("a quiet monitor costs no model request, and a command that ends sends 
   expect(monitorTrace(profile, "event=stop id=shell-1 reason=command_ended")).toHaveLength(1);
 });
 
-scenario("a monitor that repeats its last words wakes no one", async (profile) => {
-  profile.script("Watch the heartbeat.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; sleep 1; echo finished`, label: "beat" }),
-    () => fakeGatewayFinalText("BEAT_STARTED"),
-    () => fakeGatewayFinalText("SAW_ALIVE"),
-    () => fakeGatewayFinalText("SAW_FINISHED"),
-  ]);
-  const shell = await profile.launch({ env: TRACED });
-  await shell.session.sendText("Watch the heartbeat.");
-  await shell.session.waitForReplyAndTurnEnd("BEAT_STARTED", 30_000);
-  openGate(profile);
-  await shell.session.waitForText("SAW_FINISHED", 60_000);
-  // The second and third "alive" were the same as the first: two events in all.
-  expect(monitorTrace(profile, "event=event")).toHaveLength(2);
-  expect(monitorTrace(profile, "reason=repeat")).toHaveLength(2);
-  expect(monitorRequests(profile).at(-1)).toContain("finished");
-});
+// The last "alive" comes a second before "finished", so the monitor most often
+// reads it alone, or, with no wait, in one read with "finished" and the end.
+for (const [when, last] of [["", "sleep 1; "], [", when its last repeat and its end come in one read", ""]]) {
+  scenario(`a monitor that repeats its last words wakes no one${when}`, async (profile) => {
+    profile.script("Watch the heartbeat.", [
+      () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; ${last}echo finished`, label: "beat" }),
+      () => fakeGatewayFinalText("BEAT_STARTED"),
+      () => fakeGatewayFinalText("SAW_ALIVE"),
+      () => fakeGatewayFinalText("SAW_FINISHED"),
+    ]);
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("Watch the heartbeat.");
+    await shell.session.waitForReplyAndTurnEnd("BEAT_STARTED", 30_000);
+    openGate(profile);
+    await shell.session.waitForText("SAW_FINISHED", 60_000);
+    // The second and third "alive" were the same as the first: two events in all.
+    expect(monitorTrace(profile, "event=event")).toHaveLength(2);
+    expect(monitorTrace(profile, "reason=repeat")).toHaveLength(2);
+    expect(monitorRequests(profile).at(-1)).toContain("finished");
+  });
+}
 
 /// Waits until `done` holds.
 async function waitFor(done: () => boolean, what: string, timeoutMs = 20_000) {
