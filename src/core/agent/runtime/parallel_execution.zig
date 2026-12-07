@@ -10,6 +10,7 @@ const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
 const json_decode = @import("../../shared/json_decode.zig");
@@ -184,7 +185,7 @@ pub const ParallelHookExecContext = struct {
     session_grants: []const PermissionGrant,
     permission_mode: types.PermissionMode,
     advertised_dynamic_tool_names: []const []const u8,
-    max_tool_result_bytes: usize,
+    agent_settings: AgentTurnSettings,
     toolbox_behind: []const []const u8 = &.{},
     toolbox_mcp_servers: []const []const u8 = &.{},
     classification_complete: []const bool = &.{},
@@ -432,7 +433,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .current_turn_messages = exec_ctx.current_turn_messages,
         .session_grants = exec_ctx.session_grants,
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = exec_ctx.max_tool_result_bytes,
+        .agent_settings = exec_ctx.agent_settings,
         .toolbox_behind = exec_ctx.toolbox_behind,
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = index < exec_ctx.classification_complete.len and

@@ -32,7 +32,7 @@ const host = @import("../hosts/host.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const web_search_contract = @import("web_search_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -362,7 +362,7 @@ pub const DispatchContext = struct {
     mcp_call_options: tool_mcp_runtime.CallOptions = .{},
     mcp_execution_error_sink: ?*?anyerror = null,
     /// This tool call's own permission check and MCP call, valid while it
-    /// runs; `toolbox {run}` uses it (`mcp_call_capability.zig`).
+    /// runs; `toolbox {run}` uses it (`src/core/tool_bridge/capability.zig`).
     mcp_call_capability: ?mcp_call_capability.Capability = null,
     /// What the agent lends a command's `fx mcp call` for the command's life,
     /// and where this tool call shows the rows of those calls while it follows
@@ -838,7 +838,7 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
         .session_id => tool_args.optionalStringArg(args, "session_id"),
-        .open => if (tool_args.optionalStringArg(args, "open")) |value| openLabel(value) else null,
+        .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),
     };
@@ -846,8 +846,10 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
 
 /// What a `toolbox {open}` row names: the skill's name when the model opened
 /// a skill by its folder, its SKILL.md, or a `skill:` location, as the skill
-/// tool's rows did, and the value itself otherwise.
-fn openLabel(value: []const u8) []const u8 {
+/// tool's rows did, and the value itself otherwise. Null for a value of only
+/// spaces, which names nothing.
+fn openLabel(value: []const u8) ?[]const u8 {
+    if (std.mem.trim(u8, value, " \t\r\n").len == 0) return null;
     const is_location = std.mem.startsWith(u8, value, "skill:");
     if (!is_location and !std.Io.Dir.path.isAbsolute(value)) return value;
     var trimmed = std.mem.trimEnd(u8, value, "/");
@@ -867,7 +869,9 @@ test "an open row names the skill, not the path it was opened by" {
         .{ .value = "skill:0000000000000013:1/review", .label = "review" },
         .{ .value = "/", .label = "/" },
     };
-    for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value));
+    for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value).?);
+    try std.testing.expect(openLabel("") == null);
+    try std.testing.expect(openLabel(" \t") == null);
 }
 
 /// Side-effect-free admission result for a registered tool call.

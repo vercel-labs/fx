@@ -620,13 +620,15 @@ test "the status line puts news first, then what needs the user, and is quiet wh
     try testing.expectEqualStrings("Signing in to plain · /mcp", statusLine(&buf, &.{ plain, ready }, "plain", null, 0));
     try testing.expectEqualStrings("plain needs login · /mcp", statusLine(&buf, &.{ plain, ready, off }, null, null, 0));
     try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ plain, proj, ready }, null, null, 3));
-    // One server says its row words (`status_words`), but for a saved login its server refused.
+    // One server says its row words (`status_words`), why it needs a login included.
     try testing.expectEqualStrings("proj waiting for approval · /mcp", statusLine(&buf, &.{ proj, ready }, null, null, 0));
     const keyed: runtime.Status = .{ .name = "keyed", .source = .profile, .transport = .http, .state = .missing_env, .missing = "TOKEN\x1b" };
     try testing.expectEqualStrings("keyed needs $TOKEN? · /mcp", statusLine(&buf, &.{keyed}, null, null, 0));
     var refused = plain;
     refused.reason = .{ .kind = .login_refused, .code = "invalid_token" };
-    try testing.expectEqualStrings("plain refused the saved login · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
+    try testing.expectEqualStrings("plain needs login · login refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
+    refused.reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 };
+    try testing.expectEqualStrings("plain needs login · renewal refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
     try testing.expectEqualStrings("MCP config has 2 problems · /mcp list", statusLine(&buf, &.{ready}, null, null, 2));
     // All is well, starting included: nothing to say.
     const starting: runtime.Status = .{ .name = "web", .source = .profile, .transport = .http, .state = .connecting };

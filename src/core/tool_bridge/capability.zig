@@ -1,5 +1,5 @@
 //! What an agent lends the `fx mcp call` bridge
-//! (`src/core/mcp_host/mcp_call_bridge.zig`) for its whole life: a permission
+//! (`src/core/tool_bridge/bridge.zig`) for its whole life: a permission
 //! check and an MCP call built from the agent's state at the moment of each
 //! request. A shell command's `fx mcp call` therefore meets the same rules,
 //! prompt, automatic review, and MCP access as a direct call the same agent

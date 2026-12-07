@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -106,6 +108,7 @@ VERIFICATION_E2E_TESTS = (
     "web-search-permission-progress.test.ts",
     "yolo-permission-mode.test.ts",
     "doctor.test.ts",
+    "theme-cli.test.ts",
     "tui-custom-connection-errors.test.ts",
     "sandbox-provider.test.ts",
     "runner.test.ts",
@@ -448,7 +451,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(92, len(corpus.candidate_scenarios))
+        self.assertEqual(93, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,
@@ -934,7 +937,8 @@ class PgsoCorpusTests(unittest.TestCase):
             cleaned_tmux_dirs.append(tmux_dir)
             tmux_dir.rmdir()
 
-        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux):
+        stderr = io.StringIO()
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), contextlib.redirect_stderr(stderr):
             result = run_corpus(
                 corpus,
                 binary,
@@ -950,6 +954,9 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertNotEqual(calls[0]["TMUX_TMPDIR"], calls[1]["TMUX_TMPDIR"])
         self.assertEqual(2, len(cleaned_tmux_dirs))
         self.assertEqual(["tui-retry-module-2-.profraw"], merged_profiles)
+        # The deep review of #4730: the retry line goes to stderr through
+        # emit_progress, with its prefix, and nothing else does.
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-retry\n", stderr.getvalue())
 
     def test_tmux_e2e_second_failure_remains_fatal(self) -> None:
         scenario = dataclasses_replace_test_file(
@@ -969,8 +976,10 @@ class PgsoCorpusTests(unittest.TestCase):
         def cleanup_tmux(_environment, tmux_dir):
             tmux_dir.rmdir()
 
+        stderr = io.StringIO()
         with (
             mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux),
+            contextlib.redirect_stderr(stderr),
             self.assertRaises(CorpusRunError),
         ):
             run_behavior_corpus(
@@ -981,6 +990,10 @@ class PgsoCorpusTests(unittest.TestCase):
             )
 
         self.assertEqual(2, calls)
+        # The deep review of #4790: the behavior corpus path writes the same
+        # one retry line as the profile path, and the test kept it off the
+        # test run's own stderr.
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails\n", stderr.getvalue())
 
     def test_non_tmux_e2e_failure_is_not_retried(self) -> None:
         scenario = dataclasses_replace_test_file(
@@ -1307,6 +1320,61 @@ class PgsoCorpusListErrorTests(unittest.TestCase):
                 self.assertEqual(1, corpus_module.main(["--manifest", str(manifest), "--list"]))
         self.assertIn("could not read corpus manifest: ", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
+
+
+class PgsoCorpusListOutputTests(unittest.TestCase):
+    def test_a_manifest_field_cannot_start_a_workflow_command_in_the_list(self) -> None:
+        # The deep review of #4753: CI prints `corpus --list` in its log, and
+        # an exclusion's reason went out raw, so "##[add-mask]" or a line
+        # break before "::error::" started a workflow command.
+        from scripts.pgso import corpus as corpus_module
+
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        real_load = corpus_module.load_corpus
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "corpus.json"
+            document = json.loads((repo / "scripts/pgso/corpus.json").read_text(encoding="utf-8"))
+            document["intentional_exclusions"]["notifications.test.ts"] = "sound ##[add-mask]secret\n::error::forged\tcolumn"
+            manifest.write_text(json.dumps(document), encoding="utf-8")
+            stdout = io.StringIO()
+            with mock.patch.object(corpus_module, "load_corpus", lambda path: real_load(path, repo_root=repo)):
+                with contextlib.redirect_stdout(stdout):
+                    self.assertEqual(0, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        shown = stdout.getvalue()
+        self.assertNotIn("##[", shown)
+        self.assertFalse([line for line in shown.splitlines() if line.lstrip().startswith("::")], shown)
+        line = next(line for line in shown.splitlines() if line.startswith("notifications.test.ts\t"))
+        self.assertEqual(["notifications.test.ts", "sound ##\\x5badd-mask]secret\\x0a::error::forged\\x09column"], line.split("\t"))
+
+    def test_a_field_at_the_start_of_the_line_cannot_start_a_workflow_command(self) -> None:
+        # The gate of #4813: an exclusion's E2E file name is the first column,
+        # and a file named "::error::x.test.ts" started a "::" command.
+        from scripts.pgso import corpus as corpus_module
+
+        for name, shown in (
+            ("::error::forged.test.ts", "\\x3a:error::forged.test.ts"),
+            ("  ::warning::x.test.ts", "  \\x3a:warning::x.test.ts"),
+            ("\u00a0::notice::y.test.ts", "\u00a0\\x3a:notice::y.test.ts"),
+            ("a::error::z.test.ts", "a::error::z.test.ts"),
+            (":one.test.ts", ":one.test.ts"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(f"{shown}\tharness only", corpus_module._list_line(name, "harness only"))
+
+    def test_the_real_list_is_unchanged(self) -> None:
+        # Fields without control bytes or "##[" print as they did.
+        from scripts.pgso import corpus as corpus_module
+
+        repo = pathlib.Path(__file__).resolve().parents[3]
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(0, corpus_module.main(["--manifest", str(repo / "scripts/pgso/corpus.json"), "--list"]))
+        corpus = corpus_module.load_corpus(repo / "scripts/pgso/corpus.json")
+        expected = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
+        expected += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+        expected.append("intentional exclusions:")
+        expected += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
+        self.assertEqual(expected, stdout.getvalue().splitlines())
 
 
 if __name__ == "__main__":

@@ -2268,6 +2268,42 @@ test "makeDirRecursive: threads that create one deep folder at once all succeed"
     }
 }
 
+/// The real path of the folder absolute `path` names, when this process can
+/// open it now; null otherwise. Caller owns the result.
+pub fn realFolderAlloc(alloc: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {
+    if (!std.Io.Dir.path.isAbsolute(path)) return null;
+    var dir = std.Io.Dir.openDirAbsolute(getIo(), path, .{}) catch return null;
+    dir.close(getIo());
+    return realpathAlloc(alloc, path) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Gone or unreadable since the open: it names no folder now.
+        else => null,
+    };
+}
+
+test "realFolderAlloc resolves a link to the folder it names, and names no folder for a file or a relative path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(getIo(), "real", .default_dir);
+    try tmp.dir.symLink(getIo(), "real", "link", .{ .is_directory = true });
+    (try tmp.dir.createFile(getIo(), "file", .{})).close(getIo());
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const real = try std.Io.Dir.path.join(alloc, &.{ root, "real" });
+    defer alloc.free(real);
+    const link = try std.Io.Dir.path.join(alloc, &.{ root, "link" });
+    defer alloc.free(link);
+    const file = try std.Io.Dir.path.join(alloc, &.{ root, "file" });
+    defer alloc.free(file);
+
+    const through_link = (try realFolderAlloc(alloc, link)).?;
+    defer alloc.free(through_link);
+    try std.testing.expectEqualStrings(real, through_link);
+    try std.testing.expect((try realFolderAlloc(alloc, file)) == null);
+    try std.testing.expect((try realFolderAlloc(alloc, "real")) == null);
+}
+
 pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;

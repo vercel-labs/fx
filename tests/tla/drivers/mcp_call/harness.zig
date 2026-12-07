@@ -1,7 +1,7 @@
 //! A JSON-lines shell around the real `fx mcp call` bridge core, for the Bun
 //! drivers.
 //!
-//! Built from `src/core/mcp_host/mcp_call.zig` (or a planted-bug copy of it)
+//! Built from `src/core/tool_bridge/core.zig` (or a planted-bug copy of it)
 //! as the `mcp_call` module. `--capacity N` sets the calls in flight at once
 //! and `--entries M` the requests the core holds at once, as MaxInFlight and
 //! MaxEntries do in the model. On start it prints the core's zero state. Then

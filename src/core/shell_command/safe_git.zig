@@ -3302,15 +3302,19 @@ test "safe git parses fuzzed index listings and version lines without inventing 
     });
 }
 
-test "every saved input of the safe_git_output fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").safe_git_output);
+test "every saved input of the safe_git_output fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").safe_git_output, safe_git_output_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzGitOutput` reads. A saved input past it
+/// reads as empty.
+const safe_git_output_buffer_bytes = 4096;
 
 fn fuzzGitOutput(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [safe_git_output_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     _ = classifyVersionAtLeast(bytes, minimum_minor);
     const entries = parseStageListing(arena, bytes) catch return;

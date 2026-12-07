@@ -479,13 +479,15 @@ const KeptSignOutRetry = struct {
             debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
         tellDropped(r.hung_up, outcome.dropped, err) catch {
-            // Nobody heard of the dropped count the retry took, so it goes
-            // back for the next retry to tell. With none, nothing goes back,
-            // and the store is not looked for. Only a hang-up ends the verb;
-            // a line that failed on a live terminal leaves it to go on.
-            if (outcome.dropped != 0) kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
+            // Nobody heard of the dropped count, so it stays in the store for
+            // the next retry to tell. With none, the store is not looked for.
+            // Only a hang-up ends the verb; a line that failed on a live
+            // terminal leaves it to go on.
+            kept_sign_outs.endDropped(alloc, home, outcome, .not_told);
             if (hungUp(r.hung_up)) return error.TerminalHungUp;
+            return;
         };
+        kept_sign_outs.endDropped(alloc, home, outcome, .told);
     }
 
     fn hungUp(hung_up: ?HangUpProbe) bool {
@@ -495,7 +497,7 @@ const KeptSignOutRetry = struct {
 
     /// Tells `err` how many MCP sign-outs fx dropped before it could revoke
     /// them, and flushes it here, so a line that never reached the terminal
-    /// is known before the retry's count is gone. Fails when the terminal hung
+    /// is known before the count leaves the store. Fails when the terminal hung
     /// up, or when the line could not be written or flushed. The CLI's `err`
     /// empties its buffer before it writes, so a failed line is never written
     /// later, and the stream takes the verb's next line as before. It also
@@ -580,7 +582,7 @@ const HangUpAtFlush = struct {
     }
 };
 
-test "a dropped MCP sign-outs line that a hang-up drops at its flush is not told, so its count goes back" {
+test "a dropped MCP sign-outs line that a hang-up drops at its flush is not told, so its count stays" {
     var terminal: TestHangUp = .{ .gone = false };
     var buffer: [256]u8 = undefined;
     var stream: HangUpAtFlush = .{ .terminal = &terminal, .interface = .{ .vtable = &.{ .drain = HangUpAtFlush.drain }, .buffer = &buffer } };

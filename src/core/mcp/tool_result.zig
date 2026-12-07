@@ -2131,11 +2131,15 @@ test "the readers of a protocol error's words follow what write_protocol_diagnos
     }
 }
 
+/// The most bytes of an input that `fuzzInvalidParamsCause` reads. A saved input past it
+/// reads as empty.
+const mcp_invalid_params_cause_buffer_bytes = 1024;
+
 fn fuzzInvalidParamsCause(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var raw: [1024]u8 = undefined;
+    var raw: [mcp_invalid_params_cause_buffer_bytes]u8 = undefined;
     const bytes = raw[0..smith.slice(&raw)];
     const prefixed = try arena.print("{s}{s}", .{ invalid_params_prefix, bytes });
     for ([_][]const u8{ bytes, prefixed }) |text| {
@@ -2189,8 +2193,8 @@ test "an invalid-params cause keeps its laws on fuzzed messages" {
     });
 }
 
-test "every saved input of the mcp_invalid_params_cause fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_invalid_params_cause);
+test "every saved input of the mcp_invalid_params_cause fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_invalid_params_cause, mcp_invalid_params_cause_buffer_bytes);
 }
 
 /// The fuzz target's smallest cap: room for the envelope and marker of a cut result.
@@ -2201,6 +2205,10 @@ const fuzz_whole_cap_bytes = 1024 * 1024;
 const FuzzWhitespace = @FieldType(std.json.Stringify.Options, "whitespace");
 const fuzz_whitespaces = [_]FuzzWhitespace{ .minified, .indent_1, .indent_2, .indent_tab };
 
+/// The most bytes of an input that `fuzzModelView` reads. A saved input past it
+/// reads as empty.
+const mcp_model_view_buffer_bytes = 2048;
+
 /// The first slice is a text. The second picks the cap, from its first two
 /// bytes, and from its third whether the text item carries annotations and how
 /// the value of the text is written out again.
@@ -2208,7 +2216,7 @@ fn fuzzModelView(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var raw: [2048]u8 = undefined;
+    var raw: [mcp_model_view_buffer_bytes]u8 = undefined;
     const text = raw[0..smith.slice(&raw)];
     var picks: [3]u8 = @splat(0);
     _ = smith.slice(&picks);
@@ -2308,9 +2316,13 @@ test "the model's view of a tool result stays within its cap and drops only text
     try std.testing.fuzz({}, fuzzModelView, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_model_view.*) });
 }
 
-test "every saved input of the mcp_model_view fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_model_view);
+test "every saved input of the mcp_model_view fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_model_view, mcp_model_view_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzCommandData` reads. A saved input past it
+/// reads as empty.
+const mcp_command_data_buffer_bytes = 2048;
 
 /// The first slice is a text. The second picks the cap, from its first two
 /// bytes, and from its third whether the answer has the text as a text item,
@@ -2319,7 +2331,7 @@ fn fuzzCommandData(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var raw: [2048]u8 = undefined;
+    var raw: [mcp_command_data_buffer_bytes]u8 = undefined;
     const text = raw[0..smith.slice(&raw)];
     var picks: [3]u8 = @splat(0);
     _ = smith.slice(&picks);
@@ -2557,6 +2569,6 @@ test "a command's data is the whole envelope's data, the text items beside struc
     try std.testing.fuzz({}, fuzzCommandData, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_command_data.*) });
 }
 
-test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_command_data);
+test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_command_data, mcp_command_data_buffer_bytes);
 }

@@ -410,6 +410,14 @@ pub const Engine = struct {
         return s.revocationAnswer();
     }
 
+    /// Server `name`'s `Server.lostLogin`, borrowing its buffers until the
+    /// next call into the engine: why the credential `saveCredential` no
+    /// longer writes was dropped.
+    pub fn lostLogin(e: *Engine, name: []const u8) Error!@FieldType(server_mod.Event, "auth_required") {
+        const s = (try e.find(name)).server orelse return .{ .step_up = false };
+        return s.lostLogin();
+    }
+
     /// Writes server `name`'s sign-in credential for the host to keep
     /// securely, and pass back in `Config.auth.saved`; false when there is
     /// none to keep. A `credential` event says when it changed.

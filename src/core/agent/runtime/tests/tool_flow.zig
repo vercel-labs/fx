@@ -4205,9 +4205,9 @@ test "a GPT-6 turn that fx's own summary cuts decides its effort again and captu
     second_hooks.capability_overrides = &capabilities;
     second_hooks.permission_decisions = &.{.once};
     second_hooks.exec_plans = &.{.{ .result = .{ .model_output = "LARGE\n" ++ text_utils.repeat("r", 10_000) } }};
-    var config = fixture.config();
-    config.effort = effort("low");
+    const config = fixture.config();
     var second = fixture.job();
+    second.agent_settings.effort = effort("low");
     second.model = @constCast(model);
     second.prompt = @constCast("Second.");
     second.history = first_hooks.history_turns.items[0..1];
@@ -7526,8 +7526,8 @@ test "processQueuedPrompt caps chatty grep_files model output" {
     } }};
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.max_tool_result_bytes = 1024;
+    const config = fixture.config();
+    fixture.settings.max_tool_result_bytes = 1024;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -7550,8 +7550,8 @@ test "processQueuedPrompt caps chatty terminal exec result with explicit marker"
     } }};
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.max_tool_result_bytes = 1024;
+    const config = fixture.config();
+    fixture.settings.max_tool_result_bytes = 1024;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -8649,6 +8649,7 @@ test "parallel result assembly emits context notices in call order" {
         arena,
         &hooks,
         fixture.config(),
+        fixture.settings.max_tool_result_bytes,
         &suffix,
         &completed_tool_names,
         &batch,
@@ -12386,7 +12387,7 @@ test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" 
     hooks.permission_request_override = .{ .context = &admission, .request_fn = Admission.request };
     var fixture = PromptFixture{};
     var config = fixture.config();
-    config.max_tool_result_bytes = 1024;
+    fixture.settings.max_tool_result_bytes = 1024;
     config.tool_result_dir = result_dir;
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
@@ -12447,8 +12448,8 @@ test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.permission_mode = .auto;
-    var config = fixture.config();
-    config.max_tool_result_bytes = 128;
+    const config = fixture.config();
+    job.agent_settings.max_tool_result_bytes = 128;
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
@@ -12523,9 +12524,9 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     hooks.permission_denial_reasons = &.{.review_caution};
     hooks.permission_auto_review_results = &reviews;
     var fixture = PromptFixture{};
-    var config = fixture.config();
-    config.max_tool_result_bytes = 1024;
+    const config = fixture.config();
     var job = fixture.job();
+    job.agent_settings.max_tool_result_bytes = 1024;
     job.permission_mode = .auto;
 
     try runFakePrompt(&gateway, &hooks, config, job);
@@ -12533,7 +12534,7 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
     const shown = hooks.rejected_shown.items[0];
-    try std.testing.expect(shown.len <= config.max_tool_result_bytes);
+    try std.testing.expect(shown.len <= job.agent_settings.max_tool_result_bytes);
     // A run longer than the budget can only appear if the text was not cut.
     const run = try alloc.alloc(u8, 1100);
     defer alloc.free(run);
@@ -12543,7 +12544,7 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     try std.testing.expect(std.mem.find(u8, shown, "[tool result truncated") != null);
     const saved = savedResultFor(&hooks, "call_review").?;
     try std.testing.expect(saved.review_feedback);
-    try std.testing.expect(saved.output.len <= config.max_tool_result_bytes);
+    try std.testing.expect(saved.output.len <= job.agent_settings.max_tool_result_bytes);
     try std.testing.expectEqualStrings(shown, saved.output);
 }
 
@@ -12578,9 +12579,9 @@ test "FXC-2629: a sequential review hold stored behind a handle is a bounded pre
     hooks.permission_auto_review_results = &reviews;
     var fixture = PromptFixture{};
     var config = fixture.config();
-    config.max_tool_result_bytes = 1024;
     config.tool_result_dir = result_dir;
     var job = fixture.job();
+    job.agent_settings.max_tool_result_bytes = 1024;
     job.permission_mode = .auto;
 
     try runFakePrompt(&gateway, &hooks, config, job);

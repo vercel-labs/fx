@@ -186,7 +186,7 @@ jobs:
           names="$RUNNER_TEMP/changed-files"
           git diff --name-only --no-renames -z "$base" HEAD > "$names"
           changed="$(tr '\0' '\n' < "$names")"
-          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|build\.zig$|build\.zig\.zon$)'
+          pattern='^(src/tools/shell/|src/core/execution/|src/core/shell_command/|src/core/tooling/|src/core/mcp_host/mcp_call|src/core/tool_bridge/|benchmarks/shell_command_overhead|\.github/workflows/bench\.yml$|scripts/ci-diff-base\.sh$|build\.zig$|build\.zig\.zon$)'
           if grep -Eq "$pattern" <<<"$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else

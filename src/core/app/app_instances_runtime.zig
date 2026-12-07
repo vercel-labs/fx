@@ -19,6 +19,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
+const session_codec = @import("../session/session_codec.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -46,10 +47,14 @@ pub const Seed = struct {
     /// `experimental.workspace_capture`, read once at startup (D98).
     workspace_capture: bool = false,
     profile_name: ?[]u8 = null,
+    /// What the launch's flags chose, which each instance's sessions save as
+    /// the first's do. Owns its model.
+    launch_choices: session_codec.RunChoices = .{},
 
     pub fn deinit(self: *Seed, alloc: Allocator) void {
         alloc.free(self.configured_model);
         alloc.free(self.selected_model);
+        if (self.launch_choices.pair) |pair| alloc.free(pair.model);
         self.turn_settings.deinit(alloc);
         if (self.profile_name) |name| alloc.free(name);
         self.* = .{};
@@ -90,6 +95,17 @@ pub const Seed = struct {
         self.effort_process_override = effort_process_override;
         self.fast_process_override = fast_process_override;
         self.provider_process_override = provider_process_override;
+    }
+
+    /// Keeps a copy of what the launch's flags chose, in place of the one
+    /// before.
+    pub fn captureLaunchChoices(self: *Seed, alloc: Allocator, choices: session_codec.RunChoices) !void {
+        const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try alloc.dupe(u8, value.model) } else null;
+        if (self.launch_choices.pair) |old| alloc.free(old.model);
+        self.launch_choices = choices;
+        self.launch_choices.pair = pair;
+        // The note borrows the flag's text and is shown once, at startup.
+        self.launch_choices.model_not_kept = null;
     }
 
     /// The first instance's turn settings, permission mode, and effort once
@@ -258,9 +274,9 @@ pub fn Runtime(comptime App: type) type {
             const seed = &app.instances.seed;
             if (!seed.captured) return error.HostNotStarted;
             const child = try AgentsRuntime.addInstance(app);
-            errdefer AgentsRuntime.dropHosted(app, child);
+            errdefer _ = AgentsRuntime.dropHosted(app, child);
             const agent = &child.agent;
-            app_session_runtime.Persistence.initInto(&agent.session_persistence);
+            app_session_runtime.initPersistence(&agent.session_persistence);
             agent.session_persistence.workspace_capture = seed.workspace_capture;
             const name = profile_name orelse seed.profile_name;
             if (name) |value| try app.applyInstanceProfile(agent, value);
@@ -280,6 +296,7 @@ pub fn Runtime(comptime App: type) type {
                 seed.fast_process_override,
                 seed.provider_process_override,
             );
+            try SessionRuntime.adoptLaunchChoices(app, agent, seed.launch_choices);
             // Worker-owned memory uses the C allocator, matching worker deinit.
             agent.worker.adoptTurnSettings(std.heap.c_allocator, try seed.turn_settings.clone(std.heap.c_allocator));
             // Its screen starts in its worker's fast mode, so a change made on
@@ -308,7 +325,8 @@ pub fn Runtime(comptime App: type) type {
                 try SessionRuntime.beginInstanceSession(app, agent);
                 SessionRuntime.enableSessionStores(app, agent);
                 // A fresh session starts in its profile's model; `--model`,
-                // `--provider`, or `FX_MODEL` still wins for this run.
+                // `--provider`, or `FX_MODEL` still wins for this run, and the
+                // session keeps a flag's (`launch_choices`).
                 try SessionRuntime.applyProcessModelOverride(app, agent);
             }
             try AgentsRuntime.nameInstance(app, child, SessionRuntime.activeSessionId(agent));

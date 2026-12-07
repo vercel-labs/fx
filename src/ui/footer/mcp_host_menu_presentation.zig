@@ -50,6 +50,12 @@ pub fn serverWindow(row_budget: u16) usize {
 /// Where a server's facts start: after `http`, `runs`, `file`, `status`,
 /// `protocol`, `error`.
 const fact_col: usize = 12;
+/// The indent of a list row, a choice row, and a tool row, in columns.
+const row_indent: usize = 2;
+/// The most columns a tool's name takes before its description.
+const tool_name_width: usize = 20;
+/// The column a tool's description starts at, and below which it has no room.
+const tool_description_col: usize = 24;
 
 pub const Projection = struct {
     state: menu.State = .{},
@@ -225,19 +231,17 @@ fn drawnAddress(arena: Allocator, url: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ drawn.bytes, "..." });
 }
 
+/// The waiting address's link parameters.
+const sign_in_link_params = "id=fx-mcp-sign-in";
 /// What opens the waiting address's link, before the address.
-const sign_in_link_open = "\x1b]8;id=fx-mcp-sign-in;";
-
-/// The longest address the screen links. The footer's rows go through the
-/// terminal engine, which reads an OSC payload, everything after `ESC ]`, of
-/// at most `vt_emulator.max_string_bytes`, and fails the frame on a longer one.
-const max_linked_address_bytes = vt_emulator.max_string_bytes - (sign_in_link_open.len - "\x1b]".len);
+const sign_in_link_open = "\x1b]8;" ++ sign_in_link_params ++ ";";
 
 /// Whether the screen links the waiting address: it can be a link target,
-/// and its link fits the terminal engine (`max_linked_address_bytes`), which
-/// also keeps the link on each of its rows small.
+/// and its link fits the terminal engine (`vt_emulator.linkFits`). The
+/// footer's rows go through the engine, which fails the frame on a longer
+/// link, and the check also keeps the link on each of its rows small.
 fn linksAddress(url: []const u8) bool {
-    return url.len <= max_linked_address_bytes and text_utils.isLinkTarget(url);
+    return vt_emulator.linkFits(sign_in_link_params, url) and text_utils.isLinkTarget(url);
 }
 
 /// The indent, the transcript's label, and its period.
@@ -435,14 +439,14 @@ fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool
     const show_source = width >= 64;
     // Below 16 columns the status has no room, and the name takes what the
     // row has after its indent, cut with "…".
-    const name_width = @min(nameWidth(width), @as(usize, width) -| 2);
+    const name_width = @min(nameWidth(width), @as(usize, width) -| row_indent);
     const status_col = @min(statusStart(width), width);
     const source_col = status_col + status_width + 2;
     var row: Row = .empty;
     errdefer row.deinit(alloc);
     // Like fx's other menus: gray rows, the selected one bright, no marker.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row.appendNTimes(alloc, ' ', @min(2, width));
+    try row.appendNTimes(alloc, ' ', @min(row_indent, width));
     try row_text.appendTerminalSafeSingleLine(alloc, &row, r.status.name, name_width);
     try row_text.appendSpacesToColumn(alloc, &row, status_col);
     const marker_width = if (loads(r)) try row_text.appendLoadingMarker(alloc, &row, marker_phase, status_width) else 0;
@@ -537,28 +541,13 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         var row: Row = .empty;
         errdefer row.deinit(alloc);
         try row.appendSlice(alloc, style);
-        const indent = @min(2, @as(usize, width));
+        const indent = @min(row_indent, @as(usize, width));
         try row.appendNTimes(alloc, ' ', indent);
         const room = @as(usize, width) - indent;
         // Remove and Reject ask on their own row, answers included: the
         // chosen one is bright, and ← → move between them.
         if (asksInPlace(p) and p.state.confirm.? == cs[at]) {
-            const no = p.state.answer_no;
-            var answers: Row = .empty;
-            try answers.appendSlice(arena, "   ");
-            try answers.appendSlice(arena, if (no) ui_render.dim_style else ui_render.selected_completion_style);
-            try answers.appendSlice(arena, "yes");
-            try answers.appendSlice(arena, ui_render.reset_style);
-            try answers.appendSlice(arena, "  ");
-            try answers.appendSlice(arena, if (no) ui_render.selected_completion_style else ui_render.dim_style);
-            try answers.appendSlice(arena, "no");
-            try answers.appendSlice(arena, ui_render.reset_style);
-            const answers_width = display_width.visibleWidthIgnoringAnsi(answers.items);
-            try row_text.appendTerminalSafeSingleLine(alloc, &row, try question(arena, p, r, cs[at]), room -| answers_width);
-            try row.appendSlice(alloc, ui_render.reset_style);
-            // Below 12 columns the question has no room, and the row's edge
-            // cuts the answers.
-            try row_text.appendClipped(alloc, &row, answers.items, @intCast(@min(room, answers_width)));
+            try appendInPlaceConfirmation(alloc, arena, &row, p, r, cs[at], room);
             return row;
         }
         try row_text.appendSingleLineEllipsized(alloc, &row, cs[at].label(), room);
@@ -631,16 +620,43 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     };
     const ti = after - 2 - l.waiting;
     const tool = menu.nthTool(tools, p.filter, ti) orelse return .empty;
-    const selected = p.state.cursor == cs.len + ti;
+    return toolRow(alloc, tool, p.state.cursor == cs.len + ti, width);
+}
+
+/// The question of an in-place confirmation, then its answers, after the
+/// row's style and indent, in `room` columns. Below 12 columns the question
+/// has no room, and the row's edge cuts the answers.
+fn appendInPlaceConfirmation(alloc: Allocator, arena: Allocator, row: *Row, p: Projection, r: menu.Row, choice: menu.Choice, room: usize) !void {
+    const no = p.state.answer_no;
+    var answers: Row = .empty;
+    try answers.appendSlice(arena, "   ");
+    try answers.appendSlice(arena, if (no) ui_render.dim_style else ui_render.selected_completion_style);
+    try answers.appendSlice(arena, "yes");
+    try answers.appendSlice(arena, ui_render.reset_style);
+    try answers.appendSlice(arena, "  ");
+    try answers.appendSlice(arena, if (no) ui_render.selected_completion_style else ui_render.dim_style);
+    try answers.appendSlice(arena, "no");
+    try answers.appendSlice(arena, ui_render.reset_style);
+    const answers_width = display_width.visibleWidthIgnoringAnsi(answers.items);
+    try row_text.appendTerminalSafeSingleLine(alloc, row, try question(arena, p, r, choice), room -| answers_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    try row_text.appendClipped(alloc, row, answers.items, @intCast(@min(room, answers_width)));
+    // A cut inside an answer leaves its style open, so the row closes it as
+    // every other row does.
+    if (room < answers_width) try row.appendSlice(alloc, ui_render.reset_style);
+}
+
+/// A tool's row: its name, and its description from `tool_description_col`.
+/// Below that column the description has no room, and the name takes what
+/// the row has after its indent.
+fn toolRow(alloc: Allocator, tool: menu.Tool, selected: bool, width: u16) !Row {
     var row: Row = .empty;
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    // Below 24 columns the description has no room, and the name takes what
-    // the row has after its indent.
-    try row.appendNTimes(alloc, ' ', @min(2, width));
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, @min(20, @as(usize, width) -| 2));
-    try row_text.appendSpacesToColumn(alloc, &row, @min(24, width));
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| 24);
+    try row.appendNTimes(alloc, ' ', @min(row_indent, width));
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, @min(tool_name_width, @as(usize, width) -| row_indent));
+    try row_text.appendSpacesToColumn(alloc, &row, @min(tool_description_col, width));
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| tool_description_col);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -2091,6 +2107,37 @@ test "a waiting address row keeps only its indent at 1 to 4 columns, and a bare 
     }
 }
 
+test "an in-place confirmation cut at the row's edge closes its style" {
+    // From #4720's review: a cut inside an answer left its style open at the
+    // row's end, at 6, 7, and 11 columns.
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
+    var removing: Projection = .{ .rows = &rows, .tools = .{ .ready = &.{} } };
+    menu.open(&removing.state);
+    _ = menu.press(&removing.state, .{ .rows = &rows }, .enter);
+    removing.state.cursor = 1;
+    _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
+    for ([_]bool{ false, true }) |answer_no| {
+        removing.state.answer_no = answer_no;
+        var width: u16 = 1;
+        while (width <= 40) : (width += 1) {
+            const count = try menuRowCount(testing.allocator, removing, width, 40);
+            const drawn = try composeRows(testing.allocator, removing, width, count);
+            defer {
+                for (drawn) |*row| row.deinit(testing.allocator);
+                testing.allocator.free(drawn);
+            }
+            for (drawn) |row| {
+                errdefer std.debug.print("width {d}: {s}\n", .{ width, row.items });
+                if (std.mem.findScalar(u8, row.items, 0x1b) == null) continue;
+                try testing.expect(std.mem.endsWith(u8, row.items, ui_render.reset_style));
+            }
+        }
+    }
+}
+
 test "every row of the list and of a server's screen fits a narrow panel, its text cut with …" {
     // From FXC-3391: below 8 columns a server screen's choice rows kept their
     // indent and label, below 16 a list row kept its name column, and below
@@ -2151,11 +2198,14 @@ test "the screen links a waiting address only as long as the terminal engine rea
     linear.needs_login = true;
     const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
     const head = "https://linear.app/oauth/authorize?state=";
+    // The engine reads `8;`, the parameters, `;`, and the address as one
+    // payload.
+    const longest = vt_emulator.max_string_bytes - "8;id=fx-mcp-sign-in;".len;
     const Case = struct { len: usize, linked: bool };
     for ([_]Case{
-        .{ .len = max_linked_address_bytes, .linked = true },
+        .{ .len = longest, .linked = true },
         // One byte more and the engine would fail the frame on the link.
-        .{ .len = max_linked_address_bytes + 1, .linked = false },
+        .{ .len = longest + 1, .linked = false },
         .{ .len = 180_000, .linked = false },
     }) |case| {
         const url = try testRepeated(head, "a", case.len - head.len);

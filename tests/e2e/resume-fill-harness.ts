@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 import { replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import {
@@ -184,6 +185,19 @@ export function historyWritten(trace: string): boolean {
   return lastOwed === -1 || lastOwed < trace.lastIndexOf("owed bytes drained");
 }
 
+/// Where the commit of the frame a stopped terminal cut begins in `trace`:
+/// the last `recovering` commit after a refused write (`err=WouldBlock`),
+/// both traced after `stoppedAt`, or null while there is none. A refused
+/// write or a commit from before the stop never counts.
+export function refusalAfterStop(trace: string, stoppedAt: number): number | null {
+  const sinceStop = trace.slice(stoppedAt);
+  const refused = sinceStop.indexOf("err=WouldBlock");
+  if (refused === -1) return null;
+  const commit = sinceStop.lastIndexOf("transcript_transition_commit state=recovering");
+  if (commit < refused) return null;
+  return stoppedAt + commit;
+}
+
 const REPLY_TEXT = LINE_FILL.slice(0, 60);
 
 /// The rows `replyWhileStopped` streams, numbered from 1.
@@ -343,7 +357,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
   let terminal: TmuxSession | undefined;
   let passed = false;
   try {
-    const seed = Bun.spawn([bin, "ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { bin, cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
     if (code !== 0) throw new Error(`Seeding the session exited with ${code}.`);
     seeding = false;
@@ -420,10 +434,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       try {
         if (scenario.replyWhileStopped !== undefined) hold.send(replyRows(scenario.replyWhileStopped, scenario.replyRowText));
         // The refused write, and the commit of the frame it cut.
-        const cutCommitted = /err=WouldBlock[\s\S]*transcript_transition_commit state=recovering/;
-        await waitFor(() => cutCommitted.test(sinceStop()), "a write the stopped terminal refused", TIMEOUT);
+        await waitFor(() => refusalAfterStop(trace(), stoppedAt) !== null, "a write the stopped terminal refused", TIMEOUT);
         // Frames fx plans from here on, while nothing reads the terminal.
-        const refusedAt = stoppedAt + sinceStop().lastIndexOf("transcript_transition_commit state=recovering");
+        const refusedAt = refusalAfterStop(trace(), stoppedAt)!;
         terminalRefused();
         if (scenario.toolWhileStopped) await waitFor(() => held, "the turn's tool rows while the terminal is stopped", TIMEOUT);
         if (scenario.resizeWhileStopped) {
