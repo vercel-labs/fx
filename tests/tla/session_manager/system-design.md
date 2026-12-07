@@ -240,6 +240,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | `prefs`, `title`, `permissions`, `usage`, current `workspace`, `language` | newest `set` per key |
 | `children` | one record per child, in first-spawn order, counting only lines after `forked_from.seq`: the newest `work_id`, whether that work is unfinished, the newest finished work's `outcome`, the newest `child_spawned` and `child_finished` `data`, and the seq of the child's newest line, which fx uses as a generation (D22) |
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
+| `open_inputs` | each `input_accepted` that no `input_delivered` or `input_withdrawn` names, with its seq and byte offset, and the newest accepted id; at most 256. A snapshot an older fx wrote has none, and a state resumed from it, or past the cap, doesn't know them, so readers scan the log, as before |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
 | `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one, else `created_ms`; 0 before the publish (D20, D110) |
@@ -249,7 +250,8 @@ times: the session reads both from the log it opens and updates them on
 every write, so they are not folded. Its
 `compaction_offset` is a byte offset, and a fork's line 1 has a different
 length, so a fork encodes each copied snapshot again from its own fold, with
-the same `seq`. Folding from line 1 and folding from the newest snapshot must
+the same `seq`; its open inputs' offsets are byte offsets too, so a fork's
+fold doesn't know the open inputs of a copied snapshot. Folding from line 1 and folding from the newest snapshot must
 give identical state (`ResumeSnapshot.tla`).
 
 ### API (the only boundary fx sees)

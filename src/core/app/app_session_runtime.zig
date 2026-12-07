@@ -1483,8 +1483,8 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true);
         }
 
-        fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !usize {
-            if (comptime !@hasField(App, "child_agents")) return 0;
+        fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !@import("app_agents_runtime.zig").SwitchStop {
+            if (comptime !@hasField(App, "child_agents")) return .{};
             return @import("app_agents_runtime.zig").Runtime(App).stopSubagentsForSwitch(app, agent);
         }
 
@@ -1651,7 +1651,12 @@ pub fn Runtime(comptime App: type) type {
             // The session's subagents stop before its host joins their slot
             // threads, as /close and quit stop them (D97;
             // `tests/tla/session_manager/Wiring.tla` SwitchEnds).
-            agent.session_persistence.switch_stopped_tasks = try stopSubagentsForSwitch(app, agent);
+            const stopped = try stopSubagentsForSwitch(app, agent);
+            agent.session_persistence.switch_stopped_tasks = stopped.working;
+            // Said in the new session with the agent's own, after the transcript below is cleared (R3.8).
+            if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts")) {
+                agent.session_persistence.switch_dropped_unstarted_prompts += stopped.unsent_prompts;
+            }
             closeWritableSession(app, agent);
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);
@@ -16428,7 +16433,11 @@ test "eb03: failed pending input restore scan shows error notice and keeps recor
     {
         var f = try tmp.dir.openFile(io_mod.getIo(), log_rel, .{ .mode = .read_write });
         defer f.close(io_mod.getIo());
-        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", 0);
+        // The open input's own line: the restore reads only the lines of the
+        // inputs still open, so a damaged line elsewhere doesn't stop it.
+        const at = std.mem.find(u8, saved_log, "keep across failed scan").?;
+        const line_start = if (std.mem.findScalarLast(u8, saved_log[0..at], '\n')) |end| end + 1 else 0;
+        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", line_start);
     }
 
     try eb03DrainPendingInputRestore(&app, (&app).agent());
