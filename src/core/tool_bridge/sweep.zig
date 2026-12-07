@@ -133,7 +133,7 @@ const Base = struct {
 
     fn cleanup(self: *Base, io: std.Io) void {
         self.dir.close(io);
-        std.Io.Dir.cwd().deleteTree(io, self.path) catch {};
+        std.Io.Dir.cwd().deleteTree(io, self.path) catch |err| debug_trace.logf("mcp-call", "socket sweep test folder not removed err={s}", .{@errorName(err)});
     }
 };
 
