@@ -15733,6 +15733,47 @@ test "processQueuedPrompt shows a short cut part that waited for the language ch
     try std.testing.expectEqualStrings("Beta. and more text here.", hooks.finish_assistant_text.?);
 }
 
+test "processQueuedPrompt draws a short cut part that waited for the language check, on its own line before the notice" {
+    const alloc = std.testing.allocator;
+    const cut_start = [_]ToolCall{toolCall("call_cut", "write_file", "{}")};
+    const Case = struct { part: []const u8, first: FakeCompletion };
+    // Under five letters, each part is still held for the reply language
+    // check when the limit cuts it.
+    const cases = [_]Case{
+        .{ .part = "OK.", .first = .{
+            .chunks = &.{"OK."},
+            .content = "OK.",
+            .streamed_tool_starts = &cut_start,
+            .finish_reason = .length,
+        } },
+        .{ .part = "Beta.", .first = .{ .chunks = &.{"Beta."}, .content = "Beta.", .finish_reason = .length } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.part});
+        const completions = [_]FakeCompletion{ case.first, .{ .content = "Done in smaller steps." } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var prompt = "Please write a short note about the weather today in plain English.".*;
+        var job = fixture.job();
+        job.prompt = &prompt;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        const notice = for (hooks.texts.items, 0..) |text, index| {
+            if (std.mem.startsWith(u8, text, "The reply reached")) break index;
+        } else return error.TestExpectedShownText;
+        const before = try std.mem.concat(alloc, u8, hooks.texts.items[0..notice]);
+        defer alloc.free(before);
+        const drawn = try std.mem.concat(alloc, u8, &.{ case.part, "\n" });
+        defer alloc.free(drawn);
+        try std.testing.expect(std.mem.endsWith(u8, before, drawn));
+        try std.testing.expect(!std.mem.endsWith(u8, before, "\n\n"));
+    }
+}
+
 test "processQueuedPrompt keeps a cut reply's text as its own reply once tools run after it" {
     const alloc = std.testing.allocator;
     const read = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"a\"}")};
