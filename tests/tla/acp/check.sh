@@ -201,6 +201,7 @@
 #   bun ../drivers/acp/subagents/check-spec.ts
 #   bun ../drivers/acp/fork_rewind/check-spec.ts
 #   bun ../drivers/acp/session_readers/check-spec.ts
+#   bun ../drivers/acp/catalog_load/check-spec.ts   # AcpCatalogLoad: the design, today, planted bugs, witnesses
 #   bun ../drivers/acp/shared_input/check-spec.ts
 #   bun ../drivers/acp/shared_input/driver.ts   # the real fx acp with a follower's input, against AcpSharedInputTrace
 #   bun ../drivers/acp/approvals/check-spec.ts
@@ -384,6 +385,37 @@ MCAcpTuiLeader AcpTuiLeader-copy-outside-lock-others -
 MCAcpTuiLeader AcpTuiLeader-witness-joined WitnessJoined
 MCAcpTuiLeader AcpTuiLeader-witness-crashed-folder WitnessCrashedFolderTaken
 MCAcpTuiLeader AcpTuiLeader-witness-load-after-drop WitnessLoadAfterDrop
+AcpCatalogLoad AcpCatalogLoad -
+AcpCatalogLoad AcpCatalogLoadToday NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-wait-under-lock NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-wait-under-lock-others -
+AcpCatalogLoad AcpCatalogLoad-switch-under-lock NoWaitUnderLock
+AcpCatalogLoad AcpCatalogLoad-switch-under-lock-others -
+AcpCatalogLoad AcpCatalogLoad-install-stale NoStaleInstall
+AcpCatalogLoad AcpCatalogLoad-install-stale-others -
+AcpCatalogLoad AcpCatalogLoad-refresh-waits NoJoinWhenLoaded
+AcpCatalogLoad AcpCatalogLoad-refresh-waits-others -
+AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once NoEarlyCold
+AcpCatalogLoad AcpCatalogLoad-cold-answers-at-once-others -
+AcpCatalogLoad AcpCatalogLoad-witness-overlap WitnessOverlap
+AcpCatalogLoad AcpCatalogLoad-witness-joiner WitnessJoinerWaits
+AcpCatalogLoad AcpCatalogLoad-host-fetch -
+AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load NoInheritedCancel
+AcpCatalogLoad AcpCatalogLoad-keep-cancelled-load-others -
+AcpCatalogLoad AcpCatalogLoad-witness-joins-kept WitnessJoinsKept
+AcpCatalogLoad AcpCatalogLoad-witness-load-after-cancel WitnessLoadAfterCancel
+AcpCatalogLoad AcpCatalogLoad-joiner-fetches-inline AtMostOneFetch
+AcpCatalogLoad AcpCatalogLoad-joiner-fetches-inline-others -
+AcpCatalogLoad AcpCatalogLoad-witness-inline-joiner WitnessInlineJoiner
+AcpCatalogLoad AcpCatalogLoad-any-list-answers NoEarlyCold
+AcpCatalogLoad AcpCatalogLoad-any-list-answers-others -
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel NoInheritedCancel
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-others -
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-shared NoInheritedSharedEnd
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-host NoInheritedCancel
+AcpCatalogLoad AcpCatalogLoad-waiter-adopts-cancel-host-others -
+AcpCatalogLoad AcpCatalogLoad-witness-shared-end WitnessSharedEnd
+AcpCatalogLoad AcpCatalogLoad-witness-shared-end-host WitnessSharedEnd
 MCAcpTuiClient MCAcpTuiClient -
 MCAcpTuiClient AcpTuiClient-protocol -
 MCAcpTuiClient AcpTuiClientToday SameMessages

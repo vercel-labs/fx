@@ -674,6 +674,7 @@ fn writeNewSessionResponse(
     session: *server.ActiveSessionState,
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
+    try server.loadCatalogForSession(state, session);
     setObserverHooks(session, observer_hooks);
     const session_id = session.session_id;
     // Read before the catalog lock, which is below `subagent_authority_mutex` in the order.
@@ -686,7 +687,6 @@ fn writeNewSessionResponse(
         defer session.settings_mutex.unlock(io_mod.getIo());
         server.lockCatalog(state.host);
         defer server.unlockCatalog(state.host);
-        try server.refreshModelCatalogForOptionsLocked(state, session);
         try out.writer.writeAll("{\"sessionId\":");
         try writeJsonStr(session_id, &out.writer);
         try out.writer.writeAll(",\"configOptions\":[");
@@ -1660,6 +1660,7 @@ fn buildSessionAnswer(
     session: *server.ActiveSessionState,
     folder: ?[]const u8,
 ) ![]u8 {
+    try server.loadCatalogForSession(state, session);
     // Read before `settings_mutex` and the catalog lock, so the mode's lock is not taken under the catalog's.
     const mode_id = server.liveSessionModeId(state.host, session);
     // A running turn may pick or renew its credential; settings_mutex orders this read against those writes.
@@ -1667,7 +1668,6 @@ fn buildSessionAnswer(
     defer session.settings_mutex.unlock(io_mod.getIo());
     server.lockCatalog(state.host);
     defer server.unlockCatalog(state.host);
-    try server.refreshModelCatalogForOptionsLocked(state, session);
     return session_join.writeAnswer(alloc, .{
         .mode_id = mode_id,
         .provider = session.provider,
@@ -3552,7 +3552,7 @@ const acp_session_test_bundle = bundle: {
     var catalog = test_builtin_gateway.model_catalog_provider;
     catalog.fetch_fn = OfflineTestCatalog.fetch;
     // A catalog that reports no connection loads on the caller's thread
-    // (`CapabilityResolver.loadWithin`).
+    // (`CapabilityResolver.completeRefresh`).
     catalog.reports_connection = false;
     var gateway_bundle = test_builtin_gateway.provider_bundle;
     gateway_bundle.model_catalog = catalog;

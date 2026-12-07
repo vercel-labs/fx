@@ -6774,11 +6774,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // Pass marks can change, so a check that reads the catalog takes its
         // first load and the answer first.
         if (startupChecksReadCatalog(state)) {
-            {
-                lockCatalog(state.host);
-                defer unlockCatalog(state.host);
-                _ = try resolveSelectedModelCapabilities(state, startup_catalog);
-            }
+            try loadOverrideCatalog(state);
             if (comptime !host_target.is_wasm) takeTokenPassAnswer(state);
         }
     }
@@ -6891,24 +6887,24 @@ fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
     return set;
 }
 
-/// The selected model's capabilities from `provider`'s catalog, loading it
-/// first if needed. A first load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
-/// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
-/// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
-/// The caller holds the catalog lock: other connections' sessions load and
-/// read the catalog meanwhile.
-fn resolveSelectedModelCapabilities(
-    state: *ServerState,
-    provider: model_catalog.Provider,
-) model_capabilities.ResolveError!model_capabilities.Capabilities {
+/// Waits for the selected model's catalog first load when none has run, as a
+/// start override's check needs it. The wait holds no lock. A first load whose
+/// request cannot connect gives up after `gateway_provider.catalog_connect_wait_ms`,
+/// as `fx ask`'s does, so a dead network doesn't hold up the reply for the 20
+/// to 30 seconds its DNS lookup or connect takes to fail. The check that
+/// follows reads the catalog as it stands, under the catalog lock.
+fn loadOverrideCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+    const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
+    lockCatalog(state.host);
+    const idle = state.host.capability_resolver.state == .idle;
+    unlockCatalog(state.host);
+    if (!idle) return;
     var cancel_flag = std.atomic.Value(bool).init(false);
-    return state.host.capability_resolver.resolveWithin(
+    try state.host.capability_resolver.refreshWithinLocked(
         state.alloc,
+        &state.host.catalog_mutex,
         provider,
         serverCatalogInput(state, &cancel_flag),
-        state.selected_model,
-        state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
 }
@@ -6941,40 +6937,38 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 
 /// Takes the catalog's first load once it ends, or loads the catalog when
 /// none ran, for the connection's own provider and credential, as `initialize`
-/// did before it stopped waiting. Bounded as
-/// `resolveSelectedModelCapabilities` says. Replies that list models wait on
-/// the same load through `refreshModelCatalogForOptions`. A libfx core loads
-/// no catalog at start.
+/// did before it stopped waiting. Bounded as `loadOverrideCatalog` says. The
+/// wait holds no lock. Replies that list models wait on the same load through
+/// `loadCatalogForSession`. A libfx core loads no catalog at start.
 fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
     if (!state.initialized or state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state.providerSet(), state.provider) orelse return;
     const input = serverCatalogInput(state, null);
     lockCatalog(state.host);
-    defer unlockCatalog(state.host);
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the connection's own.
-    if (state.host.capability_resolver.holdsCatalogFor(provider, input.access)) return;
-    try state.host.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+    const held = state.host.capability_resolver.holdsCatalogFor(provider, input.access);
+    unlockCatalog(state.host);
+    if (held) return;
+    try state.host.capability_resolver.refreshWithinLocked(
+        state.alloc,
+        &state.host.catalog_mutex,
+        provider,
+        input,
+        gateway_provider.catalog_connect_wait_ms,
+    );
 }
 
 /// The selected model's capabilities for a start override's check, or null
 /// when the catalog cannot say: there is no catalog for its first load, or the
 /// lookup failed, and the turn-time check is the backstop. The caller holds
 /// the catalog lock, and reads the borrowed effort list under it.
-fn overrideCapabilitiesLocked(state: *ServerState) model_capabilities.ResolveError!?model_capabilities.Capabilities {
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.host.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse return null;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
-        capabilities = state.host.capability_resolver.available(state.selected_model, fallback);
-    }
-    if (state.host.capability_resolver.state == .failed) return null;
-    return capabilities;
+fn overrideCapabilitiesLocked(state: *ServerState) ?model_capabilities.Capabilities {
+    // `loadOverrideCatalog` has waited for the first load before this runs, so
+    // a catalog still idle or failed cannot name the supported set.
+    if (state.host.capability_resolver.state != .ready) return null;
+    const fallback = state.providerSet().select(state.provider).fallbackModelCapabilities(state.selected_model);
+    return state.host.capability_resolver.available(state.selected_model, fallback);
 }
 
 /// Applies a host-supplied reasoning effort override to sessions created after
@@ -6986,11 +6980,12 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
+    try loadOverrideCatalog(state);
     const checked: Allocator.Error!?[]u8 = checked: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
         // A failed catalog lookup cannot name the supported set.
-        const capabilities = (try overrideCapabilitiesLocked(state)) orelse return true;
+        const capabilities = overrideCapabilitiesLocked(state) orelse return true;
         break :checked effortOverrideRejection(alloc, capabilities, effort, state.selected_model);
     };
     const rejection = checked catch {
@@ -7086,13 +7081,15 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
 
     // Shares the effort override's one-shot catalog resolve: creation is
     // the only point that can reject before any turn runs.
-    const capabilities = capabilities: {
+    try loadOverrideCatalog(state);
+    const checked: Allocator.Error!?[]u8 = checked: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
         // A failed catalog lookup cannot confirm a fast path.
-        break :capabilities (try overrideCapabilitiesLocked(state)) orelse return true;
+        const capabilities = overrideCapabilitiesLocked(state) orelse return true;
+        break :checked fastOverrideRejection(alloc, capabilities, state.selected_model);
     };
-    const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
+    const rejection = checked catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate fast mode",
@@ -7152,15 +7149,18 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     if (state.provider != .gateway) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     }
-    const catalog_provider = catalogProviderFor(state.providerSet(), state.provider) orelse
+    if (catalogProviderFor(state.providerSet(), state.provider) == null) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
+    }
+    try loadOverrideCatalog(state);
     var verified = true;
     const rejection = rejection: {
         lockCatalog(state.host);
         defer unlockCatalog(state.host);
-        const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-        verified = state.host.capability_resolver.state != .failed;
-        if (!verified) break :rejection null;
+        const capabilities = overrideCapabilitiesLocked(state) orelse {
+            verified = false;
+            break :rejection null;
+        };
         break :rejection try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
     };
     if (!verified) {
@@ -7324,18 +7324,19 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     });
     var active: ActiveSessionState = undefined;
     active.client_writer = frame_writer.Writer.initCallback(&active, forwardToMain);
+    active.settings_mutex = .init;
     active.provider = .gateway;
     active.providers = null;
     active.subagent_host = null;
 
-    try refreshModelCatalogForOptions(&state, &active);
+    try loadCatalogForSession(&state, &active);
     try std.testing.expectEqual(@as(usize, 1), state.host.capability_resolver.catalogEntries().?.len);
 
     // The refresh interval passes while the network is down.
     state.host.capability_resolver.last_attempt_ms -= 60_000;
     catalog.answers.store(false, .seq_cst);
     const started_ms = model_catalog.clockMs();
-    try refreshModelCatalogForOptions(&state, &active);
+    try loadCatalogForSession(&state, &active);
     const elapsed_ms = model_catalog.clockMs() - started_ms;
 
     // The refresh fails as on any catalog outage, after the wait for its
@@ -7629,6 +7630,167 @@ pub fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     try state.writer.writeResponse(alloc, msg.id, "{}");
 }
 
+/// A provider switch's credential and model catalog, fetched by
+/// `prepareProviderSwitch` before the session's settings lock is taken.
+const ProviderFetch = struct {
+    credential: ?credentials.Credential,
+    catalog_provider: model_catalog.Provider,
+    access: credentials.CatalogAccess,
+    catalog: std.ArrayList(model_catalog.ModelCatalogEntry),
+};
+
+/// What `session/set_config_option` for `provider` carries from before the
+/// settings lock to the switch under it. `fetched` is null when the session
+/// already runs `target`.
+const ProviderPrep = struct {
+    target: model_provider.ProviderId,
+    fetched: ?ProviderFetch,
+
+    fn deinit(self: *ProviderPrep, alloc: Allocator) void {
+        if (self.fetched) |*fetched| {
+            if (fetched.credential) |*credential| credential.deinit(alloc);
+            model_catalog.freeModelCatalog(alloc, &fetched.catalog);
+        }
+        self.fetched = null;
+    }
+};
+
+/// Parses a provider switch and fetches the target's credential and model
+/// catalog, with no lock held, so that no other request on the session waits
+/// for the network. Writes the error answer and returns null when the request
+/// is rejected.
+fn prepareProviderSwitch(
+    state: *ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *ActiveSessionState,
+    value: []const u8,
+) !?ProviderPrep {
+    const parsed_provider = model_provider.parse(value) orelse {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid provider" });
+        return null;
+    };
+    const target = model_provider.bind(parsed_provider, state.configuredProviders()) catch {
+        try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
+        return null;
+    };
+    const current = blk: {
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
+        break :blk session.provider;
+    };
+    if (target.eql(current)) return ProviderPrep{ .target = target, .fetched = null };
+    if (host_target.is_wasm and !hostManagesRoute(state.host.cfg, target)) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Subscription provider switching is unavailable in this WASM runtime",
+        });
+        return null;
+    }
+    const own_member = ownMember(state, session);
+    var staged_credential: ?credentials.Credential = if (state.host.cfg.auth_mode == .host_managed)
+        null
+    else if (hostManagesRoute(state.host.cfg, target))
+        hostManagedCredential()
+    else if (target == .gateway and state.host.cfg.credential_override != null)
+        credentials.Credential{
+            .token = try alloc.dupe(u8, state.host.cfg.credential_override.?),
+            .source = .ai_gateway_api_key,
+        }
+    else credential: {
+        const prepared = auth_runtime.prepareCredential(
+            alloc,
+            state.host.cfg.gateway_provider.oauth_transport,
+            state.host.cfg.secret_store,
+            target,
+            if (target == .gateway) own_member.gateway_source_preference else null,
+        ) catch |err| switch (err) {
+            error.GoogleSignInRequired => {
+                try state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = credentials.google_sign_in_required_message,
+                });
+                return null;
+            },
+            error.GoogleSessionDamaged => {
+                try state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = credentials.google_session_damaged_message,
+                });
+                return null;
+            },
+            else => return err,
+        };
+        break :credential prepared orelse {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = missingCredentialMessage(target),
+            });
+            return null;
+        };
+    };
+    defer if (staged_credential) |*credential| credential.deinit(alloc);
+    if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Credential cannot authorize the selected provider",
+        });
+        return null;
+    };
+    const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Selected provider is unavailable in this host",
+        });
+        return null;
+    };
+    const access: credentials.CatalogAccess = if (state.host.cfg.auth_mode == .host_managed)
+        .host_managed
+    else
+        credentials.catalogAccessForCredentialAndAccount(
+            staged_credential.?.source,
+            staged_credential.?.token,
+            staged_credential.?.gatewayTeam(),
+            staged_credential.?.accountId(),
+        );
+    // Provider selection is independent of earlier prompt cancellation.
+    var catalog_cancel_flag = std.atomic.Value(bool).init(false);
+    const fetched = try catalog_provider.fetch(alloc, .{
+        .access = access,
+        .endpoint = state.host.cfg.gateway_models_path,
+        .cancel_flag = &catalog_cancel_flag,
+        .view = .picker,
+    });
+    var catalog = switch (fetched) {
+        .catalog => |catalog| catalog,
+        .failure => {
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = "Failed to load provider model catalog",
+            });
+            return null;
+        },
+    };
+    defer model_catalog.freeModelCatalog(alloc, &catalog);
+    if (target != .configured and catalog.items.len == 0) {
+        try state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Provider returned no supported models",
+        });
+        return null;
+    }
+    const owned_credential = staged_credential;
+    staged_credential = null;
+    const owned_catalog = catalog;
+    catalog = .empty;
+    return ProviderPrep{ .target = target, .fetched = .{
+        .credential = owned_credential,
+        .catalog_provider = catalog_provider,
+        .access = access,
+        .catalog = owned_catalog,
+    } };
+}
+
 /// Handles `session/set_config_option`. The `mode` option is modeled in
 /// `tests/tla/acp/AcpPermissionModes.tla`, and `fast` and `ultrafast` in
 /// `tests/tla/acp/AcpSpeed.tla`.
@@ -7646,11 +7808,6 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     if (root != .object) return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Params must be object" });
     const target_session = (try requireParsedSessionTarget(state, alloc, msg.id, root)) orelse return;
     const own_member = ownMember(state, target_session);
-    // Held for every branch and the response, so a turn that publishes a
-    // renewed credential sees the settings either before or after this change.
-    target_session.settings_mutex.lockUncancelable(io_mod.getIo());
-    defer target_session.settings_mutex.unlock(io_mod.getIo());
-
     const config_id = blk: {
         if (root.object.get("configId")) |v| {
             if (v == .string) break :blk v.string;
@@ -7664,6 +7821,19 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         }
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing value" });
     };
+
+    try loadDueCatalogForConfig(state, target_session, config_id);
+    // A provider switch's network work runs before the settings lock, so no
+    // other request on the session waits for it.
+    var provider_prep: ?ProviderPrep = null;
+    defer if (provider_prep) |*prep| prep.deinit(alloc);
+    if (std.mem.eql(u8, config_id, "provider")) {
+        provider_prep = (try prepareProviderSwitch(state, alloc, msg, target_session, value)) orelse return;
+    }
+    // Held for every branch and the response, so a turn that publishes a
+    // renewed credential sees the settings either before or after this change.
+    target_session.settings_mutex.lockUncancelable(io_mod.getIo());
+    defer target_session.settings_mutex.unlock(io_mod.getIo());
 
     if (std.mem.eql(u8, config_id, "model")) {
         const session = target_session;
@@ -7680,7 +7850,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     const model_available = available: {
                         lockCatalog(state.host);
                         defer unlockCatalog(state.host);
-                        try refreshModelCatalogForOptionsLocked(state, session);
+                        try startModelCatalogRefreshLocked(state, session);
                         const entries = state.host.capability_resolver.catalogEntries() orelse break :available false;
                         for (entries) |entry| {
                             if (std.mem.eql(u8, entry.id, value)) break :available true;
@@ -7768,97 +7938,25 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         if (!std.mem.eql(u8, old_model, value)) announceModelSwitch(state, alloc, session, old_model, value);
         if (!try speeds_kept) return;
     } else if (std.mem.eql(u8, config_id, "provider")) {
-        const parsed_provider = model_provider.parse(value) orelse
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_params,
-                .message = "Invalid provider",
-            });
-        const target = model_provider.bind(parsed_provider, state.configuredProviders()) catch
-            return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Unknown or changed configured provider" });
         const session = target_session;
-        if (!target.eql(session.provider)) {
-            if (host_target.is_wasm and !hostManagesRoute(state.host.cfg, target)) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Subscription provider switching is unavailable in this WASM runtime",
-                });
-            }
-            var staged_credential: ?credentials.Credential = if (state.host.cfg.auth_mode == .host_managed)
-                null
-            else if (hostManagesRoute(state.host.cfg, target))
-                hostManagedCredential()
-            else if (target == .gateway and state.host.cfg.credential_override != null)
-                credentials.Credential{
-                    .token = try alloc.dupe(u8, state.host.cfg.credential_override.?),
-                    .source = .ai_gateway_api_key,
-                }
-            else credential: {
-                const prepared = auth_runtime.prepareCredential(
-                    alloc,
-                    state.host.cfg.gateway_provider.oauth_transport,
-                    state.host.cfg.secret_store,
-                    target,
-                    if (target == .gateway) own_member.gateway_source_preference else null,
-                ) catch |err| switch (err) {
-                    error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_sign_in_required_message,
-                    }),
-                    error.GoogleSessionDamaged => return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = credentials.google_session_damaged_message,
-                    }),
-                    else => return err,
-                };
-                break :credential prepared orelse
-                    return state.writer.writeError(alloc, msg.id, .{
-                        .code = ErrorCode.invalid_request,
-                        .message = missingCredentialMessage(target),
-                    });
-            };
-            defer if (staged_credential) |*credential| credential.deinit(alloc);
-            if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Credential cannot authorize the selected provider",
-                });
-            };
-            const catalog_provider = catalogProviderFor(state.providerSet(), target) orelse
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Selected provider is unavailable in this host",
-                });
-            const access: credentials.CatalogAccess = if (state.host.cfg.auth_mode == .host_managed)
-                .host_managed
-            else
-                credentials.catalogAccessForCredentialAndAccount(
-                    staged_credential.?.source,
-                    staged_credential.?.token,
-                    staged_credential.?.gatewayTeam(),
-                    staged_credential.?.accountId(),
-                );
-            // Provider selection is independent of earlier prompt cancellation.
-            var catalog_cancel_flag = std.atomic.Value(bool).init(false);
-            const fetched = try catalog_provider.fetch(alloc, .{
-                .access = access,
-                .endpoint = state.host.cfg.gateway_models_path,
-                .cancel_flag = &catalog_cancel_flag,
-                .view = .picker,
+        const prep = &provider_prep.?;
+        if (!prep.target.eql(session.provider)) {
+            // The switch fetched for this target before the lock. A request
+            // that changed the provider meanwhile leaves no fetch to adopt.
+            var fetched = prep.fetched orelse return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = "Session provider changed during the request; send it again",
             });
-            var catalog = switch (fetched) {
-                .catalog => |catalog| catalog,
-                .failure => return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Failed to load provider model catalog",
-                }),
-            };
+            prep.fetched = null;
+            const target = prep.target;
+            var staged_credential = fetched.credential;
+            fetched.credential = null;
+            defer if (staged_credential) |*credential| credential.deinit(alloc);
+            const catalog_provider = fetched.catalog_provider;
+            const access = fetched.access;
+            var catalog = fetched.catalog;
+            fetched.catalog = .empty;
             defer model_catalog.freeModelCatalog(alloc, &catalog);
-            if (target != .configured and catalog.items.len == 0) {
-                return state.writer.writeError(alloc, msg.id, .{
-                    .code = ErrorCode.invalid_request,
-                    .message = "Provider returned no supported models",
-                });
-            }
             var settings = if (state.host.cfg.home_override) |home|
                 try config_runtime.loadMergedSettingsFromHome(alloc, home, session.workspace_root)
             else
@@ -7975,7 +8073,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     const mode_id = liveSessionModeId(state.host, target_session);
     lockCatalog(state.host);
     defer unlockCatalog(state.host);
-    try refreshModelCatalogForOptionsLocked(state, target_session);
+    // A provider change needs the new provider's list refreshed; any other change
+    // already waited for its due refresh before the settings lock.
+    if (std.mem.eql(u8, config_id, "provider")) try startModelCatalogRefreshLocked(state, target_session);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -8011,39 +8111,54 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
 
-/// Loads the catalog when it is due, before a reply that lists its models. A
-/// due load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx
-/// already has (`CapabilityResolver.refreshWithin`), so a dead network does
-/// not hold up the reply, or the prompt sent after it, for the 20 to 30
-/// seconds its DNS lookup or connect takes to fail.
-pub fn refreshModelCatalogForOptions(state: *ServerState, active: *const ActiveSessionState) !void {
-    lockCatalog(state.host);
-    defer unlockCatalog(state.host);
-    return refreshModelCatalogForOptionsLocked(state, active);
+/// Logs that a session's catalog refresh is skipped while its subagents work.
+/// Every refresh path that skips calls this, so each skip is logged once.
+fn traceRefreshSkipped(active: *const ActiveSessionState) void {
+    debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
 }
 
-/// `refreshModelCatalogForOptions` with `catalog_mutex` held.
-pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const ActiveSessionState) !void {
+/// The wait a config change makes before its settings lock: a due refresh of a
+/// list already loaded, which the reply then lists. A provider switch needs no
+/// list of the key it leaves, and a cold load is not joined: with no list yet,
+/// the reply answers from the catalog as it stands.
+fn loadDueCatalogForConfig(state: *ServerState, active: *ActiveSessionState, config_id: []const u8) model_capabilities.ResolveError!void {
+    if (std.mem.eql(u8, config_id, "provider")) return;
+    try loadCatalogForSession(state, active);
+}
+
+/// Loads the catalog when it is due, before a reply that lists its models. A
+/// due load whose request cannot connect gives up after
+/// `gateway_provider.catalog_connect_wait_ms` and keeps the catalog fx already
+/// has. The wait runs with no lock held, so call this before a request takes
+/// the session's settings lock.
+pub fn loadCatalogForSession(state: *ServerState, active: *ActiveSessionState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.host.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
-    // A refresh replaces the catalog's entries. A working subagent reads its
-    // own copy of the catalog (`ModelRoute` in prompt.zig), so a refresh frees
-    // nothing it reads. The refresh is skipped while the session's subagents
-    // work, so that a reload and a model option leave the catalog as it is for
-    // their run. It is not run again when they end: a refresh that was due
-    // stays due, and the next call that finds no subagent of its session
-    // working makes it. A switch of the provider, which must replace the
-    // catalog, does it under `subagent_authority_mutex` in
-    // `handleSetConfigOption`.
     if (active.subagent_host) |subagents| if (!subagents.quiet()) {
-        debug_trace.logf("acp", "event=model_catalog_refresh_skipped session={s} reason=subagents_working", .{active.session_id});
+        traceRefreshSkipped(active);
         return;
     };
-    // Restoring the same session can leave its previous cancellation flag set.
     var cancel_flag = std.atomic.Value(bool).init(false);
-    try state.host.capability_resolver.refreshWithin(state.alloc, provider, .{
+    var ticket = blk: {
+        active.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer active.settings_mutex.unlock(io_mod.getIo());
+        lockCatalog(state.host);
+        defer unlockCatalog(state.host);
+        break :blk (try state.host.capability_resolver.beginRefresh(
+            state.alloc,
+            null,
+            provider,
+            catalogFetchInput(state, active, &cancel_flag),
+            gateway_provider.catalog_connect_wait_ms,
+            true,
+        )) orelse return;
+    };
+    try state.host.capability_resolver.completeRefresh(state.alloc, &state.host.catalog_mutex, &ticket);
+}
+
+fn catalogFetchInput(state: *const ServerState, active: *const ActiveSessionState, cancel_flag: *std.atomic.Value(bool)) model_catalog.FetchInput {
+    return .{
         .access = if (state.host.cfg.auth_mode == .host_managed)
             .host_managed
         else
@@ -8054,8 +8169,26 @@ pub fn refreshModelCatalogForOptionsLocked(state: *ServerState, active: *const A
                 active.account_id,
             ),
         .endpoint = state.host.cfg.gateway_models_path,
-        .cancel_flag = &cancel_flag,
-    }, gateway_provider.catalog_connect_wait_ms);
+        .cancel_flag = cancel_flag,
+    };
+}
+
+/// Starts the due catalog load for `active` without waiting for it. The caller
+/// holds `catalog_mutex`. A reply made from the catalog as it stands uses this;
+/// `loadCatalogForSession` before it has already waited for the load.
+pub fn startModelCatalogRefreshLocked(state: *ServerState, active: *const ActiveSessionState) !void {
+    if (comptime host_target.is_wasm) return;
+    if (state.host.cfg.minimalKernel()) return;
+    const provider = catalogProviderFor(active.providerSet(state.host), active.provider) orelse return;
+    // A working subagent reads its own copy of the catalog (`ModelRoute` in
+    // prompt.zig), so a refresh frees nothing it reads. The refresh is skipped
+    // while the session's subagents work, and it is due again when they end.
+    if (active.subagent_host) |subagents| if (!subagents.quiet()) {
+        traceRefreshSkipped(active);
+        return;
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try state.host.capability_resolver.startDueRefresh(state.alloc, provider, catalogFetchInput(state, active, &cancel_flag));
 }
 
 /// Takes `catalog_mutex`, which every use of the shared capability resolver
