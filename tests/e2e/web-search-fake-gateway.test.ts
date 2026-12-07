@@ -13,7 +13,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { writeChatGptLogin } from "./usage-fakes";
 import { LineQueue } from "./line-queue";
 import {
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -1297,3 +1298,77 @@ describe("the ACP test client's reader", () => {
     expect(await client.readLine(500)).toEqual({ id: 7, result: {} });
   });
 });
+
+test("Codex hosted web search follows permission rules and reports completed activity", async () => {
+  const model = "gpt-6-luna";
+  const home = createIsolatedTestHome();
+  const advertised: boolean[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      switch (new URL(request.url).pathname) {
+        case "/models":
+          return Response.json({ models: [{
+            slug: model, visibility: "list", supported_in_api: true,
+            supported_reasoning_levels: [{ effort: "low" }], additional_speed_tiers: [],
+            input_modalities: ["text"], context_window: 128000,
+          }] });
+        case "/responses": {
+          const body = await request.json() as { tools?: Array<{ type: string }> };
+          const search = body.tools?.some((tool) => tool.type === "web_search") ?? false;
+          advertised.push(search);
+          const item = { type: "web_search_call", id: "ws_zig", status: "completed", action: { type: "search", query: "latest Zig release" } };
+          return sse([
+            ...(search ? [{ type: "response.output_item.done", output_index: 0, item }] : []),
+            { type: "response.completed", response: { status: "completed", output: [
+              ...(search ? [item] : []),
+              { type: "message", role: "assistant", phase: "final_answer", content: [{
+                type: "output_text", text: search ? "Zig release found." : "Web search unavailable.",
+                annotations: search ? [{ type: "url_citation", url: SOURCE_URL }] : [],
+              }] },
+            ] } },
+          ]);
+        }
+        default:
+          return new Response("unexpected Codex endpoint", { status: 404 });
+      }
+    },
+  });
+  try {
+    writeChatGptLogin(home);
+    const base = `http://127.0.0.1:${server.port}`;
+    for (const permission of ["allow", "ask", "deny"]) {
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: { web_search: permission } }));
+      const result = await runFx([
+        "ask", "--auto", "--provider", "codex", "--model", model, "--no-save", "--stream-events",
+        "--config", "context=false", "Search for the latest Zig release.",
+      ], {
+        cwd: home,
+        timeoutMs: TIMEOUT,
+        env: {
+          HOME: home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+          FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/responses`, FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
+        },
+      });
+      expect(result.code, result.stderr).toBe(0);
+      const events = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      const calls = events.filter((event) => event.type === "tool_start" || event.type === "tool_end");
+      if (permission === "allow") {
+        expect(calls).toEqual([
+          expect.objectContaining({ type: "tool_start", name: "web_search", call_id: "ws_zig" }),
+          expect.objectContaining({ type: "tool_end", name: "web_search", call_id: "ws_zig", status: "completed" }),
+        ]);
+        expect(events.at(-1)?.final_output).toContain(`[Source 1](<${SOURCE_URL}>)`);
+      } else {
+        expect(calls).toEqual([]);
+        expect(events.at(-1)?.final_output).toBe("Web search unavailable.");
+      }
+    }
+    expect(advertised).toEqual([true, false, false]);
+  } finally {
+    server.stop(true);
+    cleanupIsolatedTestHome(home);
+  }
+}, TIMEOUT);
