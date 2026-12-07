@@ -6964,16 +6964,11 @@ pub const TranscriptRuntime = struct {
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
-            if (record.phase == .terminal) {
+            if (record.showsEnd()) {
                 traceLateLifecycleEvent(id, "provisional");
                 return null;
             }
             const name = tool_name orelse return null;
-            // A row that shows its cancelled end keeps it.
-            if (record.cancellation_presentation == .tool_status) {
-                traceLateLifecycleEvent(id, "provisional");
-                return null;
-            }
             var detail_start = try self.prepareToolDetailStart(
                 alloc,
                 record.entry_id,
