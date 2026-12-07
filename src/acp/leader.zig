@@ -26,7 +26,7 @@ pub const max_socket_path_bytes = 103;
 const max_connections = 16;
 /// How long one reply may take to reach a client, counted over the whole
 /// reply: a client that stops reading, or reads too slowly, is dropped after it.
-/// `stop` does not wait for it, since it ends each connection's write at once.
+/// `stop` does not wait for it: a write that waits for room ends at once on a stop.
 const max_write_wait_ms = 1000;
 /// How often the accept loop and each connection check the stop flag. A
 /// connection's read therefore sees a stop within this long. The accept loop
@@ -104,14 +104,12 @@ pub const Leader = struct {
     connections: std.Io.Group = .init,
     mutex: std.Io.Mutex = .init,
     open_connections: usize = 0,
-    /// The connections being served, so that `stop` can end each one at once.
-    /// Guarded by `mutex`; each slot is listed and unlisted by its own connection.
-    served: [max_connections]?*Served = @splat(null),
     stop_flag: std.atomic.Value(bool) = .init(false),
-    /// `stop` writes one byte to `wake[1]`, so the accept loop, which polls
-    /// `wake[0]` with the listener, sees the stop at once. Both ends are
-    /// close-on-exec, so the commands fx starts do not inherit them, and `stop`
-    /// closes them.
+    /// `stop` writes one byte to `wake[1]`. The accept loop, and each
+    /// connection's reader and drain, poll `wake[0]` and never read it, so all
+    /// of them see the stop at once. Both ends are close-on-exec, so the
+    /// commands fx starts do not inherit them, and `stop` closes them once
+    /// every connection has ended.
     wake: [2]posix.fd_t,
     /// How long the accept loop waits in one poll. Only a test sets another.
     accept_poll_ms: i32 = poll_ms,
@@ -180,12 +178,13 @@ pub const Leader = struct {
     }
 
     /// Stops the leader and frees it. The accept loop wakes at once through the
-    /// wake pipe, and each open connection ends at once (`Served.end`): the
-    /// frames it has not sent are dropped with a trace line, and its socket is
-    /// shut down, which ends a write that its client blocks and its reader. So
-    /// `stop` waits on no client, not even for one `max_write_wait_ms`, only for
-    /// each connection's threads to see that end (R2.5). Then the socket and
-    /// its folder are removed.
+    /// wake pipe, and so does each connection: its reader reports the end of
+    /// input, and its drain sends what its client's socket takes at once. A
+    /// write that would wait for room is cut, with the frames not sent traced
+    /// (`sendAll`, R3.8). So a client that never reads cannot hold `stop`, not
+    /// even for one `max_write_wait_ms` (R2.5), and a client that reads still
+    /// gets the answers already queued for it. Then the socket and its folder
+    /// are removed.
     pub fn stop(self: *Leader, io: std.Io) void {
         self.stop_flag.store(true, .release);
         const byte = [1]u8{0};
@@ -193,9 +192,8 @@ pub const Leader = struct {
             debug_trace.logf("acp", "event=leader_wake_not_written errno={s}", .{@tagName(posix.errno(-1))});
         }
         if (self.accept_task) |*task| task.await(io);
-        self.endServed();
-        closeWakePipe(self.wake);
         self.connections.cancel(io);
+        closeWakePipe(self.wake);
         self.listener.deinit(io);
         removeSocketFiles(io, self.socket_path, self.folder_path);
         const alloc = self.alloc;
@@ -249,39 +247,6 @@ pub const Leader = struct {
         return true;
     }
 
-    /// Lists a connection for `stop`. A connection that comes in while `stop` runs, after its
-    /// pass over the list, finds the stop flag set here and ends at once: either `stop`'s pass
-    /// sees it, or it sees the flag, since `stop` sets the flag before it takes `mutex`.
-    fn listServed(self: *Leader, served: *Served) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (&self.served) |*slot| {
-            if (slot.* != null) continue;
-            slot.* = served;
-            break;
-        } else unreachable; // `reserveConnection` keeps at most `max_connections` open.
-        if (self.stop_flag.load(.acquire)) served.end();
-    }
-
-    /// Unlists a connection whose drain has returned, before its queue is freed and its
-    /// socket closed, so `stop` never reaches either afterwards.
-    fn unlistServed(self: *Leader, served: *Served) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (&self.served) |*slot| {
-            if (slot.* == served) slot.* = null;
-        }
-    }
-
-    /// Ends every listed connection at once (`Served.end`).
-    fn endServed(self: *Leader) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (self.served) |slot| {
-            if (slot) |served| served.end();
-        }
-    }
-
     /// Closes the stream and frees its slot, so the next connection can come in.
     fn finishConnection(self: *Leader, stream: std.Io.net.Stream) void {
         stream.close(self.io);
@@ -298,45 +263,25 @@ pub const Leader = struct {
     /// that offers a frame never waits on the client. At the end, after the runner has taken the
     /// connection out of every audience, the drain is stopped and joined before the queue goes.
     /// When its client ends the connection, the drain still sends what is queued for at most
-    /// `max_write_wait_ms`; when the leader stops, `stop` ends it at once (`Served.end`).
+    /// `max_write_wait_ms`; when the leader stops, only what the client's socket takes at once.
     fn serveConnection(self: *Leader, stream: std.Io.net.Stream) void {
         defer self.finishConnection(stream);
         const fd = stream.socket.handle;
-        var sink: Sink = .{ .fd = fd };
+        var sink: Sink = .{ .fd = fd, .stop_flag = &self.stop_flag, .wake = self.wake[0] };
         var outbox = frame_writer.Outbox.init(self.alloc, session_join.RunningCopy.outbox_limit_bytes);
         defer outbox.deinit();
         const drain = std.Thread.spawn(.{}, frame_writer.Outbox.drain, .{ &outbox, sink.outboxSink() }) catch |err| {
             debug_trace.logf("acp", "event=leader_connection_dropped err={s}", .{@errorName(err)});
             return;
         };
-        var served: Served = .{ .fd = fd, .outbox = &outbox };
-        self.listServed(&served);
         defer {
             outbox.stop(max_write_wait_ms);
             drain.join();
-            self.unlistServed(&served);
         }
         const writer = frame_writer.Writer.initQueued(&outbox);
-        var source: SocketSource = .{ .stop_flag = &self.stop_flag, .fd = fd };
+        var source: SocketSource = .{ .stop_flag = &self.stop_flag, .wake = self.wake[0], .fd = fd };
         const reader = transport.Reader.initCallback(&source, SocketSource.read);
         self.runner.run(self.runner.context, reader, writer);
-    }
-};
-
-/// One served connection as `stop` sees it: its socket and its queue, both owned by
-/// `serveConnection`, which unlists it before either goes.
-const Served = struct {
-    fd: posix.socket_t,
-    outbox: *frame_writer.Outbox,
-
-    /// Ends the connection at once. The queue is cut first, so the frames not sent are dropped
-    /// with `reason=leader_stopped` (R3.8) and a thread waiting for room wakes; then the socket is
-    /// shut down, so a write that the client blocks fails now, not at its `max_write_wait_ms`
-    /// deadline, and the reader sees the end. The caller holds the leader's `mutex`.
-    fn end(served: *Served) void {
-        served.outbox.cut("leader_stopped");
-        // A failed shutdown means the socket is already gone, and its threads end by themselves.
-        _ = std.c.shutdown(served.fd, std.c.SHUT.RDWR);
     }
 };
 
@@ -356,13 +301,11 @@ fn removeSocketFiles(io: std.Io, socket_path: []const u8, folder_path: []const u
     };
 }
 
-/// Gives an accepted connection its send time limit, `max_write_wait_ms`; each
-/// reply then narrows it to the time it has left (`sendAll`). On macOS, where a
-/// send to a closed peer raises SIGPIPE unless the socket says otherwise, it
-/// also sets SO_NOSIGPIPE; `sendAll` passes MSG.NOSIGNAL on every platform.
+/// Readies an accepted connection for `sendAll`. On macOS, where a send to a
+/// closed peer raises SIGPIPE unless the socket says otherwise, it sets
+/// SO_NOSIGPIPE; `sendAll` passes MSG.NOSIGNAL on every platform. `sendAll`
+/// never blocks in a send, so the socket needs no send time limit.
 fn configureConnection(fd: posix.socket_t) SocketOptionError!void {
-    const limit = posix.timeval{ .sec = max_write_wait_ms / 1000, .usec = 0 };
-    try setSocketOption(fd, posix.SO.SNDTIMEO, std.mem.asBytes(&limit));
     if (comptime builtin.target.os.tag == .macos) {
         const on: c_int = 1;
         try setSocketOption(fd, posix.SO.NOSIGPIPE, std.mem.asBytes(&on));
@@ -386,50 +329,61 @@ fn setSocketOption(fd: posix.socket_t, optname: u32, value: []const u8) SocketOp
     };
 }
 
+/// How long `sendAll` waits before it sends again after ENOBUFS, which macOS can
+/// return for a full Unix socket while poll(2) still reports room.
+const no_buffer_retry_ms = 5;
+
 /// Sends all of `bytes` before `deadline_ms`, a `io_mod.milliTimestamp` value.
-/// SO_SNDTIMEO applies to each send call, and a send that moves some bytes
-/// returns early, so the limit is set to the time left before each call. A send
-/// that cannot proceed fails with EAGAIN, which becomes `error.WriteTimedOut`.
-/// Std's stream writer is not used here: it treats EAGAIN as a programmer bug,
-/// which panics in Debug builds (`Threaded.errnoBug`).
-fn sendAll(fd: posix.socket_t, bytes: []const u8, deadline_ms: i64) error{ WriteTimedOut, WriteFailed }!void {
+/// Each send takes only what the client's socket has room for (MSG.DONTWAIT);
+/// while it has none, `sendAll` waits in poll(2) for room or for the leader's
+/// wake pipe. A stop therefore ends a write that waits for room at once, with
+/// `error.LeaderStopped`, and a write the client keeps blocking ends at the
+/// deadline with `error.WriteTimedOut`. Std's stream writer is not used here: it
+/// treats EAGAIN as a programmer bug, which panics in Debug builds
+/// (`Threaded.errnoBug`).
+fn sendAll(sink: *const Sink, bytes: []const u8, deadline_ms: i64) error{ WriteTimedOut, WriteFailed, LeaderStopped }!void {
     var rest = bytes;
     while (rest.len > 0) {
-        const remaining = deadline_ms - io_mod.milliTimestamp();
-        if (remaining <= 0) return error.WriteTimedOut;
-        setSendLimit(fd, remaining) catch return error.WriteFailed;
-        const rc = std.c.send(fd, rest.ptr, rest.len, posix.MSG.NOSIGNAL);
-        if (rc < 0) switch (posix.errno(rc)) {
+        const rc = std.c.send(sink.fd, rest.ptr, rest.len, posix.MSG.NOSIGNAL | posix.MSG.DONTWAIT);
+        if (rc >= 0) {
+            rest = rest[@intCast(rc)..];
+            continue;
+        }
+        const no_buffer = switch (posix.errno(rc)) {
             .INTR => continue,
-            .AGAIN => return error.WriteTimedOut,
+            .AGAIN => false,
+            .NOBUFS => true,
             else => return error.WriteFailed,
         };
-        rest = rest[@intCast(rc)..];
+        if (sink.stop_flag.load(.acquire)) return error.LeaderStopped;
+        const remaining = deadline_ms - io_mod.milliTimestamp();
+        if (remaining <= 0) return error.WriteTimedOut;
+        var fds = [_]posix.pollfd{
+            .{ .fd = sink.wake, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = sink.fd, .events = posix.POLL.OUT, .revents = 0 },
+        };
+        const wait_ms: i64 = if (no_buffer) @min(remaining, no_buffer_retry_ms) else remaining;
+        _ = posix.poll(if (no_buffer) fds[0..1] else &fds, @intCast(@min(wait_ms, std.math.maxInt(i32)))) catch return error.WriteFailed;
     }
-}
-
-/// Sets SO_SNDTIMEO to `ms` (at least 1, since a zero timeval means no limit).
-fn setSendLimit(fd: posix.socket_t, ms: i64) SocketOptionError!void {
-    const limit = posix.timeval{
-        .sec = @intCast(@divTrunc(ms, 1000)),
-        .usec = @intCast(@mod(ms, 1000) * 1000),
-    };
-    try setSocketOption(fd, posix.SO.SNDTIMEO, std.mem.asBytes(&limit));
 }
 
 /// Writes the frames of one connection. Each frame gets `max_write_wait_ms`
 /// from its start, so a client that stops reading, or reads too slowly, ends
-/// the write at that deadline. A frame that fails is cut, and a cut frame breaks
+/// the write at that deadline, and a stop ends a write that waits for room at
+/// once (`sendAll`). A frame that fails is cut, and a cut frame breaks
 /// the JSON-RPC stream, so the connection ends: the socket is shut down, which
 /// ends its reader as a client that closed does, and no later frame reaches it.
 const Sink = struct {
     fd: posix.socket_t,
+    stop_flag: *const std.atomic.Value(bool),
+    /// The leader's wake pipe, read end: readable once `stop` has run.
+    wake: posix.fd_t,
     broken: bool = false,
 
     fn write(context: ?*anyopaque, bytes: []const u8) anyerror!void {
         const sink: *Sink = @ptrCast(@alignCast(context.?));
         if (sink.broken) return error.BrokenPipe;
-        sendAll(sink.fd, bytes, io_mod.milliTimestamp() + max_write_wait_ms) catch |err| {
+        sendAll(sink, bytes, io_mod.milliTimestamp() + max_write_wait_ms) catch |err| {
             sink.broken = true;
             debug_trace.logf("acp", "event=leader_frame_cut err={s}", .{@errorName(err)});
             end(sink);
@@ -449,24 +403,29 @@ const Sink = struct {
     }
 };
 
-/// The read side of one connection. It waits in `poll_ms` steps, so it sees the
-/// stop flag, and it reports end of input when the leader stops, when the client
+/// The read side of one connection. It polls the leader's wake pipe with the
+/// socket, so it sees a stop at once, and it reports end of input when the leader stops, when the client
 /// closes, and when a read fails. A stop therefore ends a connection the way a
 /// client that closed its input does. Lines the reader already holds are still
 /// answered first, since the reader serves them before it asks for more input.
 const SocketSource = struct {
     stop_flag: *const std.atomic.Value(bool),
+    /// The leader's wake pipe, read end: readable once `stop` has run.
+    wake: posix.fd_t,
     fd: posix.socket_t,
 
     fn read(context: ?*anyopaque, buffer: []u8) usize {
         const source: *SocketSource = @ptrCast(@alignCast(context.?));
         while (!source.stop_flag.load(.acquire)) {
-            var fds = [_]posix.pollfd{.{ .fd = source.fd, .events = posix.POLL.IN, .revents = 0 }};
+            var fds = [_]posix.pollfd{
+                .{ .fd = source.fd, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = source.wake, .events = posix.POLL.IN, .revents = 0 },
+            };
             const ready = posix.poll(&fds, poll_ms) catch |err| {
                 debug_trace.logf("acp", "event=leader_poll_failed err={s}", .{@errorName(err)});
                 return 0;
             };
-            if (ready == 0) continue;
+            if (ready == 0 or fds[0].revents == 0) continue;
             const n = posix.read(source.fd, buffer) catch |err| {
                 debug_trace.logf("acp", "event=leader_read_failed err={s}", .{@errorName(err)});
                 return 0;
