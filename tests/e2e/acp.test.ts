@@ -3406,14 +3406,16 @@ describe("acp: model-independent", () => {
         expect(badLoad.error).toBeDefined();
         expect(trace()).not.toContain("model catalog first load wait started");
 
-        let repliedAt = 0;
+        let released = false;
+        let repliedAfterRelease: boolean | undefined;
         const created = (client.request("session/new", { mcpServers: [] }, 3) as Promise<any>)
-          .then((reply) => { repliedAt = Date.now(); return reply; });
+          .then((reply) => { repliedAfterRelease = released; return reply; });
         await waitForCondition("session/new to wait for the catalog", () => trace().includes("model catalog first load wait started"));
-        const releasedAt = Date.now();
+        released = true;
         releaseCatalog();
         const reply = await created;
-        expect(repliedAt).toBeGreaterThanOrEqual(releasedAt);
+        // The reply came only after the release: it waited for the catalog.
+        expect(repliedAfterRelease).toBe(true);
         // The reply lists what the catalog says of the model.
         const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
         expect(effort.options.map((option: any) => option.value)).toEqual(["auto", "low", "high"]);
