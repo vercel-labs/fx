@@ -714,6 +714,12 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     sid_owned = false;
     model_owned = false;
     session_rt_owned = false;
+    // A Fast or Ultrafast choice runs only on a model whose catalog entry
+    // lists it, and the prompt checks Ultrafast against the catalog, so the
+    // catalog loads here when the session runs either, as `initialize` loads
+    // it for an environment speed; a libfx core starts no load of its own.
+    const restored = &state.active_session.?;
+    if (restored.turn_settings.fast_mode or restored.turn_settings.ultrafast_mode) _ = server.activeSessionCapabilities(state, restored);
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
     for (state.active_session.?.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);

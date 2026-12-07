@@ -5565,11 +5565,7 @@ fn requireUltrafastSupport(
     msg: *jsonrpc.Message,
     session: *ActiveSessionState,
 ) !bool {
-    const bundle = state.cfg.provider_set.select(session.provider);
-    const capabilities = state.capability_resolver.available(
-        session.model,
-        bundle.fallbackModelCapabilities(session.model),
-    );
+    const capabilities = activeSessionCapabilities(state, session);
     const rejection = try ultrafastOverrideRejection(alloc, session.provider, capabilities, session.model);
     if (rejection) |message| {
         defer alloc.free(message);
@@ -5695,9 +5691,36 @@ fn commitActiveSessionFast(alloc: Allocator, session: *ActiveSessionState, fast:
     session.turn_settings.fast_mode = fast;
 }
 
-fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
-    const bundle = state.cfg.provider_set.select(session.provider);
-    return state.capability_resolver.available(session.model, bundle.fallbackModelCapabilities(session.model));
+/// The active session's model capabilities. The server's catalog for the
+/// session's provider loads first when the server holds none, as
+/// `initialize` loads it to check an environment speed
+/// (`resolveSelectedModelCapabilities`), so a libfx core, which starts no
+/// load of its own, checks a speed the client sets against the catalog.
+/// Bounded, and ended by EOF or a cancel of the request. A load that fails,
+/// or one the server may not run while a subagent works
+/// (`mayRefreshCatalog`), leaves what the resolver holds, else the
+/// provider's fallback. Runs on the reader's thread.
+pub fn activeSessionCapabilities(state: *ServerState, session: *const ActiveSessionState) model_capabilities.Capabilities {
+    const fallback = state.cfg.provider_set.select(session.provider).fallbackModelCapabilities(session.model);
+    if (catalogProviderFor(state, session.provider)) |provider| {
+        if (!holdsServerCatalog(state, provider) and mayRefreshCatalog(state)) {
+            var watch = inputWatch(state);
+            watch.start();
+            defer watch.stop();
+            return state.capability_resolver.resolveWithin(
+                state.alloc,
+                provider,
+                serverCatalogInput(state, &watch.cancelled),
+                session.model,
+                fallback,
+                gateway_provider.catalog_connect_wait_ms,
+            ) catch |err| {
+                debug_trace.logf("acp", "session speed check without the catalog err={s}", .{@errorName(err)});
+                return state.capability_resolver.available(session.model, fallback);
+            };
+        }
+    }
+    return state.capability_resolver.available(session.model, fallback);
 }
 
 const SessionSpeed = struct {
