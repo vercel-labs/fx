@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -24,6 +24,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { endedLogLines, holdChildAnswer } from "./saved-sessions";
+import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 20_000;
 const ULTRA_MODEL = "openai/gpt-6-astra";
@@ -236,7 +237,7 @@ class AcpClient {
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp", ...args], {
+    return new AcpClient(spawnFx(["acp", ...args], {
       cwd,
       env: processEnv,
       stdio: ["pipe", "pipe", "pipe"],

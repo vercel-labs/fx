@@ -70,7 +70,7 @@ test {
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
-    _ = @import("core/mcp_host/mcp_call_wire.zig");
+    _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
@@ -147,5 +147,6 @@ test {
     _ = @import("core/runner/vercel/sandbox.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/shared/base64_decode.zig");
+    _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/zstd_decompress.zig");
 }
