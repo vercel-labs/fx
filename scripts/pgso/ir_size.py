@@ -2615,6 +2615,17 @@ def tail_merge_strings(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -
     }
 
 
+def _json_line(summary: dict) -> str:
+    """`summary` as one JSON line, as `runner.json_result` writes it: every
+    "##[" is written as "##\\u005b". The summary holds names from the
+    bitcode, such as the functions of dropped-outputs, and the pipeline copies
+    this script's stdout to the CI log as it comes, where GitHub Actions reads
+    "##[command]" anywhere in a line. "#" appears in JSON only inside a string,
+    so the value reads back the same. The rule is written out here, not
+    imported, so that a normal run's imports stay as they are."""
+    return json.dumps(summary, sort_keys=True).replace("##[", "##\\u005b") + "\n"
+
+
 def _display_rule() -> Callable[[str], str]:
     """The rule for showing outside text on one line, `runner.display_line`.
     The error names outside text, such as the --libllvm path, and the pipeline
@@ -2697,7 +2708,7 @@ def main(argv: list[str] | None = None) -> int:
         display = _display_rule()
         sys.stderr.write(f"ir_size: {display(str(error))}\n")
         return 1
-    sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
+    sys.stdout.write(_json_line(summary))
     return 0
 
 
