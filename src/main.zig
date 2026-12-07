@@ -983,7 +983,7 @@ const App = struct {
                 SessionAppRuntime.queueInterruptedTurnHint(&app);
             }
         }
-        const env_disabled = if (io_mod.getenv("FX_AUTO_UPGRADE")) |val| env_settings.autoUpgradeOff(val) else false;
+        const env_disabled = env_settings.autoUpgradeEnvOff();
         if (env_disabled or !auto_upgrade.shouldEnableForCurrentExecutable()) {
             app.auto_upgrade_enabled = false;
         }

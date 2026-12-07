@@ -1266,6 +1266,22 @@ pub fn getenv(key: []const u8) ?[]const u8 {
 /// The value of `key` when it is an absolute path, else null. A test control
 /// reads its file path with this: the absolute file calls take no other kind,
 /// and a relative path would crash fx or put a file in the workspace.
+/// The text of an `FX_*` override, by `overrideText`, or null when it is
+/// unset. Every reader of an override's text goes through it. Borrows
+/// process environment storage.
+pub fn envOverrideText(name: []const u8) ?[]const u8 {
+    return overrideText(getenv(name) orelse return null);
+}
+
+/// An override's text: `raw` trimmed, or null when it is blank. A blank
+/// override names no value, so it never applies and is never refused. A host
+/// that hands in such a value another way, such as libfx's native `model`
+/// option, reads it by this rule too.
+pub fn overrideText(raw: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
 pub fn getenvAbsolutePath(key: []const u8) ?[]const u8 {
     return absolutePath(getenv(key));
 }

@@ -9,20 +9,29 @@ pub const default_percent: u8 = 80;
 pub const min_percent: u8 = 10;
 pub const max_percent: u8 = 80;
 
+/// What `FX_AUTO_COMPACT_PERCENT` accepts, from the bounds above.
+pub const rule = std.fmt.comptimePrint("a whole number from {d} to {d}", .{ min_percent, max_percent });
+
 pub fn isValidPercent(value: u64) bool {
     return value >= min_percent and value <= max_percent;
 }
 
-/// Parses a process override. Invalid or out-of-range values are ignored.
-pub fn parsePercent(raw: ?[]const u8) ?u8 {
-    const trimmed = std.mem.trim(u8, raw orelse return null, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    const value = std.fmt.parseUnsigned(u8, trimmed, 10) catch return null;
-    return if (isValidPercent(value)) value else null;
-}
+/// A process override of the setting.
+pub const Override = union(enum) {
+    /// Absent or blank.
+    unset,
+    value: u8,
+    /// Text that `rule` refuses, which startup refuses.
+    invalid,
+};
 
-pub fn resolvePercent(configured: ?u8, process_override: ?[]const u8) u8 {
-    return parsePercent(process_override) orelse configured orelse default_percent;
+/// The override `text` names, where `text` is the variable's trimmed text,
+/// or null when it is unset or blank.
+pub fn parseOverride(text: ?[]const u8) Override {
+    const trimmed = std.mem.trim(u8, text orelse return .unset, " \t\r\n");
+    if (trimmed.len == 0) return .unset;
+    const value = std.fmt.parseUnsigned(u8, trimmed, 10) catch return .invalid;
+    return if (isValidPercent(value)) .{ .value = value } else .invalid;
 }
 
 test "auto compaction percent accepts only the supported range" {
@@ -30,16 +39,15 @@ test "auto compaction percent accepts only the supported range" {
     try std.testing.expect(isValidPercent(10));
     try std.testing.expect(isValidPercent(80));
     try std.testing.expect(!isValidPercent(81));
-    try std.testing.expectEqual(@as(?u8, 50), parsePercent(" 50\n"));
-    try std.testing.expectEqual(@as(?u8, null), parsePercent("5"));
-    try std.testing.expectEqual(@as(?u8, null), parsePercent("90"));
-    try std.testing.expectEqual(@as(?u8, null), parsePercent("half"));
-    try std.testing.expectEqual(@as(?u8, null), parsePercent(""));
+    try std.testing.expectEqualStrings("a whole number from 10 to 80", rule);
 }
 
-test "auto compaction percent resolves override, then setting, then default" {
-    try std.testing.expectEqual(default_percent, resolvePercent(null, null));
-    try std.testing.expectEqual(@as(u8, 40), resolvePercent(40, null));
-    try std.testing.expectEqual(@as(u8, 25), resolvePercent(40, "25"));
-    try std.testing.expectEqual(@as(u8, 40), resolvePercent(40, "95"));
+test "an auto compaction override is unset when blank, and invalid outside the rule" {
+    try std.testing.expectEqual(Override{ .value = 50 }, parseOverride(" 50\n"));
+    try std.testing.expectEqual(Override{ .value = 10 }, parseOverride("10"));
+    try std.testing.expectEqual(Override{ .value = 80 }, parseOverride("80"));
+    for ([_]?[]const u8{ null, "", " \t\n" }) |text| try std.testing.expectEqual(Override.unset, parseOverride(text));
+    for ([_][]const u8{ "5", "9", "81", "90", "half", "-20", "50%", "5 0", "256" }) |text| {
+        try std.testing.expectEqual(Override.invalid, parseOverride(text));
+    }
 }

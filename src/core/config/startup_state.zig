@@ -853,7 +853,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
     state.agent_step_limit = loadAgentStepLimit(state.agent_step_limit, settings.max_agent_steps);
     state.max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
-    state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
+    state.auto_compact_percent = config_runtime.resolveAutoCompactPercent(settings.auto_compact_percent);
     state.context_limits = config_runtime.resolveContextLimits(settings, &.{});
     state.tool_placement = settings.tool_placement;
     state.context_enabled = settings.context orelse true;
@@ -910,7 +910,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
         owned.* = map.*;
         state.personal_shortcuts = owned;
     }
-    const sound_override = soundEnvOverride();
+    const sound_override = env_settings.soundEnvOverride();
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
@@ -922,12 +922,6 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
     state.experimental_hooks = settings.experimental_hooks orelse false;
-}
-
-/// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
-pub fn themeEnvOverride() ?[]const u8 {
-    const value = io_mod.getenv("FX_THEME") orelse return null;
-    return if (value.len > 0) value else null;
 }
 
 const StartupFastMode = struct {
@@ -1010,11 +1004,7 @@ test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
 }
 
 fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {
-    return agent_steps.resolveMaxAgentStepsWithOverride(
-        configured,
-        fallback,
-        io_mod.getenv("FX_MAX_AGENT_STEPS"),
-    );
+    return config_runtime.resolveMaxAgentSteps(configured, fallback);
 }
 
 fn initialModelId(default_model: []const u8, configured: ?[]const u8) []const u8 {
@@ -1161,10 +1151,6 @@ fn loadStartupStatusModel(alloc: Allocator, default_model: []const u8, configure
 
 pub fn credentialOnboardingDisabled() bool {
     return env_settings.testSwitchOn(io_mod.getenv("FX_TEST_SKIP_ONBOARDING"));
-}
-
-fn soundEnvOverride() ?env_settings.SoundPreset {
-    return env_settings.soundPreset(io_mod.getenv("FX_SOUND") orelse return null);
 }
 
 const EnvEntry = struct {
@@ -1316,7 +1302,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     );
 }
 
-test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL or FX_PERMISSION_MODE value fx cannot use" {
+test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL, FX_PERMISSION_MODE, FX_MAX_AGENT_STEPS or FX_AUTO_COMPACT_PERCENT value fx cannot use" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1339,6 +1325,12 @@ test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL 
         .{ .key = "FX_PROVIDER_ORDER", .value = " , , ", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model", .err = error.InvalidReviewModelOverride },
         .{ .key = "FX_PERMISSION_MODE", .value = "ful-access", .err = error.InvalidPermissionModeOverride },
+        // A step limit or compaction percent fx cannot read never falls back
+        // to the saved one or the default without a word.
+        .{ .key = "FX_MAX_AGENT_STEPS", .value = "many", .err = error.InvalidMaxAgentStepsOverride },
+        .{ .key = "FX_MAX_AGENT_STEPS", .value = "-3", .err = error.InvalidMaxAgentStepsOverride },
+        .{ .key = "FX_AUTO_COMPACT_PERCENT", .value = "5", .err = error.InvalidAutoCompactPercentOverride },
+        .{ .key = "FX_AUTO_COMPACT_PERCENT", .value = "half", .err = error.InvalidAutoCompactPercentOverride },
     };
     for (cases) |case| {
         try env.map.put(case.key, case.value);

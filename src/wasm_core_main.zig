@@ -17,6 +17,7 @@ const host = @import("core/hosts/host.zig");
 const js_host_attachments = @import("core/hosts/js_host_attachments.zig");
 const io_mod = @import("core/shared/io.zig");
 const types = @import("core/shared/types.zig");
+const config_runtime = @import("core/config/config_runtime.zig");
 const model_catalog = @import("core/gateway/model_catalog.zig");
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
@@ -74,14 +75,19 @@ pub fn main(init: std.process.Init) !void {
         .context_registry = .{ .default_provider = context_contract.empty_provider },
         .mode_registry = builtin_modes.registry,
         .credential_override = io_mod.getenv("AI_GATEWAY_API_KEY"),
-        .provider_override = try providerOverrideFromEnv(io_mod.getenv("FX_PROVIDER"), if (custom_context) |*context| context else null),
+        // The CLI's readers: trimmed, and a blank value is unset.
+        .provider_override = try providerOverrideFromEnv(config_runtime.providerEnvOverride(), if (custom_context) |*context| context else null),
         // The JS host adds provider credentials at its fetch edge.
         .provider_auth_mode = .host_managed,
         .configured_providers_json = configured_providers,
-        .model_override = io_mod.getenv("FX_MODEL"),
+        .model_override = config_runtime.modelEnvOverride(),
         .effort_override = io_mod.getenv("FX_EFFORT"),
         .fast_override = fastOverrideFromEnv(io_mod.getenv("FX_FAST")),
-        .ultrafast_override = fastOverrideFromEnv(io_mod.getenv("FX_ULTRAFAST")),
+        // initialize refuses an invalid value with its rule, as the CLI's startup does.
+        .ultrafast_override = switch (config_runtime.ultrafastModeEnvOverride()) {
+            .value => |enabled| enabled,
+            .unset, .invalid => null,
+        },
         .workspace_root_override = "/",
         .host_attachments = js_host_attachments.store,
     });

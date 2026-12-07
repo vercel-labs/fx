@@ -3933,6 +3933,11 @@ describe("cli: status", () => {
         expect([global.code, global.stdout]).toEqual([0, "true\n"]);
         const unset = await runFx(["config", "get", "theme"], { cwd, env });
         expect([unset.code, unset.stdout, unset.stderr]).toEqual([1, "", projectWarning]);
+        // FX_THEME reads as the screen reads it: trimmed, and blank is unset.
+        const paddedTheme = await runFx(["config", "get", "theme"], { cwd, env: { ...env, FX_THEME: " dark " } });
+        expect([paddedTheme.code, paddedTheme.stdout]).toEqual([0, "dark\n"]);
+        const blankTheme = await runFx(["config", "get", "theme"], { cwd, env: { ...env, FX_THEME: " " } });
+        expect([blankTheme.code, blankTheme.stdout]).toEqual([1, ""]);
         // A key nothing sets gives the value fx uses, labeled default.
         const fallback = await runFx(["config", "get", "--show-origin", "permission_mode"], { cwd, env });
         expect([fallback.code, fallback.stdout]).toEqual([0, "default\tauto\n"]);

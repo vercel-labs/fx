@@ -1,5 +1,5 @@
 {
-  "_about": "Registry for scripts/check_cli_shape.py. env lists every FX_* environment variable fx reads, with its job and stability (Env vars in .fx/skills/fx-cli-shape/references/rules.md). external_env lists the non-fx variables fx reads by name. not_env lists FX_* string literals that are not environment variables. exceptions maps known shape violations to the reason and the finding that removes them; delete an entry when its finding lands. hand_parsed_flags and hand_parsed_files list the flag comparisons that stay hand-written, by flag and by file, with the reason.",
+  "_about": "Registry for scripts/check_cli_shape.py. env lists every FX_* environment variable fx reads, with its job and stability (Env vars in .fx/skills/fx-cli-shape/references/rules.md), and for a setting override, its reader: the one file that reads it by name. external_env lists the non-fx variables fx reads by name. not_env lists FX_* string literals that are not environment variables. exceptions maps known shape violations to the reason and the finding that removes them; delete an entry when its finding lands. hand_parsed_flags and hand_parsed_files list the flag comparisons that stay hand-written, by flag and by file, with the reason.",
   "env": {
     "FX_AGENT": {
       "job": "integration",
@@ -11,11 +11,13 @@
     },
     "FX_AUTO_COMPACT_PERCENT": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_AUTO_UPGRADE": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/env_settings.zig"
     },
     "FX_BENCH": {
       "job": "diagnostics",
@@ -23,7 +25,8 @@
     },
     "FX_CONFIGURED_PROVIDERS": {
       "job": "setting-override",
-      "stability": "internal"
+      "stability": "internal",
+      "reader": "src/wasm_core_main.zig"
     },
     "FX_DEBUG_RECORD": {
       "job": "diagnostics",
@@ -43,11 +46,13 @@
     },
     "FX_EFFORT": {
       "job": "setting-override",
-      "stability": "internal"
+      "stability": "internal",
+      "reader": "src/wasm_core_main.zig"
     },
     "FX_FAST": {
       "job": "setting-override",
-      "stability": "internal"
+      "stability": "internal",
+      "reader": "src/wasm_core_main.zig"
     },
     "FX_GATEWAY_BASE_URL": {
       "job": "internal",
@@ -67,7 +72,8 @@
     },
     "FX_MAX_AGENT_STEPS": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_MCP_CALL_SOCKET": {
       "job": "internal",
@@ -79,7 +85,8 @@
     },
     "FX_MODEL": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_NO_OPEN_BROWSER": {
       "job": "integration",
@@ -91,19 +98,23 @@
     },
     "FX_PERMISSION_MODE": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_PROVIDER": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_PROVIDER_ORDER": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_PROVIDER_STRICT": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_RECORD": {
       "job": "diagnostics",
@@ -115,7 +126,8 @@
     },
     "FX_REVIEW_MODEL": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_SESSION_ID": {
       "job": "integration",
@@ -123,11 +135,13 @@
     },
     "FX_SKILL_SYMLINK_AUTHORITIES": {
       "job": "setting-override",
-      "stability": "internal"
+      "stability": "internal",
+      "reader": "src/core/skills/skill_runtime.zig"
     },
     "FX_SOUND": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/env_settings.zig"
     },
     "FX_SYNC_UPDATES": {
       "job": "diagnostics",
@@ -531,7 +545,8 @@
     },
     "FX_THEME": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/themes/themes.zig"
     },
     "FX_TRACE": {
       "job": "diagnostics",
@@ -555,7 +570,8 @@
     },
     "FX_ULTRAFAST": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_WEB_SEARCH_BACKEND": {
       "job": "internal",
