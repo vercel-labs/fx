@@ -409,9 +409,13 @@ function startAuthFixture(
       if (url.pathname === "/.well-known/oauth-authorization-server") {
         if (options.omitAuthorizationMetadata) return new Response("not found", { status: 404 });
         if (options.discoveryDelayMs) await Bun.sleep(options.discoveryDelayMs);
+        const query = [
+          ...(options.authorizationEndpointPad ? [`pad=${"a".repeat(options.authorizationEndpointPad)}`] : []),
+          ...(options.authorizationEndpointMarks ? [`marks=${options.authorizationEndpointMarks}`] : []),
+        ].join("&");
         const metadata = {
           issuer: origin,
-          authorization_endpoint: `${origin}/authorize${options.authorizationEndpointPad ? `?pad=${"a".repeat(options.authorizationEndpointPad)}` : ""}${options.authorizationEndpointMarks ? `?marks=${options.authorizationEndpointMarks}` : ""}`,
+          authorization_endpoint: `${origin}/authorize${query ? `?${query}` : ""}`,
           token_endpoint: options.tokenEndpoint ?? `${origin}/token`,
           revocation_endpoint: `${origin}/revoke`,
           ...(options.omitScopes
