@@ -7584,7 +7584,7 @@ test "an unrelated request on another connection does not wait for a catalog loa
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7698,7 +7698,7 @@ test "a catalog load whose thread cannot start is fetched by its own request, an
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7749,7 +7749,7 @@ test "a config change joins a cold catalog load in flight and lists its models" 
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7801,7 +7801,7 @@ test "an unrelated request answers while initialize waits for the first catalog 
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7849,7 +7849,7 @@ test "an unrelated request answers while a turn waits for its model capabilities
     var fixture: ProviderProfileFixture = undefined;
     try fixture.init(alloc);
     defer fixture.deinit(alloc);
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     fixture.host.cfg.provider_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7906,7 +7906,7 @@ test "a provider switch during a catalog load neither waits for the load nor is 
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -7974,7 +7974,7 @@ test "a provider switch that fetches its catalog does not hold its session's set
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -8069,7 +8069,7 @@ test "a follower connection's session/load does not wait for a provider switch's
     try fixture.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/settings.json", .data =
         \\{"providers":{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1/","auth":{"type":"none"}}},"models":{"local":"test-model"}}
     });
-    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home);
+    fixture.host.store = try session_adapter.Store.open(fixture.host.alloc, fixture.home, image_snapshots.host);
     var gated = GatedCatalogForTest{};
     var catalog_set = provider_set.gateway_only(.{ .model_catalog = .{
         .context = &gated,
@@ -13488,7 +13488,7 @@ test "fx acp names the subagents a call that concerns them all works on, as the 
     defer alloc.free(home);
 
     // Declared before the state, so the state closes its session before the store ends.
-    var store = try session_adapter.Store.open(alloc, home);
+    var store = try session_adapter.Store.open(alloc, home, image_snapshots.host);
     defer store.deinit(alloc);
     var test_host = server.testHost(alloc);
     defer test_host.deinit();

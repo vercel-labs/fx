@@ -5712,7 +5712,7 @@ test "a session/load replays a failed shell call with its saved display output, 
     state.credential_source = .host_managed;
     state.host.cfg.allow_acp_mcp = false;
     state.host.cfg.home_override = home_path;
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&state, arena, &new_msg);
@@ -5792,7 +5792,7 @@ test "a session/load replays a saved subagent call with its report, as these byt
     state.credential_source = .host_managed;
     state.host.cfg.allow_acp_mcp = false;
     state.host.cfg.home_override = home_path;
-    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path, image_snapshots.host);
 
     var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
     try handleNewSession(&state, arena, &new_msg);
