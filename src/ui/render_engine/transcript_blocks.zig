@@ -854,17 +854,21 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// blink, inverse, hidden, strikethrough, the foreground, and the background.
 const sgr_off_parameters = [_][]const u8{ "22", "23", "24", "25", "27", "28", "29", "39", "49" };
 
-/// Whether `sequence` is an SGR that ends styles: it resets them, alone or
-/// among other parameters, or only turns styles off. A color's own
-/// parameters, as in `38;5;0`, are no reset.
+/// Whether `sequence` is an SGR that ends styles and starts none: every
+/// parameter after its last reset, or every parameter when it has none,
+/// turns a style off. `ESC[1;0m` ends styles; `ESC[0;1m` starts bold. A
+/// color's own parameters, as in `38;5;0`, are no reset.
 fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     var parameters = std.mem.splitScalar(u8, sequence[2 .. sequence.len - 1], ';');
-    var only_off = true;
+    var ends = true;
     while (parameters.next()) |parameter| {
-        if (parameter.len == 0 or std.mem.eql(u8, parameter, "0")) return true;
+        if (parameter.len == 0 or std.mem.eql(u8, parameter, "0")) {
+            ends = true;
+            continue;
+        }
         if (std.mem.eql(u8, parameter, "38") or std.mem.eql(u8, parameter, "48") or std.mem.eql(u8, parameter, "58")) {
-            only_off = false;
+            ends = false;
             const form = parameters.next() orelse break;
             const color_parameters: usize = if (std.mem.eql(u8, form, "5")) 1 else if (std.mem.eql(u8, form, "2")) 3 else 0;
             for (0..color_parameters) |_| _ = parameters.next();
@@ -872,9 +876,9 @@ fn sgrEndsStyles(sequence: []const u8) bool {
         }
         for (sgr_off_parameters) |off| {
             if (std.mem.eql(u8, parameter, off)) break;
-        } else only_off = false;
+        } else ends = false;
     }
-    return only_off;
+    return ends;
 }
 
 fn appendSgrTransitions(
@@ -2236,9 +2240,10 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             const was_linked = link != null;
             updateNoticeHyperlinkState(sequence, &link);
             space_run = null;
-            if ((was_linked and link == null) or sgrEndsStyles(sequence)) {
-                sequences_start = null;
-            } else if (sequences_start == null) sequences_start = index;
+            // An end starts no run, so one right after the text stays with
+            // it; after an opener it is part of that opener's run.
+            const ends = (was_linked and link == null) or sgrEndsStyles(sequence);
+            if (!ends and sequences_start == null) sequences_start = index;
             index = sequence_end;
             continue;
         }
@@ -4382,12 +4387,59 @@ test "a link close or a style reset right before a notice row cut stays on the r
 }
 
 test "an SGR ends styles when it resets them or only turns them off" {
-    for ([_][]const u8{ "\x1b[0m", "\x1b[m", "\x1b[0;1m", "\x1b[1;0m", "\x1b[22m", "\x1b[24;39m", "\x1b[49m" }) |sequence| {
+    for ([_][]const u8{ "\x1b[0m", "\x1b[m", "\x1b[1;0m", "\x1b[0;22m", "\x1b[22m", "\x1b[24;39m", "\x1b[49m" }) |sequence| {
         try std.testing.expect(sgrEndsStyles(sequence));
     }
-    // A color's own 0, as in black, is no reset.
-    for ([_][]const u8{ "\x1b[1m", "\x1b[38;5;0m", "\x1b[48;2;0;0;0m", "\x1b[22;1m", "\x1b]8;;\x1b\\", "\x1b[0K" }) |sequence| {
+    // A style after the reset starts again, and a color's own 0, as in
+    // black, is no reset.
+    for ([_][]const u8{ "\x1b[0;1m", "\x1b[0;38;5;1m", "\x1b[1m", "\x1b[38;5;0m", "\x1b[48;2;0;0;0m", "\x1b[22;1m", "\x1b]8;;\x1b\\", "\x1b[0K" }) |sequence| {
         try std.testing.expect(!sgrEndsStyles(sequence));
+    }
+}
+
+test "an end after an opener in the run before a notice row cut goes with the opener" {
+    // From #4748's ship gate: an end cleared the run, so an opener or a style
+    // before it in the same run stayed on the row above the cut, and a reset
+    // that starts a style again counted as an end.
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{ .system_notice_text_style = "\x1b[38;5;250m", .reset_style = "\x1b[0m", .dim_style = "\x1b[2m" };
+    const alphabet = "abcdefghijklmnopqrstuvwxyz";
+    const opener = "\x1b]8;;https://x.example\x1b\\";
+    const Case = struct { body: []const u8, first: u21, check: enum { linked, reverse, bold } };
+    const cases = [_]Case{
+        .{ .body = alphabet ++ opener ++ "\x1b[0mLinked" ++ notice_osc8_close, .first = 'L', .check = .linked },
+        .{ .body = alphabet ++ "\x1b[7m\x1b[39mReversed\x1b[27m", .first = 'R', .check = .reverse },
+        .{ .body = alphabet ++ "\x1b[0;1mBold\x1b[22m", .first = 'B', .check = .bold },
+    };
+    for (cases) |case| {
+        var cols: u16 = 2;
+        while (cols <= 40) : (cols += 1) {
+            const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = case.body }, styles, cols);
+            defer alloc.free(rendered);
+            var rows = std.mem.splitScalar(u8, rendered, '\n');
+            var seen = false;
+            while (rows.next()) |row| {
+                var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+                defer grid.deinit();
+                try grid.feed(row);
+                var linked_cells: usize = 0;
+                var col: u16 = 1;
+                while (col <= cols) : (col += 1) {
+                    const cell = grid.cellAt(1, col).?;
+                    if (cell.style.hyperlink_id != 0) linked_cells += 1;
+                    if (cell.codepoint != case.first) continue;
+                    seen = true;
+                    switch (case.check) {
+                        .linked => try std.testing.expect(cell.style.hyperlink_id != 0),
+                        .reverse => try std.testing.expect(cell.style.flags.reverse),
+                        .bold => try std.testing.expect(cell.style.flags.bold),
+                    }
+                }
+                // No row opens a link with no text.
+                if (std.mem.find(u8, row, opener) != null) try std.testing.expect(linked_cells > 0);
+            }
+            try std.testing.expect(seen);
+        }
     }
 }
 
