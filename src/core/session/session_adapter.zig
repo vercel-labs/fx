@@ -5295,13 +5295,24 @@ pub const Session = struct {
         return damaged;
     }
 
-    /// The log's newest line, where a paged load's pages end; null when the
-    /// line can't be read.
-    pub fn historyEnd(self: *Session, alloc: Allocator) !?LogCursor {
+    /// Where a paged load's pages end.
+    pub const HistoryEnd = union(enum) {
+        /// No line yet: a new session that no turn has written, which fx
+        /// holds in memory until its first turn.
+        empty,
+        /// The log's newest line.
+        at: LogCursor,
+        /// The newest line can't be read.
+        damaged,
+    };
+
+    /// The log's newest line, where a paged load's pages end.
+    pub fn historyEnd(self: *Session, alloc: Allocator) !HistoryEnd {
         var page = try self.source().readTo(alloc, .end, .backward, 1);
         defer page.deinit();
-        if (page.damaged or page.entries.len == 0) return null;
-        return .{ .offset = page.entries[0].offset, .seq = page.entries[0].seq };
+        if (page.damaged) return .damaged;
+        if (page.entries.len == 0) return .empty;
+        return .{ .at = .{ .offset = page.entries[0].offset, .seq = page.entries[0].seq } };
     }
 
     /// Whether the line at `cursor` is still there with its seq, as a cursor
@@ -17092,7 +17103,11 @@ fn writePagedHistory(t: *TestHome, a: Allocator, seed: u64, count: usize) ![]u8 
 /// oldest first: what a client that pages to the top is handed. Stops at a
 /// damaged line and says so.
 fn pagedTurnLines(s: *Session, lines: *TurnLines) !bool {
-    const last = (try s.historyEnd(testing.allocator)) orelse return true;
+    const last = switch (try s.historyEnd(testing.allocator)) {
+        .at => |cursor| cursor,
+        .empty => return false,
+        .damaged => return true,
+    };
     var stop = last.offset + 1;
     var before: ?sm.Cursor = null;
     var pages: std.ArrayList(TurnLines) = .empty;
@@ -17168,6 +17183,35 @@ test "a history page start is a turn whose turn before it ended with its own pie
     try testing.expect(try s.historyPageStart(a, newest.at.cursor) == .start);
     try testing.expect(!try s.isHistoryPageStart(a, .{ .offset = 0, .seq = 1 }));
     try testing.expect(try s.isHistoryPageStart(a, newest.at.cursor));
+}
+
+test "the history's end is empty for a new session no turn has written, its newest line after a turn, and damaged when that line breaks" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    // fx holds a new session in memory until its first turn: nothing to
+    // page, and nothing damaged.
+    try testing.expect(try s.historyEnd(a) == .empty);
+    try s.commitTurn(assistantTurn("one", "a"), types.ConversationLanguage.default());
+    const end = (try s.historyEnd(a)).at;
+    try testing.expect(try s.hasHistoryLine(a, end));
+    // A newest line that no longer reads is damaged, not empty.
+    const io = io_mod.getIo();
+    const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{s.id()});
+    defer testing.allocator.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(bytes);
+    var last = bytes.len - 2;
+    while (bytes[last] != '"') last -= 1;
+    bytes[last - 1] ^= 0x01;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    try testing.expect(try s.historyEnd(a) == .damaged);
 }
 
 test "a turn start after a turn a closed window stopped begins no history page" {
