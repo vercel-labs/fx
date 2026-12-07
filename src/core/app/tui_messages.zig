@@ -464,6 +464,11 @@ pub fn testSource(event: types.ToolLifecycleEvent, source: []const u8) void {
     testSourceLine(call_id, @tagName(event), source);
 }
 
+/// `testSource` for a progress text known by its call id only.
+pub fn testSourceProgress(call_id: []const u8, source: []const u8) void {
+    testSourceLine(call_id, "progress", source);
+}
+
 /// `testSource` for an edit's diff block.
 pub fn testSourceDiff(call_id: []const u8, source: []const u8) void {
     testSourceLine(call_id, "diff_block", source);

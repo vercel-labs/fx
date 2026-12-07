@@ -1,0 +1,47 @@
+[
+  {
+    "fetch_denied": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mhttps://agentclientprotocol.com/protocol/v1/slash-commands\u001b[0m",
+      "end denied ● Denied\u001b[0m \u001b[38;5;245mhttps://agentclientprotocol.com/protocol/v1/slash-commands\u001b[0m"
+    ],
+    "fetch_refused": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mhttp://127.0.0.1/protocol/v1/prompt-turn\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mhttp://127.0.0.1/protocol/v1/prompt-turn\u001b[0m"
+    ],
+    "fetch_unnamed_+0": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mhttps://user:secret@/docs\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mhttps://user:secret@/docs\u001b[0m"
+    ],
+    "fetch_unnamed_+1": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mhttps://user:pa/ss@127.0.0.1/x\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mhttps://user:pa/ss@127.0.0.1/x\u001b[0m"
+    ],
+    "fetch_unnamed_+2": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mhttps://user:pass?x@host/\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mhttps://user:pass?x@host/\u001b[0m"
+    ],
+    "fetch_unnamed_+3": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245muser:secret@agentclientprotocol.com/docs\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245muser:secret@agentclientprotocol.com/docs\u001b[0m"
+    ],
+    "fetch_unnamed_+4": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mhttps://evil.test\\@example.com/spoof\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mhttps://evil.test\\@example.com/spoof\u001b[0m"
+    ],
+    "fetch_unnamed_+5": [
+      "progress ● Fetching\u001b[0m \u001b[38;5;245mfile://srv/share/x\u001b[0m",
+      "end failed ● Failed\u001b[0m \u001b[38;5;245mfile://srv/share/x\u001b[0m"
+    ],
+    "provider_search": [
+      "progress ● Searching\u001b[0m",
+      "progress ● Searching\u001b[0m \u001b[38;5;245mAgent Client Protocol prompt turn\u001b[0m",
+      "end completed ● Searched\u001b[0m \u001b[38;5;245mAgent Client Protocol prompt turn\u001b[0m"
+    ],
+    "search_saved": [
+      "progress ● Searching\u001b[0m \u001b[38;5;245msaved output for \"\"url\":\"https://agentclientprotocol.com\"\u001b[0m",
+      "end completed ● Searched\u001b[0m \u001b[38;5;245msaved output for \"\"url\":\"https://agentclientprotocol.com\"\u001b[0m"
+    ]
+  },
+  {},
+  {}
+]

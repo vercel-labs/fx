@@ -1,0 +1,13 @@
+[
+  {
+    "list_tree": [
+      "progress ● Running\u001b[0m \u001b[38;5;245m\u001b[38;5;252mgh\u001b[39m\u001b[38;5;245m api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1 \u001b[38;5;250m--jq\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'.tree[] | \"\\(.type)\\t\\(.path)\"'\u001b[39m\u001b[38;5;245m\u001b[0m",
+      "end completed ● Ran\u001b[0m \u001b[38;5;245m\u001b[38;5;252mgh\u001b[39m\u001b[38;5;245m api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1 \u001b[38;5;250m--jq\u001b[39m\u001b[38;5;245m \u001b[38;5;250m'.tree[] | \"\\(.type)\\t\\(.path)\"'\u001b[39m\u001b[38;5;245m\u001b[0m"
+    ],
+    "search_tree": [
+      "progress ● Searching\u001b[0m \u001b[38;5;245mgh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1 --jq '.tree[] | \"\\(.type)\\t\\(.path)\"' output for \"blob\"\u001b[0m",
+      "end completed ● Searched\u001b[0m \u001b[38;5;245mgh api repos/vercel-labs/fx-factory/git/trees/HEAD?recursive=1 --jq '.tree[] | \"\\(.type)\\t\\(.path)\"' output for \"blob\"\u001b[0m"
+    ]
+  },
+  {}
+]
