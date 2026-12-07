@@ -66,6 +66,7 @@ const capture_store = @import("capture_store.zig");
 const capture_retention = @import("capture_retention.zig");
 const capture_policy = @import("workspace_capture.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_sink = @import("../session/session_sink.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const repo_root = @import("repo_root.zig");
 const test_controls = @import("turn_capture_test_controls.zig");
@@ -115,6 +116,20 @@ pub const Context = struct {
     /// `WorkerRuntime.worker_cancel_requested`. Null for a host with none.
     cancel: ?*const std.atomic.Value(bool) = null,
 };
+
+/// The context for the session `sink` keeps, or null when its store keeps
+/// no workspace captures or the host gives no store home. The sink gives the
+/// log the captures go in, so a host never takes the log itself.
+pub fn contextFor(
+    sink: session_sink.SessionSink,
+    home: ?[]const u8,
+    path: []const u8,
+    alloc: Allocator,
+    cancel: ?*const std.atomic.Value(bool),
+) ?Context {
+    const session = sink.captureLog() orelse return null;
+    return .{ .session = session, .home = home orelse return null, .path = path, .alloc = alloc, .cancel = cancel };
+}
 
 /// Where a host's captures go: the session store's home and the folder whose
 /// repository is captured. A subagent run borrows its parent's.

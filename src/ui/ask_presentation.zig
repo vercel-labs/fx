@@ -694,12 +694,11 @@ fn probeTerminal(
 /// The notice that says why `fx ask` shows fx's own colors in place of the
 /// configured theme, held by value so the probe needs no allocator.
 pub const ThemeNotice = struct {
-    buf: [512]u8 = undefined,
+    buf: [1024]u8 = undefined,
     len: usize = 0,
 
     fn write(self: *ThemeNotice, name: []const u8, resolved: *const themes.Resolved) void {
-        const env_theme = io_mod.getenv("FX_THEME");
-        const origin: themes.Origin = if (env_theme != null and env_theme.?.len > 0) .env else .settings;
+        const origin: themes.Origin = if (themes.envOverride() != null) .env else .settings;
         var writer: std.Io.Writer = .fixed(&self.buf);
         const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
             // The notice only explains the colors; the reply still prints.

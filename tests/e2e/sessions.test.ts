@@ -2242,12 +2242,14 @@ test("a turn whose compaction after a tool step the disk refuses still ends fx a
   }
 }, TIMEOUT * 4);
 
-/// The fault fixture's session opened from a second workspace: the turn's
-/// runtime context then differs from the one saved, so the turn holds a
-/// context note of its own and saves itself as failed after the fault.
+/// The fault fixture's session opened from a second workspace once its own is
+/// gone, so the session moves there (D112): the turn's runtime context then
+/// differs from the one saved, so the turn holds a context note of its own and
+/// saves itself as failed after the fault.
 function inOtherWorkspace(fixture: Fixture): Fixture {
   const workspace = join(fixture.root, "other-workspace");
   mkdirSync(workspace, { recursive: true });
+  rmSync(fixture.workspace, { recursive: true, force: true });
   return { ...fixture, workspace: realpathSync(workspace) };
 }
 
@@ -2910,6 +2912,44 @@ test("a whole session with turn lines and no message lists at its created time (
     expect(sessions.map((entry: any) => entry.id)).toEqual([id]);
     expect(sessions[0].created_at_ms).toBe(created);
     expect(sessions[0].updated_at_ms).toBe(created);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (R3.1)", async () => {
+  const fixture = createFixture("fx-v2-turn-top-");
+  const gateway = replyToLatest([["First ask.", "First answer."], ["Next ask.", "Next answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["First ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const maxTurn = "18446744073709551614";
+    const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+    const last = kept.at(-1)!.seq;
+    const ts = kept.at(-1)!.ts + 1;
+    // A snapshot that says the last turn is the largest number a reader accepts.
+    rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+      line,
+      { v: 1, seq: 0, ts, kind: "snapshot", covers_seq: 0, state: "STATE", compaction_offset: null },
+    ]);
+    const path = join(sessionDir(fixture.home, id), "log.jsonl");
+    // JSON numbers past 2^53 lose precision in JS, so the state is written as text.
+    const lines = readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
+    const snapshotAt = lines.findIndex((line) => line.includes('"kind":"snapshot"'));
+    const head = lines[snapshotAt]!.replace(/,"crc":"[0-9a-f]{8}"}$/, "")
+      .replace('"covers_seq":0', `"covers_seq":${snapshotAt}`)
+      .replace('"state":"STATE"', `"state":{"open_turn":null,"last_turn":${maxTurn},"committed":1,"interrupted":0,"continued":0,"last_interrupted":null,"children":[],"last_compaction_seq":null,"compaction_offset":null}`);
+    lines[snapshotAt] = `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}`;
+    writeFileSync(path, lines.join("\n") + "\n");
+
+    const first = await ask(fixture, gateway, ["--resume", id, "Next ask."]);
+    expect(first.signal).toBeNull();
+    expect(readFileSync(path, "utf8")).not.toContain('"turn":18446744073709551615');
+    // The log still reads: a second resume meets the same full log, not damage.
+    const second = await ask(fixture, gateway, ["--resume", id, "Next ask."]);
+    expect(second.signal).toBeNull();
+    expect(second.stdout).not.toContain("InvalidSessionFormat");
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -5455,10 +5495,14 @@ test("a subagent keeps the tools its profile gave it when its session is resumed
     const first = await askIn(fixture, gateway, fixture.workspace, ["First review."]);
     expect(first.code).toBe(0);
     const id = JSON.parse(first.stdout).session_id;
+    // A resume goes back to the session's own repository while it exists
+    // (D112), so it moves to the other one only once the first is gone.
+    rmSync(fixture.workspace, { recursive: true, force: true });
     round.n = 2;
     const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
+    expect(second.stderr).toContain(`${fixture.workspace} no longer exists · this session now works in ${realpathSync(other)}`);
 
     expect(childBodies).toHaveLength(2);
     expect(offeredTools(childBodies[0]!)).toContain("read_file");
@@ -5518,8 +5562,6 @@ test("a user's profile of the same name takes neither the prompt a subagent star
 
 test("a subagent still runs after its session is resumed where its profile does not exist", async () => {
   const fixture = createFixture("fx-v2-subagent-profile-gone-");
-  const other = join(fixture.root, "other");
-  mkdirSync(other);
   writeRepositoryProfile(fixture.workspace, "reviewer", { description: "Reads files", tools: ["read_file"] });
   const round = { n: 1 as 1 | 2 };
   const childBodies: string[] = [];
@@ -5531,7 +5573,7 @@ test("a subagent still runs after its session is resumed where its profile does 
     // The profile is gone from where the session is resumed.
     rmSync(join(fixture.workspace, ".fx"), { recursive: true, force: true });
     round.n = 2;
-    const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
+    const second = await askIn(fixture, gateway, fixture.workspace, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
 
@@ -5549,8 +5591,6 @@ test("a subagent still runs after its session is resumed where its profile does 
 
 test("a subagent an earlier fx saved with only its profile's name fails with the profile named when the profile is gone", async () => {
   const fixture = createFixture("fx-v2-subagent-profile-name-only-");
-  const other = join(fixture.root, "other");
-  mkdirSync(other);
   writeRepositoryProfile(fixture.workspace, "reviewer", { description: "Reads files", tools: ["read_file"] });
   const round = { n: 1 as 1 | 2 };
   const childBodies: string[] = [];
@@ -5568,7 +5608,7 @@ test("a subagent an earlier fx saved with only its profile's name fails with the
     expect(childLines(fixture.home, id)[0].data.started_with).toBeUndefined();
     rmSync(join(fixture.workspace, ".fx"), { recursive: true, force: true });
     round.n = 2;
-    const second = await askIn(fixture, gateway, other, ["--resume", id, "Second review."]);
+    const second = await askIn(fixture, gateway, fixture.workspace, ["--resume", id, "Second review."]);
     expect(second.code).toBe(0);
     expect(second.stderr).not.toContain("panic");
 

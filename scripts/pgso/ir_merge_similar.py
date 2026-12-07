@@ -19,9 +19,11 @@ import collections
 import ctypes as C
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
+from collections.abc import Callable
 from typing import Any
 
 # LLVM 22 C-API enum constants (verified against llvm-c/Core.h)
@@ -936,7 +938,7 @@ def merge_similar_cold(
     try:
         buf = C.c_void_p()
         err = C.c_char_p()
-        if api.CreateMemoryBufferWithContentsOfFile(str(input_bc).encode(), C.byref(buf), C.byref(err)) != 0:
+        if api.CreateMemoryBufferWithContentsOfFile(os.fsencode(input_bc), C.byref(buf), C.byref(err)) != 0:
             msg = err.value.decode("utf-8", "replace") if err.value else "failed to read bitcode"
             if err.value:
                 api.DisposeMessage(err)
@@ -1888,7 +1890,7 @@ def merge_similar_cold(
             api.DeleteFunction(mf)
         api.DisposeBuilder(builder)
 
-        if api.WriteBitcodeToFile(mod, str(output_bc).encode()) != 0:
+        if api.WriteBitcodeToFile(mod, os.fsencode(output_bc)) != 0:
             raise RuntimeError(f"failed to write bitcode: {output_bc}")
 
         return {
@@ -1918,6 +1920,29 @@ def _read_exclude_functions(path: pathlib.Path | None) -> frozenset[str]:
     return frozenset(line for line in lines if line.strip())
 
 
+def _json_line(summary: dict) -> str:
+    """`summary` as one JSON line, as in ir_size.py and as
+    `runner.json_result` writes it: every "##[" is written as "##\\u005b",
+    because the summary holds function names from the bitcode and the
+    pipeline copies this script's stdout to the CI log as it comes."""
+    return json.dumps(summary, sort_keys=True).replace("##[", "##\\u005b") + "\n"
+
+
+def _display_rule() -> Callable[[str], str]:
+    """The rule for showing outside text on one line, `runner.display_line`, as
+    in ir_size.py. The error names outside text, such as the --libllvm path,
+    and the pipeline copies this script's stderr to the terminal as it comes,
+    so a line break in it must not start a line of its own. The script runs by
+    its path, so it finds the `scripts` package from its own place, and only
+    on the error path, which keeps a normal run's imports as they are."""
+    root = str(pathlib.Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from scripts.pgso.runner import display_line
+
+    return display_line
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Merge structurally identical cold functions in LLVM bitcode.")
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -1927,15 +1952,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("input_bc", type=pathlib.Path)
     parser.add_argument("output_bc", type=pathlib.Path)
     args = parser.parse_args(argv)
-    summary = merge_similar_cold(
-        args.libllvm,
-        args.input_bc,
-        args.output_bc,
-        max_k=args.max_k,
-        min_insts=args.min_insts,
-        exclude_functions=_read_exclude_functions(args.exclude_functions),
-    )
-    print(json.dumps(summary, sort_keys=True))
+    try:
+        summary = merge_similar_cold(
+            args.libllvm,
+            args.input_bc,
+            args.output_bc,
+            max_k=args.max_k,
+            min_insts=args.min_insts,
+            exclude_functions=_read_exclude_functions(args.exclude_functions),
+        )
+    except (OSError, RuntimeError) as error:
+        display = _display_rule()
+        sys.stderr.write(f"ir_merge_similar: {display(str(error))}\n")
+        return 1
+    sys.stdout.write(_json_line(summary))
     return 0
 
 

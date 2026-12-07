@@ -75,9 +75,16 @@ pub const ProviderModel = struct {
 /// The saved model of a new session whose provider the settings name with
 /// no model, where fx has none of its own (`model_provider.hasDefaultModel`),
 /// as a custom connection: the session keeps that provider, and neither an
-/// environment model nor another provider (R4.7). Its runs need a model from
-/// a flag or `FX_MODEL`, as a new run with the same settings does.
-pub const no_model: []const u8 = "";
+/// environment model nor another provider (R4.7). Each run takes its model
+/// for that provider as a new run does (`config_runtime.settingsModelFor`).
+/// It is a valid model id that no provider serves (`model_provider.no_model`),
+/// so a released fx opens the session as any other.
+pub const no_model = model_provider.no_model;
+
+/// Whether a session saved no model of its own (`no_model`).
+pub fn isNoModel(model: []const u8) bool {
+    return std.mem.eql(u8, model, no_model);
+}
 
 /// What a run's flags chose for its session. A session goes on with the
 /// provider, model, effort, Fast and Ultrafast it last ran with, so each
@@ -241,6 +248,36 @@ pub fn runChoices(values: RunValues) RunChoices {
     return choices;
 }
 
+/// The provider and model this run's process gives a resumed session, from
+/// a flag or the environment (`resumedRunPair`).
+pub const ProcessPair = struct {
+    /// The provider the process gives, with the model the run resolved for
+    /// it from the settings.
+    provider: ?ProviderModel = null,
+    /// The model the process gives (`--model`, `FX_MODEL`).
+    model: ?[]const u8 = null,
+};
+
+/// The provider and model a resumed session runs with, on every host. What
+/// the run's process gives applies to the run, over the pair the session
+/// saved, and is never kept (`RunChoices`): a provider the process gives
+/// runs with its own model, and a model the process gives replaces the
+/// model. Borrows the models.
+pub fn resumedRunPair(saved: ProviderModel, process: ProcessPair) ProviderModel {
+    var pair = process.provider orelse saved;
+    if (process.model) |model| pair.model = model;
+    return pair;
+}
+
+test "a resumed session runs with the process's provider and model over its own pair" {
+    const saved: ProviderModel = .{ .provider = .gateway, .model = "openai/saved" };
+    try expectPair(saved, resumedRunPair(saved, .{}));
+    try expectPair(.{ .provider = .gateway, .model = "openai/env" }, resumedRunPair(saved, .{ .model = "openai/env" }));
+    const process_provider: ProviderModel = .{ .provider = .codex, .model = "gpt-settings" };
+    try expectPair(process_provider, resumedRunPair(saved, .{ .provider = process_provider }));
+    try expectPair(.{ .provider = .codex, .model = "gpt-env" }, resumedRunPair(saved, .{ .provider = process_provider, .model = "gpt-env" }));
+}
+
 fn flagValue(comptime T: type, value: ?Sourced(T)) ?T {
     const sourced = value orelse return null;
     return if (sourced.source == .flag) sourced.value else null;
@@ -393,6 +430,18 @@ test "a catalog that does not list the flagged model keeps the session's pair" {
     try expectPair(.{ .provider = .gateway, .model = "remote-model" }, unknown.pair);
 }
 
+test "the note for a provider that is not kept holds no escape byte from its name" {
+    var name: @FieldType(@FieldType(model_provider.ProviderId, "configured"), "bytes") = @splat(0);
+    const raw = "corp\x1b[2Jlab";
+    @memcpy(name[0..raw.len], raw);
+    const not_kept = ProviderNotKept{ .provider = .{ .configured = .{ .bytes = name, .len = raw.len } }, .model_source = .env };
+    const text = try not_kept.text(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.startsWith(u8, text, "--provider corp"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "outside FX_MODEL"));
+}
+
 test "a run's choices replace only what it chose, and Fast and Ultrafast exclude each other" {
     var model = "saved/model".*;
     const saved: DurableSessionPreferences = .{ .model = &model, .effort = .literal("medium"), .fast_mode = false, .ultrafast_mode = true };
@@ -443,16 +492,19 @@ pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessio
         model_provider.parse_saved(object.get("provider").?) catch return error.InvalidDurableField
     else
         .gateway;
-    const model = try requireString(object, if (legacy) "model_id" else "model");
-    // Only a provider with no model of fx's own is saved with `no_model`.
-    if (model.len > 0 or model_provider.hasDefaultModel(provider)) try validateModel(model);
+    const raw_model = try requireString(object, if (legacy) "model_id" else "model");
+    // fx wrote a session with no model as an empty model for a while, for a
+    // provider with no model of its own; it reads as `no_model`. Every other
+    // saved model is a model id, as each codec check requires.
+    const model = if (raw_model.len == 0 and !model_provider.hasDefaultModel(provider)) no_model else raw_model;
+    try validateModel(model);
     const effort = types.ReasoningEffort.parse(try requireString(object, "effort")) orelse return error.InvalidDurableField;
     const fast_mode = try requireBool(object, "fast_mode");
     const ultrafast_mode = if (has_ultrafast_mode) try requireBool(object, "ultrafast_mode") else false;
     return .{ .provider = provider, .model = try alloc.dupe(u8, model), .effort = effort, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
 }
 
-test "only a provider with no model of fx's own is saved with no model" {
+test "an empty saved model reads as no model, only for a provider with no model of fx's own" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "codex", "grok" }) |name| {
         const json = try alloc.print("{{\"provider\":\"{s}\",\"model\":\"\",\"effort\":\"auto\",\"fast_mode\":false}}", .{name});
@@ -469,6 +521,39 @@ test "only a provider with no model of fx's own is saved with no model" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidDurableField, parse_preferences(alloc, parsed.value));
     }
+}
+
+test "a session with no model passes every codec check by one rule" {
+    const alloc = std.testing.allocator;
+    // The model id fx saves for no model is valid for the parse, the state
+    // check and the metadata check alike; an empty model is valid for none.
+    try validateModelPreference(no_model);
+    try std.testing.expectError(error.InvalidDurableField, validateModelPreference(""));
+    const state_json = "{\"id\":\"no-model\",\"origin_workspace_root\":\"/workspace\",\"workspace_root\":\"/workspace\",\"created_at_ms\":1,\"updated_at_ms\":2,\"conversation_language\":\"en\",\"preferences\":{\"provider\":\"codex\",\"model\":\"(no model selected)\",\"effort\":\"auto\",\"fast_mode\":false},\"history\":[],\"total_input_tokens\":0,\"total_output_tokens\":0}";
+    var source = std.Io.Reader.fixed(state_json);
+    var state = try decodeState(alloc, &source, .{});
+    defer state.deinit(alloc);
+    try std.testing.expect(isNoModel(state.preferences.model));
+    try validateState(state);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    _ = try encodeState(state, &out.writer);
+    var again_source = std.Io.Reader.fixed(out.written());
+    var again = try decodeState(alloc, &again_source, .{});
+    defer again.deinit(alloc);
+    try std.testing.expect(isNoModel(again.preferences.model));
+    try validateSessionMetadata(.{
+        .id = "no-model",
+        .origin_workspace_root = "/workspace",
+        .workspace_root = "/workspace",
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = "en",
+        .provider = .codex,
+        .model = no_model,
+        .effort = "auto",
+        .fast_mode = false,
+    });
 }
 
 test "legacy connection preferences decode through the shared state codec" {
@@ -7579,8 +7664,8 @@ test "durable session optional fields handle fuzzed ownership paths" {
     }) ++ @import("fuzz_corpus").session_optional_fields.*) });
 }
 
-test "every saved input of the session_optional_fields fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_optional_fields);
+test "every saved input of the session_optional_fields fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_optional_fields, session_optional_fields_buffer_bytes);
 }
 
 test "per-turn work provenance parser handles fuzzed ownership paths" {
@@ -7598,12 +7683,16 @@ test "per-turn work provenance parser handles fuzzed ownership paths" {
     }) ++ @import("fuzz_corpus").session_work_provenance.*) });
 }
 
-test "every saved input of the session_work_provenance fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_work_provenance);
+test "every saved input of the session_work_provenance fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_work_provenance, session_work_provenance_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzWorkProvenanceHistoryTurn` reads. A saved input past it
+/// reads as empty.
+const session_work_provenance_buffer_bytes = 4096;
+
 fn fuzzWorkProvenanceHistoryTurn(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [session_work_provenance_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var parsed = std.json.parseFromSlice(
         std.json.Value,
@@ -7616,8 +7705,12 @@ fn fuzzWorkProvenanceHistoryTurn(_: void, smith: *std.testing.Smith) !void {
     session.freeHistoryTurn(std.testing.allocator, turn);
 }
 
+/// The most bytes of an input that `fuzzDurableSessionOptionalFields` reads. A saved input past it
+/// reads as empty.
+const session_optional_fields_buffer_bytes = 8192;
+
 fn fuzzDurableSessionOptionalFields(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [8192]u8 = undefined;
+    var buffer: [session_optional_fields_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var source = std.Io.Reader.fixed(buffer[0..len]);
     var state = decodeState(std.testing.allocator, &source, .{

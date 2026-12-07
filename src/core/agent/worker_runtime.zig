@@ -105,6 +105,13 @@ pub const AgentTurnSettings = struct {
         return owned;
     }
 
+    /// The AI Gateway routing a request of these settings sends to
+    /// `provider`: none off AI Gateway (`GatewayRouting.on`). It borrows
+    /// `provider_order`, so it lives no longer than these settings.
+    pub fn gatewayRouting(self: *const AgentTurnSettings, provider: model_provider.ProviderId) model_capabilities.GatewayRouting {
+        return .on(provider, self.provider_order, self.provider_strict);
+    }
+
     /// Frees the lists of a copy from `clone` or `forChild`.
     pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
         provider_order.free(alloc, self.provider_order);
@@ -166,6 +173,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
     .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
     .{ .field = "seed_model", .reason = "the model a new session starts with" },
+    .{ .field = "settings_models", .reason = "the settings' model for each provider, which a resume that saved no model chooses from" },
+    .{ .field = "default_model", .reason = "fx's own AI Gateway model, for the same choice" },
     .{ .field = "seed_effort", .reason = "the effort a new session saves, before the run's own values" },
     .{ .field = "seed_fast_mode", .reason = "the Fast a new session saves, before the run's own values" },
     .{ .field = "seed_ultrafast_mode", .reason = "the Ultrafast a new session saves, before the run's own values" },
@@ -6469,6 +6478,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (tool_name) |name| alloc.free(name);
             const arguments_json = if (started.arguments_json) |value| try alloc.dupe(u8, value) else null;
             errdefer if (arguments_json) |value| alloc.free(value);
+            const cancelled_summary = if (started.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (cancelled_summary) |value| alloc.free(value);
             break :blk .{ .provisional = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -6476,6 +6487,7 @@ pub fn dupeToolLifecycleEvent(
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
+                .cancelled_summary = cancelled_summary,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -6498,6 +6510,11 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (own_arguments_json) |value| alloc.free(value);
+            const cancelled_summary = if (started.cancelled_summary) |value|
+                try alloc.dupe(u8, value)
+            else
+                null;
+            errdefer if (cancelled_summary) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -6509,6 +6526,7 @@ pub fn dupeToolLifecycleEvent(
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
+                .cancelled_summary = cancelled_summary,
             } };
         },
         .progress => |progress| blk: {
@@ -6565,6 +6583,7 @@ pub fn freeToolLifecycleEvent(
             alloc.free(@constCast(started.id.call_id));
             if (started.tool_name) |name| alloc.free(@constCast(name));
             if (started.arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
+            if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .authoritative_started => |started| {
@@ -6577,6 +6596,7 @@ pub fn freeToolLifecycleEvent(
                 alloc.free(@constCast(arguments_json));
             }
             if (started.own_arguments_json) |own| alloc.free(@constCast(own));
+            if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .progress => |progress| {
@@ -9955,6 +9975,13 @@ test "forChild gives a child its own lists and its own effort, fast mode and ult
     var allowed = try AgentTurnSettings.forChild(alloc, parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
     defer allowed.deinit(alloc);
     try std.testing.expect(allowed.ultrafast_mode and allowed.fast_mode);
+
+    // A parent without ultrafast caps a child that allows it.
+    var slow_parent = parent;
+    slow_parent.ultrafast_mode = false;
+    var capped = try AgentTurnSettings.forChild(alloc, slow_parent, .{ .effort = .auto, .fast_mode = true, .ultrafast_allowed = true });
+    defer capped.deinit(alloc);
+    try std.testing.expect(!capped.ultrafast_mode);
 }
 
 test "a clone that runs out of memory frees what it copied" {
@@ -10296,6 +10323,7 @@ test "typed lifecycle worker events duplicate and free every payload variant" {
             .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 3 },
             .tool_name = "read_file",
             .activity_kind = .read,
+            .cancelled_summary = "Cancelled a.txt",
         } },
         .{ .provisional = .{
             .id = .{ .turn_id = 1, .call_id = "provisional" },
@@ -10344,12 +10372,17 @@ fn checkToolLifecycleDupAllocationFailure(alloc: std.mem.Allocator) !void {
         .reconciles_provisional_call_id = "provisional",
         .tool_name = "read_file",
         .activity_kind = .read,
+        .cancelled_summary = "Cancelled reading a.txt",
     } });
     defer freeToolLifecycleEvent(alloc, owned);
 
     try std.testing.expectEqualStrings(
         "final",
         owned.authoritative_started.id.call_id,
+    );
+    try std.testing.expectEqualStrings(
+        "Cancelled reading a.txt",
+        owned.authoritative_started.cancelled_summary.?,
     );
     try std.testing.expectEqualStrings(
         "provisional",
@@ -11850,7 +11883,7 @@ test "a wait for a post or a nudge counts its limit from the call, not from each
     defer waker.finish();
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(200)));
     try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
-    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
+    try std.testing.expect(!waker.gave_up.load(.seq_cst));
 }
 
 test "a cancelled restart keeps a nudge a subagent made" {

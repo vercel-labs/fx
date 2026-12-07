@@ -6,6 +6,7 @@ import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
 import { googleApiKeySpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
+import { hostFetch as credentialedFetch } from "./oauth.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
 import { toolObservation } from "./tool-observation.js";
 
@@ -61,6 +62,14 @@ const maxSteeringQueueBytes = 1024 * 1024;
 // tool_start events carry a bounded preview of the tool input; larger inputs
 // are marked truncated instead of dropped or sent whole.
 const maxToolStartInputBytes = 64 * 1024;
+
+// A model id as the core reads it, as the fx CLI reads FX_MODEL: the spaces
+// around it cut, and an id of only spaces names no model.
+function modelIdText(model) {
+  if (typeof model !== "string") return undefined;
+  const text = model.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  return text === "" ? undefined : text;
+}
 
 function boundedString(value, name, maxBytes, required) {
   if (value === undefined && !required) return undefined;
@@ -218,8 +227,8 @@ export function normalizeAgentOptions(value) {
   Object.assign(options, normalizeModelChoice(options));
   // fx's default model is a Gateway id. Google, Codex, Grok, and a custom provider
   // name their own models, so each needs one, as the fx CLI asks for.
-  if (custom && options.model === undefined) throw new TypeError("a custom provider needs a model");
-  if ((subscription || hostKeyProvider) && options.model === undefined) {
+  if (custom && modelIdText(options.model) === undefined) throw new TypeError("a custom provider needs a model");
+  if ((subscription || hostKeyProvider) && modelIdText(options.model) === undefined) {
     throw new TypeError(`provider "${options.provider}" needs a model; fx's default model is an AI Gateway id`);
   }
   validateGatewayChatUrl(options.gatewayChatUrl);
@@ -633,7 +642,7 @@ export async function listModels(options = {}) {
   const apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, true);
   const fetchModels = options.fetch ?? globalThis.fetch?.bind(globalThis);
   if (typeof fetchModels !== "function") throw new TypeError("fetch is unavailable");
-  const response = await fetchModels("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
+  const response = await credentialedFetch(fetchModels)("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
     method: "GET",
     headers: { authorization: `Bearer ${apiKey}` },
   });
@@ -1186,7 +1195,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const checkpointMeta = {
     libfxVersion: String(fxSdkApiVersion),
     toolSchemaHash: toolSchemaHash(hostTools.descriptors),
-    model: options.model ?? "",
+    model: modelIdText(options.model) ?? "",
   };
   const initialCheckpoint = checkpointBytes(options.checkpoint);
   // Checked before the core starts, and with the core's message, so both
@@ -1492,7 +1501,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       : options.customProvider && options.credentials
         ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
         : null;
-  const transportFetch = async (input, init = {}) => {
+  // The engine's requests carry its credential, such as AI Gateway's key in
+  // Authorization, and a 307 or 308 would send their body on. None follows a
+  // redirect: the core takes the 3xx as a refused request, and a browser's
+  // opaque redirect, status 0, as a failed one.
+  const transportFetch = async (input, sent = {}) => {
+    const init = { ...sent, redirect: "manual" };
     const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
     let endpoint = String(input?.url ?? input);
     let path = null;

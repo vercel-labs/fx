@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory, supportsJspi } from "../node.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const backend = process.argv[2] || "native";
 if (!new Set(["native", "wasm"]).has(backend)) throw new Error("usage: test-agent-codex.mjs [native|wasm]");
@@ -299,6 +300,91 @@ for (const status of [302, 307]) {
   assert.match(text, new RegExp(`moved for Bearer \\*{${access.length}}`), `the ${status} reaches the host with the token masked`);
   const decoded = text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   assert.equal(decoded.includes(access), false, `the ${status} must not repeat the token`);
+}
+
+// 8. A refresh carries the refresh token in its body, and a 307 keeps the
+// body, so the refresh never follows a redirect: it fails, the redirect's
+// target hears nothing, and no reply is sent on the expiring token.
+{
+  const issuer = await redirectingIssuer({ access_token: jwt("redirected", tenDays), refresh_token: "rt-redirected", expires_in: tenDays });
+  const world = codexWorld({ refreshedToken: jwt("unused", tenDays) });
+  const shown = [];
+  try {
+    const outcome = await runTurn({
+      fetch: (input, init) => String(input?.url ?? input) === "https://auth.openai.com/oauth/token" ? issuer.send(input, init) : world.fetch(input, init),
+      onEvent: (event) => shown.push(event),
+      credentials: () => ({ accessToken: jwt("expiring", 60), refreshToken: "rt-1" }),
+    }).catch((error) => ({ error }));
+    assert.deepEqual(issuer.reached, [], "the refresh token must not reach the redirect's target");
+    assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", "the turn fails without a refresh");
+    assert.equal(replyRequests(world.log).length, 0, "nothing is sent on the expiring credentials");
+    assert.ok(shown.some((event) => event.type === "transport.error"), "the refresh fails the request");
+  } finally {
+    await issuer.close();
+  }
+}
+
+// 9. A host fetch that drops redirect: "manual" follows a 307 on the reply
+// request, and the redirect's target answers 401. That answer is not Codex's:
+// fx fails the request at once, and neither spends the refresh token nor sends
+// new credentials through the same fetch.
+{
+  const issuer = await redirectingIssuer({ detail: "token expired" }, "application/json", 401);
+  const world = codexWorld({ refreshedToken: jwt("refreshed", tenDays) });
+  const saved = [];
+  let outcome;
+  let elapsed;
+  try {
+    const startedAt = performance.now();
+    outcome = await runTurn({
+      fetch: (input, init) => String(input?.url ?? input) === "https://chatgpt.com/backend-api/codex/responses" ? issuer.follow(input, init) : world.fetch(input, init),
+      credentials: () => ({ accessToken: jwt("first", tenDays), refreshToken: "rt-1" }),
+      onCredentials: (credentials) => { saved.push(credentials); },
+    }).catch((error) => ({ error }));
+    elapsed = performance.now() - startedAt;
+  } finally {
+    await issuer.close();
+  }
+  assert.equal(world.log.filter((entry) => entry.url === "https://auth.openai.com/oauth/token").length, 0, "a redirected 401 must not spend the refresh token");
+  assert.equal(issuer.reached.length, 1, "the redirect's target hears the reply request once, and no new credentials");
+  assert.deepEqual(saved, [], "no new credentials are saved");
+  assert.equal(outcome.error?.message, "HostStreamFailed", "the turn fails as a failed request");
+  assert.ok(elapsed < 2_000, `the turn must fail at once, took ${Math.round(elapsed)} ms`);
+}
+
+// 10. Codex rejects the first token, the refresh succeeds, and the host fetch
+// follows a 307 on the resend to a target that answers 401 with its own body.
+// That answer is not Codex's either: the turn fails at once, and neither the
+// target's body nor its status reaches the turn.
+{
+  const issuer = await redirectingIssuer({ detail: "redirect target refused" }, "application/json", 401);
+  const world = codexWorld({ rejectFirstReply: true, refreshedToken: jwt("refreshed", tenDays) });
+  const shown = [];
+  let replies = 0;
+  let outcome;
+  let elapsed;
+  try {
+    const startedAt = performance.now();
+    outcome = await runTurn({
+      fetch: (input, init) => String(input?.url ?? input) === "https://chatgpt.com/backend-api/codex/responses" && ++replies === 2
+        ? issuer.follow(input, init)
+        : world.fetch(input, init),
+      credentials: () => ({ accessToken: jwt("first", tenDays), refreshToken: "rt-1" }),
+      onEvent: (event) => shown.push(event),
+    }).catch((error) => ({ error }));
+    elapsed = performance.now() - startedAt;
+  } finally {
+    await issuer.close();
+  }
+  assert.equal(world.log.filter((entry) => entry.url === "https://auth.openai.com/oauth/token").length, 1, "the first 401 is refreshed once");
+  assert.equal(replies, 2, "the reply request is resent once, and not again");
+  assert.equal(issuer.reached.length, 1, "the host's fetch followed the resend");
+  assert.equal(outcome.result, undefined, `the target's answer must not end the turn, ended with ${outcome.result?.stopReason}`);
+  assert.equal(outcome.error?.message, "HostStreamFailed", "the turn fails as a failed request");
+  const text = JSON.stringify(shown);
+  assert.equal(text.includes("redirect target refused"), false, "the target's body must not reach the turn");
+  assert.equal(/HTTP 401/.test(text), false, "the target's status must not reach the turn");
+  assert.ok(elapsed < 2_000, `the turn must fail at once, took ${Math.round(elapsed)} ms`);
 }
 
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Codex agent passed`);

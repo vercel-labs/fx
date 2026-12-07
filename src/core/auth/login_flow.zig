@@ -1533,7 +1533,7 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login vercel with stdin hung up and stdout captured prints no address and makes no request").
     try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
@@ -1719,9 +1719,9 @@ pub fn runTeams(
     var cancellable: oauth_transport.Cancellable = .{ .inner = transport, .cancel_flag = cancel_flag, .cancel_until_sent = true };
     var selection = try loadTeamSelection(alloc, cancellable.provider());
     defer selection.deinit(alloc);
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (teamsStopped(cancel_flag, std.posix.STDOUT_FILENO)) return error.Cancelled;
     if (checker) |value| try checkTeams(alloc, &selection, value, cancel_flag);
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (teamsStopped(cancel_flag, std.posix.STDOUT_FILENO)) return error.Cancelled;
 
     const selected_index = (try selectTeam(alloc, selection.teams.items, selection.currentTeam())) orelse
         return LoginError.NoTeams;
@@ -1738,6 +1738,21 @@ pub fn runTeams(
     const line = try selectedTeamText(alloc, selected);
     defer alloc.free(line);
     try writeStdout(line);
+}
+
+/// Whether `fx teams` stops before its next step: the caller set
+/// `cancel_flag`, or `stdout` is a terminal that hung up. The caller's watch
+/// looks at stdout only every 50 ms, so this looks too, and sets the flag for
+/// the requests after it: a hang-up in that window sends no team check
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn teamsStopped(cancel_flag: *std.atomic.Value(bool), stdout: std.posix.fd_t) bool {
+    if (cancel_flag.load(.seq_cst)) return true;
+    if (comptime host_target.is_wasm) return false;
+    failIfTerminalHungUp(null, stdout) catch {
+        cancel_flag.store(true, .seq_cst);
+        return true;
+    };
+    return false;
 }
 
 /// The line `fx teams` prints for the team it switched to. The name and
@@ -2148,8 +2163,8 @@ const BrowserOpenPrompt = struct {
         return initFromStdin(url, std.Io.File.stdin());
     }
 
-    /// A stdin that hung up ends the sign-in quietly before a browser can open
-    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    /// A stdin that hung up ends the sign-in before a browser can open (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts`
+    /// "fx login vercel with stdin hung up and stdout captured prints no address and makes no request", which asserts that no browser opens).
     fn initFromStdin(url: []const u8, stdin: std.Io.File) !BrowserOpenPrompt {
         if (terminal_hangup.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
         const stdin_is_tty = try stdin.isTty(io_mod.getIo());
@@ -3120,9 +3135,13 @@ test "a teams page keeps what the list says about access to each team, and its n
     try std.testing.expectEqual(@as(?i64, 1), try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":1.5}}", &teams));
 }
 
+/// The most bytes of an input that `fuzzParseTeamsPage` reads. A saved input past it
+/// reads as empty.
+const teams_page_buffer_bytes = 2048;
+
 fn fuzzParseTeamsPage(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [2048]u8 = undefined;
+    var buffer: [teams_page_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var teams: std.ArrayList(Team) = .empty;
     defer freeTeams(alloc, &teams);
@@ -3150,8 +3169,8 @@ test "a teams page gives teams with valid names and a positive cursor, or an err
     });
 }
 
-test "every saved input of the teams_page fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").teams_page);
+test "every saved input of the teams_page fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").teams_page, teams_page_buffer_bytes);
 }
 
 fn check_parse_teams_allocation_failures(alloc: Allocator) !void {
@@ -3760,6 +3779,23 @@ test "a sign-in whose team list fails does not complete" {
     try std.testing.expectError(error.Cancelled, completeSignIn(null, alloc, cancelled.provider(), "https://vercel.test", "client", &token));
     var out_of_memory: FailingTeamsTransport = .{ .err = error.OutOfMemory };
     try std.testing.expectError(error.OutOfMemory, completeSignIn(null, alloc, out_of_memory.provider(), "https://vercel.test", "client", &token));
+}
+
+test "fx teams stops before its next step once stdout hung up, before the caller's watch looks again" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.posix.fd_t = pty.master;
+    defer if (master) |fd| test_pty.closeTestFd(fd);
+    defer test_pty.closeTestFd(pty.slave);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expect(!teamsStopped(&cancel_flag, pty.slave));
+
+    test_pty.closeTestFd(pty.master);
+    master = null;
+    try std.testing.expect(teamsStopped(&cancel_flag, pty.slave));
+    // The look set the flag, so the requests after it stop too.
+    try std.testing.expect(cancel_flag.load(.seq_cst));
 }
 
 test "a sign-in whose team request fails in the transport fails as a team request failure" {

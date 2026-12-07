@@ -5,6 +5,7 @@ const login_flow = @import("../../core/auth/login_flow.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
@@ -463,9 +464,10 @@ fn composeOnboardingPickerRow(
 }
 
 /// The device page as a link, the way Codex and Grok open theirs; null when
-/// the address can't be a link target or the row is too narrow for it.
+/// the address can't be a link target, its link is longer than a terminal
+/// grid reads, or the row is too narrow for it.
 fn vercelOpenLabel(buf: []u8, url: []const u8, width: u16) ?[]const u8 {
-    if (!text_utils.isLinkTarget(url)) return null;
+    if (!text_utils.isLinkTarget(url) or !vt_emulator.linkFits("id=fx-vercel-auth", url)) return null;
     const label = std.mem.print(
         buf,
         "   Open   \x1b]8;id=fx-vercel-auth;{s}\x1b\\\x1b[4mAuthorize with Vercel\x1b[24m\x1b]8;;\x1b\\",
@@ -536,17 +538,24 @@ fn composeSignInPickerRow(
         const used: u16 = @intCast(@min(display_width.visibleWidth(prefix), width));
         const remaining = width -| used;
         if (remaining > 0) {
-            try row.appendSlice(
-                alloc,
-                switch (source) {
-                    .chatgpt_subscription => "\x1b]8;id=fx-codex-auth;",
-                    .grok_subscription => "\x1b]8;id=fx-grok-auth;",
-                    .google_subscription => "\x1b]8;id=fx-google-auth;",
-                    else => unreachable,
-                },
-            );
-            try row.appendSlice(alloc, snapshot.verification_uri);
-            try row.appendSlice(alloc, "\x1b\\\x1b[4m");
+            const params: []const u8 = switch (source) {
+                .chatgpt_subscription => "id=fx-codex-auth",
+                .grok_subscription => "id=fx-grok-auth",
+                .google_subscription => "id=fx-google-auth",
+                else => unreachable,
+            };
+            // The provider's address is a link only when it can be a link
+            // target and its link fits what a terminal grid reads; otherwise
+            // the label is drawn as text.
+            const uri = snapshot.verification_uri;
+            const linked = text_utils.isLinkTarget(uri) and vt_emulator.linkFits(params, uri);
+            if (linked) {
+                try row.appendSlice(alloc, "\x1b]8;");
+                try row.appendSlice(alloc, params);
+                try row.append(alloc, ';');
+                try row.appendSlice(alloc, uri);
+                try row.appendSlice(alloc, "\x1b\\\x1b[4m");
+            }
             try row_text.appendClipped(
                 alloc,
                 &row,
@@ -558,7 +567,7 @@ fn composeSignInPickerRow(
                 },
                 remaining,
             );
-            try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
+            if (linked) try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
         }
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
@@ -1001,6 +1010,7 @@ pub fn composeFilePickerOptionRow(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
@@ -1041,6 +1051,7 @@ pub fn composePickerStatusRowWithProvider(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
@@ -1432,6 +1443,7 @@ pub fn composeSlashCompletionOptionRow(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0) return row;
 
@@ -1508,6 +1520,7 @@ fn composeSkillCompletionOptionRow(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0) return row;
 
@@ -2818,6 +2831,121 @@ test "Codex sign-in stage renders a bounded clickable authorization action" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 40);
 }
 
+test "a sign-in address too long for a terminal grid's link draws the action unlinked" {
+    const alloc = std.testing.allocator;
+    const url = "https://auth.openai.test/oauth/authorize?state=" ++ text_utils.repeat("x", vt_emulator.max_string_bytes);
+    const view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .sign_in,
+        .sign_in_source = .chatgpt_subscription,
+        .sign_in = .{
+            .state = .polling,
+            .verification_uri = url,
+        },
+    };
+    var row = try composeAuthPickerRow(alloc, view, 2, authPickerRowCount(view), 40);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "Authorize with Codex") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "\x1b]8;") == null);
+    var grid = try vt_emulator.Grid.init(alloc, 40, 1);
+    defer grid.deinit();
+    try grid.feed(row.items);
+}
+
+/// The test address `head` followed by `x` up to `len` bytes. The caller owns it.
+fn testLinkAddress(alloc: Allocator, head: []const u8, len: usize) ![]u8 {
+    const url = try alloc.alloc(u8, len);
+    @memcpy(url[0..head.len], head);
+    @memset(url[head.len..], 'x');
+    return url;
+}
+
+/// Checks a subscription's sign-in action row at 40 columns: its label shows,
+/// and its action links `want_link`, or nothing when it is null. The row
+/// goes through a grid that fails on a link it cannot read.
+fn expectSignInAction(alloc: Allocator, source: credentials.Source, url: []const u8, label: []const u8, want_link: ?[]const u8) !void {
+    var row = try composeSignInPickerRow(alloc, .{ .state = .polling, .verification_uri = url }, source, false, 0, 2, 40);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, label) != null);
+    try std.testing.expectEqual(want_link != null, std.mem.find(u8, row.items, "\x1b]8;") != null);
+    var grid = try vt_emulator.Grid.init(alloc, 40, 1);
+    defer grid.deinit();
+    try grid.feed(row.items);
+    // "  Open   " takes 9 cells, so the action starts at column 10.
+    const link_id = grid.cellAt(1, 10).?.style.hyperlink_id;
+    if (want_link) |link| {
+        try std.testing.expect(link_id != 0);
+        try std.testing.expectEqualStrings(link, grid.hyperlinkUrl(link_id).?);
+    } else {
+        try std.testing.expectEqual(@as(u32, 0), link_id);
+    }
+}
+
+test "each subscription's sign-in action links its address only while a terminal grid reads the link" {
+    const alloc = std.testing.allocator;
+    const head = "https://auth.example/oauth/authorize?state=";
+    const Provider = struct { source: credentials.Source, payload_head: []const u8, label: []const u8 };
+    for ([_]Provider{
+        // The engine reads `8;`, the parameters, `;`, and the address as one
+        // payload.
+        .{ .source = .chatgpt_subscription, .payload_head = "8;id=fx-codex-auth;", .label = "Authorize with Codex" },
+        .{ .source = .grok_subscription, .payload_head = "8;id=fx-grok-auth;", .label = "Authorize with Grok" },
+        .{ .source = .google_subscription, .payload_head = "8;id=fx-google-auth;", .label = "Continue with Google" },
+    }) |provider| {
+        const longest = vt_emulator.max_string_bytes - provider.payload_head.len;
+        const Case = struct { len: usize, linked: bool };
+        for ([_]Case{ .{ .len = longest, .linked = true }, .{ .len = longest + 1, .linked = false } }) |case| {
+            const url = try testLinkAddress(alloc, head, case.len);
+            defer alloc.free(url);
+            try expectSignInAction(alloc, provider.source, url, provider.label, if (case.linked) url else null);
+        }
+        // An address that can't be a link target draws the action unlinked,
+        // however short it is.
+        for ([_][]const u8{ head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+            try expectSignInAction(alloc, provider.source, odd, provider.label, null);
+        }
+    }
+}
+
+test "the Vercel open label links an address only while a terminal grid reads the link" {
+    const alloc = std.testing.allocator;
+    // The buffer holds every label, so only the link's own rule decides.
+    var buf: [vt_emulator.max_string_bytes + 256]u8 = undefined;
+    const head = "https://vercel.com/oauth/device?user_code=";
+    // The engine reads `8;`, the parameters, `;`, and the address as one
+    // payload.
+    const longest = vt_emulator.max_string_bytes - "8;id=fx-vercel-auth;".len;
+    const Case = struct { len: usize, linked: bool };
+    for ([_]Case{ .{ .len = longest, .linked = true }, .{ .len = longest + 1, .linked = false } }) |case| {
+        const url = try testLinkAddress(alloc, head, case.len);
+        defer alloc.free(url);
+        const label = vercelOpenLabel(&buf, url, 200);
+        try std.testing.expectEqual(case.linked, label != null);
+        if (label) |linked| {
+            var grid = try vt_emulator.Grid.init(alloc, 200, 1);
+            defer grid.deinit();
+            try grid.feed(linked);
+            // "   Open   " takes 10 cells, so the link starts at column 11.
+            const link_id = grid.cellAt(1, 11).?.style.hyperlink_id;
+            try std.testing.expect(link_id != 0);
+            try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(link_id).?);
+        }
+    }
+    // An address that can't be a link target gets no label, however short.
+    for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        try std.testing.expect(vercelOpenLabel(&buf, odd, 200) == null);
+    }
+    // The row must hold the whole label.
+    const short = head ++ "ABCD";
+    const label_width = "   Open   Authorize with Vercel".len;
+    try std.testing.expect(vercelOpenLabel(&buf, short, label_width) != null);
+    try std.testing.expect(vercelOpenLabel(&buf, short, label_width - 1) == null);
+}
+
 fn composeAuthPickerTestGrid(
     alloc: Allocator,
     view: auth_runtime.PickerView,
@@ -3118,4 +3246,29 @@ test "Google sign-in renders browser and manual callback URL entry modes" {
         try manual_grid.rowTextTrimmed(@intCast(row_index), &row);
         try std.testing.expectEqualStrings(expected, row.items);
     }
+}
+
+fn composePickerRowsAndFree(alloc: Allocator, item: file_index.SearchResult, skills: []const skill_runtime.Skill) !void {
+    var file_row = try composeFilePickerOptionRow(alloc, 3, item, true, 300);
+    file_row.deinit(alloc);
+    var status_row = try composePickerStatusRowWithProvider(alloc, .copy_stage, .model, .provider, false, true, 3, 300);
+    status_row.deinit(alloc);
+    var slash_row = try composeSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/mo", 0, true, 3, 120, 300);
+    slash_row.deinit(alloc);
+    var skill_row = try composeMixedSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/fx-test", skills, 0, true, 3, 120, 300);
+    skill_row.deinit(alloc);
+}
+
+test "picker rows that run out of memory while they grow are freed" {
+    // Rows long enough to grow more than once, so a later growth can fail
+    // after an earlier one.
+    const spans = [_]file_index.MatchSpan{ .{ .byte_start = 4, .byte_end = 5 }, .{ .byte_start = 40, .byte_end = 44 } };
+    const item: file_index.SearchResult = .{ .path = "src/" ++ text_utils.repeat("deep/", 40) ++ "main", .kind = .directory, .matched_spans = &spans };
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "fx-test-strategy",
+        .description = text_utils.repeat("coverage help ", 12),
+        .path = "/tmp/.codex/skills/fx-test-strategy",
+        .source = .global_codex,
+    }};
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composePickerRowsAndFree, .{ item, @as([]const skill_runtime.Skill, &skills) });
 }

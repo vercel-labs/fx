@@ -50,6 +50,12 @@ pub fn serverWindow(row_budget: u16) usize {
 /// Where a server's facts start: after `http`, `runs`, `file`, `status`,
 /// `protocol`, `error`.
 const fact_col: usize = 12;
+/// The indent of a list row, a choice row, and a tool row, in columns.
+const row_indent: usize = 2;
+/// The most columns a tool's name takes before its description.
+const tool_name_width: usize = 20;
+/// The column a tool's description starts at, and below which it has no room.
+const tool_description_col: usize = 24;
 
 pub const Projection = struct {
     state: menu.State = .{},
@@ -96,11 +102,11 @@ pub const Projection = struct {
     }
 
     /// The open server, found by name among all servers.
-    pub fn openRow(p: Projection) ?menu.Row {
+    fn openRow(p: Projection) ?menu.Row {
         return menu.viewOf(&p.state, p.rows, "", p.tools, &.{}).open;
     }
 
-    pub fn layout(p: Projection, r: menu.Row) menu.Layout {
+    fn layout(p: Projection, r: menu.Row) menu.Layout {
         return menu.serverLayout(r, p.tools, p.filter, menu.server_window);
     }
 
@@ -148,9 +154,10 @@ pub const Projection = struct {
 };
 
 /// The rows the panel needs, at most `budget`. `alloc` holds a confirmation's
-/// text while it is measured.
+/// text while it is measured. A panel with no columns needs none, since
+/// `composeRows` draws nothing in it.
 pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u16 {
-    if (!p.active() or budget == 0) return 0;
+    if (!p.active() or budget == 0 or width == 0) return 0;
     const wanted: usize = switch (p.state.screen) {
         .list => blk: {
             // Every server's lines, filtered or not, so typing never shrinks the list.
@@ -202,8 +209,13 @@ const ServerScreen = struct {
 /// Test builds only: how many times `Projection.addressRows` wrapped an address.
 var test_address_builds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
+/// The indent of each row of the waiting address.
+const address_indent: usize = 4;
+
+/// The columns the waiting address is wrapped to: the row after its indent,
+/// and never fewer than 16.
 fn addressWidth(width: u16) usize {
-    return @max(@as(usize, width) -| 4, 16);
+    return @max(@as(usize, width) -| address_indent, 16);
 }
 
 /// The waiting address as a row draws it (`drawnText`), cut to
@@ -219,19 +231,17 @@ fn drawnAddress(arena: Allocator, url: []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, &.{ drawn.bytes, "..." });
 }
 
+/// The waiting address's link parameters.
+const sign_in_link_params = "id=fx-mcp-sign-in";
 /// What opens the waiting address's link, before the address.
-const sign_in_link_open = "\x1b]8;id=fx-mcp-sign-in;";
-
-/// The longest address the screen links. The footer's rows go through the
-/// terminal engine, which reads an OSC payload, everything after `ESC ]`, of
-/// at most `vt_emulator.max_string_bytes`, and fails the frame on a longer one.
-const max_linked_address_bytes = vt_emulator.max_string_bytes - (sign_in_link_open.len - "\x1b]".len);
+const sign_in_link_open = "\x1b]8;" ++ sign_in_link_params ++ ";";
 
 /// Whether the screen links the waiting address: it can be a link target,
-/// and its link fits the terminal engine (`max_linked_address_bytes`), which
-/// also keeps the link on each of its rows small.
+/// and its link fits the terminal engine (`vt_emulator.linkFits`). The
+/// footer's rows go through the engine, which fails the frame on a longer
+/// link, and the check also keeps the link on each of its rows small.
 fn linksAddress(url: []const u8) bool {
-    return url.len <= max_linked_address_bytes and text_utils.isLinkTarget(url);
+    return vt_emulator.linkFits(sign_in_link_params, url) and text_utils.isLinkTarget(url);
 }
 
 /// The indent, the transcript's label, and its period.
@@ -428,14 +438,16 @@ fn loads(r: menu.Row) bool {
 
 fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool, width: u16, status_width: usize, marker_phase: i16) !Row {
     const show_source = width >= 64;
-    const name_width = nameWidth(width);
-    const status_col = statusStart(width);
+    // Below 16 columns the status has no room, and the name takes what the
+    // row has after its indent, cut with "…".
+    const name_width = @min(nameWidth(width), @as(usize, width) -| row_indent);
+    const status_col = @min(statusStart(width), width);
     const source_col = status_col + status_width + 2;
     var row: Row = .empty;
     errdefer row.deinit(alloc);
     // Like fx's other menus: gray rows, the selected one bright, no marker.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row.appendSlice(alloc, "  ");
+    try row.appendNTimes(alloc, ' ', @min(row_indent, width));
     try row_text.appendTerminalSafeSingleLine(alloc, &row, r.status.name, name_width);
     try row_text.appendSpacesToColumn(alloc, &row, status_col);
     const marker_width = if (loads(r)) try row_text.appendLoadingMarker(alloc, &row, marker_phase, status_width) else 0;
@@ -530,25 +542,16 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         var row: Row = .empty;
         errdefer row.deinit(alloc);
         try row.appendSlice(alloc, style);
-        try row.appendSlice(alloc, "  ");
+        const indent = @min(row_indent, @as(usize, width));
+        try row.appendNTimes(alloc, ' ', indent);
+        const room = @as(usize, width) - indent;
         // Remove and Reject ask on their own row, answers included: the
         // chosen one is bright, and ← → move between them.
         if (asksInPlace(p) and p.state.confirm.? == cs[at]) {
-            const answers = "   yes  no";
-            const no = p.state.answer_no;
-            try row_text.appendTerminalSafeSingleLine(alloc, &row, try question(arena, p, r, cs[at]), @as(usize, width) -| 2 -| answers.len);
-            try row.appendSlice(alloc, ui_render.reset_style);
-            try row.appendSlice(alloc, "   ");
-            try row.appendSlice(alloc, if (no) ui_render.dim_style else ui_render.selected_completion_style);
-            try row.appendSlice(alloc, "yes");
-            try row.appendSlice(alloc, ui_render.reset_style);
-            try row.appendSlice(alloc, "  ");
-            try row.appendSlice(alloc, if (no) ui_render.selected_completion_style else ui_render.dim_style);
-            try row.appendSlice(alloc, "no");
-            try row.appendSlice(alloc, ui_render.reset_style);
+            try appendInPlaceConfirmation(alloc, arena, &row, p, r, cs[at], room);
             return row;
         }
-        try row.appendSlice(alloc, cs[at].label());
+        try row_text.appendSingleLineEllipsized(alloc, &row, cs[at].label(), room);
         if (width >= 56) {
             try row_text.appendSpacesToColumn(alloc, &row, 16);
             const command = try arena.print("/mcp {s} {s}", .{ cs[at].verb(), r.status.name });
@@ -572,7 +575,12 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         const piece = s.address[after - 2];
         var row: Row = .empty;
         errdefer row.deinit(alloc);
-        try row.appendSlice(alloc, "    ");
+        try row.appendNTimes(alloc, ' ', @min(address_indent, width));
+        // Below 20 columns a piece keeps its 16 columns, wider than the row
+        // after its indent, so the row cuts it with "…", as an approval's
+        // line is cut (`drawnRow`).
+        const room = @as(usize, width) -| address_indent;
+        if (room == 0) return row;
         // One link on every row of it, so a click on any opens the whole
         // address; one the screen can't link is shown unlinked.
         const linked = linksAddress(url);
@@ -585,7 +593,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         // row, so it is drawn as it is: encoding it again as untrusted text
         // would cut it at that encoder's byte limit, which a piece that fits
         // its columns can pass with zero-width marks.
-        try row_text.appendSingleLineEllipsized(alloc, &row, piece, addressWidth(width));
+        try row_text.appendSingleLineEllipsized(alloc, &row, piece, room);
         if (linked) try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
         return row;
     }
@@ -613,14 +621,43 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
     };
     const ti = after - 2 - l.waiting;
     const tool = menu.nthTool(tools, p.filter, ti) orelse return .empty;
-    const selected = p.state.cursor == cs.len + ti;
+    return toolRow(alloc, tool, p.state.cursor == cs.len + ti, width);
+}
+
+/// The question of an in-place confirmation, then its answers, after the
+/// row's style and indent, in `room` columns. Below 12 columns the question
+/// has no room, and the row's edge cuts the answers.
+fn appendInPlaceConfirmation(alloc: Allocator, arena: Allocator, row: *Row, p: Projection, r: menu.Row, choice: menu.Choice, room: usize) !void {
+    const no = p.state.answer_no;
+    var answers: Row = .empty;
+    try answers.appendSlice(arena, "   ");
+    try answers.appendSlice(arena, if (no) ui_render.dim_style else ui_render.selected_completion_style);
+    try answers.appendSlice(arena, "yes");
+    try answers.appendSlice(arena, ui_render.reset_style);
+    try answers.appendSlice(arena, "  ");
+    try answers.appendSlice(arena, if (no) ui_render.selected_completion_style else ui_render.dim_style);
+    try answers.appendSlice(arena, "no");
+    try answers.appendSlice(arena, ui_render.reset_style);
+    const answers_width = display_width.visibleWidthIgnoringAnsi(answers.items);
+    try row_text.appendTerminalSafeSingleLine(alloc, row, try question(arena, p, r, choice), room -| answers_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    try row_text.appendClipped(alloc, row, answers.items, @intCast(@min(room, answers_width)));
+    // A cut inside an answer leaves its style open, so the row closes it as
+    // every other row does.
+    if (room < answers_width) try row.appendSlice(alloc, ui_render.reset_style);
+}
+
+/// A tool's row: its name, and its description from `tool_description_col`.
+/// Below that column the description has no room, and the name takes what
+/// the row has after its indent.
+fn toolRow(alloc: Allocator, tool: menu.Tool, selected: bool, width: u16) !Row {
     var row: Row = .empty;
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row.appendSlice(alloc, "  ");
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, 20);
-    try row_text.appendSpacesToColumn(alloc, &row, 24);
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| 24);
+    try row.appendNTimes(alloc, ' ', @min(row_indent, width));
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, @min(tool_name_width, @as(usize, width) -| row_indent));
+    try row_text.appendSpacesToColumn(alloc, &row, @min(tool_description_col, width));
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| tool_description_col);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -1905,6 +1942,30 @@ test "a frame wraps the waiting address once for all its rows" {
     }
 }
 
+test "a panel with no columns needs no rows and measures nothing" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const servers = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(60) }};
+    const approval = testApproval(&servers);
+    var signing = testStatus("signing", .idle);
+    signing.needs_login = true;
+    signing.source = .workspace;
+    const waiting_rows = [_]menu.Row{.{ .status = signing, .target = "https://mcp.example.com/mcp" }};
+    const waiting = testWaiting(&waiting_rows, "https://auth.example.com/authorize?state=" ++ text_utils.repeat("\x01", 40));
+    var list: Projection = .{ .rows = &servers };
+    menu.open(&list.state);
+    // Each has rows at 40 columns, and a confirmation or an address to measure.
+    for ([_]Projection{ approval, waiting, list }) |p| {
+        try testing.expect(try menuRowCount(testing.allocator, p, 40, 200) > 0);
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        test_address_builds = 0;
+        try testing.expectEqual(@as(u16, 0), try menuRowCount(failing.allocator(), p, 0, 200));
+        try testing.expectEqual(@as(usize, 0), failing.allocations);
+        try testing.expectEqual(@as(usize, 0), test_address_builds);
+    }
+}
+
 test "a waiting address past the size limit shows its start, ending in ..., in a few rows" {
     var proj = testStatus("proj", .idle);
     proj.needs_login = true;
@@ -1979,16 +2040,178 @@ test "an approval below 20 columns cuts each line to its row" {
     }
 }
 
+test "a waiting address below 20 columns cuts each row to the panel" {
+    // From #4653's deep review: below 20 columns each address row kept its
+    // 16-column piece after a 4-column indent, so it was wider than the
+    // panel, and the frame cut it at the edge with no marker. Now a row cuts
+    // its piece to the width after the indent, as an approval's lines are
+    // cut; `renderIn` checks that no row is wider than the panel.
+    var proj = testStatus("proj", .idle);
+    proj.needs_login = true;
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://mcp.example.com/mcp" }};
+    const urls = [_][]const u8{
+        // One the screen links, and one it can't link.
+        "https://auth.example/authorize?state=" ++ text_utils.repeat("x", 40),
+        "https://a.example/" ++ text_utils.repeat("a\u{0301}", 40) ++ "&end=1",
+    };
+    for (urls) |url| {
+        for ([_]u16{ 1, 2, 4, 5, 8, 12, 16, 19, 20 }) |width| {
+            const p = testWaiting(&rows, url);
+            const text = try renderIn(p, width, 60);
+            defer testing.allocator.free(text);
+            // Narrower rows have no room for "https" before the "…".
+            if (width < 12) continue;
+            // The first address row: below 20 columns its 16-column piece
+            // is wider than the row, so the row ends in "…".
+            const start = std.mem.find(u8, text, "\n    https") orelse return error.TestExpectedAddressRow;
+            const line_end = std.mem.findScalarPos(u8, text, start + 1, '\n') orelse text.len;
+            const line = text[start + 1 .. line_end];
+            try testing.expectEqual(width < 20, std.mem.endsWith(u8, line, "…"));
+        }
+    }
+}
+
+test "a waiting address row keeps only its indent at 1 to 4 columns, and a bare … at 5" {
+    // From #4680's deep review: the indent's clamp, the row with no room
+    // after its indent, and the row with room only for "…" had no test.
+    var proj = testStatus("proj", .idle);
+    proj.needs_login = true;
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://mcp.example.com/mcp" }};
+    const linked_url = "https://auth.example/authorize?state=" ++ text_utils.repeat("x", 40);
+    const plain_url = "https://a.example/" ++ text_utils.repeat("a\u{0301}", 40) ++ "&end=1";
+    try testing.expect(linksAddress(linked_url) and !linksAddress(plain_url));
+    for ([_][]const u8{ linked_url, plain_url }) |url| {
+        for (1..6) |w| {
+            const width: u16 = @intCast(w);
+            const p = testWaiting(&rows, url);
+            var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena_state.deinit();
+            const waiting = (try p.screen(arena_state.allocator(), rows[0], width)).layout.waiting;
+            try testing.expect(waiting > 0);
+            const count = try menuRowCount(testing.allocator, p, width, 60);
+            const drawn = try composeRows(testing.allocator, p, width, count);
+            defer {
+                for (drawn) |*row| row.deinit(testing.allocator);
+                testing.allocator.free(drawn);
+            }
+            const expected = if (width <= address_indent)
+                "    "[0..width]
+            else if (std.mem.eql(u8, url, linked_url))
+                "    " ++ sign_in_link_open ++ linked_url ++ "\x1b\\\x1b[4m…\x1b[24m\x1b]8;;\x1b\\"
+            else
+                "    …";
+            var address_rows: usize = 0;
+            for (drawn) |row| {
+                try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+                if (width <= address_indent) try testing.expect(std.mem.find(u8, row.items, sign_in_link_open) == null);
+                if (std.mem.eql(u8, row.items, expected)) address_rows += 1;
+            }
+            try testing.expectEqual(waiting, address_rows);
+        }
+    }
+}
+
+test "an in-place confirmation cut at the row's edge closes its style" {
+    // From #4720's review: a cut inside an answer left its style open at the
+    // row's end, at 6, 7, and 11 columns.
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
+    var removing: Projection = .{ .rows = &rows, .tools = .{ .ready = &.{} } };
+    menu.open(&removing.state);
+    _ = menu.press(&removing.state, .{ .rows = &rows }, .enter);
+    removing.state.cursor = 1;
+    _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
+    for ([_]bool{ false, true }) |answer_no| {
+        removing.state.answer_no = answer_no;
+        var width: u16 = 1;
+        while (width <= 40) : (width += 1) {
+            const count = try menuRowCount(testing.allocator, removing, width, 40);
+            const drawn = try composeRows(testing.allocator, removing, width, count);
+            defer {
+                for (drawn) |*row| row.deinit(testing.allocator);
+                testing.allocator.free(drawn);
+            }
+            for (drawn) |row| {
+                errdefer std.debug.print("width {d}: {s}\n", .{ width, row.items });
+                if (std.mem.findScalar(u8, row.items, 0x1b) == null) continue;
+                try testing.expect(std.mem.endsWith(u8, row.items, ui_render.reset_style));
+            }
+        }
+    }
+}
+
+test "every row of the list and of a server's screen fits a narrow panel, its text cut with …" {
+    // From FXC-3391: below 8 columns a server screen's choice rows kept their
+    // indent and label, below 16 a list row kept its name column, and below
+    // 24 a tool row kept its name column, so each was wider than the panel
+    // and the frame cut it at the edge with no "…". `renderIn` checks that no
+    // row is wider than the panel.
+    var gh = testStatus("github", .ready);
+    gh.signed_in = true;
+    gh.tools = 2;
+    var docs = testStatus("project-docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    var pack = testStatus("pack-server", .ready);
+    pack.source = .mod;
+    pack.mod_name = "pack";
+    const list_rows = [_]menu.Row{ .{ .status = gh }, .{ .status = testStatus("slow-server", .connecting) }, .{ .status = docs }, .{ .status = pack } };
+    var list: Projection = .{ .rows = &list_rows, .notes = 1 };
+    menu.open(&list.state);
+
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
+    const tools = [_]menu.Tool{ .{ .name = "create_issue", .description = "Create a new issue." }, .{ .name = "search_code", .description = "Search for code." } };
+    var screen: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&screen.state);
+    _ = menu.press(&screen.state, .{ .rows = &rows }, .enter);
+    // Remove asks on its own row.
+    var removing = screen;
+    removing.state.cursor = 1;
+    _ = menu.press(&removing.state, .{ .rows = &rows, .open = rows[0], .layout = removing.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Choice.remove, removing.state.confirm.?);
+    var answer_no = removing;
+    answer_no.state.answer_no = true;
+
+    var width: u16 = 1;
+    while (width <= 90) : (width += 1) {
+        for ([_]Projection{ list, screen, removing, answer_no }) |p| {
+            const text = try renderIn(p, width, 40);
+            testing.allocator.free(text);
+        }
+    }
+
+    const narrow_list = try renderIn(list, 10, 40);
+    defer testing.allocator.free(narrow_list);
+    try testing.expect(std.mem.find(u8, narrow_list, "\n  project…\n") != null);
+    const narrow_screen = try renderIn(screen, 6, 40);
+    defer testing.allocator.free(narrow_screen);
+    for ([_][]const u8{ "\n  Log…\n", "\n  Rem…\n", "\n  cre…\n" }) |row| try testing.expect(std.mem.find(u8, narrow_screen, row) != null);
+    // Too narrow for the question, the answers are cut at the row's edge.
+    const narrow_question = try renderIn(removing, 8, 40);
+    defer testing.allocator.free(narrow_question);
+    try testing.expect(std.mem.find(u8, narrow_question, "\n     yes\n") != null);
+    const question_fits = try renderIn(removing, 14, 40);
+    defer testing.allocator.free(question_fits);
+    try testing.expect(std.mem.find(u8, question_fits, "\n  R…   yes  no\n") != null);
+}
+
 test "the screen links a waiting address only as long as the terminal engine reads its link" {
     var linear = testStatus("linear", .idle);
     linear.needs_login = true;
     const rows = [_]menu.Row{.{ .status = linear, .target = "https://mcp.linear.app/mcp" }};
     const head = "https://linear.app/oauth/authorize?state=";
+    // The engine reads `8;`, the parameters, `;`, and the address as one
+    // payload.
+    const longest = vt_emulator.max_string_bytes - "8;id=fx-mcp-sign-in;".len;
     const Case = struct { len: usize, linked: bool };
     for ([_]Case{
-        .{ .len = max_linked_address_bytes, .linked = true },
+        .{ .len = longest, .linked = true },
         // One byte more and the engine would fail the frame on the link.
-        .{ .len = max_linked_address_bytes + 1, .linked = false },
+        .{ .len = longest + 1, .linked = false },
         .{ .len = 180_000, .linked = false },
     }) |case| {
         const url = try testRepeated(head, "a", case.len - head.len);

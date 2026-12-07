@@ -477,7 +477,7 @@ pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch
     switch (result) {
         .broken => |*broken| {
             try themes.writeBroken(&message.writer, broken);
-            try message.writer.writeAll("; fix the file, or use another theme)");
+            try message.writer.print("; fx theme check {s} says where, or use another theme)", .{value.named});
         },
         else => {
             var list = try themes.scanProfile(alloc);
@@ -488,6 +488,30 @@ pub fn checkThemeValue(alloc: Allocator, patch: settings_store.UserSettingsPatch
         },
     }
     return try message.toOwnedSlice();
+}
+
+/// What `fx config set theme` says after it saves a theme whose files hold
+/// keys fx ignores, or null when they hold none. The caller owns the message.
+pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !?[]u8 {
+    const raw = patch.theme orelse return null;
+    const value = themes.parseValue(raw) orelse return null;
+    if (value != .named) return null;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const files = switch (try themes.checkName(arena_state.allocator(), value.named)) {
+        .files => |files| files,
+        .missing, .shipped, .in_two_mods => return null,
+    };
+    // A sibling for the other mode that does not load leaves that mode
+    // with fx's own colors.
+    for (files) |*file| {
+        if (file.loads()) continue;
+        return try alloc.print("{s} is saved, but {f} does not load, so a terminal in its mode shows fx's own colors · fx theme check {s} says where", .{ value.named, text_utils.terminalSafe(file.file), value.named });
+    }
+    var ignored: usize = 0;
+    for (files) |file| ignored += file.report.warningCount();
+    if (ignored == 0) return null;
+    return try alloc.print("{s} loads, but fx ignores {d} of its keys · fx theme check {s} names them", .{ value.named, ignored, value.named });
 }
 
 pub fn formatWriteProblem(alloc: Allocator, key: []const u8, value: ?[]const u8, problem: WriteProblem, via: []const u8) ![]u8 {
@@ -741,7 +765,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
     if (eql(u8, key, "theme")) {
-        if (startup_state.themeEnvOverride()) |value| return string(value);
+        if (themes.envOverride()) |value| return string(value);
         return if (state.theme) |value| string(value) else .none;
     }
     if (eql(u8, key, "ultrafast_mode")) return boolean(state.ultrafast_mode);

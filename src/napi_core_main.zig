@@ -942,6 +942,19 @@ fn stringArg(env: c.napi_env, value: c.napi_value, alloc: Allocator, max_len: us
     return bytes[0..written];
 }
 
+/// `text` by `io_mod.overrideText`: trimmed, or null when it is blank. Takes
+/// `text`; the caller owns the result.
+fn ownedOverrideText(alloc: Allocator, text: ?[]u8) error{OutOfMemory}!?[]u8 {
+    const owned = text orelse return null;
+    const kept = io_mod.overrideText(owned) orelse {
+        alloc.free(owned);
+        return null;
+    };
+    if (kept.len == owned.len) return owned;
+    defer alloc.free(owned);
+    return try alloc.dupe(u8, kept);
+}
+
 fn getNamedString(
     env: c.napi_env,
     object: c.napi_value,
@@ -1055,11 +1068,12 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     // The host authorizes every provider but Gateway, which needs its API key.
     const host_authorized = if (provider) |value| value != .gateway else false;
     if (api_key == null and !host_authorized) return error.InvalidApiKey;
-    const model = getNamedString(env, options, "model", alloc, max_model_bytes) catch |err| switch (err) {
+    // Read as the WebAssembly core reads FX_MODEL: trimmed, and blank is unset.
+    const model = try ownedOverrideText(alloc, getNamedString(env, options, "model", alloc, max_model_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidModel,
-    };
+    });
     errdefer if (model) |value| alloc.free(value);
     const effort = getNamedString(env, options, "effort", alloc, max_effort_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,

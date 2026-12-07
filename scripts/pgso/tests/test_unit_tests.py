@@ -241,6 +241,31 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertNotIn("\x1b", stdout)
         self.assertNotIn("\u202e", stdout)
 
+    def test_the_retry_warning_shows_the_first_error_escaped_when_no_test_name_was_read(self) -> None:
+        # The deep review of #4661: with no failed test names, the warning
+        # shows the first run's error, which names outside text, such as a
+        # path, and this branch had no test.
+        from unittest import mock
+
+        runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(unit_tests, "_run_once", run_once), contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+
+        self.assertTrue(summary["retried"])
+        self.assertEqual([], summary["first_attempt"]["failed_tests"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::fx-test\\x1b[2J ended\\x0aearly \\u202epath ##\\x5badd-mask]x"], warnings)
+        for raw in ("\x1b", "\u202e"):
+            self.assertNotIn(raw, stdout.getvalue())
+
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
         binary = self.write_executable(

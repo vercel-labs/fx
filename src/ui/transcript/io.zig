@@ -28,6 +28,9 @@ pub fn enableShadowVt(shell: anytype, alloc: Allocator) !void {
     // The render oracle needs committed cells, not deferred sync state.
     grid.defer_sync_updates = false;
     grid.autowrap = false;
+    // The transcript's own bytes can hold a link or a mark flood past the
+    // engine's limits, as a terminal shows them, so the shadow drops them.
+    grid.over_limit = .drop;
     shell.shadow_vt = grid;
     shell.shadow_vt_alloc = alloc;
 }
@@ -941,4 +944,21 @@ test "owed bytes drain without a frame, and the loop watches the terminal only w
     var wire: [1]u8 = undefined;
     _ = try file.readPositionalAll(std.testing.io, &wire, 0);
     try std.testing.expectEqual(@as(u8, 0x07), wire[0]);
+}
+
+test "the shadow terminal reads past a link or a mark flood longer than the engine reads" {
+    // From #4644's deep review: the shadow reads every byte the transcript
+    // writes, and failed on such a link or flood.
+    const Shell = struct {
+        layout: struct { cols: u16 = 20, rows: u16 = 2 } = .{},
+        shadow_vt: ?*vt_emulator.Grid = null,
+        shadow_vt_alloc: ?Allocator = null,
+    };
+    var shell: Shell = .{};
+    try enableShadowVt(&shell, std.testing.allocator);
+    defer disableShadowVt(&shell);
+    const link_target: [vt_emulator.max_string_bytes]u8 = @splat('x');
+    try shell.shadow_vt.?.feed("a\x1b]8;;https://example.com/" ++ link_target ++ "\x1b\\b\x1b]8;;\x1b\\e");
+    for (0..40) |_| try shell.shadow_vt.?.feed("\u{0301}");
+    try shell.shadow_vt.?.feed("f");
 }

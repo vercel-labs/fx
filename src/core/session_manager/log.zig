@@ -349,6 +349,9 @@ pub const Log = struct {
     /// A failed write leaves the log down: the next open repairs the tail.
     pub fn append(log: *Log, batch: []const u8, line_count: u64) AppendError!void {
         if (log.status != .open or log.access != .read_write) return error.NotWritable;
+        // The batch's last seq is `next_seq - 1`, so a sum that fits keeps
+        // it at most `schema.max_seq`: past it, a reader would refuse the log.
+        const next_seq = std.math.add(u64, log.next_seq, line_count) catch return error.NotWritable;
         std.debug.assert(batch.len > 0 and batch[batch.len - 1] == '\n');
         if (builtin.optimize.runtimeSafety()) std.debug.assert(log.seqsMatch(batch, line_count));
         const traced = if (hooks) log.hook.tracer != null else false;
@@ -361,7 +364,7 @@ pub const Log = struct {
             };
         }
         log.end += batch.len;
-        log.next_seq += line_count;
+        log.next_seq = next_seq;
     }
 
     /// A durability point: every line appended so far survives a crash. Kept
@@ -850,6 +853,30 @@ fn appendItems(log: *Log, count: u64) !void {
     var i: u64 = 0;
     while (i < count) : (i += 1) try frameOne(&batch, log.next_seq + i, .item, ",\"turn\":1");
     try log.append(batch.items, count);
+}
+
+test "append refuses a line past the largest seq a reader accepts, and does not crash (R3.1)" {
+    var t = TestLog.init(1);
+    defer t.deinit();
+    const s = t.storageFor();
+    var log = try Log.create(s, t.dir(), "log.jsonl", .{});
+    defer log.close();
+    log.next_seq = schema.max_seq;
+    // Framed with a fixed time: `frameOne` derives the time from the seq.
+    const Items = struct {
+        fn append(l: *Log, count: u64) !void {
+            var batch: std.ArrayList(u8) = .empty;
+            defer batch.deinit(testing.allocator);
+            var i: u64 = 0;
+            while (i < count) : (i += 1) try appendLine(testing.allocator, &batch, l.next_seq +| i, 1000, .item, ",\"turn\":1");
+            try l.append(batch.items, count);
+        }
+    };
+    try testing.expectError(error.NotWritable, Items.append(&log, 2));
+    try Items.append(&log, 1);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), log.next_seq);
+    try testing.expectError(error.NotWritable, Items.append(&log, 1));
+    try log.sync();
 }
 
 test "append, sync and reopen continue the seq" {

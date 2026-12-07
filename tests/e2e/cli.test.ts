@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:net";
 import {
   chmodSync,
@@ -555,7 +556,7 @@ Options:
   --config <key=value>           Override a setting for this request, with the keys fx config set takes; repeatable
   --no-save                      Do not save the session; incompatible with --resume
   --no-color                     Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off
-  --resume <last|<id>|<folder>>  Continue the last session, a session by id, or a session's folder
+  --resume <last|<id>|<folder>>  Continue the last session, a session by id, or a session's folder, in the folder that session last worked in
   --                             Treat every following argument as prompt text
 
 The prompt may be passed as arguments or piped on stdin when no prompt args are given.
@@ -2146,6 +2147,143 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
+    "fx doctor --fix whose terminal closes just before its session check exits 129 and removes nothing",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-doctor-pty-fix-held-")));
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const path = new URL(request.url).pathname;
+          if (path === "/models") return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      const held = join(home, "doctor-sessions-held");
+      const release = join(home, "doctor-sessions-release");
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const orphans = writeOrphanFolders(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["doctor", "--fix"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: untilChangeWithin(home, () => existsSync(held), 10_000, "doctor to hold before its session check"),
+          // Doctor goes on the moment the terminal is closed, before the
+          // stdout watch's next look, so only doctor's own look sees it.
+          onPtyClosed: () => writeFileSync(release, ""),
+          env: {
+            ...localVercelEnv(home, base),
+            AI_GATEWAY_API_KEY: undefined,
+            FX_TEST_DOCTOR_DEADLINE_MS: "60000",
+            FX_TEST_DOCTOR_SESSIONS_HELD: held,
+            FX_TEST_DOCTOR_SESSIONS_RELEASE: release,
+          },
+        });
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(held)).toBe(true);
+        for (const dir of orphans) expect(existsSync(dir)).toBe(true);
+      } finally {
+        writeFileSync(release, "");
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * Turns Google on and saves a Google AI Ultra plan sign-in whose refresh
+   * token is `refresh`, as `fx login google` saves it with the keychain off.
+   * Returns the sign-in's path.
+   */
+  function writeGoogleLogin(home: string, refresh: string): string {
+    turnOnGoogle(home);
+    const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const nowS = Math.floor(Date.now() / 1000);
+    const sub = "10769150350006150715113082367";
+    const path = join(home, ".fx", "google-auth.json");
+    writeFileSync(path, JSON.stringify({
+      schema_version: 1,
+      active_account_sub: sub,
+      accounts: {
+        [sub]: {
+          subject: sub,
+          email: "user@example.com",
+          client_id: "test-client",
+          refresh_token: refresh,
+          refresh_token_expires_at_s: nowS + 86400,
+          access_token: "ya29.google-access",
+          access_token_expires_at_s: nowS + 3600,
+          dpop_private_key: privateKey.export({ format: "jwk" }).d,
+          granted_scopes: ["https://www.googleapis.com/auth/generative-language.peruserquota"],
+        },
+      },
+    }) + "\n", { mode: 0o600 });
+    return path;
+  }
+
+  // As `fx logout codex` above: each revocation is refused the moment the
+  // terminal closes, inside the stdout watch's poll interval.
+  for (const { what, argv, heldPath, setup, login, kept, token } of [
+    {
+      what: "fx logout grok",
+      argv: ["logout", "grok"],
+      heldPath: "/revoke",
+      setup: (home: string, _base: string) => writeGrokLogin(home),
+      login: "grok-auth.json",
+      kept: "grok-revocations.json",
+      token: "grok-refresh",
+    },
+    {
+      what: "fx logout",
+      argv: ["logout"],
+      heldPath: "/.well-known/openid-configuration",
+      setup: (home: string, base: string) => writeSeededFxAuth(home, "team_old", base),
+      login: "auth.json",
+      kept: "auth-revocations.json",
+      token: "seeded-refresh-token",
+    },
+    {
+      what: "fx logout google --disconnect",
+      argv: ["logout", "google", "--disconnect"],
+      heldPath: "/revoke",
+      setup: (home: string, _base: string) => {
+        writeGoogleLogin(home, "1//google-race-refresh");
+      },
+      login: "google-auth.json",
+      kept: "google-revocations.json",
+      token: "1//google-race-refresh",
+    },
+  ]) {
+    test.skipIf(!Bun.which("python3"))(
+      `${what} whose terminal closes just before its revocation is refused exits 129 quietly and keeps the sign-out`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-pty-500-race-")));
+        try {
+          const paths = await expectQuietExitWhileHeld({
+            argv,
+            cwd: home,
+            heldPath,
+            setup: (base) => setup(home, base),
+            answerOnClose: () => new Response("boom", { status: 500 }),
+            env: (base) => ({ ...localVercelEnv(home, base), ...localSubscriptionEnv(home, base), AI_GATEWAY_API_KEY: undefined }),
+          });
+          expect(paths).toEqual([heldPath]);
+          expect(existsSync(join(home, ".fx", login))).toBe(false);
+          expect(readFileSync(join(home, ".fx", kept), "utf8")).toContain(token);
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test.skipIf(!Bun.which("python3"))(
     "fx teams whose terminal closes while the team list hangs exits 129 and keeps the old team",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-list-hangup-")));
@@ -2187,6 +2325,62 @@ describe("cli: closed terminal", () => {
         expect(first).toBe("team list");
         expect(await run).toEqual({ status: 129, stderr: "" });
         // No team was checked after the hang-up.
+        expect(modelRequests).toBe(0);
+        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx teams whose terminal closes just before its team list returns exits 129 and checks no team",
+    async () => {
+      // The watch looks at stdout every 50 ms; the list here returns the
+      // moment the terminal is closed, inside that interval. Before, fx then
+      // sent the teams' checks, since only the watch's flag stopped them.
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-teams-pty-list-race-")));
+      const held = settleable();
+      const listAsked = settleable();
+      let modelRequests = 0;
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/v2/teams") {
+            listAsked.settle();
+            await held.promise;
+            return Response.json({ teams: [{ id: "team_new", slug: "team-new", name: "Team New" }] });
+          }
+          if (url.pathname === "/models") {
+            modelRequests += 1;
+            return Response.json({ data: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededFxAuth(home, "team_old", base);
+        const before = profileFiles(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["teams"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: listAsked.promise,
+          onPtyClosed: () => held.settle(),
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([listAsked.promise.then(() => "team list"), run.then(() => "exit")]);
+        expect(first).toBe("team list");
+        expect(await run).toEqual({ status: 129, stderr: "" });
         expect(modelRequests).toBe(0);
         const { "auth.lock": _lock, ...after } = profileFiles(home);
         expect(after).toEqual(before);
@@ -2650,6 +2844,120 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  /**
+   * Runs `fx <argv>` on a terminal that is fx's controlling terminal, as a
+   * shell window's is, against a local fake whose first `/revoke` waits, and
+   * closes the window while it waits: the kernel's SIGHUP ends fx at once,
+   * before it can tell anything. Then runs `fx <argv>` again on a working
+   * terminal against the same fake, which confirms each revocation. `setup`
+   * writes the kept sign-outs and returns the record's path.
+   */
+  async function closeWindowWhileRevokeHeldThenRunAgain(opts: {
+    argv: string[];
+    cwd: string;
+    setup: (base: string) => string;
+    env: (base: string) => Record<string, string | undefined>;
+  }) {
+    const asked = settleable();
+    const held = settleable();
+    let revocations = 0;
+    const fake = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        if (new URL(request.url).pathname !== "/revoke") return new Response("not found", { status: 404 });
+        revocations += 1;
+        if (revocations === 1) {
+          // The first revocation waits while the window closes.
+          asked.settle();
+          await held.promise;
+        }
+        return new Response("", { status: 200 });
+      },
+    });
+    const base = `http://127.0.0.1:${fake.port}`;
+    try {
+      const record = opts.setup(base);
+      const closed = await runInPty({
+        mode: "wait_needle",
+        argv: opts.argv,
+        cwd: opts.cwd,
+        needle: "NEVER-PRINTED",
+        stdinDevNull: true,
+        closeWhen: asked.promise,
+        controllingTerminal: true,
+        env: opts.env(base),
+      });
+      const afterClose = JSON.parse(readFileSync(record, "utf8"));
+      held.settle();
+      const again = await runInPty({ mode: "open", argv: opts.argv, cwd: opts.cwd, stdinDevNull: true, env: opts.env(base) });
+      return { closed, afterClose, again, revocations, recordLeft: existsSync(record) };
+    } finally {
+      held.settle();
+      fake.stop(true);
+    }
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout that a closed window's SIGHUP ends while a kept sign-out's revocation hangs keeps the dropped count for the next logout to tell once",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-ctty-kept-")));
+      try {
+        const run = await closeWindowWhileRevokeHeldThenRunAgain({
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          setup: (base) => writeKeptMcpSignOut(home, base, 2),
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        // Killed by SIGHUP: the shell's 128 + 1, with nothing said.
+        expect(run.closed).toEqual({ status: 129, stderr: "" });
+        expect(run.afterClose.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-mcp-refresh"]);
+        // fx died before it told the person, so the record still counts them.
+        expect(run.afterClose.dropped).toBe(2);
+        expect(run.again).toEqual({
+          status: 0,
+          stderr: "fx: 2 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n",
+        });
+        // The kept sign-out went again, and nothing is left to tell.
+        expect(run.revocations).toBe(2);
+        expect(run.recordLeft).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const [provider, label, file] of [["codex", "Codex", "chatgpt-revocations.json"], ["grok", "Grok", "grok-revocations.json"]] as const) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx logout ${provider} that a closed window's SIGHUP ends while a kept sign-out's revocation hangs keeps the dropped count for the next logout to tell once`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), `fx-logout-${provider}-ctty-kept-`)));
+        try {
+          const run = await closeWindowWhileRevokeHeldThenRunAgain({
+            argv: ["logout", provider],
+            cwd: home,
+            setup: () => writeKeptSignOuts(home, file, { refresh_token: `kept-${provider}-refresh` }, 2),
+            env: (base) => localSubscriptionEnv(home, base),
+          });
+          expect(run.closed).toEqual({ status: 129, stderr: "" });
+          expect(run.afterClose.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual([`kept-${provider}-refresh`]);
+          expect(run.afterClose.dropped).toBe(2);
+          expect(run.again).toEqual({
+            status: 0,
+            stderr: `fx: 2 earlier ${label} sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n`,
+          });
+          expect(run.revocations).toBe(2);
+          expect(run.recordLeft).toBe(false);
+        } finally {
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   // The watch looks at stdout every 50 ms. In each test below the held request
   // answers the moment the terminal closes, inside that interval: before the
   // fix, fx took the normal path, wrote to stderr, and lost the dropped count.
@@ -2960,6 +3268,518 @@ describe("cli: closed terminal", () => {
         if (process.platform === "darwin") expect(looks(lines.slice(0, retried)).length).toBeGreaterThan(0);
         expect(looks(lines.slice(retried + 1))).toEqual([]);
       } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  /**
+   * A Vercel issuer for `fx login vercel`: discovery, a device code, a token
+   * poll that grants a login at once, and a one-team list. The first request
+   * to `heldPath` waits; with `answerOnClose` it gets that answer the moment
+   * the terminal closes, else it waits until the test ends.
+   */
+  function startHeldVercelSignIn(heldPath: string, answerOnClose?: () => Response) {
+    const asked = settleable();
+    const closed = settleable();
+    const paths: string[] = [];
+    let held = false;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        paths.push(path);
+        const base = `http://127.0.0.1:${server.port}`;
+        if (path === heldPath && !held) {
+          held = true;
+          // The request waits while the terminal closes.
+          asked.settle();
+          await closed.promise;
+          if (answerOnClose) return answerOnClose();
+        }
+        if (path === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: base,
+            device_authorization_endpoint: `${base}/oauth/device`,
+            token_endpoint: `${base}/oauth/token`,
+            revocation_endpoint: `${base}/oauth/revoke`,
+          });
+        }
+        if (path === "/oauth/device") {
+          return Response.json({
+            device_code: "device-code",
+            user_code: "TEST-CODE",
+            verification_uri: `${base}/verify`,
+            verification_uri_complete: `${base}/verify?code=TEST-CODE`,
+            expires_in: 300,
+            interval: 1,
+          });
+        }
+        if (path === "/oauth/token") {
+          return Response.json({
+            access_token: "granted-access",
+            refresh_token: "granted-refresh",
+            expires_in: 3600,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+          });
+        }
+        if (path === "/v2/teams") return Response.json({ teams: [{ id: "team_new", slug: "new-team", name: "New Team" }] });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    return {
+      base: `http://127.0.0.1:${server.port}`,
+      paths,
+      asked: asked.promise,
+      answerOnClose: answerOnClose ? () => closed.settle() : undefined,
+      stop: () => {
+        closed.settle();
+        server.stop(true);
+      },
+    };
+  }
+
+  /**
+   * Runs `fx login vercel` on a terminal against `issuer`, closes the
+   * terminal once its held request arrives, and expects a quiet 129.
+   */
+  async function expectQuietVercelSignInHangUp(home: string, issuer: ReturnType<typeof startHeldVercelSignIn>): Promise<void> {
+    const run = runInPty({
+      mode: "wait_needle",
+      argv: ["login", "vercel"],
+      cwd: home,
+      needle: "NEVER-PRINTED",
+      stdinDevNull: true,
+      closeWhen: issuer.asked,
+      onPtyClosed: issuer.answerOnClose,
+      env: { ...localVercelEnv(home, issuer.base), AI_GATEWAY_API_KEY: undefined, FX_OAUTH_CLIENT_ID: "test-client" },
+    });
+    const first = await Promise.race([issuer.asked.then(() => "held"), run.then(() => "exit")]);
+    expect(first).toBe("held");
+    expect(await run).toEqual({ status: 129, stderr: "" });
+  }
+
+  const deviceSignInPaths = ["/.well-known/openid-configuration", "/oauth/device"];
+  for (const { what, heldPath, paths } of [
+    { what: "its device code request", heldPath: "/oauth/device", paths: deviceSignInPaths },
+    { what: "a token poll", heldPath: "/oauth/token", paths: [...deviceSignInPaths, "/oauth/token"] },
+  ]) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx login vercel whose terminal closes while ${what} hangs exits 129 and saves nothing`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-vercel-pty-hangup-")));
+        const issuer = startHeldVercelSignIn(heldPath);
+        try {
+          await expectQuietVercelSignInHangUp(home, issuer);
+          // The watch stopped the request in flight; nothing came after it.
+          expect(issuer.paths).toEqual(paths);
+          expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+          // No login was granted, so none is kept to revoke.
+          expect(existsSync(join(home, ".fx", "auth-revocations.json"))).toBe(false);
+        } finally {
+          issuer.stop();
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const { what, answerOnClose } of [
+    { what: "while its team list hangs", answerOnClose: undefined },
+    { what: "just before its team list fails", answerOnClose: () => new Response("boom", { status: 500 }) },
+  ]) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx login vercel whose terminal closes ${what} after the grant exits 129 and keeps the login to revoke`,
+      async () => {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-vercel-pty-teams-")));
+        const issuer = startHeldVercelSignIn("/v2/teams", answerOnClose);
+        try {
+          await expectQuietVercelSignInHangUp(home, issuer);
+          expect(issuer.paths).toEqual([...deviceSignInPaths, "/oauth/token", "/v2/teams"]);
+          // No partial sign-in is saved; the granted login stays kept for the
+          // next fx login, fx logout, or start to revoke.
+          expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+          expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("granted-refresh");
+        } finally {
+          issuer.stop();
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  /**
+   * Runs `fx login <provider>` on a terminal whose browser, an `open` and an
+   * `xdg-open` that log the address, follows the sign-in page back to fx.
+   * The code exchange waits, and fails the moment the terminal closes, inside
+   * the stdout watch's poll interval. Returns the paths the fake was asked for.
+   */
+  async function expectQuietExitWhenBrowserSignInFailsAtHangUp(
+    provider: string,
+    home: string,
+    env: (base: string) => Record<string, string | undefined>,
+  ): Promise<string[]> {
+    const asked = settleable();
+    const closed = settleable();
+    const paths: string[] = [];
+    const fake = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        paths.push(url.pathname);
+        if (url.pathname.endsWith("/authorize") || url.pathname.endsWith("/auth")) {
+          const callback = new URL(url.searchParams.get("redirect_uri")!);
+          callback.hostname = "127.0.0.1";
+          callback.searchParams.set("code", "browser-code");
+          callback.searchParams.set("state", url.searchParams.get("state")!);
+          return Response.redirect(callback.toString(), 302);
+        }
+        if (url.pathname === "/token") {
+          asked.settle();
+          await closed.promise;
+          return new Response("boom", { status: 500 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const base = `http://127.0.0.1:${fake.port}`;
+    const bin = join(home, "opener-bin");
+    mkdirSync(bin, { recursive: true });
+    const opened = join(home, "opened.log");
+    for (const name of ["open", "xdg-open"]) {
+      writeFileSync(join(bin, name), `#!/bin/sh\nprintf '%s\\n' "$1" >> '${opened}'\nexit 0\n`);
+      chmodSync(join(bin, name), 0o700);
+    }
+    try {
+      const run = runInPty({
+        mode: "wait_needle",
+        argv: ["login", provider],
+        cwd: home,
+        needle: "NEVER-PRINTED",
+        stdinDevNull: true,
+        closeWhen: asked.promise,
+        onPtyClosed: () => closed.settle(),
+        env: { ...env(base), PATH: `${bin}:${process.env.PATH ?? ""}`, FX_NO_OPEN_BROWSER: undefined },
+      });
+      const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
+      await untilChangeWithin(home, openedLine, 6000, `fx to open the ${provider} sign-in page`);
+      // The browser follows the page to fx's callback; its answer can wait.
+      fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
+      const first = await Promise.race([asked.promise.then(() => "exchange"), run.then(() => "exit")]);
+      expect(first).toBe("exchange");
+      expect(await run).toEqual({ status: 129, stderr: "" });
+      return paths;
+    } finally {
+      closed.settle();
+      fake.stop(true);
+    }
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx login codex whose terminal closes just before its code exchange fails exits 129 quietly",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-codex-pty-exchange-race-")));
+      try {
+        const paths = await expectQuietExitWhenBrowserSignInFailsAtHangUp("codex", home, (base) => localSubscriptionEnv(home, base));
+        expect(paths.filter((path) => path === "/token")).toEqual(["/token"]);
+        expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx login google whose terminal closes just before its code exchange fails exits 129 quietly",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-google-pty-exchange-race-")));
+      try {
+        turnOnGoogle(home);
+        const paths = await expectQuietExitWhenBrowserSignInFailsAtHangUp("google", home, (base) => ({
+          ...localSubscriptionEnv(home, base),
+          FX_TEST_GOOGLE_AUTH_URL: `${base}/o/oauth2/v2/auth`,
+          FX_TEST_GOOGLE_TOKEN_URL: `${base}/token`,
+          FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+          FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+        }));
+        expect(paths.filter((path) => path === "/token")).toEqual(["/token"]);
+        expect(existsSync(join(home, ".fx", "google-auth.json"))).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx slack refresh whose terminal closes while its token rotation is in flight saves the rotated token and exits 129 quietly",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-slack-pty-refresh-")));
+      const asked = settleable();
+      const closed = settleable();
+      const paths: string[] = [];
+      const fake = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/api/slack/install/config") {
+            return Response.json({ client_id: "123.456", app_id: "AFX", team_id: "TVERCEL", scope: "app_mentions:read", redirect_uri: "https://fx.sh/api/slack/oauth/callback" });
+          }
+          if (path === "/api/oauth.v2.access") {
+            // Slack has rotated the refresh token once it got this request,
+            // so its answer comes after the terminal closed, and fx saves it.
+            asked.settle();
+            await closed.promise;
+            return Response.json({ ok: true, access_token: "xoxb-rotated-access", refresh_token: "xoxe-rotated-refresh", expires_in: 43200 });
+          }
+          if (path === "/api/auth.test") return Response.json({ ok: true, team_id: "TVERCEL", user_id: "WBOT", bot_id: "BBOT" });
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${fake.port}`;
+      try {
+        const slackDir = join(home, ".fx", "slack");
+        mkdirSync(slackDir, { recursive: true, mode: 0o700 });
+        chmodSync(join(home, ".fx"), 0o700);
+        chmodSync(slackDir, 0o700);
+        const installation = join(slackDir, "installation.json");
+        writeFileSync(installation, JSON.stringify({
+          version: 1,
+          bridge_origin: base,
+          client_id: "123.456",
+          app_id: "AFX",
+          team_id: "TVERCEL",
+          bot_user_id: "WBOT",
+          bot_id: "BBOT",
+          installed_by: "UINSTALLER",
+          scope: "app_mentions:read",
+          access_token: "xoxb-old-access",
+          refresh_token: "xoxe-old-refresh",
+          expires_at_ms: Date.now() - 10_000,
+          refresh_expires_at_ms: Date.now() + 86_400_000,
+        }), { mode: 0o600 });
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["slack", "refresh"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: asked.promise,
+          onPtyClosed: () => closed.settle(),
+          env: { ...localSubscriptionEnv(home, base), FX_TEST_SLACK_ORIGIN: base },
+        });
+        const first = await Promise.race([asked.promise.then(() => "rotation"), run.then(() => "exit")]);
+        expect(first).toBe("rotation");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // The rotation and the identity check after it ran to their end.
+        expect(paths).toEqual(["/api/slack/install/config", "/api/oauth.v2.access", "/api/auth.test"]);
+        expect(JSON.parse(readFileSync(installation, "utf8"))).toMatchObject({ access_token: "xoxb-rotated-access", refresh_token: "xoxe-rotated-refresh" });
+      } finally {
+        closed.settle();
+        fake.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx logout google --disconnect whose terminal closes while its revocation hangs exits 129 and keeps the sign-out",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-google-disconnect-pty-")));
+      try {
+        const auth = writeGoogleLogin(home, "1//google-disconnect-refresh");
+        const paths = await expectQuietExitWhileHeld({
+          argv: ["logout", "google", "--disconnect"],
+          cwd: home,
+          heldPath: "/revoke",
+          env: (base) => localSubscriptionEnv(home, base),
+        });
+        expect(paths).toEqual(["/revoke"]);
+        // The session goes first; its unconfirmed revocation stays kept.
+        expect(existsSync(auth)).toBe(false);
+        expect(readFileSync(join(home, ".fx", "google-revocations.json"), "utf8")).toContain("1//google-disconnect-refresh");
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  for (const { verb, argv, env } of [
+    { verb: "login", argv: (_base: string) => ["mcp", "login", "fixture"], env: {} },
+    // `add` signs in to the new server only when it can open a browser.
+    { verb: "add", argv: (base: string) => ["mcp", "add", "fresh", `${base}/fresh/mcp`], env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined } },
+  ]) {
+    test.skipIf(!Bun.which("python3"))(
+      `fx mcp ${verb} whose terminal closes while a kept sign-out's revocation hangs exits 129 before it signs in`,
+      async () => {
+        // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+        const home = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-${verb}-pty-kept-`)));
+        const asked = settleable();
+        const held = settleable();
+        const paths: string[] = [];
+        const fake = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          async fetch(request) {
+            const path = new URL(request.url).pathname;
+            paths.push(path);
+            if (path === "/revoke") {
+              asked.settle();
+              await held.promise;
+            }
+            // The new server needs a login.
+            if (path === "/fresh/mcp") return new Response("", { status: 401, headers: { "www-authenticate": "Bearer" } });
+            return new Response("not found", { status: 404 });
+          },
+        });
+        const base = `http://127.0.0.1:${fake.port}`;
+        try {
+          const kept = writeKeptMcpSignOut(home, base, 2);
+          const run = runInPty({
+            mode: "wait_needle",
+            argv: argv(base),
+            cwd: home,
+            needle: "NEVER-PRINTED",
+            stdinDevNull: true,
+            closeWhen: asked.promise,
+            env: { ...localSubscriptionEnv(home, base), ...env },
+          });
+          const first = await Promise.race([asked.promise.then(() => "held"), run.then(() => "exit")]);
+          expect(first).toBe("held");
+          expect(await run).toEqual({ status: 129, stderr: "" });
+          // No sign-in starts after the hang-up.
+          expect(paths.slice(paths.indexOf("/revoke"))).toEqual(["/revoke"]);
+          const record = JSON.parse(readFileSync(kept, "utf8"));
+          expect(record.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-mcp-refresh"]);
+          expect(record.dropped).toBe(2);
+        } finally {
+          held.settle();
+          fake.stop(true);
+          rmSync(home, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  /** A saved MCP login of the server `fixture` at `base`, whose sign-out fx revokes at `base`/revoke. */
+  function writeSavedMcpLogin(home: string, base: string): void {
+    const directory = join(home, ".fx", "mcp-credentials");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const credential = JSON.stringify({
+      access: "saved-mcp-access", refresh: "saved-mcp-refresh", expires_at_ms: null, skew_ms: 30_000,
+      token_endpoint: `${base}/token`, revocation_endpoint: `${base}/revoke`,
+      resource: `${base}/mcp`, client_id: "fx-mcp-test-client", client_secret: null, method: "none",
+    });
+    writeFileSync(join(directory, "credentials-v3.json"), JSON.stringify({ version: 1, servers: [{ name: "fixture", url: `${base}/mcp`, credential }] }), { mode: 0o600 });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+    writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "http", url: `${base}/mcp` } } }));
+  }
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp logout whose terminal closes while its server's revocation hangs exits 129 at once and keeps the sign-out",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-logout-pty-revoke-")));
+      const asked = settleable();
+      const held = settleable();
+      const paths: string[] = [];
+      let closedAt = 0;
+      const fake = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/revoke") {
+            asked.settle();
+            await held.promise;
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${fake.port}`;
+      try {
+        writeSavedMcpLogin(home, base);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["mcp", "logout", "fixture"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: asked.promise,
+          onPtyClosed: () => {
+            closedAt = Date.now();
+          },
+          env: localSubscriptionEnv(home, base),
+        });
+        const first = await Promise.race([asked.promise.then(() => "held"), run.then(() => "exit")]);
+        expect(first).toBe("held");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // The logout stops waiting at the hang-up, well before the
+        // revocation's own wait of 2 s, which is all that ended it before.
+        expect(Date.now() - closedAt).toBeLessThan(1_000);
+        expect(paths.filter((path) => path === "/revoke")).toEqual(["/revoke"]);
+        // Signed out here; the unconfirmed revocation stays kept for a later retry.
+        expect(readFileSync(join(home, ".fx", "mcp-credentials", "credentials-v3.json"), "utf8")).not.toContain("saved-mcp-access");
+        expect(readFileSync(join(home, ".fx", "mcp-revocations.json"), "utf8")).toContain("saved-mcp-refresh");
+      } finally {
+        held.settle();
+        fake.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx mcp show whose terminal closes while its server hangs exits 129 at once",
+    async () => {
+      // Under /tmp, so the MCP owner socket stays within macOS's Unix address limit.
+      const home = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-show-pty-hangup-")));
+      const asked = settleable();
+      const held = settleable();
+      const fake = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch() {
+          // The server never answers fx's first request.
+          asked.settle();
+          await held.promise;
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${fake.port}`;
+      try {
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: { type: "http", url: `${base}/mcp` } } }));
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["mcp", "show", "fixture"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: asked.promise,
+          env: localSubscriptionEnv(home, base),
+        });
+        const first = await Promise.race([asked.promise.then(() => "held"), run.then(() => "exit")]);
+        expect(first).toBe("held");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+      } finally {
+        held.settle();
+        fake.stop(true);
         rmSync(home, { recursive: true, force: true });
       }
     },
@@ -4158,6 +4978,11 @@ describe("cli: status", () => {
         expect([global.code, global.stdout]).toEqual([0, "true\n"]);
         const unset = await runFx(["config", "get", "theme"], { cwd, env });
         expect([unset.code, unset.stdout, unset.stderr]).toEqual([1, "", projectWarning]);
+        // FX_THEME reads as the screen reads it: trimmed, and blank is unset.
+        const paddedTheme = await runFx(["config", "get", "theme"], { cwd, env: { ...env, FX_THEME: " dark " } });
+        expect([paddedTheme.code, paddedTheme.stdout]).toEqual([0, "dark\n"]);
+        const blankTheme = await runFx(["config", "get", "theme"], { cwd, env: { ...env, FX_THEME: " " } });
+        expect([blankTheme.code, blankTheme.stdout]).toEqual([1, ""]);
         // A key nothing sets gives the value fx uses, labeled default.
         const fallback = await runFx(["config", "get", "--show-origin", "permission_mode"], { cwd, env });
         expect([fallback.code, fallback.stdout]).toEqual([0, "default\tauto\n"]);
@@ -4295,7 +5120,7 @@ describe("cli: status", () => {
 
         const refusals: [string, string][] = [
           ["nope", "fx config: invalid value for theme: nope (use off, fx, light, dark, geist, breadbin, dotmatrix, beige, or mine)\n"],
-          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fix the file, or use another theme)\n"],
+          ["half", "fx config: invalid value for theme: half (~/.fx/themes/half.json is not valid JSON; fx theme check half says where, or use another theme)\n"],
         ];
         for (const [value, stderr] of refusals) {
           const result = await runFx(["config", "set", "theme", value], { cwd, env });
@@ -5290,6 +6115,191 @@ describe("cli: status", () => {
         rmSync(root, { recursive: true, force: true });
       }
     },
+    TIMEOUT,
+  );
+});
+
+describe("cli: fx ask --resume works in the session's folder", () => {
+  const replyText = (text: string) =>
+    fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 1 } } },
+    ]);
+
+  type Run = (cwd: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
+  type RawRun = (cwd: string, args: string[], extraEnv?: Record<string, string>) => Promise<{ code: number; stdout: string; stderr: string }>;
+  type Project = { first: string; other: string; ask: Run; fx: Run; raw: RawRun; requests: () => string[]; env: Record<string, string | undefined> };
+  async function withProject(run: (paths: Project) => Promise<void>, replies: Response[]) {
+    const home = createIsolatedTestHome();
+    const first = join(home, "first-project");
+    const other = join(home, "other-project");
+    mkdirSync(first);
+    mkdirSync(other);
+    const gateway = startFakeGateway(replies, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    const env = fxChildEnv({
+      HOME: home,
+      AI_GATEWAY_API_KEY: "resume-folder-key",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    });
+    const raw: RawRun = async (cwd, args, extraEnv = {}) => {
+      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+      return { code: await proc.exited, stdout, stderr };
+    };
+    const fx: Run = async (cwd, args) => {
+      const { code, stdout, stderr } = await raw(cwd, args);
+      expect(code, stderr).toBe(0);
+      return { stdout, stderr };
+    };
+    const ask: Run = (cwd, args) => fx(cwd, ["ask", "--json", "--full-access", ...args]);
+    try {
+      await run({ first: realpathSync(first), other: realpathSync(other), ask, fx, raw, requests: () => gateway.requests.map((request) => request.body), env });
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "a resume from another folder runs in the session's folder, keeps it saved there, and says so",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stdout).toContain(first);
+          expect(resumed.stdout).not.toContain(other);
+          expect(resumed.stderr).toContain(`fx ask: working in ${first}, this session's folder`);
+          const listed = JSON.parse((await fx(other, ["sessions", "--all", "--json"])).stdout) as { sessions: Array<{ id: string; workspace_root: string }> };
+          expect(listed.sessions.map((session) => [session.id, session.workspace_root])).toEqual([[created.session_id, first]]);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a resume whose folder is gone opens in this folder and warns with both folders",
+    () =>
+      withProject(
+        async ({ first, other, ask }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stdout).toContain(other);
+          expect(resumed.stderr).toContain(`fx ask: ${first} no longer exists · this session now works in ${other}`);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  /// `fx ask --json --full-access` with `args`, started in `folder` after
+  /// another process removed it: the shell keeps its folder, gone.
+  async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
+    const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, ...launchArgs, "ask", "--json", "--full-access", ...args], {
+      env: env as Record<string, string>,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    return { code: await proc.exited, stdout, stderr };
+  }
+
+  test(
+    "a resume from a folder that is gone goes back to the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, env }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, env, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.code, resumed.stderr).toBe(0);
+          expect(resumed.stdout).toContain(first);
+          expect(resumed.stderr).toContain(`fx ask: working in ${first}, this session's folder`);
+        },
+        [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a resume from a folder that is gone, of a session whose folder is gone too, reports the missing folder as JSON",
+    () =>
+      withProject(
+        async ({ first, other, ask, env }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, env, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.code).toBe(1);
+          expect(JSON.parse(resumed.stdout).error).toBe("FileNotFound");
+        },
+        [replyText("started")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a relative --add-dir names a folder under the one the resume started in, not under the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx, requests }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          mkdirSync(join(first, "extra"));
+          mkdirSync(join(other, "extra"));
+          await fx(other, ["--add-dir", "./extra", "ask", "--json", "--full-access", "--resume", created.session_id, "Which folders?"]);
+          const resumed = requests().find((body) => body.includes("Which folders?"))!;
+          expect(resumed).toContain(join(other, "extra"));
+          expect(resumed).not.toContain(join(first, "extra"));
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a relative --add-dir from a folder that is gone is not looked for in the session's folder",
+    () =>
+      withProject(
+        async ({ first, other, ask, env, requests }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          mkdirSync(join(first, "extra"));
+          const gone = join(other, "gone");
+          mkdirSync(gone);
+          const resumed = await askFromRemovedFolder(gone, { ...env, PWD: undefined }, ["--resume", created.session_id, "Which folders?"], ["--add-dir", "./extra"]);
+          expect(resumed.code).toBe(1);
+          expect(JSON.parse(resumed.stdout).error).toBe("FileNotFound");
+          expect(requests().some((body) => body.includes("Which folders?"))).toBe(false);
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a session saved under a link to the folder fx runs in works there with no line",
+    () =>
+      withProject(
+        async ({ first, other, ask }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          // The session's folder becomes a link to the other folder.
+          rmSync(first, { recursive: true, force: true });
+          symlinkSync(other, first);
+          const resumed = await ask(other, ["--resume", created.session_id, "Where are you?"]);
+          expect(resumed.stderr).not.toContain("fx ask: ");
+        },
+        [replyText("started"), replyText("done")],
+      ),
     TIMEOUT,
   );
 });

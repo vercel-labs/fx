@@ -1022,7 +1022,13 @@ fn fetchCreditsWithFetch(
     defer result.deinit(alloc);
 
     if (result.status != .ok) {
-        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, result.body) catch {
+        // The refusal can quote the key the request sent. Only the masked copy
+        // is parsed and formatted; `result.deinit` wipes the raw body.
+        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, key) catch {
+            return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+        } else null;
+        defer if (masked) |detail| alloc.free(detail);
+        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked orelse result.body) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         return .{ .err_message = message };
@@ -2679,6 +2685,45 @@ test "built-in credits provider maps Gateway HTTP denial" {
         "API access denied · HTTP 403 · credit_card_required: Buy credits to use AI Gateway.",
         snapshot.err_message.?,
     );
+}
+
+/// A key of no shape `text_utils.maskSecrets` knows, so only masking with the
+/// sent key hides it.
+const credits_canary_key = "credits-canary-3276";
+
+/// Answers 400 with a body that quotes the key it was sent, built with `dupe`,
+/// not `print`, so the stub itself gives back no block that holds the key.
+fn stubFetchCreditsRefusalQuotingKey(
+    alloc: Allocator,
+    api_key: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    if (!std.mem.eql(u8, api_key orelse "", credits_canary_key)) return error.TestUnexpectedResult;
+    const filler: [2000]u8 = @splat('x');
+    const body = "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Invalid key " ++ credits_canary_key ++
+        "\",\"param\":\"" ++ credits_canary_key ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}";
+    return .{ .status = .bad_request, .body = try alloc.dupe(u8, body) };
+}
+
+test "a credits refusal that quotes the key leaves it out of the message and wipes every copy" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = credits_canary_key };
+    var snapshot = fetchCreditsWithFetch(
+        scan.allocator(),
+        credits_canary_key,
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsRefusalQuotingKey,
+        stubRecordCreditsWait,
+    );
+    const message = try std.testing.allocator.dupe(u8, snapshot.err_message orelse "");
+    defer std.testing.allocator.free(message);
+    snapshot.deinit(scan.allocator());
+
+    try std.testing.expect(std.mem.find(u8, message, credits_canary_key) == null);
+    try std.testing.expect(std.mem.find(u8, message, "HTTP 400") != null);
+    try std.testing.expect(std.mem.find(u8, message, "Invalid key") != null);
+    try scan.expectWiped();
 }
 
 test "built-in credits provider rejects malformed JSON" {

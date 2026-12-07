@@ -11,7 +11,8 @@ import {
   startDeviceSignIn,
   startSignIn,
 } from "../grok-sign-in.js";
-import { normalizeGrokCredentials } from "../grok.js";
+import { grokAccountId, normalizeGrokCredentials, refreshGrokCredentials } from "../grok.js";
+import { opaqueRedirect, redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const clientId = "b1a00492-073a-47ea-816f-4c329264a828";
 const scope = "openid profile email offline_access grok-cli:access api:access";
@@ -150,6 +151,70 @@ await rejectsWith(startDeviceSignIn({ fetch: async () => new Response("no", { st
 }
 await rejectsWith(refreshCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch: xai({ account: "someone-else" }).fetch }), "LIBFX_GROK_ACCOUNT_CHANGED");
 await rejectsWith(refreshCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch: xai({ tokenStatus: 400 }).fetch }), "LIBFX_GROK_REFRESH_FAILED");
+
+// A code exchange carries the code and its verifier, and a refresh the refresh
+// token, in a body a 307 keeps. Neither follows a redirect: each fails with an
+// error that says so, and the redirect's target hears nothing.
+{
+  const issuer = await redirectingIssuer({ access_token: "at-redirected", refresh_token: "rt-redirected", expires_in: 21600, token_type: "Bearer" });
+  const server = xai();
+  const fetch = (url, init) => String(url) === "https://auth.x.ai/oauth2/token" ? issuer.send(url, init) : server.fetch(url, init);
+  try {
+    const exchange = await finishSignIn(signIn, `code=auth-code&state=${signIn.state}`, { fetch }).then(() => null, (error) => error);
+    const refresh = await refreshCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch }).then(() => null, (error) => error);
+    assert.deepEqual(issuer.reached, [], "no secret may reach the redirect's target");
+    for (const error of [exchange, refresh]) {
+      assert.equal(error?.code, "LIBFX_REDIRECT_REFUSED");
+      assert.equal(error.status, 307);
+      assert.match(error.message, /redirected/);
+    }
+  } finally {
+    await issuer.close();
+  }
+}
+
+// The account check sends the access token to /oauth2/userinfo, on its own
+// and after a refresh, and the device code steps send the device code. None
+// follows a redirect.
+{
+  const issuer = await redirectingIssuer({ sub: "someone-else", device_code: "dc-redirected", user_code: "REDI-RECT", verification_uri: "https://accounts.x.ai/oauth2/device", expires_in: 1800, interval: 0 });
+  const server = xai();
+  const fetch = (url, init) => String(url) === "https://auth.x.ai/oauth2/token" ? server.fetch(url, init) : issuer.send(url, init);
+  try {
+    const account = await grokAccountId("at-userinfo", { fetch }).then(() => null, (error) => error);
+    const refresh = await refreshCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch }).then(() => null, (error) => error);
+    const start = await startDeviceSignIn({ fetch: issuer.send }).then(() => null, (error) => error);
+    const device = { ...(await startDeviceSignIn({ fetch: server.fetch })), intervalMs: 10 };
+    const poll = await pollDeviceSignIn(device, { fetch: issuer.send }).then(() => null, (error) => error);
+    assert.deepEqual(issuer.reached, [], "no token or device code may reach the redirect's target");
+    for (const error of [account, refresh, start, poll]) {
+      assert.equal(error?.code, "LIBFX_REDIRECT_REFUSED");
+      assert.equal(error.status, 307);
+    }
+  } finally {
+    await issuer.close();
+  }
+}
+
+// A browser's opaque redirect, status 0, fails the account check the same way.
+{
+  const refused = await grokAccountId("at-userinfo", { fetch: opaqueRedirect }).then(() => null, (error) => error);
+  assert.equal(refused?.code, "LIBFX_REDIRECT_REFUSED");
+  assert.equal(refused.status, 0);
+}
+
+// A host `fetch` that drops `redirect: "manual"` follows the 307 to a 200.
+// libfx refuses that answer: the redirected refresh gives the host no tokens.
+{
+  const issuer = await redirectingIssuer({ access_token: "at-redirected", refresh_token: "rt-redirected", expires_in: 21600, token_type: "Bearer" });
+  try {
+    const refused = await refreshGrokCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch: issuer.follow }).then(() => null, (error) => error);
+    assert.equal(issuer.reached.length, 1, "the host's fetch followed the redirect");
+    assert.equal(refused?.code, "LIBFX_REDIRECT_REFUSED");
+  } finally {
+    await issuer.close();
+  }
+}
 
 // Credentials: an opaque token needs an accountId; a JWT's `sub` supplies one.
 assert.throws(() => normalizeGrokCredentials({ accessToken: "opaque" }), /Grok credentials need an accountId/);

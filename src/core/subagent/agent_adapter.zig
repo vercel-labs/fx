@@ -45,18 +45,6 @@ const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 
 const Allocator = std.mem.Allocator;
 
-// A parent disable caps resumed children too; durable child opt-ins cannot bypass it.
-fn childUltrafastMode(parent_requested: bool, child_preference: bool) bool {
-    return parent_requested and child_preference;
-}
-
-test "Ultrafast parent disable caps durable child opt-ins" {
-    try std.testing.expect(childUltrafastMode(true, true));
-    try std.testing.expect(!childUltrafastMode(false, true));
-    try std.testing.expect(!childUltrafastMode(true, false));
-    try std.testing.expect(!childUltrafastMode(false, false));
-}
-
 fn childModelCapabilityResolver(
     parent: ?model_capabilities.Resolver,
 ) ?model_capabilities.Resolver {
@@ -345,10 +333,19 @@ pub fn run(
         routed_config.tool_context.credential_source = credential.source;
         routed_config.tool_context.account_id = credential.accountId();
     }
-    const ultrafast_mode = childUltrafastMode(config.tool_context.ultrafast_mode, admission.ultrafast_mode);
+    // The child's turn starts from its parent's settings, with the effort its
+    // admission chose; it has no fast mode of its own here, so it keeps its
+    // parent's. A parent without ultrafast caps a resumed child's saved
+    // choice of it. The copy owns its lists, in the run's arena.
+    const parent_settings = config.tool_context.agent_settings;
+    const child_settings = try worker_runtime.AgentTurnSettings.forChild(arena, parent_settings, .{
+        .effort = admission.effort,
+        .fast_mode = parent_settings.fast_mode,
+        .ultrafast_allowed = admission.ultrafast_mode,
+    });
     routed_config.tool_context.model = admission.model;
     routed_config.tool_context.provider = admission.provider;
-    routed_config.tool_context.ultrafast_mode = ultrafast_mode;
+    routed_config.tool_context.agent_settings = child_settings;
     routed_config.tool_context.provider_capabilities = config.provider_set.select(admission.provider).capabilities;
     debug_trace.logf(
         "subagent",
@@ -406,6 +403,8 @@ pub fn run(
         .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
         .model = try arena.dupe(u8, admission.model),
+        // The child's own provider decides its routing, not its parent's
+        // (`AgentTurnSettings.gatewayRouting`).
         .provider = admission.provider,
         .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
@@ -421,16 +420,7 @@ pub fn run(
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
-        .agent_settings = .{
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            .provider_order = config.tool_context.provider_order,
-            .provider_strict = config.tool_context.provider_strict,
-        },
+        .agent_settings = child_settings,
     };
     // The profile the child started in, cached when its admission resolved.
     // The child is shown only the built-in tools it allows, the ones its live
@@ -519,15 +509,7 @@ pub fn run(
             .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
             .cancel_flag = cancel,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            // The child's own provider decides, not its parent's.
-            .gateway_routing = .on(admission.provider, config.tool_context.provider_order, config.tool_context.provider_strict),
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
@@ -1797,6 +1779,8 @@ const RoutedChildForTest = struct {
     store_calls: usize = 0,
     /// Why the run failed, when it did.
     failure: ?types.ModelFailureDiagnostic = null,
+    /// The error the run returned: `ProviderFailed` or `Cancelled`.
+    run_error: ?execution.ServiceError = null,
     rule_calls: usize = 0,
     rule_saw_raw_transport: bool = false,
 
@@ -1881,6 +1865,62 @@ const RoutedChildCase = struct {
     host_rule: bool = false,
     /// The Gateway key the libfx host hands fx, if any.
     host_gateway_key: ?[]const u8 = "host-gateway-key",
+    /// A test's own route rule, in place of the host's.
+    rule: ?RouteCredential = null,
+    /// When the parent's credential is due for a refresh; null when never.
+    credential_refresh_after_ms: ?i64 = null,
+};
+
+/// A refresh time long past, so the parent's credential is due now.
+const refresh_long_past_ms: i64 = 1;
+/// A refresh time in 2100, so the parent's credential is not yet due.
+const refresh_far_future_ms: i64 = 4102444800000;
+
+/// A route rule that keeps the child's copy until its refresh time and then
+/// makes a new credential, as ACP's `server.credentialFits` does. It records
+/// the copy it got.
+const RefreshingRuleForTest = struct {
+    calls: usize = 0,
+    seen_refresh_after_ms: ?i64 = null,
+
+    fn rule(self: *RefreshingRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        alloc: Allocator,
+        _: oauth_transport.Provider,
+        _: model_provider.ProviderId,
+        copy: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *RefreshingRuleForTest = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        self.seen_refresh_after_ms = copy.refresh_after_ms;
+        const refresh_after_ms = copy.refresh_after_ms orelse return null;
+        if (refresh_after_ms > io_mod.milliTimestamp()) return null;
+        return .{ .token = try alloc.dupe(u8, "refreshed-key"), .source = copy.source.? };
+    }
+};
+
+/// A route rule that fails with `err`.
+const FailingRuleForTest = struct {
+    err: RouteCredentialError,
+
+    fn rule(self: *FailingRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        _: Allocator,
+        _: oauth_transport.Provider,
+        _: model_provider.ProviderId,
+        _: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *FailingRuleForTest = @ptrCast(@alignCast(raw));
+        return self.err;
+    }
 };
 
 /// A libfx host's rule for a child's route, in the shape of ACP's
@@ -2035,7 +2075,8 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .system_prompt = "",
         .context_registry = registry,
         .context_enabled = false,
-        .route_credential = if (case.host_rule) host_rule.rule() else null,
+        .route_credential = case.rule orelse if (case.host_rule) host_rule.rule() else null,
+        .credential_refresh_after_ms = case.credential_refresh_after_ms,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("routed-message"),
@@ -2043,10 +2084,13 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .content = @constCast("hello"),
         .created_at_ms = 0,
     };
-    const outcome = run(config, &turn, message, admission, &cancel) catch |err| {
-        if (err != error.ProviderFailed) return err;
-        observed.failure = turn.failureDiagnostic();
-        return observed;
+    const outcome = run(config, &turn, message, admission, &cancel) catch |err| switch (err) {
+        error.ProviderFailed, error.Cancelled => {
+            observed.run_error = err;
+            observed.failure = turn.failureDiagnostic();
+            return observed;
+        },
+        else => return err,
     };
     try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
     observed.rule_calls = host_rule.calls;
@@ -2108,4 +2152,50 @@ test "a child whose route rule finds no credential fails as a missing credential
     });
     try std.testing.expectEqual(@as(usize, 0), gateway.requests);
     try std.testing.expectEqualStrings("model_credential_missing: parent-model", gateway.failure.?.view());
+}
+
+test "a child whose parent's credential is due for a refresh sends a new one, and keeps it before then" {
+    var due: RefreshingRuleForTest = .{};
+    const refreshed = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .rule = due.rule(),
+        .credential_refresh_after_ms = refresh_long_past_ms,
+    });
+    try std.testing.expectEqual(@as(usize, 1), due.calls);
+    try std.testing.expectEqual(@as(?i64, refresh_long_past_ms), due.seen_refresh_after_ms);
+    try std.testing.expectEqual(@as(usize, 1), refreshed.requests);
+    try std.testing.expectEqualStrings("refreshed-key", refreshed.secret());
+
+    var not_due: RefreshingRuleForTest = .{};
+    const kept = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .rule = not_due.rule(),
+        .credential_refresh_after_ms = refresh_far_future_ms,
+    });
+    try std.testing.expectEqual(@as(?i64, refresh_far_future_ms), not_due.seen_refresh_after_ms);
+    try std.testing.expectEqual(@as(usize, 1), kept.requests);
+    try std.testing.expectEqualStrings("gateway-key", kept.secret());
+}
+
+test "a cancel during a child's route credential ends the run as a cancel with no failure" {
+    var cancelled: FailingRuleForTest = .{ .err = error.Cancelled };
+    const observed = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5", .rule = cancelled.rule() });
+    try std.testing.expectEqual(@as(?execution.ServiceError, error.Cancelled), observed.run_error);
+    try std.testing.expect(observed.failure == null);
+    try std.testing.expectEqual(@as(usize, 0), observed.requests);
+}
+
+test "a child whose route credential fails names the error and sends nothing" {
+    for ([_]RouteCredentialError{ error.CredentialTemporarilyUnavailable, error.CredentialStorageUnavailable }) |err| {
+        var failing: FailingRuleForTest = .{ .err = err };
+        const observed = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5", .rule = failing.rule() });
+        try std.testing.expectEqual(@as(?execution.ServiceError, error.ProviderFailed), observed.run_error);
+        var expected_buf: [128]u8 = undefined;
+        const expected = try std.mem.print(&expected_buf, "model_credential_resolution_failed: {s}", .{@errorName(err)});
+        const failure = observed.failure orelse return error.TestExpectedFailureDiagnostic;
+        try std.testing.expectEqualStrings(expected, failure.view());
+        try std.testing.expectEqual(@as(usize, 0), observed.requests);
+    }
 }

@@ -120,6 +120,14 @@ pub fn hasDefaultModel(provider: ProviderId) bool {
     };
 }
 
+/// The model of a selection whose provider has none: no setting names one
+/// and fx has none of its own (`hasDefaultModel`). A session saves it as its
+/// model (`session_codec.no_model`), and a run takes a real model for the
+/// provider in its place (`config_runtime.settingsModelFor`). It is a valid
+/// model id that no provider serves: spaces and parentheses keep it apart
+/// from every real one.
+pub const no_model: []const u8 = "(no model selected)";
+
 fn configured_with_name(value: []const u8) ProviderId {
     var result: ProviderId = .{ .configured = .{ .len = @intCast(value.len) } };
     @memcpy(result.configured.bytes[0..value.len], value);

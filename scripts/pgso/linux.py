@@ -131,7 +131,7 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
         for line in pathlib.Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
             if line.startswith("PRETTY_NAME="):
                 release = line.split("=", 1)[1].strip().strip('"')
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
         raise PgsoError("could not read /etc/os-release") from error
     if not release:
         raise PgsoError("/etc/os-release has no PRETTY_NAME")

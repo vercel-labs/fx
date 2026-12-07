@@ -27,6 +27,7 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const local_time = @import("../shared/local_time.zig");
+const vt_emulator = @import("../terminal/engine.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
@@ -575,17 +576,21 @@ pub const State = struct {
             };
         }
 
+        /// The parameters of the typed login's link.
+        const sign_in_link_params = "id=fx-mcp-sign-in";
+
         fn safeText(arena: Allocator, raw: []const u8, max: usize) []const u8 {
             return (text_utils.encodeTerminalSafeInline(arena, raw, max) catch return "?").bytes;
         }
 
         /// What a typed login says once its address comes, owned by `alloc`:
-        /// a link to it, or, when it can't be a link target, the address
-        /// itself made safe, to copy.
+        /// a link to it, or, when it can't be a link target or its link is
+        /// longer than a terminal grid reads (`vt_emulator.linkFits`), the
+        /// address itself made safe, to copy.
         fn signInText(alloc: Allocator, arena: Allocator, server: []const u8, url: []const u8) ![]u8 {
             const name = safeText(arena, server, 160);
-            if (text_utils.isLinkTarget(url))
-                return alloc.print("Sign in to {s} in your browser. Didn't open? \x1b]8;id=fx-mcp-sign-in;{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
+            if (text_utils.isLinkTarget(url) and vt_emulator.linkFits(sign_in_link_params, url))
+                return alloc.print("Sign in to {s} in your browser. Didn't open? \x1b]8;" ++ sign_in_link_params ++ ";{s}\x1b\\" ++ mcp_menu.sign_in_link_label ++ "\x1b]8;;\x1b\\.", .{ name, url });
             return alloc.print("Sign in to {s} in your browser. If it didn't open, go to:\n  {s}", .{ name, safeText(arena, url, mcp_menu.max_sign_in_text_bytes) });
         }
     };
@@ -1906,4 +1911,24 @@ test "the host loads again when its config files change outside the session, onc
     try std.testing.expectEqual(@as(usize, 1), notices.len);
     try std.testing.expect(notices[0].warning);
     try std.testing.expectEqualStrings("The MCP config changed, but fx couldn't load it: ~/.fx/mcp.json isn't valid JSON. Your current servers are still active.", notices[0].text);
+}
+
+test "a typed login links its address only when its link fits what a terminal grid reads" {
+    const alloc = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const head = "https://auth.example/authorize?state=";
+    const params = State.HostSink.sign_in_link_params;
+    const room = vt_emulator.max_string_bytes - "8;".len - params.len - ";".len;
+    const fits = head ++ text_utils.repeat("x", room - head.len);
+    const linked = try State.HostSink.signInText(alloc, arena.allocator(), "linear", fits);
+    defer alloc.free(linked);
+    try std.testing.expect(std.mem.find(u8, linked, "\x1b]8;" ++ params ++ ";" ++ fits ++ "\x1b\\") != null);
+    // One byte longer, a terminal grid could not read the link, so the
+    // address shows as text to copy.
+    const text = try State.HostSink.signInText(alloc, arena.allocator(), "linear", fits ++ "x");
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "\x1b]8;") == null);
+    try std.testing.expect(std.mem.find(u8, text, "If it didn't open, go to:") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, fits ++ "x"));
 }

@@ -2554,6 +2554,21 @@ pub const PreparedControlBoundary = struct {
     }
 };
 
+/// What a grid that reads the transcript's own bytes does with a link or a
+/// cell's marks past the engine's limits: it drops them, as a terminal shows
+/// them, so a long link or a mark flood in the transcript never ends a
+/// resize, a scroll, or a reset.
+const transcript_over_limit = .drop;
+
+/// A one-row grid that reads the transcript's own bytes and applies each
+/// byte at once. The caller owns it.
+fn transcriptStateGrid(alloc: Allocator, cols: u16) !vt_emulator.Grid {
+    var state = try vt_emulator.Grid.init(alloc, cols, 1);
+    state.defer_sync_updates = false;
+    state.over_limit = transcript_over_limit;
+    return state;
+}
+
 fn prepareControlBoundary(
     alloc: Allocator,
     bytes: []const u8,
@@ -2562,9 +2577,8 @@ fn prepareControlBoundary(
 ) !PreparedControlBoundary {
     if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
 
-    var state = try vt_emulator.Grid.init(alloc, cols, 1);
+    var state = try transcriptStateGrid(alloc, cols);
     defer state.deinit();
-    state.defer_sync_updates = false;
     try state.feed(bytes[0..raw_offset]);
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
@@ -2607,9 +2621,8 @@ fn advanceControlBoundary(
 ) !PreparedControlBoundary {
     if (known.offset > raw_offset or raw_offset > bytes.len) return error.InvalidTranscriptTransition;
 
-    var state = try vt_emulator.Grid.init(alloc, cols, 1);
+    var state = try transcriptStateGrid(alloc, cols);
     defer state.deinit();
-    state.defer_sync_updates = false;
     try state.restorePresentationBoundary(
         known.boundary.resume_bytes,
         known.boundary.cursor_col,
@@ -2702,10 +2715,8 @@ pub const TranscriptDocumentControlCursor = struct {
         bytes: []const u8,
         cols: u16,
     ) !TranscriptDocumentControlCursor {
-        var state = try vt_emulator.Grid.init(alloc, cols, 1);
-        state.defer_sync_updates = false;
         return .{
-            .state = state,
+            .state = try transcriptStateGrid(alloc, cols),
             .bytes = bytes,
         };
     }
@@ -3089,9 +3100,8 @@ pub fn prepareResumeDocumentAppend(
         return error.InvalidTranscriptTransition;
     }
 
-    var state = try vt_emulator.Grid.init(alloc, cols, 1);
+    var state = try transcriptStateGrid(alloc, cols);
     defer state.deinit();
-    state.defer_sync_updates = false;
     try state.restorePresentationBoundary(
         start.resume_bytes,
         start.cursor_col,
@@ -3223,6 +3233,7 @@ pub fn prepareResetReplayDocumentWithSkip(
     errdefer output.deinit();
     var presentation = try vt_emulator.Grid.init(alloc, self.layout.cols, 1);
     defer presentation.deinit();
+    presentation.over_limit = transcript_over_limit;
 
     var remaining_visual_rows = visual_rows;
     var start_line: usize = 0;
@@ -4675,4 +4686,74 @@ test "transcript paint row traces stay metadata only" {
     const forbidden_preview = "pre" ++ "view=";
     try std.testing.expect(std.mem.find(u8, source, "transcript_line row=") != null);
     try std.testing.expect(std.mem.find(u8, source, forbidden_preview) == null);
+}
+
+test "the transcript's grids read past a link or a mark flood longer than the engine reads" {
+    // From #4644's deep review: a resize or a scroll reads the transcript's
+    // bytes again in these grids, which failed on such a link or flood and
+    // ended fx.
+    const alloc = std.testing.allocator;
+    const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", vt_emulator.max_string_bytes) ++ "\x1b\\";
+    const bytes = "a" ++ long_link ++ "b\x1b]8;;\x1b\\e" ++ text_utils.repeat("\u{0301}", 40) ++ "f";
+    var whole = try controlBoundaryAt(alloc, bytes, 20, bytes.len, null);
+    defer whole.deinit(alloc);
+    // From a boundary known before the link, as an append reads on.
+    var start = try controlBoundaryAt(alloc, bytes, 20, 1, null);
+    defer start.deinit(alloc);
+    var advanced = try controlBoundaryAt(alloc, bytes, 20, bytes.len, .{ .offset = 1, .boundary = .{
+        .resume_bytes = start.resume_bytes,
+        .cursor_col = start.cursor_col,
+        .pending_wrap = start.pending_wrap,
+    } });
+    defer advanced.deinit(alloc);
+    try std.testing.expectEqual(whole.cursor_col, advanced.cursor_col);
+    try std.testing.expectEqualStrings(whole.resume_bytes, advanced.resume_bytes);
+}
+
+test "the transcript's append and reset grids read past a link longer than the engine reads" {
+    // From #4695's review: the control cursor, the resume append, and the
+    // reset replay each read the transcript's bytes in a grid of their own.
+    const alloc = std.testing.allocator;
+    const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", vt_emulator.max_string_bytes) ++ "\x1b\\";
+    const bytes = "head\na" ++ long_link ++ "b\x1b]8;;\x1b\\c\ntail";
+    const link_start = "head\na".len;
+    const link_end = link_start + long_link.len;
+
+    // The control cursor reads on from where it stopped, across the link.
+    var cursor = try TranscriptDocumentControlCursor.init(alloc, bytes, 20);
+    defer cursor.deinit();
+    for ([_][2]usize{ .{ 0, link_start }, .{ link_start, link_end + 1 }, .{ link_end + 1, bytes.len } }) |range| {
+        const expected = try prepareTranscriptDocumentAppendBytes(alloc, bytes, 20, range[0], range[1], true);
+        defer if (expected.len > 0) alloc.free(expected);
+        const actual = try cursor.prepareAppendBytes(alloc, range[0], range[1], true);
+        defer if (actual.len > 0) alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    // A resume append from a boundary before the link reads across it, and
+    // ends where the whole prefix does.
+    var start = try controlBoundaryAt(alloc, bytes, 20, link_start, null);
+    defer start.deinit(alloc);
+    var append = try prepareResumeDocumentAppend(alloc, bytes, 20, link_start, bytes.len, true, .{
+        .resume_bytes = start.resume_bytes,
+        .cursor_col = start.cursor_col,
+        .pending_wrap = start.pending_wrap,
+    }, true);
+    defer append.deinit(alloc);
+    const replay = try prepareTranscriptDocumentAppendBytes(alloc, bytes, 20, link_start, bytes.len, true);
+    defer if (replay.len > 0) alloc.free(replay);
+    try std.testing.expectEqualStrings(replay, append.bytes);
+    var whole = try controlBoundaryAt(alloc, bytes, 20, bytes.len, null);
+    defer whole.deinit(alloc);
+    try std.testing.expectEqual(whole.cursor_col, append.endpoint_cursor_col);
+    try std.testing.expectEqualStrings(whole.resume_bytes, append.endpoint_resume_bytes);
+
+    // A reset replays every row of the transcript in a grid of its own.
+    var batch = try transcriptTestBatch(alloc, bytes, 20);
+    defer batch.deinit(alloc);
+    var host = TestTranscriptPainterHost.init(alloc, testLayout(20, 8, 4));
+    defer host.deinit();
+    const reset = try prepareResetReplayDocumentWithSkip(&host, alloc, batch.transcript_bytes, batch.lines, batch.line_visual_rows, false, 0, 8);
+    defer if (reset.bytes.len > 0) alloc.free(reset.bytes);
+    try std.testing.expect(std.mem.find(u8, reset.document(), "tail") != null);
 }

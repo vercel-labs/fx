@@ -440,7 +440,9 @@ pub const Context = struct {
     /// Whether fx's own agent runs the verb (`AI_AGENT=fx`, read by the caller). It may not approve a project server:
     /// trust comes only from the person.
     agent_is_fx: bool,
-    /// Ends a `show` still connecting, such as when fx quits.
+    /// Ends a verb's wait on its server, such as when fx quits or the CLI's
+    /// terminal hangs up: a `show` or an `add` still connecting, and a
+    /// `logout` that waits for its revocation, which then stays kept.
     cancel: ?*const std.atomic.Value(bool) = null,
     /// How a `login` or an `add` sends the sign-outs that earlier logouts
     /// kept (`kept_sign_outs.zig`) before it signs in, as `fx login` does,
@@ -477,13 +479,15 @@ const KeptSignOutRetry = struct {
             debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
         tellDropped(r.hung_up, outcome.dropped, err) catch {
-            // Nobody heard of the dropped count the retry took, so it goes
-            // back for the next retry to tell. With none, nothing goes back,
-            // and the store is not looked for. Only a hang-up ends the verb;
-            // a line that failed on a live terminal leaves it to go on.
-            if (outcome.dropped != 0) kept_sign_outs.restoreDropped(alloc, home, outcome.dropped);
+            // Nobody heard of the dropped count, so it stays in the store for
+            // the next retry to tell. With none, the store is not looked for.
+            // Only a hang-up ends the verb; a line that failed on a live
+            // terminal leaves it to go on.
+            kept_sign_outs.endDropped(alloc, home, outcome, .not_told);
             if (hungUp(r.hung_up)) return error.TerminalHungUp;
+            return;
         };
+        kept_sign_outs.endDropped(alloc, home, outcome, .told);
     }
 
     fn hungUp(hung_up: ?HangUpProbe) bool {
@@ -493,16 +497,22 @@ const KeptSignOutRetry = struct {
 
     /// Tells `err` how many MCP sign-outs fx dropped before it could revoke
     /// them, and flushes it here, so a line that never reached the terminal
-    /// is known before the retry's count is gone. Fails when the terminal hung
+    /// is known before the count leaves the store. Fails when the terminal hung
     /// up, or when the line could not be written or flushed. The CLI's `err`
     /// empties its buffer before it writes, so a failed line is never written
-    /// later, and the stream takes the verb's next line as before.
+    /// later, and the stream takes the verb's next line as before. It also
+    /// drops a line without an error once the probe would see the hang-up,
+    /// and the probe never forgets one, so the line reached the terminal only
+    /// when the probe still sees none after the flush. A hang-up just after a
+    /// line that did reach it counts as not told too: the next retry tells it
+    /// again, which is better than never.
     fn tellDropped(hung_up: ?HangUpProbe, dropped: u32, err: *Writer) error{NotTold}!void {
         if (hungUp(hung_up)) return error.NotTold;
         if (dropped == 0) return;
         const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
         err.print("fx: {f}\n", .{notice}) catch |write_err| return notTold(dropped, write_err);
         err.flush() catch |write_err| return notTold(dropped, write_err);
+        if (hungUp(hung_up)) return notTold(dropped, error.TerminalHungUp);
     }
 
     fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
@@ -553,6 +563,31 @@ test "the dropped MCP sign-outs are told and flushed on a working terminal, and 
     try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 3, &unused));
     try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 0, &unused));
     try testing.expectEqual(@as(usize, 0), unused.buffered().len);
+}
+
+/// A stream whose terminal hangs up as the line is flushed, after the probe
+/// looked, and that then drops the line without an error, as the CLI's stderr
+/// does once its stdout watch sees the hang-up (`DepsWriter.quiet_after_watch`).
+const HangUpAtFlush = struct {
+    terminal: *TestHangUp,
+    interface: Writer,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *HangUpAtFlush = @alignCast(@fieldParentPtr("interface", w));
+        self.terminal.gone = true;
+        w.end = 0;
+        var dropped: usize = 0;
+        for (data[0 .. data.len - 1]) |d| dropped += d.len;
+        return dropped + data[data.len - 1].len * splat;
+    }
+};
+
+test "a dropped MCP sign-outs line that a hang-up drops at its flush is not told, so its count stays" {
+    var terminal: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var stream: HangUpAtFlush = .{ .terminal = &terminal, .interface = .{ .vtable = &.{ .drain = HangUpAtFlush.drain }, .buffer = &buffer } };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(terminal.probe(), 3, &stream.interface));
+    try testing.expect(terminal.gone);
 }
 
 /// Runs `fx mcp ARGS` or `/mcp ARGS` and returns the exit code: 0 for
@@ -1064,7 +1099,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
         try fmt_rt.print(c.out, "{s} needs a login. Sign in with: {s} login {s}\n", .{ name, c.surface.prog(), name });
         return;
     }
-    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser").
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
@@ -1239,7 +1274,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // in the shell, gives it back, so another fx's retry sends it while the
     // shell stays open.
     const failed_lease: kept_sign_outs.FailedLease = if (c.kept_sign_outs == null) .release else .hold;
-    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease) catch |err| switch (err) {
+    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease, c.cancel) catch |err| switch (err) {
         // A held server isn't in the engine; its saved login still goes, and
         // when it can't, nothing changed.
         error.UnknownServer => held: {
@@ -1353,7 +1388,11 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         try fmt_rt.print(c.err, "{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
-    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or
+    // without a browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp login --no-browser with
+    // stdin on a hung-up pty prints no address and ends quietly", and "fx mcp login --no-browser with stdin
+    // on a hung-up pty and its callback port in use ends quietly with 129", where a bind would have
+    // reported `CallbackPortInUse`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
@@ -2098,4 +2137,32 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");
     try testing.expectEqualStrings("{\"kind\":\"usage\",\"error\":[98,97,100,255],\"code\":\"InvalidLocalSurfaceArgs\"}\n", bad_utf8.written());
+}
+
+test "safeUrl draws a sign-in address whole up to the sign-in limit, then cuts it with ..." {
+    // From #4646's deep review: `fx mcp login` prints the address through
+    // `safeUrl`, which must keep the limit every drawn sign-in address has.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const max = menu.max_sign_in_text_bytes;
+    try std.testing.expectEqualStrings("", try safeUrl(a, ""));
+
+    const whole = try a.alloc(u8, max);
+    @memset(whole, 'a');
+    try std.testing.expectEqualStrings(whole, try safeUrl(a, whole));
+
+    const longer = try a.alloc(u8, max + 1);
+    @memset(longer, 'a');
+    const cut = try safeUrl(a, longer);
+    try std.testing.expectEqual(max, cut.len);
+    try std.testing.expectEqualStrings(longer[0 .. max - 3], cut[0 .. max - 3]);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "..."));
+
+    // A bidi override and a control byte show as escapes, and the terminal
+    // acts on neither.
+    const hostile = try safeUrl(a, "https://example.com/\u{202e}x\x1b[2J");
+    try std.testing.expect(std.mem.find(u8, hostile, "\u{202e}") == null);
+    try std.testing.expect(std.mem.findScalar(u8, hostile, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, hostile, "\\u{202e}") != null);
 }

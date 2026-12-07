@@ -4,6 +4,7 @@ const session_display_metadata = @import("session_display_metadata.zig");
 const session_store = @import("session_store.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -25,6 +26,11 @@ pub const ResumeFailure = enum {
     /// (`config_runtime.sessionConnectionNotice`).
     connection_changed,
     connection_removed,
+    /// The session saved no model, and nothing names one for its provider
+    /// (`config_runtime.modelNotSelectedMessage`).
+    codex_model_not_selected,
+    grok_model_not_selected,
+    model_not_selected,
     unavailable,
 };
 
@@ -37,6 +43,9 @@ pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
         => .being_updated,
         error.ConfiguredProviderChanged => .connection_changed,
         error.ConfiguredProviderRemoved => .connection_removed,
+        error.CodexModelNotSelected => .codex_model_not_selected,
+        error.GrokModelNotSelected => .grok_model_not_selected,
+        error.ConfiguredModelNotSelected => .model_not_selected,
         else => .unavailable,
     };
 }
@@ -49,6 +58,9 @@ pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
         .being_updated => "This session is being updated. Wait a moment, then press enter to retry.",
         .connection_changed => "This session's custom connection changed in settings. Change it back, or start a new session.",
         .connection_removed => "This session's custom connection is no longer in settings. Add it back, or start a new session.",
+        .codex_model_not_selected => config_runtime.modelNotSelectedMessage(error.CodexModelNotSelected).?,
+        .grok_model_not_selected => config_runtime.modelNotSelectedMessage(error.GrokModelNotSelected).?,
+        .model_not_selected => config_runtime.modelNotSelectedMessage(error.ConfiguredModelNotSelected).?,
         .unavailable => "Unable to resume this session.",
     };
 }

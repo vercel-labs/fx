@@ -621,6 +621,40 @@ function linksTo(tape: string, name: string): boolean {
   return new RegExp(`\\x1b\\]8;;file://[^\\x1b]*/${escaped}\\x1b\\\\`).test(readFileSync(tape).toString("latin1"));
 }
 
+// From #4613's deep review: a cut command row drew its "…" in the color of
+// the highlighted token that the cut leaves out.
+test.skipIf(!tmuxAvailable())(
+  "a cut command row draws its marker in the row's style, not the style of the token it leaves out",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(join(root.workspace, "a.zig"), "pub const a = 1;\n");
+    // At 29 columns, "└ Ran echo alpha_beta_gamma " takes 28, so the cut
+    // falls right before the quoted argument, which has a color of its own.
+    const steps: StoryStep[] = [
+      { at: 0, calls: [{ name: "read_file", input: { path: "a.zig" } }, sh("echo alpha_beta_gamma 'hello world'")] },
+      { at: 2, text: "CUT_ROW_DONE" },
+    ];
+    const gateway = startStoryGateway(steps);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({ cwd: root.workspace, env: { ...storyEnv(root, gateway), NO_COLOR: undefined }, width: 29, height: 24 });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("read and echo");
+    await session.waitForReplyAndTurnEnd("CUT_ROW_DONE", TIMEOUT);
+    const grid = await session.capturePaneGrid();
+    expect(grid.some((line) => line.includes("Ran echo alpha_beta_gamma …")), grid.join("\n")).toBe(true);
+    // The row is highlighted, and no sequence comes between its last drawn
+    // character and the marker.
+    const escapes = (await session.capturePaneEscapes()).split("\n");
+    const row = escapes.find((line) => line.includes("alpha_beta_gamma") && line.includes("…"));
+    expect(row, escapes.join("\n")).toBeDefined();
+    expect(row).toContain("\x1b[");
+    expect(row).toContain("alpha_beta_gamma …");
+  },
+  TIMEOUT,
+);
+
 test.skipIf(!tmuxAvailable())(
   "edits of one file named in several ways share one row, and file names link to their files, also after resume",
   async () => {
@@ -3322,6 +3356,12 @@ test.skipIf(!tmuxAvailable())(
     const unreadableUrl = "https://user:pw@host:tok_test_T3/x";
     // A URL inside a query value shows by the same rule (FXC-3349).
     const nestedUrl = "https://example.com/n?next=https://user:tok_test_N1@other.com/x";
+    // A host that holds a `;` or `,`, and nested user info that holds a `&` (FXC-3429).
+    const semicolonUrl = "https://example.com/s?a=https://a.com;token=tok_test_REG1";
+    const ampersandUrl = "https://example.com/q?next=https://user:1234&tok_test_ADV4@other.com/x";
+    const pathCommaUrl = "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x";
+    // Read with `a.com;b=https` as its host, its path would be `//user:...@b.com` and name the row.
+    const topSemicolonUrl = "https://a.com;b=https://user:tok_test_ADV7@b.com";
     const finalText = "FXC3024_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
@@ -3331,6 +3371,10 @@ test.skipIf(!tmuxAvailable())(
         { type: "tool-call", toolCallId: "fetch_failed", toolName: "web_fetch", input: { url: failedUrl } },
         { type: "tool-call", toolCallId: "fetch_unreadable", toolName: "web_fetch", input: { url: unreadableUrl } },
         { type: "tool-call", toolCallId: "fetch_nested", toolName: "web_fetch", input: { url: nestedUrl } },
+        { type: "tool-call", toolCallId: "fetch_semicolon", toolName: "web_fetch", input: { url: semicolonUrl } },
+        { type: "tool-call", toolCallId: "fetch_ampersand", toolName: "web_fetch", input: { url: ampersandUrl } },
+        { type: "tool-call", toolCallId: "fetch_path_comma", toolName: "web_fetch", input: { url: pathCommaUrl } },
+        { type: "tool-call", toolCallId: "fetch_top_semicolon", toolName: "web_fetch", input: { url: topSemicolonUrl } },
         TOOL_CALLS_FINISH,
       ]),
       fakeGatewayFinalText(finalText),
@@ -3355,6 +3399,8 @@ test.skipIf(!tmuxAvailable())(
       "Couldn't fetch p · docs.example.org",
       "Couldn't fetch [redacted URL]",
       "Denied n · example.com",
+      "Denied s · example.com",
+      "Denied q · example.com",
     ];
     // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
     const fullLines = [
@@ -3364,6 +3410,9 @@ test.skipIf(!tmuxAvailable())(
       "Failed https://[redacted]@docs.example.org/p",
       "Failed [redacted URL]",
       "Denied https://example.com/n?next=https://[redacted]@other.com/x",
+      "Denied https://example.com/s?a=[redacted]",
+      "Denied https://example.com/q?next=https://[redacted]@other.com/x",
+      "Denied https://example.com/r/[redacted]",
     ];
     const expectNoToken = (screen: string, lines: string[]) => {
       if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);

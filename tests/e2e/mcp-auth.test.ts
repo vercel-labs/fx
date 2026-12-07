@@ -240,6 +240,8 @@ function startAuthFixture(
     discoveryDelayMs?: number;
     /** Make the metadata's authorization endpoint this many bytes longer, with a `pad` query. */
     authorizationEndpointPad?: number;
+    /** Give the metadata's authorization endpoint this `marks` query, as it is. */
+    authorizationEndpointMarks?: string;
     /**
      * Each refresh token works once, as WorkOS and RFC 9700 have it: a refresh
      * returns a new one and retires the one sent. The one just retired still
@@ -300,6 +302,7 @@ function startAuthFixture(
   };
   let refreshCancellations = 0;
   let revocations = 0;
+  const revocationWaiters: Array<() => void> = [];
   let registrations = 0;
   let protectedToolCalls = 0;
   let expectedChallenge = "";
@@ -407,9 +410,13 @@ function startAuthFixture(
       if (url.pathname === "/.well-known/oauth-authorization-server") {
         if (options.omitAuthorizationMetadata) return new Response("not found", { status: 404 });
         if (options.discoveryDelayMs) await Bun.sleep(options.discoveryDelayMs);
+        const query = [
+          ...(options.authorizationEndpointPad ? [`pad=${"a".repeat(options.authorizationEndpointPad)}`] : []),
+          ...(options.authorizationEndpointMarks ? [`marks=${options.authorizationEndpointMarks}`] : []),
+        ].join("&");
         const metadata = {
           issuer: origin,
-          authorization_endpoint: `${origin}/authorize${options.authorizationEndpointPad ? `?pad=${"a".repeat(options.authorizationEndpointPad)}` : ""}`,
+          authorization_endpoint: `${origin}/authorize${query ? `?${query}` : ""}`,
           token_endpoint: options.tokenEndpoint ?? `${origin}/token`,
           revocation_endpoint: `${origin}/revoke`,
           ...(options.omitScopes
@@ -554,6 +561,7 @@ function startAuthFixture(
       }
       if (url.pathname === "/revoke") {
         revocations += 1;
+        for (const wake of revocationWaiters.splice(0)) wake();
         if (options.revokeDelayMs) await Bun.sleep(options.revokeDelayMs);
         return new Response("", { status: options.revokeStatus ?? 200 });
       }
@@ -609,6 +617,11 @@ function startAuthFixture(
     },
     get revocations() {
       return revocations;
+    },
+    /** Resolves once a revocation request has arrived, before it is answered. */
+    revocationArrived(): Promise<void> {
+      if (revocations > 0) return Promise.resolve();
+      return new Promise((resolve) => revocationWaiters.push(resolve));
     },
     get protectedToolCalls() {
       return protectedToolCalls;
@@ -1295,6 +1308,48 @@ describe("MCP login", () => {
     expect(other.stdout).toBe("fixture wasn't signed in.\n");
     expect(other.stderr).toBe("");
     expect(other.code).toBe(0);
+    expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
+    expect(existsSync(keptSignOuts(root))).toBe(false);
+  }, 60_000);
+
+  // A shell's `/mcp logout` stops waiting for its revocation when the shell's
+  // MCP host closes (`Runtime.logout` takes the host's close as its cancel), so
+  // quitting during that wait neither stalls nor loses the revocation.
+  test.skipIf(!tmuxAvailable())("a shell that quits while its /mcp logout waits for the revocation exits at once, and the next logout sends the kept revocation", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    // Much longer than the 2 s a logout waits for its revocation's answer.
+    const options: { revokeDelayMs?: number } = { revokeDelayMs: 30_000 };
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    seedV2Credential(root, auth);
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 110, height: 34,
+      env: { ...v2Env(root), FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp logout fixture");
+    await auth.revocationArrived();
+    const revocationSeenAt = Date.now();
+    expect(auth.revocations).toBe(1);
+
+    await tui.sendText("/quit");
+    expect(await tui.waitForSessionEnd(15_000)).toBe(true);
+    const exitedAfterMs = Date.now() - revocationSeenAt;
+    expect(tui.recordedExitStatus()).toBe(0);
+    // Before the logout's own 2 s wait for the answer would have ended.
+    expect(exitedAfterMs).toBeLessThan(2_000);
+
+    // Signed out, and the revocation kept with the refresh token it sent.
+    expect(await statusOf(root)).toEqual(["idle", null]);
+    expect(readFileSync(keptSignOuts(root), "utf8")).toContain(`"refresh_token":"${REFRESH_INITIAL}"`);
+
+    // The server answers again: the next logout sends the kept revocation and forgets it.
+    delete options.revokeDelayMs;
+    const next = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(next.stdout).toBe("fixture wasn't signed in.\n");
+    expect(next.stderr).toBe("");
+    expect(next.code).toBe(0);
     expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
     expect(existsSync(keptSignOuts(root))).toBe(false);
   }, 60_000);
@@ -2075,7 +2130,7 @@ describe("MCP login", () => {
   // From FXC-3348: a typed login links its sign-in address in the transcript, and
   // an address past the terminal engine's 4096-byte limit failed the frame, so fx
   // ended with "out of memory".
-  test.skipIf(!tmuxAvailable())("a typed /mcp login with a sign-in address longer than the terminal engine reads keeps fx running", async () => {
+  test.skipIf(!tmuxAvailable())("a typed /mcp login with a sign-in address longer than the terminal engine reads keeps fx running through resizes and scrollback", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url, { authorizationEndpointPad: 5 * 1024 });
     const root = createRoot(auth);
@@ -2087,10 +2142,28 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp login fixture");
-    await tui.waitForText("Sign in to fixture in your browser.", 20_000);
+    // The address is too long for a link, so the notice shows it as text to
+    // copy, in more rows than the pane has: its start is in the scrollback.
+    await tui.waitForStableScrollback((scrollback) => scrollback.includes("Sign in to fixture in your browser."), 20_000);
     await tui.waitForComposer(10_000);
     expect(tui.isAlive()).toBe(true);
-    expect(await tui.captureFullScrollback()).not.toContain("out of memory");
+    // From #4644's deep review: the first paint drew, but a resize and a
+    // scroll read the notice again in other grids, which still failed on
+    // its link. The notice now shows a link that long as text to copy.
+    await tui.resizeWindow(90, 30);
+    await tui.resizeWindow(140, 36);
+    await tui.waitForComposer(10_000);
+    for (let i = 0; i < 6; i += 1) {
+      await tui.sendText("/mcp show fixture");
+      await tui.waitForComposer(10_000);
+    }
+    await tui.resizeWindow(100, 24);
+    await tui.waitForComposer(10_000);
+    expect(tui.isAlive()).toBe(true);
+    const scrollback = await tui.captureFullScrollback();
+    expect(scrollback).toContain("If it didn't open, go to:");
+    expect(scrollback).not.toContain("out of memory");
+    expect(scrollback).not.toContain("control string too large");
     await tui.sendText("/quit");
     expect(await tui.waitForSessionEnd(15_000)).toBe(true);
   }, 120_000);
@@ -3430,6 +3503,43 @@ describe("MCP login", () => {
     const pane = await tui.capturePane();
     expect(pane).not.toContain("/authorize?");
     expect(pane).not.toContain("its tools show here once you log in.");
+    expect(auth.tokenExchanges).toBe(0);
+  }, 60_000);
+
+  // From #4653's deep review: an address the screen can't link draws in rows
+  // below the heading. With 30 combining marks on each of 68 letters, a piece
+  // that fits its row takes more than 4096 bytes, and before #4653 the row cut
+  // it at that many bytes behind "...", so the end of the address was gone.
+  test.skipIf(!tmuxAvailable())("while a sign-in waits, an address the screen can't link draws whole, however many bytes its marks take", async () => {
+    const letters = 68;
+    const marks = 30;
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { authorizationEndpointMarks: `a${"\u0301".repeat(marks)}`.repeat(letters) });
+    const root = createRoot(auth);
+    const tapePath = join(root.root, "waiting-marks.fxtape");
+    gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 120, height: 40,
+      env: { ...v2Env(root), FX_NO_OPEN_BROWSER: "1", FX_RECORD: tapePath, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("  Log in        /mcp login fixture", 15_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("Waiting for the browser. Didn't open? Go to:", 10_000);
+    // The address's rows, joined, end with the query fx adds after the marks,
+    // so the whole address is on the screen, with no "..." in it.
+    const pane = await tui.capturePane();
+    const rows = pane.split("\n").filter((line) => line.startsWith("    ") && line.trim().length > 0);
+    const address = rows.map((row) => row.slice(4).trimEnd()).join("");
+    expect(address).toContain("/authorize?marks=a");
+    expect(address).toContain("code_challenge_method=S256");
+    expect(address).not.toContain("...");
+    const written = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("utf8");
+    expect(written.split("\u0301").length - 1).toBeGreaterThanOrEqual(letters * marks);
+    expect(tui.isAlive()).toBe(true);
     expect(auth.tokenExchanges).toBe(0);
   }, 60_000);
 
