@@ -311,6 +311,27 @@ test.skipIf(!canRun())("a /new after Esc never says Cancelled on the new session
   }
 }, TIMEOUT * 4);
 
+// With the marker held back, only the turn's own end keeps the cancel:
+// "Cancelled" shows once the loop saved it, never before (ShownCancelKept).
+test.skipIf(!canRun())("with no mark, Esc says Cancelled once the turn's end is saved", async () => {
+  const run = await startRun("end-saved", true);
+  let session: any = null;
+  try {
+    session = await startScreen(run);
+    await session.waitForText(CANCELLING, TIMEOUT);
+    expect((await session.capturePane()).includes("Cancelled")).toBe(false);
+    writeFileSync(join(run.root, "cancel-end-release"), "");
+    await session.waitForText("Cancelled", TIMEOUT);
+    const ends = (await kinds(run)).filter((kind) => kind === "turn_cancelling" || kind === "turn_interrupted");
+    expect({ step: "EscEnd", ends }).toEqual({ step: "EscEnd", ends: ["turn_interrupted"] });
+    expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 // /quit is not the person's cancel of the turn, so it writes no mark
 // (`tests/tla/session_manager/system-design.md` D108, "Not a cancel").
 test.skipIf(!canRun())("/quit while a turn runs writes no cancel mark", async () => {
