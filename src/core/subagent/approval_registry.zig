@@ -950,6 +950,8 @@ test "a wait for a pending change counts its limit from the call, not from each 
     var waker: cond_wait.TestWaker = .{ .condition = &registry.pending_changed, .mutex = &registry.mutex };
     try waker.start();
     defer waker.finish();
-    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(50) } }));
+    try std.testing.expectError(error.Timeout, registry.waitForPendingChange(registry.pendingRevision(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
+    // The waker was still waking the wait when its limit ran out.
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
     try std.testing.expect(!waker.gave_up.load(.seq_cst));
 }
