@@ -10279,11 +10279,14 @@ pub const TranscriptRuntime = struct {
                                 "action=keep reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
                                 .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset -| anchor.history_visual_offset, anchor.selection.start_line },
                             );
-                            // The rewritten entry's bytes on screen are no
-                            // longer the flow's, even when the new flow
-                            // starts with the old one, so no frame appends to
-                            // them; the next painted frame sets this again.
-                            anchor.flow_materialized = false;
+                            // When the new flow starts with the anchor's, the
+                            // bytes on screen are still the start of the
+                            // flow, so the frame appends the rest, as for any
+                            // append, and rows that leave the view's top
+                            // scroll into scrollback. Otherwise they are no
+                            // longer the flow's, so no frame appends to them;
+                            // the next painted frame sets this again.
+                            if (!source_compatible) anchor.flow_materialized = false;
                             return;
                         }
                     }

@@ -8261,8 +8261,23 @@ test "append-only source remains compatible, and a tail rewrite on the view keep
         " append extended",
     ));
     // Every row it changes is on the view, so the anchor and the rows it
-    // counts above the view stay, and the next frame repaints the view
-    // (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace, LedgerExact).
+    // counts above the view stay (`tests/tla/flow_ledger/FlowLedger.tla`
+    // LiveReplace, LedgerExact). The new flow starts with the anchor's, so
+    // the bytes on screen are still its start, and the frame appends the
+    // rest.
+    try std.testing.expectEqual(
+        transcript_runtime.TranscriptCommitDiagnosticState.stable,
+        runtime.transcriptCommitDiagnostic().state,
+    );
+    switch (runtime.transcript_commit_state) {
+        .stable => |anchor| try std.testing.expect(anchor.flow_materialized),
+        .invalid, .recovering => return error.TestExpectedStableTranscript,
+    }
+    // A rewrite of bytes the anchor holds keeps it too, but no frame appends
+    // to bytes on screen that are no longer the flow's: the next frame
+    // repaints the view.
+    const first_id = runtime.notebook.entries.items[0].id();
+    try std.testing.expect(try runtime.updateRawBytesEntry(alloc, first_id, "STABLE"));
     try std.testing.expectEqual(
         transcript_runtime.TranscriptCommitDiagnosticState.stable,
         runtime.transcriptCommitDiagnostic().state,
