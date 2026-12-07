@@ -95,11 +95,11 @@ pub const Projection = struct {
     }
 
     /// The open server, found by name among all servers.
-    pub fn openRow(p: Projection) ?menu.Row {
+    fn openRow(p: Projection) ?menu.Row {
         return menu.viewOf(&p.state, p.rows, "", p.tools, &.{}).open;
     }
 
-    pub fn layout(p: Projection, r: menu.Row) menu.Layout {
+    fn layout(p: Projection, r: menu.Row) menu.Layout {
         return menu.serverLayout(r, p.tools, p.filter, menu.server_window);
     }
 
@@ -147,9 +147,10 @@ pub const Projection = struct {
 };
 
 /// The rows the panel needs, at most `budget`. `alloc` holds a confirmation's
-/// text while it is measured.
+/// text while it is measured. A panel with no columns needs none, since
+/// `composeRows` draws nothing in it.
 pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u16 {
-    if (!p.active() or budget == 0) return 0;
+    if (!p.active() or budget == 0 or width == 0) return 0;
     const wanted: usize = switch (p.state.screen) {
         .list => blk: {
             // Every server's lines, filtered or not, so typing never shrinks the list.
@@ -1915,6 +1916,30 @@ test "a frame wraps the waiting address once for all its rows" {
             try testing.expectEqualStrings(one.items, row.items);
         }
         try testing.expectEqual(case.builds, builds);
+    }
+}
+
+test "a panel with no columns needs no rows and measures nothing" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const servers = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(60) }};
+    const approval = testApproval(&servers);
+    var signing = testStatus("signing", .idle);
+    signing.needs_login = true;
+    signing.source = .workspace;
+    const waiting_rows = [_]menu.Row{.{ .status = signing, .target = "https://mcp.example.com/mcp" }};
+    const waiting = testWaiting(&waiting_rows, "https://auth.example.com/authorize?state=" ++ text_utils.repeat("\x01", 40));
+    var list: Projection = .{ .rows = &servers };
+    menu.open(&list.state);
+    // Each has rows at 40 columns, and a confirmation or an address to measure.
+    for ([_]Projection{ approval, waiting, list }) |p| {
+        try testing.expect(try menuRowCount(testing.allocator, p, 40, 200) > 0);
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        test_address_builds = 0;
+        try testing.expectEqual(@as(u16, 0), try menuRowCount(failing.allocator(), p, 0, 200));
+        try testing.expectEqual(@as(usize, 0), failing.allocations);
+        try testing.expectEqual(@as(usize, 0), test_address_builds);
     }
 }
 
