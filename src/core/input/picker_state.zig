@@ -33,15 +33,11 @@ pub const InlinePickerKind = enum {
     skill,
 };
 
-const InlinePickerSuppression = union(enum) {
-    dismissed_until_trigger_change: InlinePickerKind,
-    history_recall_until_edit: InlinePickerKind,
-
-    fn kind(self: InlinePickerSuppression) InlinePickerKind {
-        return switch (self) {
-            .dismissed_until_trigger_change, .history_recall_until_edit => |suppressed_kind| suppressed_kind,
-        };
-    }
+/// A picker list the composer text would show, hidden until the next edit.
+const HiddenPickerList = struct {
+    /// `editor_state.State.text_revision` when it was hidden.
+    text_revision: u64,
+    reason: enum { escape, history_recall },
 };
 
 pub const model_picker_speed_options = [_][]const u8{ "normal", "fast", "ultrafast" };
@@ -159,7 +155,7 @@ const FileListingWait = struct {
 pub const State = struct {
     slash_completion_index: usize = 0,
     slash_completion_window_start: usize = 0,
-    inline_picker_suppression: ?InlinePickerSuppression = null,
+    hidden_list: ?HiddenPickerList = null,
     copy_completion_index: usize = 0,
     copy_completion_window_start: usize = 0,
     copy_completion_moved: bool = false,
@@ -237,32 +233,34 @@ pub const State = struct {
         self.copy_completion_cached = false;
         self.copy_snapshot_count = null;
         self.copy_snapshot_stale = false;
-        self.inline_picker_suppression = null;
+        self.hidden_list = null;
     }
 
+    /// Recalled text shows no picker list until the person edits it.
     pub fn resetInlinePickerForHistoryRecall(self: *State, editor: *const editor_state.State) void {
         self.resetInlinePickerEpisode();
-        self.inline_picker_suppression = suppressionForHistoryRecall(
-            self.inlinePickerTriggerKind(editor),
-        );
+        self.hidden_list = .{ .text_revision = editor.text_revision, .reason = .history_recall };
     }
 
-    pub fn dismissInlinePicker(self: *State, kind: InlinePickerKind) void {
+    /// Esc hides the list the text shows, `kind`, until the next edit of the
+    /// text, whatever the edit is.
+    pub fn dismissInlinePicker(self: *State, editor: *const editor_state.State, kind: InlinePickerKind) void {
         if (kind == .file) self.file_completion.invalidate();
-        self.inline_picker_suppression = .{ .dismissed_until_trigger_change = kind };
+        self.hidden_list = .{ .text_revision = editor.text_revision, .reason = .escape };
     }
 
-    pub fn isInlinePickerDismissed(self: *const State, kind: InlinePickerKind) bool {
-        const suppression = self.inline_picker_suppression orelse return false;
-        return switch (suppression) {
-            .dismissed_until_trigger_change => |dismissed| dismissed == kind,
-            .history_recall_until_edit => false,
-        };
+    /// No picker list shows: Esc or a history recall hid it, and the text has
+    /// not changed since.
+    pub fn isInlinePickerHidden(self: *const State, editor: *const editor_state.State) bool {
+        const hidden = self.hidden_list orelse return false;
+        return hidden.text_revision == editor.text_revision;
     }
 
-    pub fn isInlinePickerSuppressed(self: *const State, kind: InlinePickerKind) bool {
-        const suppression = self.inline_picker_suppression orelse return false;
-        return suppression.kind() == kind;
+    /// The person pressed Esc on the list for this text, so Enter sends the
+    /// text as typed.
+    pub fn isInlinePickerDismissed(self: *const State, editor: *const editor_state.State) bool {
+        if (!self.isInlinePickerHidden(editor)) return false;
+        return self.hidden_list.?.reason == .escape;
     }
 
     pub fn reconcileInlinePickerAfterEdit(self: *State, editor: *const editor_state.State) void {
@@ -272,10 +270,6 @@ pub const State = struct {
         // were made in, so a text that is no longer one forgets them.
         if (rawModelCommand(editor) == null) self.clearModelPickerFlow();
         self.reconcileProviderPickerAfterEdit(editor);
-        self.inline_picker_suppression = suppressionAfterEdit(
-            self.inline_picker_suppression,
-            self.inlinePickerTriggerKind(editor),
-        );
     }
 
     /// An edit that breaks the committed provider or method token orphans the
@@ -295,12 +289,12 @@ pub const State = struct {
     }
 
     pub fn activeFilePickerQuery(self: *const State, editor: *const editor_state.State) ?FilePickerQuery {
-        if (self.isInlinePickerSuppressed(.file)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return self.rawFilePickerQuery(editor);
     }
 
     pub fn activeCopyPickerQuery(self: *const State, editor: *const editor_state.State) ?ModelPickerQuery {
-        if (self.isInlinePickerSuppressed(.copy)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return self.rawCopyPickerQuery(editor);
     }
 
@@ -341,26 +335,26 @@ pub const State = struct {
     }
 
     pub fn revealStaleCopyPicker(self: *State) void {
-        if (self.isInlinePickerSuppressed(.copy)) self.inline_picker_suppression = null;
+        self.hidden_list = null;
     }
 
     pub fn activeModelCommand(self: *const State, editor: *const editor_state.State) ?ModelCommand {
-        if (self.isInlinePickerSuppressed(.model)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return rawModelCommand(editor);
     }
 
     pub fn activeProviderPickerQuery(self: *const State, editor: *const editor_state.State) ?ProviderPickerQuery {
-        if (self.isInlinePickerDismissed(.provider)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return self.rawProviderPickerQuery(editor);
     }
 
     pub fn activeInlineSkillQuery(self: *const State, editor: *const editor_state.State) ?InlineSkillQuery {
-        if (self.isInlinePickerSuppressed(.skill)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return findInlineSkillQuery(editor.input.items, editor.cursor);
     }
 
     pub fn activeInlineSlashQuery(self: *const State, editor: *const editor_state.State) ?InlineSlashQuery {
-        if (self.isInlinePickerSuppressed(.slash)) return null;
+        if (self.isInlinePickerHidden(editor)) return null;
         return findInlineSlashQuery(editor.input.items, editor.cursor);
     }
 
@@ -530,26 +524,6 @@ pub const State = struct {
         self.model_picker_fast_window_start = 0;
     }
 };
-
-fn suppressionForHistoryRecall(trigger: ?InlinePickerKind) ?InlinePickerSuppression {
-    const kind = trigger orelse return null;
-    if (kind != .slash and kind != .copy) return null;
-    return .{ .history_recall_until_edit = kind };
-}
-
-fn suppressionAfterEdit(
-    current: ?InlinePickerSuppression,
-    trigger: ?InlinePickerKind,
-) ?InlinePickerSuppression {
-    const suppression = current orelse return null;
-    return switch (suppression) {
-        .dismissed_until_trigger_change => |dismissed| if (trigger == dismissed)
-            suppression
-        else
-            null,
-        .history_recall_until_edit => null,
-    };
-}
 
 /// The `/model ` or `/effort ` command the composer holds. The router runs
 /// only the lowercase commands, so only they open these pickers.
@@ -738,7 +712,7 @@ test "picker deinit releases owned text and restores declared defaults" {
     state.speed_highlight = "fast";
     state.provider_picker_stage = .api_key;
     state.slash_completion_index = 7;
-    state.inline_picker_suppression = .{ .history_recall_until_edit = .slash };
+    state.hidden_list = .{ .text_revision = 3, .reason = .history_recall };
     state.file_completion.active = true;
     state.file_completion.episode = 51;
     state.deinit(alloc);
@@ -870,13 +844,13 @@ test "copy history recall suppresses its picker until edit" {
         try editor.setText(alloc, text);
         state.resetInlinePickerForHistoryRecall(&editor);
         try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
-        try std.testing.expect(!state.isInlinePickerDismissed(.copy));
-        state.reconcileInlinePickerAfterEdit(&editor);
+        try std.testing.expect(!state.isInlinePickerDismissed(&editor));
+        try editor.insertSlice(alloc, " ");
         try std.testing.expect(state.activeCopyPickerQuery(&editor) != null);
     }
 }
 
-test "copy picker recognizes bare and filtered input and dismisses until trigger changes" {
+test "copy picker recognizes bare and filtered input and Esc hides it until the next edit" {
     const alloc = std.testing.allocator;
     var editor: editor_state.State = .{};
     defer editor.deinit(alloc);
@@ -888,8 +862,10 @@ test "copy picker recognizes bare and filtered input and dismisses until trigger
     try std.testing.expectEqual(InlinePickerKind.copy, state.inlinePickerTriggerKind(&editor).?);
     try editor.setText(alloc, "/copy code");
     try std.testing.expectEqualStrings("code", state.activeCopyPickerQuery(&editor).?.query);
-    state.dismissInlinePicker(.copy);
+    state.dismissInlinePicker(&editor, .copy);
     try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+    try editor.insertSlice(alloc, "s");
+    try std.testing.expectEqualStrings("codes", state.activeCopyPickerQuery(&editor).?.query);
     try editor.setText(alloc, "/cop");
     state.reconcileInlinePickerAfterEdit(&editor);
     try editor.setText(alloc, "/copy @file");
@@ -953,10 +929,10 @@ test "MCP argument edits and history do not retain file picker ownership" {
     defer state.deinit(alloc);
 
     try editor.setText(alloc, "read @scope/package");
-    state.dismissInlinePicker(.file);
+    state.dismissInlinePicker(&editor, .file);
     try editor.setText(alloc, "/mcp add memory npx @scope/package");
     state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(!state.isInlinePickerSuppressed(.file));
+    try std.testing.expect(!state.isInlinePickerHidden(&editor));
     state.resetInlinePickerForHistoryRecall(&editor);
     try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
     try std.testing.expect(state.inlinePickerTriggerKind(&editor) != .file);
@@ -966,7 +942,7 @@ test "MCP argument edits and history do not retain file picker ownership" {
     try std.testing.expectEqualStrings("scope/package", state.activeFilePickerQuery(&editor).?.query);
 }
 
-test "picker dismissal lasts for one trigger episode" {
+test "Esc hides a picker list until the next edit, whatever the edit" {
     const alloc = std.testing.allocator;
     var editor: editor_state.State = .{};
     defer editor.deinit(alloc);
@@ -974,16 +950,34 @@ test "picker dismissal lasts for one trigger episode" {
     defer state.deinit(alloc);
 
     try editor.setText(alloc, "use $blueprint");
-    state.dismissInlinePicker(.skill);
+    state.dismissInlinePicker(&editor, .skill);
+    try std.testing.expect(state.isInlinePickerDismissed(&editor));
+    try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+    // Moving the cursor is not an edit.
+    _ = editor.setCursor(2);
+    _ = editor.setCursor(editor.input.items.len);
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
 
-    try editor.setText(alloc, "use $blueprintx");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(state.isInlinePickerDismissed(.skill));
+    // Each kind of edit shows the list again, also one that keeps the
+    // picker kind.
+    try editor.insertSlice(alloc, "x");
+    try std.testing.expectEqualStrings("blueprintx", state.activeInlineSkillQuery(&editor).?.query);
+    state.dismissInlinePicker(&editor, .skill);
+    try std.testing.expect(editor.deleteTextRange(editor.input.items.len - 1, editor.input.items.len));
+    try std.testing.expectEqualStrings("blueprint", state.activeInlineSkillQuery(&editor).?.query);
 
-    try editor.setText(alloc, "use blueprint ");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(!state.isInlinePickerDismissed(.skill));
+    for ([_][]const u8{ "/mo", "/model gp", "/copy co", "read @src", "/provider ver" }) |text| {
+        try editor.setText(alloc, text);
+        state.dismissInlinePicker(&editor, state.inlinePickerTriggerKind(&editor).?);
+        try std.testing.expect(state.inlinePickerTriggerKind(&editor) != null);
+        try std.testing.expect(state.activeInlineSlashQuery(&editor) == null);
+        try std.testing.expect(state.activeModelCommand(&editor) == null);
+        try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+        try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
+        try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
+        try editor.insertSlice(alloc, "e");
+        try std.testing.expect(!state.isInlinePickerHidden(&editor));
+    }
 }
 
 test "file picker state transitions activation dismissal and recovery" {
@@ -1007,16 +1001,14 @@ test "file picker state transitions activation dismissal and recovery" {
     try std.testing.expect(quoted.quoted);
     try std.testing.expectEqualStrings("./space dir/item", quoted.query);
 
-    state.dismissInlinePicker(.file);
+    state.dismissInlinePicker(&editor, .file);
     try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
 
     try editor.setText(alloc, "@\"./space dir/item.txt");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(state.isInlinePickerDismissed(.file));
+    try std.testing.expectEqualStrings("./space dir/item.txt", state.activeFilePickerQuery(&editor).?.query);
 
     try editor.setText(alloc, "plain text");
-    state.reconcileInlinePickerAfterEdit(&editor);
-    try std.testing.expect(!state.isInlinePickerDismissed(.file));
+    try std.testing.expect(!state.isInlinePickerDismissed(&editor));
 
     try editor.setText(alloc, "@~/Downloads");
     try std.testing.expectEqualStrings("~/Downloads", state.activeFilePickerQuery(&editor).?.query);
@@ -1094,7 +1086,7 @@ test "provider picker takes the composer back from the file and slash pickers" {
     try std.testing.expect(state.activeProviderPickerQuery(&editor) != null);
     try std.testing.expect(state.activeFilePickerQuery(&editor) == null);
 
-    state.dismissInlinePicker(.provider);
+    state.dismissInlinePicker(&editor, .provider);
     try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
 }
 

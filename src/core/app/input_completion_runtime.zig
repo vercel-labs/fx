@@ -105,7 +105,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn slashCompletionQueryActive(app: *App, agent: *AppAgent) bool {
-            if (app.input_runtime.picker.isInlinePickerSuppressed(.slash)) return false;
+            if (app.input_runtime.picker.isInlinePickerHidden(&app.input_runtime.edit_state)) return false;
             if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .slash) return false;
             // Model query always owns this slot. Mid-turn bare `/model` does too;
             // idle bare `/model` still surfaces slash rows.
@@ -145,7 +145,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Escaping the picker abandons the columns it had opened, so the
             // next `/provider` starts from the provider column again.
             if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
-            app.input_runtime.picker.dismissInlinePicker(kind);
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, kind);
             return true;
         }
 
@@ -2751,12 +2751,12 @@ test "root slash query is dismissible only while candidates are visible" {
 
     try std.testing.expectEqual(@as(usize, 0), rt.visibleSlashCompletionCount(&app, (&app).agent()));
     try std.testing.expect(!rt.dismissVisibleInlinePicker(&app, (&app).agent()));
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 
     try app.input_runtime.textReplacementState().replace(alloc, "/he");
     try std.testing.expect(rt.visibleSlashCompletionCount(&app, (&app).agent()) > 0);
     try std.testing.expect(rt.dismissVisibleInlinePicker(&app, (&app).agent()));
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "root slash completion follows multiline and command argument ownership" {

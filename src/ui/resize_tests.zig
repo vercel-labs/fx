@@ -4386,7 +4386,7 @@ test "settled cancel projection keeps the retained transcript aligned with the f
         .question_resolution,
     );
     const close_offset = try h.file.length(io_mod.getIo());
-    input.picker.dismissInlinePicker(.slash);
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
     input.inputResetState().clearCurrent(h.alloc);
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -7445,7 +7445,7 @@ test "slash picker dismissal resolves transcript extent before layout convergenc
     try std.testing.expectEqual(@as(u16, 64), try findRowContaining(&h, "┃ /"));
 
     const close_offset = try h.file.length(io_mod.getIo());
-    input.picker.dismissInlinePicker(.slash);
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7467,14 +7467,15 @@ test "slash picker dismissal resolves transcript extent before layout convergenc
         try countGridOccurrences(&h, "ATOMIC_RENDER_LINE_081"),
     );
 
+    // Esc hides the list only until the next edit, so typing shows it again.
     try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try std.testing.expectEqual(@as(u16, 71), h.shell.last_visible_transcript_last_row);
-    try std.testing.expectEqual(@as(u16, 73), try findRowContaining(&h, "┃ /x"));
-    try std.testing.expectEqual(@as(u16, 73), h.shell.committed_frame_layout.footer_area.top);
+    try std.testing.expectEqual(@as(u16, 62), h.shell.last_visible_transcript_last_row);
+    try std.testing.expectEqual(@as(u16, 64), try findRowContaining(&h, "┃ /x"));
+    try std.testing.expectEqual(@as(u16, 64), h.shell.committed_frame_layout.footer_area.top);
     try expectFooterBottomRow(&h, 75);
     try std.testing.expectEqual(
         @as(usize, 1),
@@ -7522,7 +7523,7 @@ test "slash picker dismissal after resize restores the short transcript boundary
     try h.flush();
     try std.testing.expect(h.shell.extra_input_rows > 0);
 
-    input.picker.dismissInlinePicker(.slash);
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7578,7 +7579,7 @@ test "footer reservation release and cleanup invalidation keep the held transcri
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    input.picker.dismissInlinePicker(.slash);
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7873,7 +7874,7 @@ test "picker growth advances history while shrink and dismissal do not" {
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.planned_scroll_rows);
 
     const dismiss_offset = try h.file.length(io_mod.getIo());
-    input.picker.dismissInlinePicker(.model);
+    input.picker.dismissInlinePicker(&input.edit_state, .model);
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();

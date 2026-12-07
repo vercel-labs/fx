@@ -13657,7 +13657,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
 
     // The person leaves the picker without a choice: Esc dismisses it this
     // way, and the card returns with the choices its own screen offers.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -15033,7 +15033,7 @@ test "wait card: a draft survives the Change model picker, through the pick and 
 
     // And the same when the person leaves the picker without a choice.
     try app.openModelPickerFor(&refuser.agent);
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 5), app.input_runtime.edit_state.cursor);
@@ -15098,7 +15098,7 @@ test "wait card: the picker the out-of-credits answer opens keeps the view's dra
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 
     // Closing the picker without a choice gives the draft back exactly.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expectEqualStrings("keep me", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.edit_state.cursor);
@@ -15217,7 +15217,7 @@ test "wait card: the view lends the oldest item again once the picker closes" {
     try std.testing.expect(app.wait_card_lender == null);
 
     // Closed without a choice: the oldest item is lent again.
-    app.input_runtime.picker.dismissInlinePicker(.model);
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == payer);

@@ -1130,7 +1130,7 @@ pub fn Runtime(comptime App: type) type {
                         debug_trace.logf("auth", "provider picker publication dropped destination={t} reason=work_in_progress", .{action.destination});
                         if (comptime @hasField(App, "input_runtime")) {
                             if (app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null) {
-                                app.input_runtime.picker.dismissInlinePicker(.provider);
+                                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                             }
                         }
                         return;
@@ -1155,7 +1155,7 @@ pub fn Runtime(comptime App: type) type {
                         if (action.destination != .auth_picker and
                             app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null)
                         {
-                            app.input_runtime.picker.dismissInlinePicker(.provider);
+                            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                         }
                     }
                     try writeAuthNotice(app, .{
@@ -4428,13 +4428,13 @@ test "provider picker preserves type-ahead cursor undo and dismissal through inv
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
         try app.input_runtime.insertionState().insertSlice(app.alloc, "codex");
         _ = app.input_runtime.edit_state.setCursor(prefix.len + 2);
-        app.input_runtime.picker.dismissInlinePicker(.provider);
+        app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
 
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings(if (login) "/login codex" else "/provider codex", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(prefix.len + 2, app.input_runtime.edit_state.cursor);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expect(try app.input_runtime.undoState().undo(app.alloc));
         try std.testing.expectEqualStrings(prefix, app.input_runtime.edit_state.input.items);
     }
@@ -4453,7 +4453,7 @@ test "provider inventory completion does not reclaim a changed composer" {
 
         try std.testing.expectEqualStrings("/model other", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 8), app.input_runtime.edit_state.cursor);
-        try std.testing.expect(!app.input_runtime.picker.isInlinePickerSuppressed(.provider));
+        try std.testing.expect(!app.input_runtime.picker.isInlinePickerHidden(&app.input_runtime.edit_state));
     }
 }
 
@@ -4493,7 +4493,7 @@ test "provider picker stays dismissed when work starts during inventory refresh"
         try Runtime(TestApp).collectSourceInventoryFacts(&app, (&app).agent());
 
         try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
-        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+        try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
         try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     }
 }
@@ -4582,7 +4582,7 @@ test "login inventory failure leaves the picker closed and reports one error" {
 
     try std.testing.expect(!app.auth.picker_opened);
     try std.testing.expectEqualStrings("/login codex", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.provider));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     try std.testing.expect(std.mem.find(
         u8,
