@@ -4900,6 +4900,15 @@ pub const Session = struct {
         return childrenOf(alloc, &state);
     }
 
+    /// The preferences this session had at the end of the turn before
+    /// `before_turn`, a `ForkPoint.turn`: the ones `fork` copies. Caller owns.
+    pub fn forkPreferences(self: *Session, alloc: Allocator, before_turn: u64) !session_codec.DurableSessionPreferences {
+        if (before_turn == 0) return error.InvalidForkPoint;
+        var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
+        defer state.deinit(self.store.manager.gpa);
+        return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
+    }
+
     fn childrenOf(alloc: Allocator, state: *const sm.State) ![]Child {
         const out = try alloc.alloc(Child, state.children.items.len);
         var built: usize = 0;

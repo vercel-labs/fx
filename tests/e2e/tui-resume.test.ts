@@ -9089,9 +9089,22 @@ test.skipIf(!tmuxAvailable())(
       expect(f.requests.filter((request) => request.body?.model === "(no model selected)")).toEqual([]);
       expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
 
-      // The session still saves no model. Once the settings name none for
-      // remote again, a fork of it is refused before the fork exists, and
-      // the open session goes on.
+      // The person picks the model by hand, which the session saves from now
+      // on; the prompt before it saved no model. Once the settings name none
+      // for remote again, a fork before that prompt, which takes what the
+      // session saved then, is refused before the fork exists, and the open
+      // session goes on.
+      // The open session's log can end in a line fx is still writing.
+      const savedModels = () => {
+        try {
+          return endedLogLines(f.home, target!).filter((line: any) => line.kind === "set" && line.key === "prefs").map((line: any) => line.value.model);
+        } catch {
+          return [];
+        }
+      };
+      await active.sendText("/model remote-model");
+      await active.waitForPane(() => savedModels().at(-1) === "remote-model", TIMEOUT);
+      expect(savedModels()).toEqual(["(no model selected)", "remote-model"]);
       delete (f.settings.models as Record<string, string>).remote;
       f.save();
       const sessionsBeforeFork = rootSessionIds(f.home).length;

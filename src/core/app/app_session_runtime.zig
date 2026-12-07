@@ -2170,14 +2170,15 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(source_id);
             const prompt = try app.alloc.dupe(u8, point.prompt);
             errdefer app.alloc.free(prompt);
-            // A session that saved no model forks only when its provider has a
-            // model now, as its resume does (`resumeModel`). Only a session's
-            // start saves no model, so the source's newest preferences say it;
-            // the refusal comes before the fork exists.
+            // A fork takes the preferences the source had at its fork point.
+            // When they saved no model, it forks only while its provider has
+            // one now, as a resume does (`resumeModel`); the refusal comes
+            // before the fork exists and before the source closes
+            // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
             {
-                var source_preferences = try source.currentPreferences(app.alloc);
-                defer source_preferences.deinit(app.alloc);
-                if (try resumeModel(app, agent, source_preferences)) |model| app.alloc.free(model);
+                var fork_preferences = try source.forkPreferences(app.alloc, point.turn);
+                defer fork_preferences.deinit(app.alloc);
+                if (try resumeModel(app, agent, fork_preferences)) |model| app.alloc.free(model);
             }
             const fork = try source.fork(app.alloc, .{
                 .before_turn = point.turn,
@@ -2188,14 +2189,6 @@ pub fn Runtime(comptime App: type) type {
             });
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
-            // The fork's own preferences decide its model; their refusal still
-            // comes before the source closes
-            // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
-            {
-                var fork_preferences = try fork.currentPreferences(app.alloc);
-                defer fork_preferences.deinit(app.alloc);
-                if (try resumeModel(app, agent, fork_preferences)) |model| app.alloc.free(model);
-            }
             try app.prepareLiveSessionResume(agent);
             errdefer noteSwitchSaveFailure(app, agent);
             fork_owned = false;
