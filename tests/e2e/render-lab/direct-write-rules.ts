@@ -87,6 +87,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/mcp_host/owner_client.zig", "expectStormWaitEnded", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectToolStatusRowCells", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/render_engine/terminal_diff.zig", "expectGridsMatch", /debug_print/, "tests", "test diagnostics: names the row where the shadow and the terminal differ after a cut, called only from test blocks"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/workspace/capture_store.zig", "(?:gitEnv|expectRestores|printOutcome|expectExcluded)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/session/session_adapter.zig", "expectLines", /debug_print/, "tests", "test diagnostics"),
