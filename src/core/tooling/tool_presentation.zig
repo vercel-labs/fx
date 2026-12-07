@@ -2776,6 +2776,9 @@ test "a toolbox open or search reads as what it does, and its approval asks in t
         .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .expected = "Listing fixture's tools" },
         .{ .arguments_json = "{\"search\":\"  \"}", .expected = "Searching skills and tools" },
         .{ .arguments_json = "{\"open\":\"demo-review\"}", .expected = "Opening demo-review" },
+        // An open that names nothing never ends in a bare verb.
+        .{ .arguments_json = "{\"open\":\"\"}", .expected = "Opening a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"   \"}", .expected = "Opening a skill or tool" },
         .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .expected = "Opening demo-review" },
         .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .expected = "Reading skill resource notes.md" },
     };
