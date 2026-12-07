@@ -993,6 +993,7 @@ class SessionStoreTests(unittest.TestCase):
                     "fn kept(session: anytype) bool {\n"
                     "    return session.sink.keeps(.whole_session);\n"
                     "}\n"
+                    'const persistence = @import("../core/session/session_persistence.zig");\n'
                 ),
                 "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
             }
@@ -1001,6 +1002,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         for line in (3, 6):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
