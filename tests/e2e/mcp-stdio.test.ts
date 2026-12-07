@@ -6876,7 +6876,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   // ---- a `tty: true` command's `fx mcp call` ----
   // A terminal's command reaches the bridge as a captured one does, until the terminal ends. A terminal needs a
   // saved session, so these runs save one.
-  const runShellCalls = async (root: FixtureRoot, calls: Array<Record<string, unknown>>) => {
+  const runShellCalls = async (root: FixtureRoot, calls: Array<Record<string, unknown>>, env: Record<string, string> = {}) => {
     const seen: string[] = [];
     const steps: Array<unknown> = [fakeGatewayToolCall("call_0", "shell", calls[0])];
     for (let index = 1; index <= calls.length; index += 1) {
@@ -6892,13 +6892,35 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     });
     const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
       cwd: root.workspace,
-      env: fixtureEnv(root, gateway),
+      env: { ...fixtureEnv(root, gateway), ...env },
       timeoutMs: 80_000,
     });
     expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
     return seen;
   };
+
+  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx", async () => {
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const show = `printf 'socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN"`;
+    const calls = [{ action: "run", command: show }, { action: "run", tty: true, command: show }];
+
+    // With MCP tools, the bridge registers each command and gives it its own access.
+    const withTools = bridgeRoot("bridge-outer-access");
+    for (const seen of await runShellCalls(withTools, calls, outer)) {
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} end/);
+      expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
+      expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
+    }
+
+    // Without MCP tools, the bridge registers no command, so a command gets no access at all.
+    const withoutTools = bridgeRoot("bridge-outer-no-tools");
+    rmSync(join(withoutTools.home, ".fx", "mcp.json"));
+    for (const seen of await runShellCalls(withoutTools, calls, outer)) {
+      expect(seen).toContain("socket= token= end");
+    }
+  }, 120_000);
 
   test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
     const root = bridgeRoot("bridge-tty");
