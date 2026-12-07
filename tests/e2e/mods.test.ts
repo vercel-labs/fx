@@ -1955,8 +1955,24 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  // The prompt `launchWithHeldSkillRefresh` sends to keep the relinked mods, and the reply its turn gets.
+  const KEEP_PROMPT = "keep the relinked mods";
+  const KEPT_REPLY = "kept the relinked mods";
+
+  // `respond`, but the keep turn of `launchWithHeldSkillRefresh` gets KEPT_REPLY, so the test's own replies count
+  // only its own prompts.
+  function answerKeepTurn(respond: (body: any) => Response): (body: any) => Response {
+    return body => {
+      const users = (Array.isArray(body.messages) ? body.messages : []).filter((m: any) => m.role === "user");
+      return JSON.stringify(users.at(-1) ?? "").includes(KEEP_PROMPT) ? completion(body.model, KEPT_REPLY) : respond(body);
+    };
+  }
+
   // The same hold as the test above: a prompt sent now waits about 5 s for its
-  // skill refresh, in the adopted phase. Returns once the composer shows.
+  // skill refresh, in the adopted phase. The links come back from another process
+  // while fx runs, so a first turn asks about them and keeps them; the next
+  // refresh pins them under the held locks. Returns once that turn ended.
+  // The fixture answers through `answerKeepTurn`.
   async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
     for (let i = 1; i <= 4; i++) {
@@ -1973,8 +1989,11 @@ describe("mods change a running fx", () => {
       for (const mod of mods) rmSync(mod.link);
       session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
       await session.waitForComposer(TIMEOUT_MS);
-      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
       for (const mod of mods) symlinkSync(mod.target, mod.link);
+      await session.sendText(KEEP_PROMPT);
+      await keepOutsideChange(session, MODS_QUESTION, KEPT_REPLY, mods.map((_, i) => `locked-${i + 1}`));
+      await session.waitForReplyAndTurnEnd(KEPT_REPLY, TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
     } catch (err) {
       locks.release();
       if (session) await session.kill();
@@ -1989,16 +2008,19 @@ describe("mods change a running fx", () => {
     return { session, locks: { release } };
   }
 
+  // Sends `prompt` and waits until fx adopts it: one more adoption than before, as the keep turn adopted its own.
   async function sendAndWaitForAdoption(session: TmuxSession, tracePath: string, prompt: string) {
+    const adoptions = () => readFileSync(tracePath, "utf8").split("event=pending_prompt_adopted turn_id=").length - 1;
+    const before = adoptions();
     await session.sendText(prompt);
-    expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_adopted turn_id="), TIMEOUT_MS)).toBe(true);
+    expect(await waitForCondition(() => adoptions() > before, TIMEOUT_MS)).toBe(true);
   }
 
   test.skipIf(!tmuxAvailable())("/trace runs while a prompt waits for a skill refresh that mod pin locks hold back", async () => {
     // A local command typed while the prompt waits runs at once
     // (`src/core/session/submission_state.zig` pendingEnter).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2027,7 +2049,7 @@ describe("mods change a running fx", () => {
     // The worker does not have the waiting prompt yet, so no session log
     // keeps it, and /new drops it with a notice (RULES.md R3.8).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2055,7 +2077,7 @@ describe("mods change a running fx", () => {
   test.skipIf(!tmuxAvailable())("a second Ctrl+C quits with the prompt that took the first one's place, and fx says it was not sent", async () => {
     // Each Ctrl+C arms the exit, so the second one quits while the promoted prompt waits. It never reached the
     // worker, so fx says so after the terminal is restored, next to the resume line (R3.8).
-    const f = fixture(body => completion(body.model, "locked reply"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2090,7 +2112,7 @@ describe("mods change a running fx", () => {
     // (`src/core/session/submission_state.zig` pendingEnter), and the worker
     // gets it after the first (`tests/tla/submit_gate/SubmitGate.tla` InOrder).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2125,7 +2147,7 @@ describe("mods change a running fx", () => {
     // The first held prompt takes the cancelled one's place, with its
     // turn-start hold (`src/core/app/input_submit_runtime.zig` cancelPendingSubmission).
     let replies = 0;
-    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const f = fixture(answerKeepTurn(body => completion(body.model, `locked reply ${++replies}`)));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2151,7 +2173,7 @@ describe("mods change a running fx", () => {
 
   test.skipIf(!tmuxAvailable())("/quit counts another instance's prompts that had not started in the exit line", async () => {
     // Every agent's prompts that no worker had are counted, not only the first instance's (RULES.md R3.8).
-    const f = fixture(body => completion(body.model, "locked reply"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2179,7 +2201,7 @@ describe("mods change a running fx", () => {
 
   test.skipIf(!tmuxAvailable())("/close on an instance whose prompts wait for a skill refresh says on the instance left that they were not sent", async () => {
     // The worker never had them, so no session keeps them (RULES.md R3.8).
-    const f = fixture(body => completion(body.model, "locked reply"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {

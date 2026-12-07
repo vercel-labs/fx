@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { spawnFx } from "./fx-spawn";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -105,7 +106,7 @@ async function firstRun(root: Root, clean: boolean) {
     return new Promise<Response>(() => {});
   });
   const env = Object.fromEntries(Object.entries(fxChildEnv(gwEnv(root, gw))).filter(([, v]) => v !== undefined)) as Record<string, string>;
-  const child = nodeSpawn(FX_BIN, ["ask", "--json", "Run a step."], { cwd: root.workspace, env, stdio: "ignore" });
+  const child = spawnFx(["ask", "--json", "Run a step."], { cwd: root.workspace, env, stdio: "ignore" });
   children.push(child);
   const exited = childExited(child);
   try {
@@ -257,7 +258,7 @@ describe("control files at startup: ACP", () => {
       const gw = surfaceGateway(root, "ACP_DONE");
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...gwEnv(root, gw), NO_COLOR: "1" })).filter(([, v]) => v !== undefined)) as Record<string, string>;
       delete env.FX_PERMISSION_MODE;
-      const proc = nodeSpawn(FX_BIN, ["acp"], { cwd: root.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+      const proc = spawnFx(["acp"], { cwd: root.workspace, env, stdio: ["pipe", "pipe", "pipe"] });
       children.push(proc);
       const pending = new Map<number, (m: any) => void>();
       const asked: string[] = [];
