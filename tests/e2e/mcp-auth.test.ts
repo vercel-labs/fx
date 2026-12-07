@@ -2019,7 +2019,7 @@ describe("MCP login", () => {
   // From FXC-3348: a typed login links its sign-in address in the transcript, and
   // an address past the terminal engine's 4096-byte limit failed the frame, so fx
   // ended with "out of memory".
-  test.skipIf(!tmuxAvailable())("a typed /mcp login with a sign-in address longer than the terminal engine reads keeps fx running", async () => {
+  test.skipIf(!tmuxAvailable())("a typed /mcp login with a sign-in address longer than the terminal engine reads keeps fx running through resizes and scrollback", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url, { authorizationEndpointPad: 5 * 1024 });
     const root = createRoot(auth);
@@ -2031,10 +2031,28 @@ describe("MCP login", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp login fixture");
-    await tui.waitForText("Sign in to fixture in your browser.", 20_000);
+    // The address is too long for a link, so the notice shows it as text to
+    // copy, in more rows than the pane has: its start is in the scrollback.
+    await tui.waitForStableScrollback((scrollback) => scrollback.includes("Sign in to fixture in your browser."), 20_000);
     await tui.waitForComposer(10_000);
     expect(tui.isAlive()).toBe(true);
-    expect(await tui.captureFullScrollback()).not.toContain("out of memory");
+    // From #4644's deep review: the first paint drew, but a resize and a
+    // scroll read the notice again in other grids, which still failed on
+    // its link. The notice now shows a link that long as text to copy.
+    await tui.resizeWindow(90, 30);
+    await tui.resizeWindow(140, 36);
+    await tui.waitForComposer(10_000);
+    for (let i = 0; i < 6; i += 1) {
+      await tui.sendText("/mcp show fixture");
+      await tui.waitForComposer(10_000);
+    }
+    await tui.resizeWindow(100, 24);
+    await tui.waitForComposer(10_000);
+    expect(tui.isAlive()).toBe(true);
+    const scrollback = await tui.captureFullScrollback();
+    expect(scrollback).toContain("If it didn't open, go to:");
+    expect(scrollback).not.toContain("out of memory");
+    expect(scrollback).not.toContain("control string too large");
     await tui.sendText("/quit");
     expect(await tui.waitForSessionEnd(15_000)).toBe(true);
   }, 120_000);
