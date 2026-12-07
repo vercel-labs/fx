@@ -2047,17 +2047,26 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
   // The text before a cut tool start keeps a row of its own, and the
   // output-limit notice starts the next row with text.
-  for (const { name, prompt, text, toolName } of [
+  for (const { name, prompt, text, row, toolName } of [
     {
       name: "a short preamble that waited for the language check",
       prompt: "Please write a short note about the weather today in plain English.",
       text: "OK.",
+      row: "OK.",
+      toolName: "write_file",
+    },
+    {
+      name: "a short line that waited for the language check and could start a heading",
+      prompt: "Please write a short note about the weather today in plain English.",
+      text: "Plan:\n",
+      row: "Plan:",
       toolName: "write_file",
     },
     {
       name: "text before the start of a tool fx does not know",
       prompt: "Call the echo tool.",
       text: "Calling the echo tool now.",
+      row: "Calling the echo tool now.",
       toolName: "echo_from_server",
     },
   ]) {
@@ -2079,7 +2088,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session!.waitForStableComposer(TIMEOUT);
       expect(queuedGateway.requests).toHaveLength(2);
       const rows = (await session!.captureFullScrollback()).split("\n").map((row) => row.trim());
-      const textRow = rows.indexOf(text);
+      const textRow = rows.indexOf(row);
       expect(textRow).toBeGreaterThanOrEqual(0);
       const nextRow = rows.slice(textRow + 1).find((row) => row.length > 0);
       expect(nextRow?.startsWith("The reply reached")).toBe(true);

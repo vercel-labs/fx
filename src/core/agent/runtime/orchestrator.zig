@@ -13134,6 +13134,7 @@ fn processQueuedPromptLoop(
             // the text came out of the hold, so it is flushed again here.
             try stream_ctx.accept_staged_response_language();
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+            try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
         }
         if (output_limit_action) |action| if (action != .end_turn) {
             const calls = cut_reply.?;
