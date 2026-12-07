@@ -208,6 +208,36 @@ describe("fx theme check", () => {
     expect(gone.stdout).toContain("  error    the file is not there\n");
   });
 
+  test("an error past the report's limit still fails the check, and fx's own values have no file to check", () => {
+    const r = makeRoot();
+    const colors: Record<string, string> = {};
+    for (let i = 0; i < 200; i++) colors[`slot_${i}`] = "#fff";
+    colors.divider = "red";
+    writeFileSync(join(r.themes, "cap.json"), JSON.stringify({ type: "dark", colors }));
+    const cap = fx(r, ["theme", "check", "cap", "--json"]);
+    expect(cap.status).toBe(1);
+    const check = JSON.parse(cap.stdout);
+    expect(check).toMatchObject({ outcome: "broken", errors: 1, warnings: 200 });
+    expect(check.problems.some((p: { key: string; level: string }) => p.key === "colors.divider" && p.level === "error")).toBe(true);
+
+    for (const value of ["fx", "off", "light", "Dark"]) {
+      const own = fx(r, ["theme", "check", value, "--json"]);
+      expect(own.status).toBe(0);
+      expect(JSON.parse(own.stdout)).toMatchObject({ outcome: "reserved", summary: `${value} is one of fx's own theme values, with no file to check` });
+    }
+  });
+
+  test("the notice for a theme fx can't read names the key, as fx theme check does", () => {
+    const r = makeRoot({ theme: "xmas" });
+    writeFileSync(join(r.themes, "xmas.json"), JSON.stringify({ type: "dark", colors: { divider: "red" } }));
+    const shown = JSON.parse(fx(r, ["theme", "show", "--json"]).stdout);
+    expect(shown.problems[0].why).toContain('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
+    const listed = JSON.parse(fx(r, ["theme", "list", "--json"]).stdout);
+    expect(listed.themes.find((t: { name: string }) => t.name === "xmas").problem).toStartWith('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
+    const doctor = fx(r, ["doctor"]);
+    expect(doctor.stdout).toContain('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
+  });
+
   test("fx theme show lists the keys the theme that shows has and fx ignores", () => {
     const r = makeRoot({ theme: "xmas" });
     writeFileSync(join(r.themes, "xmas.json"), JSON.stringify({ type: "dark", colors: { statusLine: "#ff0000", hint: "#00ff00" } }));

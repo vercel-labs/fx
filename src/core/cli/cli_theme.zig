@@ -71,7 +71,9 @@ pub const Output = struct {
 pub fn render(arena: Allocator, options: Options, setting: ?[]const u8, setting_origin: SettingOrigin) !Output {
     if (options.verb == .check) {
         const snapshot = try checkSnapshot(arena, options.target);
-        const fine = std.mem.eql(u8, snapshot.outcome, "loads") or std.mem.eql(u8, snapshot.outcome, "shipped");
+        const fine = for ([_][]const u8{ "loads", "shipped", "reserved" }) |outcome| {
+            if (std.mem.eql(u8, snapshot.outcome, outcome)) break true;
+        } else false;
         return .{ .text = try snapshot.render(arena, options.format), .failed = !fine };
     }
     var catalog = try themes.scanProfile(arena);
@@ -93,6 +95,12 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
     const target = try safeValue(arena, raw_target);
     var snapshot: output_contracts.ThemeCheckSnapshot = .{ .target = target, .outcome = "loads", .summary = "" };
     var file_checks: []const themes.FileCheck = undefined;
+    const value = themes.parseValue(raw_target);
+    if (value != null and value.? != .named) {
+        snapshot.outcome = "reserved";
+        snapshot.summary = try arena.print("{s} is one of fx's own theme values, with no file to check", .{target});
+        return snapshot;
+    }
     if (isPath(raw_target)) {
         const one = try arena.alloc(themes.FileCheck, 1);
         one[0] = try themes.checkPath(arena, raw_target);
@@ -125,14 +133,14 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
     for (file_checks, files) |*checked, *file| {
         file.* = .{
             .file = try safeValue(arena, checked.file),
+            .mod = checked.mod,
             .mode = if (checked.loads()) themes.modeText(checked.light.?) else null,
             .problems = try fileProblems(arena, checked),
             .left_out = checked.report.left_out,
         };
         if (!checked.loads()) loads = false;
-        for (file.problems) |problem| {
-            if (std.mem.eql(u8, problem.level, "error")) snapshot.errors += 1 else snapshot.warnings += 1;
-        }
+        snapshot.errors += checked.report.errorCount() + @intFromBool(checked.problem != null);
+        snapshot.warnings += checked.report.warningCount();
     }
     snapshot.files = files;
     if (!loads) snapshot.outcome = "broken";
@@ -264,8 +272,16 @@ fn showSnapshot(
             };
             snapshot.source = @tagName(entry.kind);
             snapshot.mod = entry.mod;
-            if (entry.kind == .file) snapshot.file = try filePath(arena, try shownFile(arena, entry, light));
-            snapshot.problems = try themeWarnings(arena, name);
+            const files = switch (try themes.checkName(arena, name)) {
+                .files => |files| files,
+                .missing, .shipped, .in_two_mods => &.{},
+            };
+            const shown_stem = try shownFile(arena, entry, light);
+            for (files) |*checked| {
+                if (fileStemIs(checked.file, shown_stem)) snapshot.file = try safeValue(arena, checked.file);
+            }
+            if (entry.kind == .file and snapshot.file == null) snapshot.file = try filePath(arena, shown_stem);
+            snapshot.problems = try themeProblems(arena, files);
         },
         .other_mode => {
             snapshot.shown = "fx";
@@ -294,13 +310,15 @@ fn showSnapshot(
     return snapshot;
 }
 
+/// Whether `file` is the file `<stem>.json`.
+fn fileStemIs(file: []const u8, stem: []const u8) bool {
+    const base = std.Io.Dir.path.basename(file);
+    return base.len == stem.len + ".json".len and std.mem.startsWith(u8, base, stem) and std.mem.endsWith(u8, base, ".json");
+}
+
 /// The problems in the files of a theme that loads, such as keys fx ignores,
 /// as `fx theme check` lists them.
-fn themeWarnings(arena: Allocator, name: []const u8) ![]const output_contracts.ThemeProblemSnapshot {
-    const files = switch (try themes.checkName(arena, name)) {
-        .files => |files| files,
-        .missing, .shipped, .in_two_mods => return &.{},
-    };
+fn themeProblems(arena: Allocator, files: []const themes.FileCheck) ![]const output_contracts.ThemeProblemSnapshot {
     var problems: std.ArrayList(output_contracts.ThemeProblemSnapshot) = .empty;
     for (files) |*checked| try problems.appendSlice(arena, try fileProblems(arena, checked));
     return problems.toOwnedSlice(arena);

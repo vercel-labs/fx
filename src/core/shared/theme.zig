@@ -945,33 +945,76 @@ pub const Finding = struct {
     value: ?[]const u8 = null,
 };
 
-/// The problems that parses found, in memory from `arena`. Keeps the first
-/// `max_findings` and counts the rest.
+/// The problems that parses found, in memory from `arena`. Keeps at most
+/// `max_findings` and counts the rest. When it is full, an error takes the
+/// place of the last warning it kept, so the errors that fail a load stay
+/// in view.
 pub const Report = struct {
     arena: std.mem.Allocator,
     findings: std.ArrayList(Finding) = .empty,
+    /// Problems counted and not kept.
     left_out: usize = 0,
+    /// The errors among `left_out`.
+    left_out_errors: usize = 0,
 
     pub const max_findings = 200;
 
+    /// Every error found, kept or not.
     pub fn errorCount(self: *const Report) usize {
-        var count: usize = 0;
+        var count: usize = self.left_out_errors;
         for (self.findings.items) |finding| {
             if (finding.issue.isError()) count += 1;
         }
         return count;
     }
 
+    /// Every warning found, kept or not.
+    pub fn warningCount(self: *const Report) usize {
+        return self.findings.items.len + self.left_out - self.errorCount();
+    }
+
     fn add(self: *Report, where: Where, issue: Issue, value: ?[]const u8) error{OutOfMemory}!void {
         if (self.findings.items.len == max_findings) {
             self.left_out += 1;
-            return;
+            if (!issue.isError()) return;
+            const warning = self.lastWarning() orelse {
+                self.left_out_errors += 1;
+                return;
+            };
+            _ = self.findings.orderedRemove(warning);
         }
         const path = try where.join(self.arena);
         const kept_value = if (value) |text| try self.arena.dupe(u8, text) else null;
         try self.findings.append(self.arena, .{ .path = path, .issue = issue, .value = kept_value });
     }
+
+    fn lastWarning(self: *const Report) ?usize {
+        var index = self.findings.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!self.findings.items[index].issue.isError()) return index;
+        }
+        return null;
+    }
 };
+
+test "a full report keeps the errors that fail a load in view" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var report: Report = .{ .arena = arena_state.allocator() };
+    for (0..Report.max_findings) |_| try report.add(.{}, .unknown_key, null);
+    try report.add(.{}, .not_a_color, "red");
+    try std.testing.expectEqual(@as(usize, Report.max_findings), report.findings.items.len);
+    try std.testing.expectEqual(@as(usize, 1), report.errorCount());
+    try std.testing.expectEqual(Issue.not_a_color, report.findings.items[Report.max_findings - 1].issue);
+    try std.testing.expectEqual(@as(usize, Report.max_findings), report.warningCount());
+
+    // With no warning left to give up, an error is counted.
+    var errors: Report = .{ .arena = arena_state.allocator() };
+    for (0..Report.max_findings + 3) |_| try errors.add(.{}, .not_a_color, null);
+    try std.testing.expectEqual(@as(usize, Report.max_findings + 3), errors.errorCount());
+    try std.testing.expectEqual(@as(usize, 0), errors.warningCount());
+}
 
 /// The key a problem is at, up to three levels down.
 const Where = struct {

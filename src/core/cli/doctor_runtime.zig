@@ -968,7 +968,7 @@ fn appendIgnoredThemeKeysCheck(checks: *std.ArrayList(Check), alloc: Allocator, 
     const arena = arena_state.allocator();
     const path = try arena.print("{s}/{s}.json", .{ themes_dir, name });
     const checked = try themes.checkPath(arena, path);
-    const ignored = checked.report.findings.items.len - checked.report.errorCount() + checked.report.left_out;
+    const ignored = checked.report.warningCount();
     if (ignored == 0) return;
     const detail = try fmt_rt.allocPrint(alloc, "{s}/themes/{s}.json has {d} {s} fx ignores", .{ profile_paths.displayRoot(), name, ignored, if (ignored == 1) "key" else "keys" });
     try appendCheckPrintedFix(checks, alloc, "themes", .warn, detail, "fx theme check {s} names them", .{name});

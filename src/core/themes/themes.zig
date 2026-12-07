@@ -14,6 +14,7 @@ const catalog = @import("catalog.zig");
 pub const LoadError = source.LoadError;
 pub const Problem = source.Problem;
 pub const Broken = source.Broken;
+pub const Detail = source.Detail;
 pub const Resolved = source.Resolved;
 pub const Source = source.PinnedSource;
 pub const resolveNamed = source.resolveNamed;
@@ -298,12 +299,13 @@ pub fn writeBroken(writer: *std.Io.Writer, broken: *const Broken) std.Io.Writer.
         try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
     }
     try fmt_rt.print(writer, " {s}", .{broken.problem.text()});
+    if (broken.detail.text()) |detail| try writer.print(" ({f})", .{text_utils.terminalSafe(detail)});
 }
 
 /// The broken file a catalog entry lists, or null for a theme that loads.
 pub fn brokenOf(entry: *const Entry) ?Broken {
     const problem = entry.problem orelse return null;
-    return Broken.init(problem, entry.name, entry.mod);
+    return Broken.init(problem, entry.name, entry.mod).withDetail(.fromText(entry.detail));
 }
 
 /// `writeFallbackNotice` into memory the caller owns, or null when there is

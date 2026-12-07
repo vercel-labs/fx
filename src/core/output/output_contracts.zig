@@ -1897,6 +1897,8 @@ pub const ThemeProblemSnapshot = struct {
 /// One file `fx theme check` read.
 pub const ThemeFileCheckSnapshot = struct {
     file: []const u8,
+    /// The mod that has the file, or null.
+    mod: ?[]const u8 = null,
     /// `light` or `dark`; null when it does not load.
     mode: ?[]const u8,
     problems: []const ThemeProblemSnapshot = &.{},
@@ -1907,7 +1909,7 @@ pub const ThemeFileCheckSnapshot = struct {
 pub const ThemeCheckSnapshot = struct {
     /// The name or path checked.
     target: []const u8,
-    /// `loads`, `broken`, `missing`, `shipped`, or `in_two_mods`.
+    /// `loads`, `broken`, `missing`, `shipped`, `reserved`, or `in_two_mods`.
     outcome: []const u8,
     /// The last line of text output, which says the outcome.
     summary: []const u8,
@@ -1961,7 +1963,7 @@ pub const ThemeCheckSnapshot = struct {
         try j.beginArrayField("files");
         for (self.files, 0..) |file, i| {
             if (i > 0) try j.w.writeByte(',');
-            try j.obj(.{ .file = file.file, .mode = file.mode, .left_out = file.left_out });
+            try j.obj(.{ .file = file.file, .mod = file.mod, .mode = file.mode, .left_out = file.left_out });
         }
         try j.endArray();
         try j.beginArrayField("problems");

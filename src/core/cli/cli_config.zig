@@ -503,7 +503,7 @@ pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !
         .missing, .shipped, .in_two_mods => return null,
     };
     var ignored: usize = 0;
-    for (files) |file| ignored += file.report.findings.items.len - file.report.errorCount() + file.report.left_out;
+    for (files) |file| ignored += file.report.warningCount();
     if (ignored == 0) return null;
     return try alloc.print("{s} loads, but fx ignores {d} of its keys · fx theme check {s} names them", .{ value.named, ignored, value.named });
 }

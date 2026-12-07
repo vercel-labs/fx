@@ -76,6 +76,50 @@ pub const Problem = enum {
 const max_file_name_bytes = max_theme_name_bytes + 1;
 const max_mod_name_bytes = 64;
 
+/// What the parser says is wrong with a file, as `colors.divider "red" is not
+/// a color: ...`, cut to fit. Held by value, as `Broken` holds its names.
+pub const Detail = struct {
+    buf: [max_detail_bytes]u8 = undefined,
+    len: usize = 0,
+
+    pub const max_detail_bytes = 200;
+
+    pub fn text(self: *const Detail) ?[]const u8 {
+        return if (self.len == 0) null else self.buf[0..self.len];
+    }
+
+    /// `text` cut to fit.
+    pub fn fromText(text_in: ?[]const u8) Detail {
+        var detail: Detail = .{};
+        const found = text_in orelse return detail;
+        detail.len = @min(found.len, detail.buf.len);
+        @memcpy(detail.buf[0..detail.len], found[0..detail.len]);
+        return detail;
+    }
+
+    /// The first error in `report` with a key, or none.
+    fn firstError(report: *const shared_theme.Report) Detail {
+        var detail: Detail = .{};
+        for (report.findings.items) |finding| {
+            if (!finding.issue.isError() or finding.path.len == 0) continue;
+            var w: std.Io.Writer = .fixed(&detail.buf);
+            w.writeAll(finding.path) catch {};
+            if (finding.value) |value| w.print(" \"{s}\"", .{value}) catch {};
+            w.print(" {s}", .{finding.issue.text()}) catch {};
+            detail.len = w.end;
+            break;
+        }
+        return detail;
+    }
+};
+
+/// Why a theme file fx found does not load, with the parser's first error
+/// when there is one.
+pub const Failure = struct {
+    problem: Problem,
+    detail: Detail = .{},
+};
+
 /// A theme file that does not load, and where it is. Holds its names by
 /// value, so it outlives the memory the lookup used.
 pub const Broken = struct {
@@ -84,6 +128,15 @@ pub const Broken = struct {
     file_len: usize = 0,
     mod_buf: [max_mod_name_bytes]u8 = undefined,
     mod_len: usize = 0,
+    /// The parser's first error, for a file that is not a theme fx can read.
+    detail: Detail = .{},
+
+    /// This broken file with the parser's first error.
+    pub fn withDetail(self: Broken, found: Detail) Broken {
+        var broken = self;
+        broken.detail = found;
+        return broken;
+    }
 
     pub fn init(problem: Problem, file_name: []const u8, mod_name: ?[]const u8) Broken {
         var broken: Broken = .{ .problem = problem };
@@ -390,7 +443,7 @@ test "FXC-2627: a FIFO theme file counts as present and reads as not a file, wit
     const inspection = try inspectFile(alloc, root, "pipe", .follow);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
     try std.testing.expect(found);
-    try std.testing.expectEqual(Inspection{ .broken = .not_a_file }, inspection);
+    try std.testing.expectEqual(Problem.not_a_file, inspection.broken.problem);
     try std.testing.expect(!try hasThemeFileInDir(alloc, root, "missing"));
 }
 
@@ -410,9 +463,9 @@ fn resolveFromDir(
     switch (try readThemeFile(alloc, dir_path, name, options, links)) {
         // Removed since the folder was read.
         .absent => return .missing,
-        .broken => |problem| {
-            debug_trace.logf("theme", "custom_theme_load_failed name={s} problem={s}", .{ name, @tagName(problem) });
-            return .{ .broken = .init(problem, name, mod_name) };
+        .broken => |failure| {
+            debug_trace.logf("theme", "custom_theme_load_failed name={s} problem={s}", .{ name, @tagName(failure.problem) });
+            return .{ .broken = Broken.init(failure.problem, name, mod_name).withDetail(failure.detail) };
         },
         .theme => |theme| if (theme.light == terminal_light) return .{ .theme = theme },
     }
@@ -420,9 +473,9 @@ fn resolveFromDir(
         defer alloc.free(sibling);
         switch (try readThemeFile(alloc, dir_path, sibling, options, links)) {
             .absent => {},
-            .broken => |problem| {
-                debug_trace.logf("theme", "theme_sibling_load_failed name={s} problem={s}", .{ sibling, @tagName(problem) });
-                return .{ .broken = .init(problem, sibling, mod_name) };
+            .broken => |failure| {
+                debug_trace.logf("theme", "theme_sibling_load_failed name={s} problem={s}", .{ sibling, @tagName(failure.problem) });
+                return .{ .broken = Broken.init(failure.problem, sibling, mod_name).withDetail(failure.detail) };
             },
             .theme => |swapped| {
                 if (swapped.light == terminal_light) {
@@ -505,9 +558,11 @@ pub fn check(gpa: std.mem.Allocator, name: []const u8, terminal_light: bool) err
 /// One theme file that `checkName` or `checkPath` read, with every problem
 /// it has. Its memory is the arena the check took.
 pub const FileCheck = struct {
-    /// Where the file is: `~/.fx/themes/<name>.json`, `<mod>/<name>.json`
-    /// for a mod's, or the path a person gave.
+    /// Where the file is, as `~/.fx/themes/<name>.json`, the path in a
+    /// mod's folder under the profile, or the path a person gave.
     file: []const u8,
+    /// The mod that has the file, or null.
+    mod: ?[]const u8 = null,
     /// The mode its theme is for; null when it does not load.
     light: ?bool = null,
     /// Why fx cannot read the file, when it cannot.
@@ -556,11 +611,25 @@ fn checkNameInProfile(arena: std.mem.Allocator, name: []const u8) LoadError!Name
         const stem = candidate orelse continue;
         // The theme's own file is checked even when it is gone; a sibling only when it is there.
         if (index > 0 and !try hasThemeFileInDir(arena, dir, stem)) continue;
-        const file = if (mod_name) |mod| try arena.print("mod {s}'s {s}.json", .{ mod, stem }) else try arena.print("{s}/themes/{s}.json", .{ profile_paths.displayRoot(), stem });
         const file_name = try arena.print("{s}.json", .{stem});
-        try files.append(arena, try checkFile(arena, dir, file_name, stem, file, if (mod_name == null) .follow else .no_follow));
+        const file = try profileDisplayPath(arena, dir, file_name);
+        var checked = try checkFile(arena, dir, file_name, stem, file, if (mod_name == null) .follow else .no_follow);
+        checked.mod = if (mod_name) |mod| try arena.dupe(u8, mod) else null;
+        try files.append(arena, checked);
     }
     return .{ .files = try files.toOwnedSlice(arena) };
+}
+
+/// `file_name` in `dir`, written from the profile's display root, as
+/// `~/.fx/mods/alpha/themes/x.json`, when `dir` is under the profile.
+fn profileDisplayPath(arena: std.mem.Allocator, dir: []const u8, file_name: []const u8) ![]const u8 {
+    if (io_mod.homeDir()) |home| {
+        const root = try profile_paths.rootDir(arena, home);
+        if (std.mem.startsWith(u8, dir, root) and (dir.len == root.len or dir[root.len] == '/')) {
+            return arena.print("{s}{s}/{s}", .{ profile_paths.displayRoot(), dir[root.len..], file_name });
+        }
+    }
+    return std.Io.Dir.path.join(arena, &.{ dir, file_name });
 }
 
 /// Reads the theme file at `path`, absolute or from the working folder,
@@ -580,10 +649,10 @@ fn checkFile(arena: std.mem.Allocator, dir: []const u8, file_name: []const u8, s
     switch (try readThemeFileNamed(arena, dir, file_name, stem, .{ .report = &result.report }, links)) {
         .theme => |theme| result.light = theme.light,
         .absent => result.problem = .missing_file,
-        .broken => |problem| switch (problem) {
+        .broken => |failure| switch (failure.problem) {
             // The report says where the file is wrong.
             .not_json, .not_a_theme => {},
-            else => result.problem = problem,
+            else => |problem| result.problem = problem,
         },
     }
     return result;
@@ -606,7 +675,7 @@ pub fn validThemeName(name: []const u8) bool {
 pub const Inspection = union(enum) {
     /// It loads, as a theme for a light terminal or a dark one.
     light: bool,
-    broken: Problem,
+    broken: Failure,
     absent,
 };
 
@@ -617,11 +686,11 @@ pub fn inspectFile(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u
     defer scratch.deinit();
     const read = readThemeFile(scratch.allocator(), dir_path, name, .{}, links) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .broken = .not_a_theme },
+        else => return .{ .broken = .{ .problem = .not_a_theme } },
     };
     return switch (read) {
         .theme => |theme| .{ .light = theme.light },
-        .broken => |problem| .{ .broken = problem },
+        .broken => |failure| .{ .broken = failure },
         .absent => .absent,
     };
 }
@@ -629,7 +698,11 @@ pub fn inspectFile(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u
 const FileRead = union(enum) {
     theme: shared_theme.Theme,
     absent,
-    broken: Problem,
+    broken: Failure,
+
+    fn failed(problem: Problem) FileRead {
+        return .{ .broken = .{ .problem = problem } };
+    }
 };
 
 /// Reads `<name>.json` in `dir_path`. With `links` at `.follow`, a link is
@@ -649,34 +722,50 @@ fn readThemeFileNamed(alloc: std.mem.Allocator, dir_path: []const u8, file_name:
     defer dir.close(io_mod.getIo());
     var file = io_mod.openExistingReadOnlyRegularFile(dir, file_name, links) catch |err| return switch (err) {
         error.FileNotFound, error.NotDir => if (dir.statFile(io_mod.getIo(), file_name, .{ .follow_symlinks = false })) |_|
-            .{ .broken = .dangling_link }
+            FileRead.failed(.dangling_link)
         else |_|
             .absent,
         // Not a regular file, or a link that loops.
-        error.DurablePathUnsafe, error.IsDir, error.SymLinkLoop => .{ .broken = .not_a_file },
-        else => .{ .broken = .unreadable },
+        error.DurablePathUnsafe, error.IsDir, error.SymLinkLoop => FileRead.failed(.not_a_file),
+        else => FileRead.failed(.unreadable),
     };
     defer file.close(io_mod.getIo());
-    const stat = file.stat(io_mod.getIo()) catch return .{ .broken = .unreadable };
-    if (stat.size > shared_theme.max_theme_bytes) return .{ .broken = .too_large };
+    const stat = file.stat(io_mod.getIo()) catch return FileRead.failed(.unreadable);
+    if (stat.size > shared_theme.max_theme_bytes) return FileRead.failed(.too_large);
     // `readFileToEnd` refuses a file of exactly its limit, and a theme of
     // exactly `max_theme_bytes` is allowed.
     const bytes = io_mod.readFileToEnd(alloc, &file, shared_theme.max_theme_bytes + 1) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => .{ .broken = .too_large },
-        else => .{ .broken = .unreadable },
+        error.StreamTooLong => FileRead.failed(.too_large),
+        else => FileRead.failed(.unreadable),
     };
     defer alloc.free(bytes);
     if (!try std.json.validate(alloc, bytes)) {
         // The report says where; the problem alone says only that it is not JSON.
         if (options.report != null) _ = parseNamed(alloc, bytes, name, options) catch {};
-        return .{ .broken = .not_json };
+        return FileRead.failed(.not_json);
     }
-    const theme = parseNamed(alloc, bytes, name, options) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => .{ .broken = .not_a_theme },
+    const theme = parseNamed(alloc, bytes, name, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .broken = .{ .problem = .not_a_theme, .detail = try firstErrorOf(alloc, bytes, name, options) } },
     };
     return .{ .theme = theme };
+}
+
+/// The parser's first error in `bytes`: from the caller's report when it has
+/// one, or else from a second parse with a report of its own.
+fn firstErrorOf(alloc: std.mem.Allocator, bytes: []const u8, name: []const u8, options: shared_theme.ParseOptions) error{OutOfMemory}!Detail {
+    if (options.report) |report| return .firstError(report);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var report: shared_theme.Report = .{ .arena = arena_state.allocator() };
+    var reported = options;
+    reported.report = &report;
+    _ = parseNamed(arena_state.allocator(), bytes, name, reported) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
+    return .firstError(&report);
 }
 
 /// Parses a theme loaded as `name`. A theme without "name", such as a named
@@ -999,4 +1088,24 @@ test "a broken sibling file is named, so a light terminal says which file to fix
     const light = try src.resolveIn(arena, arena, user_dir, null, "cursor-dark", true, .{});
     try std.testing.expectEqual(Problem.not_json, light.broken.problem);
     try std.testing.expectEqualStrings("cursor-light", light.broken.file());
+}
+
+test "a theme file fx can't read carries the parser's first error, for every notice that names it" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/xmas.json", .data = "{\"type\":\"dark\",\"colors\":{\"statusLine\":\"#f00\",\"divider\":\"red\"}}" });
+    const user_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "themes");
+    var src: PinnedSource = .{};
+    defer src.deinit(arena);
+    // Loaded with no report, as startup, /theme, and fx ask load it.
+    const found = try src.resolveIn(arena, arena, user_dir, null, "xmas", false, .{});
+    try std.testing.expectEqual(Problem.not_a_theme, found.broken.problem);
+    const detail = found.broken.detail.text().?;
+    try std.testing.expect(std.mem.startsWith(u8, detail, "colors.divider \"red\" is not a color"));
 }
