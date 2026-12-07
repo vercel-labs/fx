@@ -2162,6 +2162,33 @@ print('{{"pass": "merge-similar-cold"}}')""",
                 self.assertTrue(any("sparse-constants" in argv for argv in started))
                 self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
 
+    def test_rewrite_sparse_constants_escapes_a_missing_no_merge_list(self) -> None:
+        # The deep review of #4791: #4791 escaped the "is missing" message of
+        # this list with display(), as the opt-size messages do, and no test
+        # held it.
+        from scripts.pgso import pipeline
+
+        missing = self.root / "gone\n[pgso] fake\x1b[2J\u202e.txt"
+        self.paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde")
+        started: list[tuple[str, ...]] = []
+
+        def run_checked(argv, **_kwargs):
+            started.append(tuple(argv))
+            for argument in argv:
+                path = pathlib.Path(argument)
+                if str(path).startswith(str(self.paths.root)) and not path.exists():
+                    path.write_bytes(b"BC\xc0\xde")
+            return mock.Mock(stdout='{"pass": "ok"}', stderr="")
+
+        with mock.patch.object(pipeline, "run_checked", side_effect=run_checked), self.assertRaises(PgsoError) as caught:
+            pipeline.rewrite_sparse_constants(self.toolchain, self.paths, no_merge_functions=missing)
+        message = str(caught.exception)
+        self.assertEqual("no-merge function list is missing: " + display(str(missing)), message)
+        for raw in ("\n", "\x1b", "\u202e"):
+            self.assertNotIn(raw, message)
+        self.assertTrue(any("sparse-constants" in argv for argv in started))
+        self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
+
     def test_no_merge_functions_fails_closed_for_fx_when_profiles_execute_nothing(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions
 
