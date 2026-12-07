@@ -10,6 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const source = @import("source.zig");
 const catalog = @import("catalog.zig");
+const schema = @import("schema.zig");
 
 pub const LoadError = source.LoadError;
 pub const Problem = source.Problem;
@@ -31,6 +32,8 @@ pub const Issue = shared_theme.Issue;
 pub const top_level_keys = shared_theme.top_level_keys;
 pub const color_slot_names = shared_theme.color_slot_names;
 pub const syntax_slot_names = shared_theme.syntax_slot_names;
+pub const writeSchema = schema.write;
+pub const schema_url = schema.url;
 pub const Catalog = catalog.Snapshot;
 pub const Entry = catalog.Entry;
 pub const EntryKind = catalog.Kind;
@@ -347,6 +350,7 @@ test "the choices name the reserved words and every theme that loads" {
 test {
     _ = source;
     _ = catalog;
+    _ = schema;
 }
 
 test "the theme that shows is the active one, or none when the active name does not load" {

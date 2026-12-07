@@ -6061,6 +6061,10 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme);
+    if (output.schema) {
+        try writeStdout(deps, output.text);
+        return .handled_success;
+    }
     try writeFormattedOutput(deps, output.text, opts.format);
     return if (output.failed) .handled_failure else .handled_success;
 }

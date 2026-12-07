@@ -11,7 +11,7 @@ const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Verb = enum { list, show, check };
+pub const Verb = enum { list, show, check, schema };
 
 pub const Options = struct {
     verb: Verb = .list,
@@ -55,6 +55,11 @@ fn verbFor(word: []const u8) ?Verb {
 /// The output of `options.verb` for a run whose `theme` setting is
 /// `setting`, in `arena`, and whether the verb failed.
 pub fn render(arena: Allocator, options: Options, setting: ?[]const u8) !Output {
+    if (options.verb == .schema) {
+        var text: std.Io.Writer.Allocating = .init(arena);
+        try themes.writeSchema(&text.writer);
+        return .{ .text = try text.toOwnedSlice(), .schema = true };
+    }
     if (options.verb == .check) {
         const snapshot = try checkSnapshot(arena, options.target);
         return .{ .text = try snapshot.render(arena, options.format), .failed = !std.mem.eql(u8, snapshot.outcome, "loads") and !std.mem.eql(u8, snapshot.outcome, "shipped") };
@@ -65,13 +70,15 @@ pub fn render(arena: Allocator, options: Options, setting: ?[]const u8) !Output 
     return .{ .text = switch (options.verb) {
         .list => try (try listSnapshot(arena, &catalog, configured.value)).render(arena, options.format),
         .show => try (try showSnapshot(arena, &catalog, configured, themes.terminalModeFromEnv())).render(arena, options.format),
-        .check => unreachable,
+        .check, .schema => unreachable,
     } };
 }
 
 pub const Output = struct {
     text: []u8,
     failed: bool = false,
+    /// The text is the schema, which is JSON whatever the format.
+    schema: bool = false,
 };
 
 /// A target that names a file, not a theme: it has a slash or ends in `.json`.
@@ -282,6 +289,8 @@ test "fx theme reads list as the default, ls as list, and show" {
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"check"}));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "check", "a", "b" }));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "list", "geist" }));
+    try std.testing.expectEqual(Verb.schema, (try parseArgs(&.{"schema"})).verb);
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "schema", "x" }));
 }
 
 test "fx theme show says which mode shows and how fx knows it" {

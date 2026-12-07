@@ -840,7 +840,7 @@ pub const ParseOptions = struct {
 };
 
 /// The keys a theme file in fx's own format takes at its top level.
-pub const top_level_keys = [_][]const u8{ "type", "name", "colors", "syntax" };
+pub const top_level_keys = [_][]const u8{ "$schema", "type", "name", "colors", "syntax" };
 
 /// The keys `syntax` takes, in the order the docs list them.
 pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "comment", "function", "variable", "operator", "constant", "type", "punctuation" };

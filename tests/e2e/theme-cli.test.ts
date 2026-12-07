@@ -2,7 +2,7 @@
 // run uses, with no terminal and no network.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 
@@ -90,7 +90,7 @@ describe("fx theme show", () => {
     const word = fx(r, ["theme", "current"]);
     expect(word.status).toBe(2);
     expect(word.stdout).toBe("");
-    expect(word.stderr).toContain("usage: fx theme [list|show|check <name|path>] [--json]");
+    expect(word.stderr).toContain("usage: fx theme [list|show|check <name|path>|schema] [--json]");
     const flag = fx(r, ["theme", "show", "--jsno"]);
     expect(flag.status).toBe(2);
     expect(flag.stderr).toContain("unknown flag --jsno (did you mean --json?)");
@@ -152,5 +152,43 @@ describe("fx theme check", () => {
     const doctor = fx(r, ["doctor"]);
     expect(doctor.stdout).toMatch(/^  ! themes +~\/\.fx\/themes\/xmas\.json has 2 keys fx ignores$/m);
     expect(doctor.stdout).toContain("fix: fx theme check xmas names them");
+  });
+});
+
+describe("fx theme schema", () => {
+  const SHIPPED = join(import.meta.dirname, "..", "..", "src", "core", "shared", "themes");
+
+  test("lists every slot with a description, and every shipped theme fits it", () => {
+    const r = makeRoot();
+    const result = fx(r, ["theme", "schema"]);
+    expect(result.status).toBe(0);
+    const schema = JSON.parse(result.stdout);
+    expect(schema.$id).toBe("https://fx.sh/schemas/theme.json");
+    const colors = schema.properties.colors.properties;
+    const syntax = schema.properties.syntax.oneOf[0].properties;
+    for (const slot of ["statusline", "accent", "heading", "agent_6", "foreground", "diff_added_marker"]) expect(colors[slot].description.length).toBeGreaterThan(0);
+    for (const slot of ["keyword", "constant", "punctuation"]) expect(syntax[slot].description.length).toBeGreaterThan(0);
+    const color = new RegExp(schema.$defs.color.pattern);
+
+    for (const file of readdirSync(SHIPPED).filter((f) => f.endsWith(".json"))) {
+      const theme = JSON.parse(readFileSync(join(SHIPPED, file), "utf8"));
+      for (const key of Object.keys(theme)) expect(schema.properties).toHaveProperty(key);
+      const styles: [Record<string, unknown>, Record<string, unknown>][] = [[theme.colors ?? {}, colors]];
+      if (typeof theme.syntax === "object") styles.push([theme.syntax, syntax]);
+      for (const [slots, known] of styles) {
+        for (const [slot, value] of Object.entries(slots)) {
+          expect(known).toHaveProperty(slot);
+          const hexes = typeof value === "string" ? [value] : [(value as { fg?: string }).fg, (value as { bg?: string }).bg].filter(Boolean);
+          for (const hex of hexes) expect(hex).toMatch(color);
+        }
+      }
+    }
+  });
+
+  test("a theme that names the schema loads with no warning", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.themes, "named.json"), JSON.stringify({ $schema: "https://fx.sh/schemas/theme.json", type: "dark", colors: { hint: "#00ff00" } }));
+    const result = fx(r, ["theme", "check", "named"]);
+    expect([result.status, result.stdout]).toEqual([0, "~/.fx/themes/named.json, dark\nnamed loads\n"]);
   });
 });
