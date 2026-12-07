@@ -75,9 +75,16 @@ pub const ProviderModel = struct {
 /// The saved model of a new session whose provider the settings name with
 /// no model, where fx has none of its own (`model_provider.hasDefaultModel`),
 /// as a custom connection: the session keeps that provider, and neither an
-/// environment model nor another provider (R4.7). Its runs need a model from
-/// a flag or `FX_MODEL`, as a new run with the same settings does.
-pub const no_model: []const u8 = "";
+/// environment model nor another provider (R4.7). Each run takes its model
+/// for that provider as a new run does (`config_runtime.settingsModelFor`).
+/// It is a valid model id that no provider serves (`model_provider.no_model`),
+/// so a released fx opens the session as any other.
+pub const no_model = model_provider.no_model;
+
+/// Whether a session saved no model of its own (`no_model`).
+pub fn isNoModel(model: []const u8) bool {
+    return std.mem.eql(u8, model, no_model);
+}
 
 /// What a run's flags chose for its session. A session goes on with the
 /// provider, model, effort, Fast and Ultrafast it last ran with, so each
@@ -473,16 +480,19 @@ pub fn parse_preferences(alloc: Allocator, value: std.json.Value) !DurableSessio
         model_provider.parse_saved(object.get("provider").?) catch return error.InvalidDurableField
     else
         .gateway;
-    const model = try requireString(object, if (legacy) "model_id" else "model");
-    // Only a provider with no model of fx's own is saved with `no_model`.
-    if (model.len > 0 or model_provider.hasDefaultModel(provider)) try validateModel(model);
+    const raw_model = try requireString(object, if (legacy) "model_id" else "model");
+    // fx wrote a session with no model as an empty model for a while, for a
+    // provider with no model of its own; it reads as `no_model`. Every other
+    // saved model is a model id, as each codec check requires.
+    const model = if (raw_model.len == 0 and !model_provider.hasDefaultModel(provider)) no_model else raw_model;
+    try validateModel(model);
     const effort = types.ReasoningEffort.parse(try requireString(object, "effort")) orelse return error.InvalidDurableField;
     const fast_mode = try requireBool(object, "fast_mode");
     const ultrafast_mode = if (has_ultrafast_mode) try requireBool(object, "ultrafast_mode") else false;
     return .{ .provider = provider, .model = try alloc.dupe(u8, model), .effort = effort, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
 }
 
-test "only a provider with no model of fx's own is saved with no model" {
+test "an empty saved model reads as no model, only for a provider with no model of fx's own" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "codex", "grok" }) |name| {
         const json = try alloc.print("{{\"provider\":\"{s}\",\"model\":\"\",\"effort\":\"auto\",\"fast_mode\":false}}", .{name});
@@ -499,6 +509,39 @@ test "only a provider with no model of fx's own is saved with no model" {
         defer parsed.deinit();
         try std.testing.expectError(error.InvalidDurableField, parse_preferences(alloc, parsed.value));
     }
+}
+
+test "a session with no model passes every codec check by one rule" {
+    const alloc = std.testing.allocator;
+    // The model id fx saves for no model is valid for the parse, the state
+    // check and the metadata check alike; an empty model is valid for none.
+    try validateModelPreference(no_model);
+    try std.testing.expectError(error.InvalidDurableField, validateModelPreference(""));
+    const state_json = "{\"id\":\"no-model\",\"origin_workspace_root\":\"/workspace\",\"workspace_root\":\"/workspace\",\"created_at_ms\":1,\"updated_at_ms\":2,\"conversation_language\":\"en\",\"preferences\":{\"provider\":\"codex\",\"model\":\"(no model selected)\",\"effort\":\"auto\",\"fast_mode\":false},\"history\":[],\"total_input_tokens\":0,\"total_output_tokens\":0}";
+    var source = std.Io.Reader.fixed(state_json);
+    var state = try decodeState(alloc, &source, .{});
+    defer state.deinit(alloc);
+    try std.testing.expect(isNoModel(state.preferences.model));
+    try validateState(state);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    _ = try encodeState(state, &out.writer);
+    var again_source = std.Io.Reader.fixed(out.written());
+    var again = try decodeState(alloc, &again_source, .{});
+    defer again.deinit(alloc);
+    try std.testing.expect(isNoModel(again.preferences.model));
+    try validateSessionMetadata(.{
+        .id = "no-model",
+        .origin_workspace_root = "/workspace",
+        .workspace_root = "/workspace",
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = "en",
+        .provider = .codex,
+        .model = no_model,
+        .effort = "auto",
+        .fast_mode = false,
+    });
 }
 
 test "legacy connection preferences decode through the shared state codec" {

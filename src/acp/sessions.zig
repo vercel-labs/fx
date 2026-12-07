@@ -914,19 +914,21 @@ fn handleRestoreSession(
         state.provider
     else
         durable.preferences.provider;
+    // A session saved with no model (`session_codec.no_model`) keeps its
+    // provider and takes the model a new session takes for it: a flag or
+    // FX_MODEL, else the settings' model for it, else the not-selected
+    // refusal, before the session loads.
     const effective_model = if (state.process_model_override or state.process_provider_override)
         state.selected_model
+    else if (session_codec.isNoModel(durable.preferences.model))
+        server.settingsModelFor(state, effective_provider) catch |missing| {
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = config_runtime.modelNotSelectedMessage(missing).?,
+            });
+        }
     else
         durable.preferences.model;
-    // A session saved with no model (`session_codec.no_model`) loads only
-    // with one for this run, as a new session with the same settings does.
-    if (effective_model.len == 0) {
-        const missing = config_runtime.modelNotSelectedError(effective_provider) orelse error.ConfiguredModelNotSelected;
-        return state.writer.writeError(alloc, msg.id, .{
-            .code = ErrorCode.invalid_request,
-            .message = config_runtime.modelNotSelectedMessage(missing).?,
-        });
-    }
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{

@@ -741,7 +741,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
     if (eql(u8, key, "theme")) {
-        if (startup_state.themeEnvOverride()) |value| return string(value);
+        if (themes.envOverride()) |value| return string(value);
         return if (state.theme) |value| string(value) else .none;
     }
     if (eql(u8, key, "ultrafast_mode")) return boolean(state.ultrafast_mode);

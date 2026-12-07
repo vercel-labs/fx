@@ -1696,7 +1696,13 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer display.deinit(app.alloc);
-            hydrateResumedSession(app, agent, loaded.state, &display, notice) catch |err| {
+            const resume_model = resumeModel(app, agent, loaded.state.preferences) catch |err| {
+                traceJsHostRestoreFailure("model", session_id, err);
+                try continueWithFreshJsHostSession(app, agent);
+                return;
+            };
+            defer if (resume_model) |model| app.alloc.free(model);
+            hydrateResumedSession(app, agent, loaded.state, &display, notice, resume_model) catch |err| {
                 traceJsHostRestoreFailure("hydrate", session_id, err);
                 try continueWithFreshJsHostSession(app, agent);
                 return;
@@ -1898,7 +1904,7 @@ pub fn Runtime(comptime App: type) type {
             const body = if (picker.active)
                 moved orelse session_catalog.resumeFailureText(failure)
             else
-                config_runtime.sessionConnectionNotice(err) orelse "Unable to resume selected session.";
+                config_runtime.sessionConnectionNotice(err) orelse config_runtime.modelNotSelectedMessage(err) orelse "Unable to resume selected session.";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
         }
@@ -2018,6 +2024,11 @@ pub fn Runtime(comptime App: type) type {
                 // the replay's diff ids would collide with it.
                 if (replay.?.first_diff_id != agent.next_diff_id) return error.SessionPickerOpenStale;
             }
+            // Every check that can refuse the open runs here, before the open
+            // session closes, so a refusal keeps it as it was
+            // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
+            const resume_model = try resumeModel(app, agent, task.resumed.?.state.preferences);
+            defer if (resume_model) |model| app.alloc.free(model);
             const startup_pick = if (comptime @hasDecl(App, "takeStartupPickerGroupRestore")) app.takeStartupPickerGroupRestore(agent) else false;
             try app.prepareLiveSessionResume(agent);
             errdefer noteSwitchSaveFailure(app, agent);
@@ -2032,7 +2043,7 @@ pub fn Runtime(comptime App: type) type {
             setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             const previous_provider = provider_runtime.providerOf(app, agent);
-            try restoreResumedAgentState(app, agent, resumed.state);
+            try restoreResumedAgentState(app, agent, resumed.state, resume_model);
             if (comptime @hasDecl(App, "beginResumeProjection")) {
                 const held = replay.?;
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
@@ -2159,6 +2170,16 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(source_id);
             const prompt = try app.alloc.dupe(u8, point.prompt);
             errdefer app.alloc.free(prompt);
+            // A fork takes the preferences the source had at its fork point.
+            // When they saved no model, it forks only while its provider has
+            // one now, as a resume does (`resumeModel`); the refusal comes
+            // before the fork exists and before the source closes
+            // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
+            {
+                var fork_preferences = try source.forkPreferences(app.alloc, point.turn);
+                defer fork_preferences.deinit(app.alloc);
+                if (try resumeModel(app, agent, fork_preferences)) |model| app.alloc.free(model);
+            }
             const fork = try source.fork(app.alloc, .{
                 .before_turn = point.turn,
                 .workspace = app.workspace_root,
@@ -2198,6 +2219,9 @@ pub fn Runtime(comptime App: type) type {
             else
                 try session_display_metadata.deriveFromHistory(app.alloc, resumed.state.history);
             defer display.deinit(app.alloc);
+            // Before the open session closes, so a refusal keeps it.
+            const resume_model = try resumeModel(app, agent, resumed.state.preferences);
+            defer if (resume_model) |model| app.alloc.free(model);
 
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
@@ -2211,7 +2235,7 @@ pub fn Runtime(comptime App: type) type {
             // come from another session's workspace.
             setSavedCallsRoot(app, if (notice != .fork and try v2.ranOnlyIn(app.workspace_root)) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
-            try hydrateResumedSession(app, agent, resumed.state, &display, notice);
+            try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
             // A fork is a new session: it continues nothing on its own.
@@ -2779,16 +2803,9 @@ pub fn Runtime(comptime App: type) type {
 
         /// The agent's conversation, preferences, and totals from a resumed
         /// session's state; the transcript comes from its replay.
-        fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState) !void {
-            // A session saved with no model (`session_codec.no_model`)
-            // resumes only with one for this launch, as a new launch with the
-            // same settings does; it stops before the agent takes anything.
-            if (state.preferences.model.len == 0 and agent.session_persistence.process_model_override == null and
-                config_runtime.providerEnvOverride() == null)
-            {
-                const provider = agent.session_persistence.process_provider_override orelse state.preferences.provider;
-                return config_runtime.modelNotSelectedError(provider) orelse error.InvalidSessionFormat;
-            }
+        /// `resume_model` is the model a session that saved none runs with
+        /// (`resumeModel`); the session keeps saving no model.
+        fn restoreResumedAgentState(app: *App, agent: *AppAgent, state: session_codec.DurableSessionState, resume_model: ?[]const u8) !void {
             if (comptime agents.hasAgentField(App, "next_image_id")) {
                 agent.next_image_id = try nextImageIdForResume(app.alloc, state.history);
             }
@@ -2804,7 +2821,7 @@ pub fn Runtime(comptime App: type) type {
                 &agent.session_persistence.session_preferences,
                 state.preferences,
             );
-            try restoreRuntimePreferences(app, agent, state.preferences);
+            try restoreRuntimePreferences(app, agent, state.preferences, resume_model);
 
             agents.storeTotal(&agent.total_input_tokens, state.total_input_tokens);
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
@@ -2817,10 +2834,11 @@ pub fn Runtime(comptime App: type) type {
             loaded_state: session_codec.DurableSessionState,
             display: *const session_display_metadata.DisplayMetadata,
             notice: ResumeNotice,
+            resume_model: ?[]const u8,
         ) !void {
             const state = loaded_state;
             const previous_provider = provider_runtime.providerOf(app, agent);
-            try restoreResumedAgentState(app, agent, state);
+            try restoreResumedAgentState(app, agent, state, resume_model);
 
             var historical_labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
             defer historical_labels.deinit(app.alloc);
@@ -7165,10 +7183,31 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// The model a resumed session that saved none (`session_codec.no_model`)
+        /// runs with: on its own provider, the model a new run takes for it
+        /// from the settings now (`config_runtime.settingsModelFor`), else the
+        /// not-selected refusal, which a resume raises before it changes
+        /// anything. Null when the session saved a model, or when `--model`,
+        /// FX_MODEL, `--provider` or FX_PROVIDER decides, as each does for any
+        /// session (`restoreRuntimePreferences`). Caller owns it.
+        fn resumeModel(app: *App, agent: *AppAgent, preferences: session_codec.DurableSessionPreferences) !?[]u8 {
+            if (!session_codec.isNoModel(preferences.model)) return null;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                const persistence = &agent.session_persistence;
+                if (persistence.process_model_override != null or persistence.process_provider_override != null) return null;
+            }
+            if (config_runtime.providerEnvOverride() != null) return null;
+            var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
+            defer settings.deinit(app.alloc);
+            const default_model = if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
+            return try app.alloc.dupe(u8, try config_runtime.settingsModelFor(default_model, &settings.models, preferences.provider, null));
+        }
+
         fn restoreRuntimePreferences(
             app: *App,
             agent: *AppAgent,
             preferences: session_codec.DurableSessionPreferences,
+            resume_model: ?[]const u8,
         ) !void {
             const fast_mode_model_bound = restoredFastModeModelBound(
                 agent.session_persistence.fast_mode_model_bound,
@@ -7192,7 +7231,9 @@ pub fn Runtime(comptime App: type) type {
                 };
                 break :env .{ .provider = selected, .model = model };
             } else null;
-            const pair = session_codec.resumedRunPair(.{ .provider = preferences.provider, .model = preferences.model }, .{ .provider = process_provider });
+            // A session saved with no model resumes on its provider with the
+            // settings' model for it (`resume_model`).
+            const pair = session_codec.resumedRunPair(.{ .provider = preferences.provider, .model = resume_model orelse preferences.model }, .{ .provider = process_provider });
             try provider_runtime.replaceSelection(app, pair.provider, pair.model);
             if (agent.session_persistence.process_model_override) |model| {
                 try provider_runtime.replaceModel(app, model);

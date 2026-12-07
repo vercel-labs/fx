@@ -33,6 +33,15 @@ const max_csi_intermediates: usize = 2;
 /// The longest OSC or DCS payload the engine reads; a longer one fails the
 /// feed with `error.ControlStringTooLarge`.
 pub const max_string_bytes: usize = 4096;
+
+/// Whether an OSC 8 link to `uri` with `params` fits the payload the engine
+/// reads: `8;`, the parameters, `;`, and the address. A writer links only an
+/// address that fits, so its link reaches every grid that reads its bytes,
+/// such as the transcript's, a recording's, and a frame's, and none of them
+/// drops it or fails on it.
+pub fn linkFits(params: []const u8, uri: []const u8) bool {
+    return "8;".len + params.len + ";".len + uri.len <= max_string_bytes;
+}
 const max_sync_bytes: usize = 1024 * 1024;
 const max_pool_entries: usize = 65_535;
 const hyperlink_compact_interval: usize = 256;
@@ -2375,6 +2384,9 @@ pub const Grid = struct {
             self.csi_intermediate_count > max_csi_intermediates or
             self.osc_buffer.items.len > max_string_bytes or
             self.dcs_buffer.items.len > max_string_bytes or
+            // A checkpoint keeps the string's start but not that it is
+            // dropped, so a restored grid would apply that start at its end.
+            self.string_dropped or
             self.sync_buffer.items.len > max_sync_bytes or
             self.utf8_len > self.utf8_expected or
             self.utf8_expected > self.utf8_buffer.len or
@@ -2577,7 +2589,8 @@ pub const Grid = struct {
 
     /// Produce a deep copy of the cell grid. Cursor and parser state
     /// are reset to initial values — the clone is intended as a
-    /// frame-buffer snapshot, not a resume point for the emulator.
+    /// frame-buffer snapshot, not a resume point for the emulator. It keeps
+    /// `over_limit`.
     pub fn clone(self: Grid, alloc: Allocator) !Grid {
         const cells = try alloc.alloc(Cell, self.cells.len);
         errdefer alloc.free(cells);
@@ -2622,6 +2635,9 @@ pub const Grid = struct {
             .next_hyperlink_compaction_at = self.next_hyperlink_compaction_at,
             .combining_suffix_pool = suffix_pool,
             .combining_pool_bytes = self.combining_pool_bytes,
+            // The copy reads on as its grid does, such as the transcript's
+            // shadow, whose copies take the next frames.
+            .over_limit = self.over_limit,
         };
     }
 
@@ -2656,6 +2672,18 @@ pub const Grid = struct {
         if (self.active_hyperlink_params.len > 0) copy.active_hyperlink_params = try alloc.dupe(u8, self.active_hyperlink_params);
         if (self.saved_normal_screen) |saved| copy.saved_normal_screen = try saved.dupe(alloc);
         return copy;
+    }
+
+    /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
+    pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
+        if (a.cols != b.cols or row > a.rows or row > b.rows) return false;
+        const a_base = a.rowBase(row);
+        const b_base = b.rowBase(row);
+        var col: usize = 0;
+        while (col < a.cols) : (col += 1) {
+            if (!cellsEqual(a, a.cells[a_base + col], b, b.cells[b_base + col])) return false;
+        }
+        return true;
     }
 
     /// Emits the ANSI diff between equal-sized grids. Wide-glyph continuation
@@ -2705,11 +2733,29 @@ pub const Grid = struct {
                 try out.writeAll("\x1b]8;;\x1b\\");
                 cur_hyperlink = 0;
             }
-            try out.print("\x1b[{d};{d}H", .{ r, first });
-            // Repainting one wide glyph across another can leave both cells
-            // blank on real terminals unless the old span is erased first.
-            if (hasShiftedWideCellOverlap(prev, next, r, first, last)) {
-                try out.print("\x1b[{d}X", .{last - first + 1});
+            if (rowHasUncertainWidth(prev, r) or rowHasUncertainWidth(next, r)) {
+                // A row with a cell whose width terminals disagree on is
+                // written whole: erased from its first column, then every cell
+                // of it. What the terminal then shows depends only on these
+                // bytes, so once it takes all of them the row is whole, as any
+                // other row is, and a cut never makes fx distrust a row above
+                // the one it fell in (FXC-3248).
+                if (!cur_style.eql(.{})) {
+                    try out.writeAll("\x1b[0m");
+                    cur_style = .{};
+                }
+                try out.print("\x1b[{d};1H\x1b[K", .{r});
+                first = 1;
+                last = lastWrittenColumn(next, r);
+                if (last == 0) continue;
+            } else {
+                try out.print("\x1b[{d};{d}H", .{ r, first });
+                // Repainting one wide glyph across another can leave both
+                // cells blank on real terminals unless the old span is
+                // erased first.
+                if (hasShiftedWideCellOverlap(prev, next, r, first, last)) {
+                    try out.print("\x1b[{d}X", .{last - first + 1});
+                }
             }
 
             var col: u16 = first;
@@ -3542,6 +3588,40 @@ fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
 
 /// Whether a cell's combining suffix holds VS15 or VS16, which terminals
 /// size differently.
+/// A cell whose width terminals disagree on: an emoji joined by ZWJ or
+/// chosen by a variation selector, a regional-indicator flag, an East Asian
+/// Ambiguous character, or a wide character that ends at the last column.
+/// Combining marks and East Asian Wide characters draw alike everywhere.
+fn uncertainWidthCell(grid: Grid, cell: Cell, col: u16) bool {
+    if (cell.width == 0) return false;
+    if (display_width.isRegionalIndicator(cell.codepoint) or display_width.isAmbiguousWidth(cell.codepoint)) return true;
+    if (cell.width == 2 and col + 1 >= grid.cols) return true;
+    const suffix = grid.combiningSuffix(cell.combining_suffix_id) orelse return false;
+    return std.mem.find(u8, suffix, "\u{200D}") != null or hasVariationSelector(suffix);
+}
+
+fn rowHasUncertainWidth(grid: Grid, row: u16) bool {
+    const base = grid.rowBase(row);
+    var col: u16 = 1;
+    while (col <= grid.cols) : (col += 1) {
+        if (uncertainWidthCell(grid, grid.cells[base + col - 1], col)) return true;
+    }
+    return false;
+}
+
+/// The last column of `row` that is not a blank cell in the default style:
+/// an erased row matches the grid from there on.
+fn lastWrittenColumn(grid: Grid, row: u16) u16 {
+    const base = grid.rowBase(row);
+    var col = grid.cols;
+    while (col > 0) : (col -= 1) {
+        const cell = grid.cells[base + col - 1];
+        const blank = cell.codepoint == ' ' and cell.width == 1 and cell.combining_suffix_id == 0 and cell.style.eql(.{});
+        if (!blank) return col;
+    }
+    return 0;
+}
+
 fn hasVariationSelector(suffix: []const u8) bool {
     return std.mem.find(u8, suffix, "\u{FE0E}") != null or std.mem.find(u8, suffix, "\u{FE0F}") != null;
 }
@@ -5051,17 +5131,34 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
     var prev = try Grid.init(testing.allocator, 8, 1);
     defer prev.deinit();
     prev.autowrap = false;
-    try prev.feed("\x1b[1;3HA🇺🇸B");
+    try prev.feed("\x1b[1;3HA日B");
 
     var next = try Grid.init(testing.allocator, 8, 1);
     defer next.deinit();
     next.autowrap = false;
-    try next.feed("\x1b[1;3H🇺🇸B ");
+    try next.feed("\x1b[1;3H日B ");
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
     try Grid.diffBand(prev, next, 1, 1, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[4X") != null);
+
+    // A flag's width is one terminals disagree on, so its row is erased and
+    // written whole instead (`uncertainWidthCell`).
+    var flag = try Grid.init(testing.allocator, 8, 1);
+    defer flag.deinit();
+    flag.autowrap = false;
+    try flag.feed("\x1b[1;3HA🇺🇸B");
+    var flag_next = try Grid.init(testing.allocator, 8, 1);
+    defer flag_next.deinit();
+    flag_next.autowrap = false;
+    try flag_next.feed("\x1b[1;3H🇺🇸B ");
+    var flag_diff: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer flag_diff.deinit();
+    try Grid.diffBand(flag, flag_next, 1, 1, &flag_diff.writer);
+    try testing.expect(std.mem.startsWith(u8, flag_diff.written(), "\x1b[1;1H\x1b[K"));
+    try testing.expect(std.mem.find(u8, flag_diff.written(), "🇺🇸B") != null);
+    try testing.expect(std.mem.find(u8, flag_diff.written(), "X") == null);
 
     var ascii = try Grid.init(testing.allocator, 8, 1);
     defer ascii.deinit();
@@ -5710,6 +5807,56 @@ test "a grid that drops what passes its limits draws on past a long link, string
     linked.over_limit = .drop;
     try linked.feed(fits ++ "g" ++ close);
     try testing.expect(linked.cellAt(1, 1).?.style.hyperlink_id != 0);
+}
+
+test "a checkpoint refuses a grid inside a string it drops, and takes it once the string ends" {
+    const alloc = testing.allocator;
+    var grid = try Grid.init(alloc, 10, 1);
+    defer grid.deinit();
+    grid.over_limit = .drop;
+    try grid.feed("a\x1b]8;;https://example.com/" ++ text_utils.repeat("x", max_string_bytes));
+    // A restored grid would not know the string is dropped, and would open
+    // its first 4096 bytes as a link at its end.
+    try testing.expectError(error.InvalidEngineCheckpoint, grid.checkpointPayload(alloc));
+    try grid.feed("\x1b\\b");
+    const payload = try grid.checkpointPayload(alloc);
+    defer alloc.free(payload);
+    var restored = try Grid.restoreCheckpoint(alloc, payload);
+    defer restored.deinit();
+    try restored.feed("c");
+    for (1..4) |col| try testing.expectEqual(@as(u32, 0), restored.cellAt(1, @intCast(col)).?.style.hyperlink_id);
+}
+
+test "a clone reads past the limits as its grid does" {
+    const alloc = testing.allocator;
+    const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", max_string_bytes) ++ "\x1b\\";
+    var dropping = try Grid.init(alloc, 10, 1);
+    defer dropping.deinit();
+    dropping.over_limit = .drop;
+    var copy = try dropping.clone(alloc);
+    defer copy.deinit();
+    try copy.feed("a" ++ long_link ++ "b");
+    var strict = try Grid.init(alloc, 10, 1);
+    defer strict.deinit();
+    var strict_copy = try strict.clone(alloc);
+    defer strict_copy.deinit();
+    try testing.expectError(error.ControlStringTooLarge, strict_copy.feed(long_link));
+}
+
+test "linkFits says which links a grid reads whole" {
+    const alloc = testing.allocator;
+    inline for (.{ "", "id=fx-mcp-sign-in" }) |params| {
+        const room = max_string_bytes - "8;".len - params.len - ";".len;
+        const fits = text_utils.repeat("u", room);
+        const longer = fits ++ "u";
+        try testing.expect(linkFits(params, fits));
+        try testing.expect(!linkFits(params, longer));
+        var grid = try Grid.init(alloc, 4, 1);
+        defer grid.deinit();
+        try grid.feed("\x1b]8;" ++ params ++ ";" ++ fits ++ "\x1b\\a\x1b]8;;\x1b\\");
+        try testing.expect(grid.cellAt(1, 1).?.style.hyperlink_id != 0);
+        try testing.expectError(error.ControlStringTooLarge, grid.feed("\x1b]8;" ++ params ++ ";" ++ longer ++ "\x1b\\"));
+    }
 }
 
 fn checkOwnedEngineAllocationFailures(alloc: Allocator) !void {

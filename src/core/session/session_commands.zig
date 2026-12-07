@@ -178,6 +178,8 @@ fn postCommitResolutionError(
             .invalid_provider_strict_override,
             .invalid_review_model_override,
             .invalid_permission_mode_override,
+            .invalid_max_agent_steps_override,
+            .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
             .ignored_project_user_only_setting,

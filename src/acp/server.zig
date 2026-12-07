@@ -423,6 +423,10 @@ pub const ServerState = struct {
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
+    /// Startup's choice of a model for each provider, for a session that
+    /// saved no model (`settingsModelFor`). Owns its lists.
+    settings_models: @import("../core/config/model_preferences.zig").Preferences = .{},
+    settings_default_model: []const u8 = "",
     process_model_override: bool = false,
     /// The provider and model a new session keeps, from the settings and
     /// fx's default alone, never the environment's (`StartupState.seed_model`).
@@ -588,6 +592,7 @@ pub const ServerState = struct {
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
         if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
+        self.settings_models.deinit(self.alloc);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -4213,6 +4218,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.seed_model = &.{};
     state.seed_model = try alloc.dupe(u8, startup.seed_model);
     state.seed_provider = startup.seed_provider;
+    state.settings_models.deinit(state.alloc);
+    state.settings_models = startup.settings_models;
+    startup.settings_models = .{};
+    state.settings_default_model = startup.default_model;
 
     if (state.cfg.auth_mode == .host_managed or hostManagesRoute(state.cfg, state.provider)) {
         // No session exists before `initialize` succeeds, so nothing borrows
@@ -4473,6 +4482,12 @@ fn resolveSelectedModelCapabilities(
 /// wait outside the read loop gets a watch that starts nothing.
 fn inputWatch(state: *const ServerState) input_watch.Watch {
     return .{ .alloc = state.alloc, .reader = state.input_reader, .request = state.handled_request };
+}
+
+/// The model a session on `provider` takes when no flag or environment value
+/// names one, as a new session does (`config_runtime.settingsModelFor`).
+pub fn settingsModelFor(state: *const ServerState, provider: model_provider.ProviderId) config_runtime.ModelSelectionError![]const u8 {
+    return config_runtime.settingsModelFor(state.settings_default_model, &state.settings_models, provider, null);
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
