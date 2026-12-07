@@ -1801,6 +1801,24 @@ pub const Persistence = struct {
     process_effort_override: ?types.ReasoningEffort = null,
     process_fast_override: ?bool = null,
     process_ultrafast_override: ?bool = null,
+    /// What this launch's flags chose (`fx --provider/--model/--effort/--fast/
+    /// --ultrafast`, from `session_codec.runChoices`): the person's choices
+    /// for every session this launch starts or resumes, which each saves.
+    /// Never an environment value or a launch profile's. Its pair's model is
+    /// owned. Its effort is set only once a turn's check accepted the launch
+    /// effort (`app_worker_runtime` `applySettledLaunchEffort`), and its pair
+    /// only once the model's catalog lists the model or cannot say
+    /// (`settleLaunchPair`); until then the run uses
+    /// `process_effort_override` and `process_model_override`.
+    launch_choices: session_codec.RunChoices = .{},
+    /// The launch's `--effort`, never a launch profile's, until a turn's check
+    /// accepts it into `launch_choices` or refuses it.
+    launch_effort_choice: ?types.ReasoningEffort = null,
+    /// The provider and model the launch's flags chose, until the catalog of
+    /// the provider the agent runs on lists the model or cannot say, which
+    /// moves it into `launch_choices`, or does not list it, which drops it, as
+    /// fx ask does. Owns its model.
+    launch_pair_choice: ?session_codec.ProviderModel = null,
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
     /// The picker's open of the session Enter chose, off the UI thread.
@@ -1865,7 +1883,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 47) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 50) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1888,6 +1906,9 @@ pub const Persistence = struct {
         storage.process_effort_override = null;
         storage.process_fast_override = null;
         storage.process_ultrafast_override = null;
+        storage.launch_choices = .{};
+        storage.launch_effort_choice = null;
+        storage.launch_pair_choice = null;
         storage.session_picker = .{};
         storage.session_picker_load = .{};
         storage.session_picker_open = .{};
@@ -1981,6 +2002,8 @@ pub const Persistence = struct {
         if (self.next_session_preferences) |*preferences| preferences.deinit(alloc);
         if (self.js_host_session) |*owner| owner.deinit(alloc);
         if (self.process_model_override) |model| alloc.free(model);
+        if (self.launch_choices.pair) |pair| alloc.free(pair.model);
+        if (self.launch_pair_choice) |pair| alloc.free(pair.model);
         self.session_picker.deinit(alloc);
         self.session_picker_load.deinit();
         self.session_picker_open.deinit();

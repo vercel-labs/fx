@@ -4068,6 +4068,15 @@ const App = struct {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
+        // A launch's --model waits for its catalog before a session keeps it.
+        if (try app_session_runtime.Runtime(App).settleLaunchPair(self, &self.main_agent)) {
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
+        for (self.child_agents.items) |child| {
+            if (try app_session_runtime.Runtime(App).settleLaunchPair(self, &child.agent)) {
+                RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+            }
+        }
         if (try app_commands.Handlers(App).collectHeldModelQueryFacts(self, self.screenAgent())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

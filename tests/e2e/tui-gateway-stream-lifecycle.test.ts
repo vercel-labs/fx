@@ -2595,8 +2595,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
 
     await session.kill();
-    // The first launch stored the configured model with Fast mode off; the
-    // resume leg's flags must win over those stored preferences for this launch.
+    // The first launch's flags are the session's choices; the resume leg's
+    // flags replace them.
     session = await TmuxSession.create({
       cmd: `${shellQuote(FX_BIN)} --fast --effort low --model ${LAUNCH_MODEL} --resume last`,
       cwd: workspace,
