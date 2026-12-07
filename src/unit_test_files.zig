@@ -316,6 +316,7 @@ test {
     _ = @import("core/input/kill_ring.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/input/pasted_blocks.zig");
+    _ = @import("core/input/picker_columns.zig");
     _ = @import("core/input/picker_state.zig");
     _ = @import("core/input/registered_entities.zig");
     _ = @import("core/input/runtime.zig");
