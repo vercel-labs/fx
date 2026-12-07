@@ -574,8 +574,10 @@ pub const FileCheck = struct {
     problem: ?Problem = null,
     report: shared_theme.Report,
 
+    /// Whether the loader loaded the file: the load's own answer, never
+    /// the report's, so a failure the report missed still counts.
     pub fn loads(self: *const FileCheck) bool {
-        return self.problem == null and self.report.errorCount() == 0;
+        return self.light != null;
     }
 };
 
@@ -655,8 +657,11 @@ fn checkFile(arena: std.mem.Allocator, dir: []const u8, file_name: []const u8, s
         .theme => |theme| result.light = theme.light,
         .absent => result.problem = .missing_file,
         .broken => |failure| switch (failure.problem) {
-            // The report says where the file is wrong.
-            .not_json, .not_a_theme => {},
+            // The report says where the file is wrong, when it says
+            // anything; else the loader's reason is the error.
+            .not_json, .not_a_theme => if (result.report.errorCount() == 0) {
+                result.problem = failure.problem;
+            },
             else => |problem| result.problem = problem,
         },
     }
