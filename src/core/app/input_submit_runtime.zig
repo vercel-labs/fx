@@ -202,6 +202,9 @@ pub fn SubmitRuntime(comptime App: type) type {
         const PendingInstall = enum {
             unavailable,
             installed,
+            /// Another prompt waits to start and the worker does not have it yet, so a new prompt cannot go ahead
+            /// of it.
+            prompt_waiting,
         };
 
         const PendingSnapshotCleanup = enum {
@@ -519,18 +522,21 @@ pub fn SubmitRuntime(comptime App: type) type {
             clearPendingSubmissionWithSnapshots(app, agent, reason, snapshot_cleanup);
         }
 
-        pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) void {
+        /// Returns whether it dropped a prompt that the worker never had. No
+        /// session log keeps such a prompt, so the caller says it was not sent
+        /// (R3.8).
+        pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) bool {
             if (comptime agents.hasAgentField(App, "submission")) clear_context_compaction(app, agent, "session_transition");
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "cancelProviderPreparation")) _ = app.auth.cancelProviderPreparation();
             }
             if (comptime !agents.hasAgentField(App, "submission")) {
                 agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
-                return;
+                return false;
             }
             const pending = agent.submission.pending orelse {
                 agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
-                return;
+                return false;
             };
             const history_owns_snapshots =
                 transferPendingImageSnapshotsToComposerHistory(app, agent);
@@ -560,7 +566,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     "session_transition",
                     .preserve,
                 );
-                return;
+                return false;
             }
 
             agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
@@ -570,6 +576,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "session_transition",
                 if (history_owns_snapshots) .preserve else .discard,
             );
+            return true;
         }
 
         fn clearPendingSubmissionWithSnapshots(
@@ -723,52 +730,24 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
             if (comptime agents.hasAgentField(App, "submission")) {
-                if (agents.screenAgentOf(app).submission.compaction_pending and !pendingAuthRoutesLocalCommand(app, agents.screenAgentOf(app))) return;
+                if (agents.screenAgentOf(app).submission.compaction_pending and !composerHoldsLocalCommand(app, agents.screenAgentOf(app))) return;
                 if (agents.screenAgentOf(app).submission.pending) |pending| {
-                    // A held prompt, for a credential or a hook check, lets a local command run, as the credential hold does.
-                    const route_local_command = (pending.phase == .awaiting_auth or pending.phase == .awaiting_hook_check) and
-                        pendingAuthRoutesLocalCommand(app, agents.screenAgentOf(app));
-                    if (!route_local_command and
-                        pending.phase == .awaiting_auth and
-                        app.input_runtime.edit_state.input.items.len == 0)
-                    {
-                        if (comptime @hasDecl(App, "retryPendingPromptCredential")) {
-                            switch (try App.retryPendingPromptCredential(app, agents.screenAgentOf(app))) {
-                                // The prompt waits for a new refresh again, and
-                                // its `/trace` record says it went on.
-                                .pending => {
-                                    const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "retry");
-                                    std.debug.assert(resumed);
-                                },
-                                .current => {
-                                    const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
-                                    std.debug.assert(resumed);
-                                },
-                                .rejected => {},
-                            }
-                        } else if (try preflightPrompt(app, agents.screenAgentOf(app))) {
-                            const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
-                            std.debug.assert(resumed);
-                        }
-                        return;
-                    }
-                    if (route_local_command) {
-                        debug_trace.eventf(
-                            "input",
-                            "pending_prompt_auth_command_routed",
-                            .{ .turn_id = pending.draft.turn_id },
-                            "",
-                            .{},
-                        );
-                    } else {
-                        debug_trace.eventf(
-                            "input",
-                            "prompt_submit_deferred_for_pending",
-                            .{ .turn_id = pending.draft.turn_id },
-                            "phase={s}",
-                            .{@tagName(pending.phase)},
-                        );
-                        return;
+                    const enter = submission_state.pendingEnter(
+                        pending.phase,
+                        composerHoldsLocalCommand(app, agents.screenAgentOf(app)),
+                        app.input_runtime.edit_state.input.items.len == 0,
+                    );
+                    const trace_ctx: debug_trace.TraceContext = .{ .turn_id = pending.draft.turn_id };
+                    switch (enter) {
+                        .run_local_command => debug_trace.eventf("input", "pending_prompt_local_command_routed", trace_ctx, "phase={s}", .{@tagName(pending.phase)}),
+                        .retry_sign_in => {
+                            try retryHeldSignIn(app);
+                            return;
+                        },
+                        .keep_waiting => {
+                            debug_trace.eventf("input", "prompt_submit_deferred_for_pending", trace_ctx, "phase={s}", .{@tagName(pending.phase)});
+                            return;
+                        },
                     }
                 }
             }
@@ -1077,7 +1056,31 @@ pub fn SubmitRuntime(comptime App: type) type {
             return preflightPrompt(app, agent);
         }
 
-        fn pendingAuthRoutesLocalCommand(app: *App, agent: *AppAgent) bool {
+        /// An empty Enter on a prompt held for a sign-in: refresh again and let the prompt go on.
+        fn retryHeldSignIn(app: *App) !void {
+            if (comptime @hasDecl(App, "retryPendingPromptCredential")) {
+                switch (try App.retryPendingPromptCredential(app, agents.screenAgentOf(app))) {
+                    // The prompt waits for a new refresh again, and
+                    // its `/trace` record says it went on.
+                    .pending => {
+                        const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "retry");
+                        std.debug.assert(resumed);
+                    },
+                    .current => {
+                        const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
+                        std.debug.assert(resumed);
+                    },
+                    .rejected => {},
+                }
+            } else if (try preflightPrompt(app, agents.screenAgentOf(app))) {
+                const resumed = resumePendingPromptAfterAuth(app, agents.screenAgentOf(app), "submit");
+                std.debug.assert(resumed);
+            }
+        }
+
+        /// Whether the composer holds a known slash command that needs no
+        /// prompt credential, which runs even while a prompt waits to start.
+        fn composerHoldsLocalCommand(app: *App, agent: *AppAgent) bool {
             const input = std.mem.trimStart(
                 u8,
                 app.input_runtime.edit_state.input.items,
@@ -1315,6 +1318,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
             switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
                 .installed => return .pending,
+                .prompt_waiting => return .rejected,
                 .unavailable => {},
             }
             if (!try preflightQueuedPrompt(app, agent)) return .rejected;
@@ -1352,7 +1356,12 @@ pub fn SubmitRuntime(comptime App: type) type {
             {
                 if (app.shell.fullTranscriptActive()) return .unavailable;
             }
-            std.debug.assert(agent.submission.pending == null);
+            if (agent.submission.pending) |waiting| {
+                // A queued prompt is the worker's, so a new one queues behind it.
+                if (waiting.phase == .queued) return .unavailable;
+                debug_trace.eventf("input", "prompt_refused_for_pending", .{ .turn_id = waiting.draft.turn_id }, "phase={s}", .{@tagName(waiting.phase)});
+                return .prompt_waiting;
+            }
             if (!agent.worker.tryHoldTurnStart()) return .unavailable;
             errdefer agent.worker.releaseTurnStartHold();
 
@@ -2433,7 +2442,7 @@ test "manual compaction cancellation and transition clearing prevent late enqueu
         try Runtime.request_context_compaction(&app, (&app).agent());
         switch (boundary) {
             0 => try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent())),
-            1 => Runtime.clearPendingSubmissionForSessionTransition(&app, (&app).agent()),
+            1 => try std.testing.expect(!Runtime.clearPendingSubmissionForSessionTransition(&app, (&app).agent())),
             2 => Runtime.clearPendingSubmission(&app, (&app).agent(), "shutdown"),
             else => unreachable,
         }
@@ -2490,6 +2499,10 @@ const PendingLifecycleFake = struct {
 
             pub fn requestCancel(self: *@This()) void {
                 self.cancel_count += 1;
+            }
+
+            pub fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
+                self.queued_turn_id = null;
             }
         } = .{},
         session: struct {
@@ -2793,6 +2806,36 @@ test "Ctrl+C cancels pending ownership from every pre-worker phase" {
     try std.testing.expectEqual(@as(?u64, null), queued.agent().worker.queued_turn_id);
     try std.testing.expectEqual(@as(usize, 1), queued.agent().worker.delete_count);
     try std.testing.expectEqual(@as(usize, 1), queued.agent().worker.release_count);
+}
+
+test "a session change reports a dropped prompt only when the worker never had it" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+
+    var awaiting_frame = try pendingLifecycleFake(std.testing.allocator, 811);
+    defer awaiting_frame.deinit();
+    try std.testing.expect(Runtime.clearPendingSubmissionForSessionTransition(&awaiting_frame, (&awaiting_frame).agent()));
+    try std.testing.expect(awaiting_frame.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 1), awaiting_frame.agent().worker.release_count);
+
+    var adopted = try pendingLifecycleFake(std.testing.allocator, 812);
+    defer adopted.deinit();
+    Runtime.noteCommittedFrame(&adopted, (&adopted).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
+    try std.testing.expect(Runtime.clearPendingSubmissionForSessionTransition(&adopted, (&adopted).agent()));
+    try std.testing.expect(adopted.agent().submission.pending == null);
+
+    // The worker has a queued prompt, and the session it leaves keeps it.
+    var queued = try pendingLifecycleFake(std.testing.allocator, 813);
+    defer queued.deinit();
+    Runtime.noteCommittedFrame(&queued, (&queued).agent());
+    Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
+    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    try std.testing.expect(!Runtime.clearPendingSubmissionForSessionTransition(&queued, (&queued).agent()));
+    try std.testing.expect(queued.agent().submission.pending == null);
+
+    var none: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer none.deinit();
+    try std.testing.expect(!Runtime.clearPendingSubmissionForSessionTransition(&none, (&none).agent()));
 }
 
 test "a prompt that waited for a sign-in records that it went on" {

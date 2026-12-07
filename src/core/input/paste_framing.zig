@@ -1416,8 +1416,8 @@ test "paste_framing keeps its laws on fuzzed bytes" {
     });
 }
 
-test "every saved input of the paste_framing fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").paste_framing);
+test "every saved input of the paste_framing fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").paste_framing, fuzz_input_bytes);
 }
 
 fn readTraceFileForTest(alloc: Allocator, path: []const u8) ![]u8 {
