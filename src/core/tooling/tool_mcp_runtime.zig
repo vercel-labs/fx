@@ -8,10 +8,14 @@ const elicitation = @import("../mcp/elicitation.zig");
 const mrtr = @import("../mcp/mrtr.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const access_policy = @import("../mcp/access_policy.zig");
+const toolbox = @import("toolbox.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const HasToolFn = *const fn (*anyopaque, []const u8, Access) bool;
+/// The server and tool's own name behind alias `name`, for the lines that
+/// name it in words; null when no loaded list has it. Lives in the allocator.
+pub const ToolNameFn = *const fn (*anyopaque, Allocator, []const u8) Allocator.Error!?types.McpToolName;
 /// Whether `access` is a subagent's view of servers that have changed since it was given, which allows nothing now.
 pub const AccessChangedFn = *const fn (*anyopaque, Access) bool;
 /// What a search of MCP says when there is no MCP to search.
@@ -353,10 +357,30 @@ pub const ToolSchemaResult = union(enum) {
 pub const RuntimeCapabilities = struct {
     context: ?*anyopaque = null,
     has_tool: ?HasToolFn = null,
+    tool_name: ?ToolNameFn = null,
     validate_tool: ?ValidateToolFn = null,
     call_tool: ?CallToolFn = null,
     access: Access = .unrestricted,
 };
+
+/// The server and tool's own name of the MCP tool `call` runs or a toolbox
+/// open opens: `call.mcp_tool` when a host already named it, else what
+/// `runtime`'s catalog says. Null for any other call and for a tool no
+/// loaded list has. Lives in `arena`.
+pub fn callToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.ToolCall) Allocator.Error!?types.McpToolName {
+    if (call.mcp_tool) |name| return name;
+    const alias = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
+    const context = runtime.context orelse return null;
+    const tool_name = runtime.tool_name orelse return null;
+    return tool_name(context, arena, alias);
+}
+
+/// `call`, named by `callToolName`, for the lines that show it.
+pub fn withToolName(runtime: RuntimeCapabilities, arena: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
+    var named = call;
+    named.mcp_tool = try callToolName(runtime, arena, call);
+    return named;
+}
 
 pub fn validateAdvertisedDynamicTool(
     input: AvailabilityInput,

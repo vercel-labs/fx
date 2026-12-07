@@ -598,8 +598,8 @@ pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
         const mcp = core_types.isMcpToolName(value.string);
         return .{
             .activity_kind = if (mcp) .mcp else .write,
-            .action_label = if (mcp) tool_presentation.mcp_running_label else "Running",
-            .completed_action_label = if (mcp) tool_presentation.mcp_ran_label else "Ran",
+            .action_label = if (mcp) tool_presentation.mcp_using_label else "Running",
+            .completed_action_label = if (mcp) tool_presentation.mcp_used_label else "Ran",
             .label_arg_kind = .run,
             .label_arg_default = "tool",
         };
