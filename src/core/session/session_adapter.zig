@@ -658,6 +658,36 @@ pub fn readSession(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     return detailOf(store, alloc, id, peeked);
 }
 
+/// The folder root session `id` last worked in, in the profile at `home`,
+/// so a resume can go back there (`resume_folder.zig`). It reads without the
+/// session's lock (D37), writes nothing, and traces no store of its own, for
+/// a launch that opens no store yet. Null when no v2 root session has that
+/// id, such as one only v1 holds. Caller owns the result.
+pub fn sessionFolderInProfile(alloc: Allocator, home: []const u8, id: []const u8) !?[]u8 {
+    const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
+    defer alloc.free(root);
+    const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
+        .root = root,
+        .message_types = &message_item_types,
+        .continuation_types = &continuation_item_types,
+        .diagnostics = .{ .context = null, .emit = traceDiagnostic },
+    });
+    defer manager.deinit();
+    return sessionFolderIn(manager, alloc, id);
+}
+
+fn sessionFolderIn(manager: *sm.Manager, alloc: Allocator, id: []const u8) !?[]u8 {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    const peeked = manager.peek(sa, id) catch |err| return switch (err) {
+        error.NotFound, error.InvalidArgument => null,
+        else => err,
+    };
+    if (peeked.role != .root) return null;
+    return try alloc.dupe(u8, try resolveSessionWorkspace(sa, peeked.workspace, peeked.state.workspace));
+}
+
 /// A subagent's session, by its own id, as `readSession` reads a root's:
 /// without its lock (D37). `resolveAgent` finds the id from the names its
 /// parents gave it. Anything but a v2 child is `error.SessionNotFound`.
@@ -1192,12 +1222,16 @@ test "an agent address parses or is refused on fuzzed bytes" {
     });
 }
 
-test "every saved input of the session_address fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_address);
+test "every saved input of the session_address fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_address, session_address_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzAgentAddress` reads. A saved input past it
+/// reads as empty.
+const session_address_buffer_bytes = 512;
+
 fn fuzzAgentAddress(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [session_address_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const slash = std.mem.findScalar(u8, bytes, '/');
     const target = parseSessionTarget(bytes) catch {
@@ -9524,14 +9558,18 @@ test "a turn_continued marker's crash count reads as fx wrote it or as none on f
     });
 }
 
-test "every saved input of the continued_crashes fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").continued_crashes);
+test "every saved input of the continued_crashes fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").continued_crashes, continued_crashes_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzContinuedCrashes` reads. A saved input past it
+/// reads as empty.
+const continued_crashes_buffer_bytes = 512;
 
 /// Reads the bytes as a `turn_continued` marker's data, as replay does: any
 /// count it reads, the marker fx writes for that count reads back the same.
 fn fuzzContinuedCrashes(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [continued_crashes_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -9543,13 +9581,17 @@ fn fuzzContinuedCrashes(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "every saved input of the session_conversation_piece fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_conversation_piece);
+test "every saved input of the session_conversation_piece fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_conversation_piece, session_conversation_piece_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzConversationPiece` reads. A saved input past it
+/// reads as empty.
+const session_conversation_piece_buffer_bytes = 4096;
 
 /// Reads the bytes as a piece of every kind, as replay does for a v2 item.
 fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [session_conversation_piece_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     inline for (@typeInfo(PieceKind).@"enum".field_names) |name| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -9679,16 +9721,20 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
     });
 }
 
-test "every saved input of the session_settings fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_settings);
+test "every saved input of the session_settings fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_settings, session_settings_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzSessionSetting` reads. A saved input past it
+/// reads as empty.
+const session_settings_buffer_bytes = 4096;
 
 /// Reads the bytes as every `set` value and `compacted` line a v2 reader
 /// decodes, as a resume, a fork, a listing and a conversion do. Results fx
 /// owns go through `std.testing.allocator`, so a decoder that leaks when it
 /// fails fails the test.
 fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [session_settings_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const data = buffer[0..len];
     const gpa = std.testing.allocator;
@@ -10041,6 +10087,29 @@ const TestHome = struct {
         t.tmp.cleanup();
     }
 };
+
+test "a session's folder is the one it last worked in" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const first = (try sessionFolderInProfile(testing.allocator, t.home, id)).?;
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("/w", first);
+
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .ask)).close();
+    const moved = (try sessionFolderInProfile(testing.allocator, t.home, id)).?;
+    defer testing.allocator.free(moved);
+    try testing.expectEqualStrings("/x", moved);
+
+    try testing.expect((try sessionFolderInProfile(testing.allocator, t.home, "no-such-session")) == null);
+}
 
 test "the store refuses a sessions folder that is a file or a symlink, and opens a missing one (D67)" {
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -19030,9 +19099,13 @@ test "fuzzed puts and writes list each compactor record once (D50)" {
     });
 }
 
-test "every saved input of the session_records_listing fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_records_listing);
+test "every saved input of the session_records_listing fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_records_listing, session_records_listing_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzRecordsListing` reads. A saved input past it
+/// reads as empty.
+const session_records_listing_buffer_bytes = 24;
 
 /// Each byte is one step: keep a new record (0), keep a record again under
 /// a name already kept (1), save a setting that cites nothing (2), or end
@@ -19040,7 +19113,7 @@ test "every saved input of the session_records_listing fuzz target starts with t
 /// by exactly one `compaction_records` setting, each setting lists its own
 /// map too, and the session resumes with every name kept (D50).
 fn fuzzRecordsListing(_: void, smith: *std.testing.Smith) !void {
-    var steps: [24]u8 = undefined;
+    var steps: [session_records_listing_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&steps));
     var t: TestHome = undefined;
     try t.init();

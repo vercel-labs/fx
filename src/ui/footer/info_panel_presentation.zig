@@ -26,8 +26,10 @@ const header_rows: u16 = 2;
 const bullet = "• ";
 const bullet_width: usize = 2;
 
-/// Rows the panel asks for: its header and every line.
+/// Rows the panel asks for: its header and every line. A panel with no
+/// columns draws nothing (`composeRow`), so it needs no rows.
 pub fn desiredRowCount(projection: Projection, width: u16) u16 {
+    if (width == 0) return 0;
     return std.math.cast(u16, header_rows + lineCount(projection.rows, width)) orelse std.math.maxInt(u16);
 }
 
@@ -270,4 +272,14 @@ test "a panel value with runs of spaces draws no blank line and no shifted line"
         }
         try std.testing.expectEqualStrings("", rest);
     }
+}
+
+test "a panel with no columns needs no rows" {
+    // From #4683's review: the panel wrapped every character onto a line of
+    // its own at 0 columns, and reserved those rows, though it draws nothing.
+    const rows = [_]Row{ .{ .label = "Model", .value = "anthropic/claude" }, .{ .label = "Folder", .value = "/Users/example/work" } };
+    const projection: Projection = .{ .active = true, .title = "Status", .rows = &rows };
+    try std.testing.expect(desiredRowCount(projection, 40) > 0);
+    try std.testing.expectEqual(@as(u16, 0), desiredRowCount(projection, 0));
+    try std.testing.expectEqual(@as(u16, 0), footerRows(projection, 0, 40));
 }

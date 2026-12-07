@@ -78,6 +78,8 @@ pub const Slot = struct {
     exit: ?mcp.stdio.Exit = null,
     stray_line: ?[]u8 = null,
     tools_store: tools.Store = .{},
+    /// The owner sent a tool list fx accepted at least once, so `tools_store` holds a list the server sent.
+    tools_known: bool = false,
     needing: bool = false,
     /// The owner refused this key, so the session runs the server itself and
     /// never registers it again.
@@ -327,6 +329,7 @@ pub const Shared = struct {
             .phase = slot.phase,
             .version = slot.version,
             .tools = slot.tools_store.current.len(),
+            .tools_known = slot.tools_known,
             .last_error = slot.last_error,
             .list_refusal = slot.list_refusal,
             .tools_pending = slot.tools_pending,
@@ -499,6 +502,7 @@ pub const Shared = struct {
                     if (parsed) |parsed_page| {
                         if (slot.tools_store.addPage(s.gpa, parsed_page)) |_| {
                             slot.tools_store.publish();
+                            slot.tools_known = true;
                             slot.dropped = page.dropped;
                         } else |err| {
                             // Only out of memory fails here; the session keeps
@@ -992,7 +996,7 @@ test "a shared server the owner refuses stops showing its tool list as pending" 
     try testing.expect(!shared.status("fake").tools_pending);
 }
 
-test "a tools page fx cannot read leaves the last good list in place" {
+test "a tools page fx cannot read leaves the last good list in place, and the list stays known" {
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "badpage");
     defer {
@@ -1009,10 +1013,16 @@ test "a tools page fx cannot read leaves the last good list in place" {
     defer arena.deinit();
     const a = arena.allocator();
 
+    // No list yet, and a refused one is none: the status knows no count.
+    try testing.expect(!shared.status("fake").tools_known);
+    try feedOwner(&shared, a, .{ .tools = .{ .key = key, .ok = false, .fresh = false, .needs_auth = false, .list_refusal = "\"tools\" is not a list" } });
+    try testing.expect(!shared.status("fake").tools_known);
+
     // A list the owner accepted.
     const good: wire.OwnerMessage = .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .tools = "[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]" } };
     try feedOwner(&shared, a, good);
     try testing.expectEqual(@as(usize, 1), shared.toolList("fake").len());
+    try testing.expect(shared.status("fake").tools_known);
 
     // A page that is no tool list at all: the list it had stays.
     const bad: wire.OwnerMessage = .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .tools = "7" } };
@@ -1028,6 +1038,10 @@ test "a tools page fx cannot read leaves the last good list in place" {
     const empty: wire.OwnerMessage = .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .tools = "[]" } };
     try feedOwner(&shared, a, empty);
     try testing.expectEqual(@as(usize, 0), shared.toolList("fake").len());
+    // A list of no tools is a known list; the server going idle changes neither.
+    try feedOwner(&shared, a, .{ .phase = .{ .key = key, .phase = .idle } });
+    try testing.expect(shared.status("fake").tools_known);
+    try testing.expectEqual(@as(usize, 0), shared.status("fake").tools);
 }
 
 test "a call in flight when the connection closes ends as lost, and its server registers again on the next owner" {
