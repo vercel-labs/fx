@@ -12745,6 +12745,34 @@ test "Esc's Cancelling row replaced in the middle of a resumed fill keeps every 
     });
 }
 
+test "Esc's Cancelled with no rows owed keeps every row when rows land before the next frame" {
+    // From #4724's review: with the history all written, the rewrite reset
+    // the anchor, which counted every row above the view as written, so the
+    // rows that left the top before the next frame never reached scrollback
+    // (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace, LedgerExact).
+    for ([_]usize{ 1, 2, 3 }) |rows| {
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 2, .live_rows = 1 },
+            .{ .frame = 3, .cancel = .cancelling },
+            .{ .frame = 4, .cancel = .cancelled },
+            .{ .frame = 4, .live_rows = rows },
+        });
+        try expectFillStepsOver(20, &.{
+            .{ .frame = 2, .live_rows = 1 },
+            .{ .frame = 3, .cancel = .cancelling },
+            .{ .frame = 4, .cancel = .cancelled },
+            .{ .frame = 4, .raw_rows = rows },
+        });
+    }
+    // A full view of tool rows, so the rows that land scroll it at once.
+    try expectFillStepsOver(20, &.{
+        .{ .frame = 2, .live_rows = 12 },
+        .{ .frame = 3, .cancel = .cancelling },
+        .{ .frame = 4, .cancel = .cancelled },
+        .{ .frame = 4, .live_rows = 3 },
+    });
+}
+
 test "a frame cut inside its history append keeps every owed row owed" {
     // A busy terminal takes the first 200 bytes, which end inside the rows
     // the frame writes behind the live view.

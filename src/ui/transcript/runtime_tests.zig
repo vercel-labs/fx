@@ -8225,7 +8225,7 @@ test "reconstructive paint repairs a poisoned cache from entries" {
     try std.testing.expect(runtime.render_requests.hasReason(.transcript));
 }
 
-test "append-only source remains compatible while tail replacement invalidates anchor" {
+test "append-only source remains compatible, and a tail rewrite on the view keeps the anchor" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(40, 12, 8),
@@ -8260,10 +8260,55 @@ test "append-only source remains compatible while tail replacement invalidates a
         tail_id,
         " append extended",
     ));
+    // Every row it changes is on the view, so the anchor and the rows it
+    // counts above the view stay, and the next frame repaints the view
+    // (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace, LedgerExact).
     try std.testing.expectEqual(
-        transcript_runtime.TranscriptCommitDiagnosticState.invalid,
+        transcript_runtime.TranscriptCommitDiagnosticState.stable,
         runtime.transcriptCommitDiagnostic().state,
     );
+    switch (runtime.transcript_commit_state) {
+        .stable => |anchor| try std.testing.expect(!anchor.flow_materialized),
+        .invalid, .recovering => return error.TestExpectedStableTranscript,
+    }
+}
+
+test "a tail rewrite that reaches rows above the view resets the anchor" {
+    // The test anchor's view holds 64 rows, and this tail has 70, so its
+    // first rows are above the view, in scrollback, and a rewrite of them
+    // cannot keep the rows counted there.
+    const alloc = std.testing.allocator;
+    const Case = struct { first: []const u8, last: []const u8, state: transcript_runtime.TranscriptCommitDiagnosticState };
+    for ([_]Case{
+        .{ .first = "FIRST", .last = "line", .state = .invalid },
+        .{ .first = "line", .last = "LAST", .state = .stable },
+    }) |case| {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(40, 12, 8),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try runtime.enableShadowVt(alloc);
+        var metrics: Metrics = .{};
+        var tail: std.ArrayList(u8) = .empty;
+        defer tail.deinit(alloc);
+        for (0..70) |index| {
+            try tail.appendSlice(alloc, "line");
+            if (index < 69) try tail.append(alloc, '\n');
+        }
+        try runtime.writeTranscript(alloc, &metrics, tail.items, true);
+        try installStableAnchorForTest(&runtime, alloc, runtime.notebook.transcript.items, testSelection(0), 4, 1, 7, 19);
+
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(alloc);
+        for (0..70) |index| {
+            try rewritten.appendSlice(alloc, if (index == 0) case.first else if (index == 69) case.last else "line");
+            if (index < 69) try rewritten.append(alloc, '\n');
+        }
+        const tail_id = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id();
+        try std.testing.expect(try runtime.updateRawBytesEntry(alloc, tail_id, rewritten.items));
+        try std.testing.expectEqual(case.state, runtime.transcriptCommitDiagnostic().state);
+    }
 }
 
 test "prepared wrapped line delta creates visual-row inline scroll rows" {
