@@ -392,7 +392,8 @@ const SendReport = struct {
     /// `failure` says what failed when it did not. With no attempt log and
     /// recording off, this returns before it reads the clock or allocates.
     fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure) void {
-        const recording = if (self.recorder) |recorder| recorder.enabled() else false;
+        // A wasm build records nothing, so its recording code is not compiled in.
+        const recording = if (comptime @import("shared").target.is_wasm) false else if (self.recorder) |recorder| recorder.enabled() else false;
         if (self.log == null and !recording) return;
         const elapsed_ms = elapsedSince(started_ms);
         if (self.log) |log| log.add(.{
