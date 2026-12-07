@@ -1192,11 +1192,12 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.credential_refresh_modes.append(self.alloc, mode);
         try self.credential_refresh_rejected.ensureUnusedCapacity(self.alloc, 1);
         self.credential_refresh_rejected.appendAssumeCapacity(if (rejected_token) |token| try self.alloc.dupe(u8, token) else null);
-        if (self.last_credential_refresh_expected_account) |value| self.alloc.free(value);
-        self.last_credential_refresh_expected_account = if (expected_account_id) |account_id|
+        const expected_account = if (expected_account_id) |account_id|
             try self.alloc.dupe(u8, account_id)
         else
             null;
+        if (self.last_credential_refresh_expected_account) |value| self.alloc.free(value);
+        self.last_credential_refresh_expected_account = expected_account;
         if (self.credential_refresh_error) |err| return err;
         if (self.credential_refresh_fail_force and mode == .force) return null;
         if (mode == .force) if (self.credential_refresh_force_successes) |limit| {
@@ -1457,8 +1458,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.validated_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         if (self.validation_error) |err| return err;
-        if (self.last_validated_arguments) |value| self.alloc.free(value);
-        self.last_validated_arguments = try self.alloc.dupe(u8, call.arguments_json);
+        try text_utils.replaceOwned(self.alloc, &self.last_validated_arguments, call.arguments_json);
         try self.record("validate:{s}", .{call.name});
         if (self.validation_result_index < self.validation_results.len) {
             const result = self.validation_results[self.validation_result_index];
@@ -1569,13 +1569,8 @@ pub const FakeAgentRuntimeDeps = struct {
             self.alloc,
             review_turn.pending_assistant.tool_calls.len,
         );
-        if (self.last_permission_credential) |value| self.alloc.free(value);
-        self.last_permission_credential = try self.alloc.dupe(
-            u8,
-            review_turn.credential.secret() orelse "",
-        );
-        if (self.last_permission_arguments) |value| self.alloc.free(value);
-        self.last_permission_arguments = try self.alloc.dupe(u8, call.arguments_json);
+        try text_utils.replaceOwned(self.alloc, &self.last_permission_credential, review_turn.credential.secret() orelse "");
+        try text_utils.replaceOwned(self.alloc, &self.last_permission_arguments, call.arguments_json);
         try self.record("permission:{s}", .{call.name});
         for (self.permission_failure_names) |name| {
             if (std.mem.eql(u8, name, call.name)) {
@@ -1869,15 +1864,9 @@ pub const FakeAgentRuntimeDeps = struct {
                 self.alloc,
                 request.command_timeout_started_ms,
             );
-            if (self.last_executed_arguments) |value| self.alloc.free(value);
-            self.last_executed_arguments = try self.alloc.dupe(u8, call.arguments_json);
-            if (self.last_execute_credential) |value| self.alloc.free(value);
-            self.last_execute_credential = try self.alloc.dupe(u8, request.credential.secret() orelse "");
-            if (self.last_execute_root_user_intent_context) |value| self.alloc.free(value);
-            self.last_execute_root_user_intent_context = try self.alloc.dupe(
-                u8,
-                request.root_user_intent_context,
-            );
+            try text_utils.replaceOwned(self.alloc, &self.last_executed_arguments, call.arguments_json);
+            try text_utils.replaceOwned(self.alloc, &self.last_execute_credential, request.credential.secret() orelse "");
+            try text_utils.replaceOwned(self.alloc, &self.last_execute_root_user_intent_context, request.root_user_intent_context);
             freeStringList(self.alloc, &self.last_execute_root_user_messages);
             self.last_execute_root_user_messages = .empty;
             for (request.root_user_messages) |message| {
@@ -2076,15 +2065,13 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.history_turns.append(self.alloc, copied_turn);
         switch (turn) {
             .assistant => |entry| {
-                if (self.history_assistant_text) |value| self.alloc.free(value);
-                self.history_assistant_text = try self.alloc.dupe(u8, entry.assistant);
+                try text_utils.replaceOwned(self.alloc, &self.history_assistant_text, entry.assistant);
                 try self.record("history:assistant", .{});
             },
             .interrupted => |entry| {
                 self.interrupted_history_count += 1;
                 if (entry.tool_call) |tool_call| {
-                    if (self.interrupted_tool_name) |value| self.alloc.free(value);
-                    self.interrupted_tool_name = try self.alloc.dupe(u8, tool_call.name);
+                    try text_utils.replaceOwned(self.alloc, &self.interrupted_tool_name, tool_call.name);
                 }
                 try self.record("history:interrupted", .{});
             },
@@ -2134,8 +2121,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 switch (finished.turn) {
                     .assistant => |entry| {
                         self.finish_user_input_id = entry.user.input_id;
-                        if (self.finish_assistant_text) |value| self.alloc.free(value);
-                        self.finish_assistant_text = try self.alloc.dupe(u8, entry.assistant);
+                        try text_utils.replaceOwned(self.alloc, &self.finish_assistant_text, entry.assistant);
                     },
                     .interrupted => |entry| {
                         self.finish_user_input_id = entry.user.input_id;
@@ -2217,8 +2203,7 @@ pub const FakeAgentRuntimeDeps = struct {
     fn pushDiff(raw: *anyopaque, payload: DiffEntryPayload) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.diff_count += 1;
-        if (self.diff_preview) |value| self.alloc.free(value);
-        self.diff_preview = try self.alloc.dupe(u8, payload.preview);
+        try text_utils.replaceOwned(self.alloc, &self.diff_preview, payload.preview);
         try self.record("diff", .{});
     }
 
@@ -2300,8 +2285,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.http_status = status;
         self.http_credential_source = credential_source;
-        if (self.http_detail) |value| self.alloc.free(value);
-        self.http_detail = try self.alloc.dupe(u8, detail);
+        try text_utils.replaceOwned(self.alloc, &self.http_detail, detail);
         try self.record("http_error", .{});
     }
 

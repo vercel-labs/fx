@@ -1090,12 +1090,10 @@ pub const Reducer = struct {
             }
             self.usage = parseUsage(response_value.object);
             if (stringField(response_value.object, "id")) |id| {
-                if (self.generation_id) |prior| alloc.free(prior);
-                self.generation_id = try alloc.dupe(u8, id);
+                try text_utils.replaceOwned(alloc, &self.generation_id, id);
             }
             if (stringField(response_value.object, "model")) |model| {
-                if (self.response_model) |prior| alloc.free(prior);
-                self.response_model = try alloc.dupe(u8, model);
+                try text_utils.replaceOwned(alloc, &self.response_model, model);
             }
             return true;
         } else if (std.mem.eql(u8, event_type, "error")) {
@@ -1420,6 +1418,20 @@ fn append_replay_item(out: *std.Io.Writer.Allocating, json: []const u8, maximum:
     try out.ensureUnusedCapacity(item_size);
     try out.writer.writeByte(if (out.written().len == 0) '[' else ',');
     try out.writer.writeAll(json);
+}
+
+fn replaceResponseIdsForAllocationFailures(alloc: std.mem.Allocator) !void {
+    var record = ToolRecordTest.init(alloc);
+    defer record.deinit();
+    record.reducer.generation_id = try alloc.dupe(u8, "gen_old");
+    record.reducer.response_model = try alloc.dupe(u8, "model_old");
+    try record.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"id\":\"gen_new\",\"model\":\"model_new\"}}");
+    try std.testing.expectEqualStrings("gen_new", record.reducer.generation_id.?);
+    try std.testing.expectEqualStrings("model_new", record.reducer.response_model.?);
+}
+
+test "a completed response replaces the id and model it had, and a failed copy keeps the old one, freed once" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, replaceResponseIdsForAllocationFailures, .{});
 }
 
 const ToolRecordTest = struct {

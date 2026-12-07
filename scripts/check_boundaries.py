@@ -241,6 +241,18 @@ class StartDoor:
     exceptions: tuple[tuple[str, str, str], ...] = ()
 
 
+@dataclass(frozen=True)
+class CopyBeforeFree:
+    """No code in `sources`, tests too, frees a value and then, later in the
+    same block and after a `try`, assigns it (zig_facts free_then_assign): a
+    failed `try` leaves the freed value in place, and its owner frees it
+    again. The check reads the statements of one block, so a free and an
+    assignment in different blocks or functions pass it."""
+
+    sources: str
+    message: str
+
+
 # The ticket that moves the raw thread starts from before the thread-start
 # check to owned std.Io tasks.
 THREAD_START_NEXT = "FXC-3245"
@@ -339,7 +351,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor | CopyBeforeFree, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -362,6 +374,15 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils"))
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
+        ),
+    ),
+    "copy-before-free": (
+        CopyBeforeFree(
+            "src",
+            "Each allocation is freed once by its owner (RULES.md R3.9), but a value freed before its new copy exists "
+            "stays in place when the copy fails, and its owner frees it again. Make the new value first and free the "
+            "old one after, as text_utils.replaceOwned does, or free a local that no errdefer owns in a catch that "
+            "returns the error:",
         ),
     ),
     "continuation": (
@@ -1020,6 +1041,19 @@ def start_door(tree: Tree, rule: StartDoor) -> list[str]:
     return found
 
 
+def copy_before_free(tree: Tree, rule: CopyBeforeFree) -> list[str]:
+    sources = tree.sources(rule.sources)
+    tree.load(sources)
+    found = []
+    for source in sources:
+        sites = tree.facts_of(source).free_then_assign
+        if not sites:
+            continue
+        lines = zig_text.lines(tree.text(source))
+        found += [f"{display(source)}:{line}: {display(lines[line - 1].strip())}" for line, _value in sites]
+    return found
+
+
 def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
     """Each broken rule of the boundary `name`, with its message and findings."""
     broken = []
@@ -1037,6 +1071,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken.append((rule.message, call_scan(tree, rule)))
         elif isinstance(rule, StartDoor):
             broken.append((rule.message, start_door(tree, rule)))
+        elif isinstance(rule, CopyBeforeFree):
+            broken.append((rule.message, copy_before_free(tree, rule)))
         else:
             broken.append((rule.message, scan(tree, rule)))
     return [(message, found) for message, found in broken if found]

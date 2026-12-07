@@ -401,6 +401,13 @@ fn listedJson(alloc: Allocator, home: []const u8) ![]u8 {
     return alloc.dupe(u8, out_w.written());
 }
 
+/// Checks whether the `fx mod list --json` output for `home` holds `text`.
+fn expectListed(alloc: Allocator, home: []const u8, text: []const u8, holds: bool) !void {
+    const listed = try listedJson(alloc, home);
+    defer alloc.free(listed);
+    try std.testing.expectEqual(holds, std.mem.find(u8, listed, text) != null);
+}
+
 test "rm, off, on, and a plain update change nothing once the terminal hung up, and change once it has not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -420,39 +427,27 @@ test "rm, off, on, and a plain update change nothing once the terminal hung up, 
 
     flag.hung_up = true;
     try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "update", "plain" }, &flag));
-    var listed = try listedJson(alloc, home);
-    try std.testing.expect(std.mem.find(u8, listed, "\"version\":\"1.0.0\"") != null);
-    alloc.free(listed);
+    try expectListed(alloc, home, "\"version\":\"1.0.0\"", true);
 
     try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "off", "plain" }, &flag));
-    listed = try listedJson(alloc, home);
-    try std.testing.expect(std.mem.find(u8, listed, "\"status\":\"on\"") != null);
-    alloc.free(listed);
+    try expectListed(alloc, home, "\"status\":\"on\"", true);
 
     flag.hung_up = false;
     try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "off", "plain" }, &flag));
     flag.hung_up = true;
     try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "on", "plain" }, &flag));
-    listed = try listedJson(alloc, home);
-    try std.testing.expect(std.mem.find(u8, listed, "\"status\":\"off\"") != null);
-    alloc.free(listed);
+    try expectListed(alloc, home, "\"status\":\"off\"", true);
 
     try std.testing.expectEqual(@as(u8, 129), try runWithHangUpFlag(alloc, home, &.{ "rm", "plain" }, &flag));
-    listed = try listedJson(alloc, home);
-    try std.testing.expect(std.mem.find(u8, listed, "\"name\":\"plain\"") != null);
-    alloc.free(listed);
+    try expectListed(alloc, home, "\"name\":\"plain\"", true);
 
     flag.hung_up = false;
     try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "on", "plain" }, &flag));
     try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "update", "plain" }, &flag));
-    listed = try listedJson(alloc, home);
-    try std.testing.expect(std.mem.find(u8, listed, "\"version\":\"2.0.0\"") != null);
-    alloc.free(listed);
+    try expectListed(alloc, home, "\"version\":\"2.0.0\"", true);
 
     try std.testing.expectEqual(@as(u8, 0), try runWithHangUpFlag(alloc, home, &.{ "rm", "plain" }, &flag));
-    listed = try listedJson(alloc, home);
-    try std.testing.expect(std.mem.find(u8, listed, "\"name\":\"plain\"") == null);
-    alloc.free(listed);
+    try expectListed(alloc, home, "\"name\":\"plain\"", false);
 }
 
 fn parseVerbToken(token: []const u8) ?Verb {

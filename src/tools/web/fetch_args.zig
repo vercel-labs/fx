@@ -250,8 +250,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
         const err_res = validate(.{ .allocator = fail_at.allocator() }, tool_input);
         if (!fail_at.induced) {
             if (!std.mem.eql(u8, input.url, saved_url)) {
-                alloc.free(input.url);
-                input.url = try alloc.dupe(u8, saved_url);
+                try text_utils.replaceOwned(alloc, &input.url, saved_url);
             }
             if (try err_res) |msg| fail_at.allocator().free(msg);
             saw_non_oom = true;
@@ -265,8 +264,7 @@ test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
         if (!std.mem.eql(u8, input.url, saved_url)) {
-            alloc.free(input.url);
-            input.url = try alloc.dupe(u8, saved_url);
+            try text_utils.replaceOwned(alloc, &input.url, saved_url);
         }
     }
     try std.testing.expect(induced > 0);

@@ -697,8 +697,7 @@ test "a server whose name a terminal can't show is skipped with a note that esca
     defer loaded.deinit(alloc);
     loaded.configs = try project_config.parseProfileServers(alloc, json, &loaded.diagnostics);
     try std.testing.expectEqual(@as(usize, 4), loaded.configs.items.len);
-    alloc.free(loaded.configs.items[0].name);
-    loaded.configs.items[0].name = try alloc.dupe(u8, "bad\xff");
+    try text_utils.replaceOwned(alloc, &loaded.configs.items[0].name, "bad\xff");
 
     try skipUnprintableNames(alloc, &loaded);
     try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);

@@ -3638,8 +3638,9 @@ test "current candidate rejects an added-root selection after scope removal" {
     try std.testing.expect(index.isCurrentCandidateKind(shared_file, .file));
     try std.testing.expect(index.isCurrentCandidateKind(shared_file, .file));
 
+    const primary_roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly(primary));
     freeRoots(alloc, index.roots);
-    index.roots = try activeRootsAlloc(alloc, workspace_access.AccessScope.primaryOnly(primary));
+    index.roots = primary_roots;
     try std.testing.expect(!index.isCurrentCandidateKind(shared_file, .file));
 }
 

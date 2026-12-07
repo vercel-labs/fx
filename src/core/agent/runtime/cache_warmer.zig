@@ -593,8 +593,9 @@ const FakeProvider = struct {
             try self.session_ids.append(testing.allocator, if (request.session_id) |id| try testing.allocator.dupe(u8, id) else null);
             const trace = request.agent_trace.?;
             self.trace_kind = trace.kind;
+            const parent_session_id = if (trace.parent_session_id) |id| try testing.allocator.dupe(u8, id) else null;
             if (self.parent_session_id) |old| testing.allocator.free(old);
-            self.parent_session_id = if (trace.parent_session_id) |id| try testing.allocator.dupe(u8, id) else null;
+            self.parent_session_id = parent_session_id;
             self.max_output_tokens = request.max_output_tokens;
             self.retry_count = request.retry_count;
             if (request.deadline) |deadline| {

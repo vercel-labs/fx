@@ -8676,8 +8676,9 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
     active.provider = parent_provider;
     if (case.live_grok_login) {
         // The client switched the session to Grok, which signed in.
+        const live_token = try alloc.dupe(u8, "live-grok-token");
         secret.zeroAndFree(alloc, state.api_key);
-        state.api_key = try alloc.dupe(u8, "live-grok-token");
+        state.api_key = live_token;
         state.credential_source = .grok_subscription;
         state.credential_refresh_after_ms = case.live_refresh_after_ms;
         active.api_key = state.api_key;

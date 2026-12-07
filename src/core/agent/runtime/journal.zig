@@ -2414,8 +2414,9 @@ test "one fold names every image the host did not stage" {
     try out.writer.writeByte(',');
     var progress = try testProgress(alloc, "");
     defer progress.deinit(alloc);
+    const image_user = try testImageUser(alloc, second_png);
     types.freeUserTurn(alloc, progress.user);
-    progress.user = try testImageUser(alloc, second_png);
+    progress.user = image_user;
     _ = try cursor.writeNamingImages(&out.writer, .{ .turn_progress = .{ .checkpoint = progress } }, &stored);
     try out.writer.writeByte(']');
 
@@ -2497,8 +2498,9 @@ test "a yielded snapshot names its open turn's stored images" {
     try stored.add(alloc, name);
     var progress = try testProgress(alloc, "");
     defer progress.deinit(alloc);
+    const image_user = try testImageUser(alloc, png);
     types.freeUserTurn(alloc, progress.user);
-    progress.user = try testImageUser(alloc, png);
+    progress.user = image_user;
 
     var open_out: std.Io.Writer.Allocating = .init(alloc);
     defer open_out.deinit();

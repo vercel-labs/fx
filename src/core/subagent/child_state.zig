@@ -3003,8 +3003,7 @@ test "subagent failure state is replaced only by matching work" {
     try registry.finish(alloc, child_id, "work-1", .failed, failure);
     try std.testing.expectEqualStrings(failure.view(), registry.children[0].last_failure.?.view());
 
-    alloc.free(active.id);
-    active.id = try alloc.dupe(u8, "work-2");
+    try text_utils.replaceOwned(alloc, &active.id, "work-2");
     _ = try registry.startPersistentWork(alloc, "reviewer", null, active);
     try std.testing.expectError(error.StaleWork, registry.finish(alloc, child_id, "work-1", .failed, failure));
     try registry.finish(alloc, child_id, "work-2", .completed, null);

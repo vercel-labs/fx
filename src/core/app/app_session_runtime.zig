@@ -8403,11 +8403,12 @@ const FakeJsHostSessionStore = struct {
         const self: *FakeJsHostSessionStore = @ptrCast(@alignCast(raw.?));
         self.commit_count += 1;
         if (self.commit_error) |err| return err;
-        if (self.expected_revision) |revision| alloc.free(revision);
-        self.expected_revision = if (expected_revision) |revision|
+        const revision_copy = if (expected_revision) |revision|
             try alloc.dupe(u8, revision)
         else
             null;
+        if (self.expected_revision) |revision| alloc.free(revision);
+        self.expected_revision = revision_copy;
         if (self.committed_state) |*committed| committed.deinit(alloc);
         self.committed_state = try state.dupe(alloc);
         return alloc.dupe(u8, "revision-next");
@@ -8990,8 +8991,7 @@ test "js-host /new starts with what the closing session saved, not the workspace
 
     // As a resumed session would, this one saved a model and effort of its own.
     const owner = &app.agent().session_persistence.js_host_session.?;
-    alloc.free(owner.state.preferences.model);
-    owner.state.preferences.model = try alloc.dupe(u8, "resumed/model");
+    try text_utils.replaceOwned(alloc, &owner.state.preferences.model, "resumed/model");
     owner.state.preferences.effort = types.ReasoningEffort.literal("high");
     const previous_id = try alloc.dupe(u8, owner.state.id);
     defer alloc.free(previous_id);

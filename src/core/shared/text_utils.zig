@@ -531,12 +531,16 @@ pub fn appendTerminalSafeLine(
     }
 }
 
-/// Points `slot`, an optional text its owner frees, at a copy of `value`,
-/// and frees the text it held. It copies first, so when the copy fails the
-/// slot keeps its old text, and its owner frees that text once.
+/// Points `slot`, a text its owner frees or an optional one, at a copy of
+/// `value`, and frees the text it held. It copies first, so when the copy
+/// fails the slot keeps its old text, and its owner frees that text once.
 pub fn replaceOwned(alloc: std.mem.Allocator, slot: anytype, value: []const u8) error{OutOfMemory}!void {
     const copy = try alloc.dupe(u8, value);
-    if (slot.*) |old| alloc.free(old);
+    if (@typeInfo(@TypeOf(slot.*)) == .optional) {
+        if (slot.*) |old| alloc.free(old);
+    } else {
+        alloc.free(slot.*);
+    }
     slot.* = copy;
 }
 
@@ -547,8 +551,16 @@ fn replaceOwnedForAllocationFailures(alloc: std.mem.Allocator) !void {
     try std.testing.expectEqualStrings("new", slot.?);
 }
 
+fn replaceOwnedTextForAllocationFailures(alloc: std.mem.Allocator) !void {
+    var slot: []u8 = try alloc.dupe(u8, "old");
+    defer alloc.free(slot);
+    try replaceOwned(alloc, &slot, "new");
+    try std.testing.expectEqualStrings("new", slot);
+}
+
 test "replaceOwned keeps the old text when its copy fails, so the owner frees it once" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, replaceOwnedForAllocationFailures, .{});
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, replaceOwnedTextForAllocationFailures, .{});
     var slot: ?[]u8 = null;
     try replaceOwned(std.testing.allocator, &slot, "first");
     defer std.testing.allocator.free(slot.?);

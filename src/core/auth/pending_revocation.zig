@@ -1897,8 +1897,7 @@ const MemoryKeychain = struct {
     fn store(context: ?*anyopaque, value: []const u8) anyerror!void {
         const self: *MemoryKeychain = @ptrCast(@alignCast(context.?));
         if (self.fail_store) return error.KeychainWriteFailed;
-        if (self.value) |old| testing.allocator.free(old);
-        self.value = try testing.allocator.dupe(u8, value);
+        try text_utils.replaceOwned(testing.allocator, &self.value, value);
     }
 
     fn delete(context: ?*anyopaque, alloc: Allocator) anyerror!void {

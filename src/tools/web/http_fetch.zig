@@ -2968,8 +2968,7 @@ const FakeResolver = struct {
         if (call_index < self.deadlines.len) {
             self.deadlines[call_index] = if (options.deadline) |deadline| deadline.deadline_ms else null;
         }
-        if (self.last_host) |old| alloc.free(old);
-        self.last_host = try alloc.dupe(u8, host);
+        try text_utils.replaceOwned(alloc, &self.last_host, host);
         self.last_port = port;
         return alloc.dupe(IpAddress, self.addresses);
     }

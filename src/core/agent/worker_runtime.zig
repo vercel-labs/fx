@@ -9539,8 +9539,9 @@ test "a queued prompt's turn trusts the user's requests that finished while it w
     defer runtime.deinit(alloc);
 
     var queued = try makePrompt(alloc, "queued current prompt", "model");
+    const queued_history = try alloc.alloc(types.HistoryTurn, 1);
     alloc.free(queued.history);
-    queued.history = try alloc.alloc(types.HistoryTurn, 1);
+    queued.history = queued_history;
     queued.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
         .user = .{ .text = @constCast("original first request") },
         .assistant = @constCast("original answer"),
@@ -11942,10 +11943,10 @@ test "a plain put-back carries no segment scan or continuation" {
 
 fn makePromptWithHistory(alloc: std.mem.Allocator, text: []const u8, earlier: []const u8) !QueuedPrompt {
     var prompt = try makePrompt(alloc, text, "model");
-    alloc.free(prompt.history);
     const history = try alloc.alloc(types.HistoryTurn, 1);
     errdefer alloc.free(history);
     history[0] = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{ .user = .{ .text = @constCast(earlier) } } });
+    alloc.free(prompt.history);
     prompt.history = history;
     return prompt;
 }
@@ -12528,8 +12529,9 @@ fn finishedTurn(answer: []const u8) types.HistoryTurn {
 /// the history it brings is the one the loop had then, without that turn.
 fn postMailWithEarlierHistory(alloc: std.mem.Allocator, runtime: *WorkerRuntime, text: []const u8, mail: agent_frame.MailKind) !void {
     var prompt = try makePrompt(alloc, text, "model");
+    const earlier_history = try earlierTurns(alloc);
     types.freeHistoryTurnSlice(alloc, prompt.history);
-    prompt.history = try earlierTurns(alloc);
+    prompt.history = earlier_history;
     // Mail comes from one of the agent's subagents.
     prompt.author = .child;
     prompt.mail = mail;
@@ -12738,8 +12740,9 @@ test "a queue emptied while a turn is owed gives the next mail the turn once, wh
                 runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null, 8);
                 try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
                 var prompt = try makePrompt(alloc, "second message", "model");
+                const two_turns = try alloc.alloc(types.HistoryTurn, 2);
                 types.freeHistoryTurnSlice(alloc, prompt.history);
-                prompt.history = try alloc.alloc(types.HistoryTurn, 2);
+                prompt.history = two_turns;
                 prompt.history[0] = .{ .assistant = .{
                     .user = .{ .text = try alloc.dupe(u8, "earlier prompt") },
                     .assistant = try alloc.dupe(u8, "earlier answer"),
@@ -12891,8 +12894,9 @@ test "a prompt typed with no finished turn uncommitted owes nothing: its history
     defer runtime.deinit(alloc);
     runtime.enableCommitGate();
     var typed = try makePrompt(alloc, "typed", "model");
+    const earlier_history = try earlierTurns(alloc);
     types.freeHistoryTurnSlice(alloc, typed.history);
-    typed.history = try earlierTurns(alloc);
+    typed.history = earlier_history;
     try runtime.enqueuePrompt(alloc, typed);
     try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
     runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null, 8);
@@ -12906,8 +12910,9 @@ test "a prompt typed after a turn ended and before the loop committed it starts 
     runtime.enableCommitGate();
     try pushTestFinish(alloc, &runtime);
     var typed = try makePrompt(alloc, "typed", "model");
+    const earlier_history = try earlierTurns(alloc);
     types.freeHistoryTurnSlice(alloc, typed.history);
-    typed.history = try earlierTurns(alloc);
+    typed.history = earlier_history;
     try runtime.enqueuePrompt(alloc, typed);
     try std.testing.expectEqual(@as(u32, 1), runtime.queued_history_owed);
     runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null, 8);
@@ -12923,8 +12928,9 @@ test "a prompt typed after a turn ended waits for the loop's commit of that turn
     runtime.enableCommitGate();
     try pushTestFinish(alloc, &runtime);
     var typed = try makePrompt(alloc, "typed", "model");
+    const earlier_history = try earlierTurns(alloc);
     types.freeHistoryTurnSlice(alloc, typed.history);
-    typed.history = try earlierTurns(alloc);
+    typed.history = earlier_history;
     try runtime.enqueuePrompt(alloc, typed);
     // The gate holds the prompt until the loop commits the finished turn.
     const early = try runtime.tryTakeNextWork(alloc);
@@ -12944,8 +12950,9 @@ test "a prompt typed after a cancelled turn ended starts with that turn" {
     runtime.enableCommitGate();
     try pushTestFinish(alloc, &runtime);
     var typed = try makePrompt(alloc, "typed", "model");
+    const earlier_history = try earlierTurns(alloc);
     types.freeHistoryTurnSlice(alloc, typed.history);
-    typed.history = try earlierTurns(alloc);
+    typed.history = earlier_history;
     try runtime.enqueuePrompt(alloc, typed);
     try std.testing.expectEqual(@as(u32, 1), runtime.queued_history_owed);
     const interrupted: types.HistoryTurn = .{ .interrupted = .{
@@ -12965,8 +12972,9 @@ test "a typed prompt the gate held past its limit starts without the finished tu
     runtime.enableCommitGate();
     try pushTestFinish(alloc, &runtime);
     var typed = try makePrompt(alloc, "typed", "model");
+    const earlier_history = try earlierTurns(alloc);
     types.freeHistoryTurnSlice(alloc, typed.history);
-    typed.history = try earlierTurns(alloc);
+    typed.history = earlier_history;
     try runtime.enqueuePrompt(alloc, typed);
     try std.testing.expectEqual(@as(u32, 1), runtime.queued_history_owed);
     // The first take holds the prompt and starts the limit. The loop never

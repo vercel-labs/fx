@@ -17325,8 +17325,7 @@ test "a turn an older fx wrote again after a compaction inside it resumes as tha
             self.turns += 1;
             const execution = turn.assistant.execution;
             self.steps = execution.tool_steps.len;
-            if (self.first_call) |old| testing.allocator.free(old);
-            self.first_call = try testing.allocator.dupe(u8, execution.tool_steps[0].tool_calls[0].id);
+            try text_utils.replaceOwned(testing.allocator, &self.first_call, execution.tool_steps[0].tool_calls[0].id);
         }
     };
     var shown: Steps = .{};
@@ -20915,8 +20914,7 @@ test "the listing's pages, read from part of the index, are the whole listing in
             }
             if (!page.has_more) break;
             const last = page.summaries.items[page.summaries.items.len - 1];
-            if (last_id) |id| alloc.free(id);
-            last_id = try alloc.dupe(u8, last.id);
+            try text_utils.replaceOwned(alloc, &last_id, last.id);
             continuation = .{ .updated_at_ms = last.updated_at_ms, .id = last_id.? };
         }
         try testing.expectEqual(whole.items.len, seen);

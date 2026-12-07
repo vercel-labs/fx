@@ -164,8 +164,13 @@ pub fn rank(
     // Arguments go from the last row first, so every row found stays on the
     // page before any of them is left out.
     if (arguments) |rows| while (full.len > effective_bytes and rows.dropLast(matches.len)) {
+        // Nothing else frees `full` when this render fails.
+        const shorter = renderSearchResult(alloc, matches, matches.len, page.total_matches, full_cursor, limits.mcp_description_bytes, limits.mcp_search_result_bytes, &loads, arguments, 0, false) catch |err| {
+            alloc.free(full);
+            return err;
+        };
         alloc.free(full);
-        full = try renderSearchResult(alloc, matches, matches.len, page.total_matches, full_cursor, limits.mcp_description_bytes, limits.mcp_search_result_bytes, &loads, arguments, 0, false);
+        full = shorter;
     };
     const observed_bytes = full.len;
     const limit_triggered = full.len > effective_bytes;
