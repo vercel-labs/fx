@@ -19,6 +19,7 @@
 //! of either store's file in `src/acp`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
 const session_adapter = @import("session_adapter.zig");
 const session_codec = @import("session_codec.zig");
@@ -973,8 +974,9 @@ pub const SessionSink = union(enum) {
 
     /// The journal of a journal case, untyped, for a test host in `src/core`
     /// that checks the journal's own state: only a file that imports
-    /// `libfx_journal.zig` can use it.
+    /// `libfx_journal.zig` can use it, and only a test build can call it.
     pub fn journalForTest(self: SessionSink) *anyopaque {
+        if (comptime !builtin.is_test) @compileError("journalForTest is for tests only");
         return switch (self) {
             .journal => |journaled| journaled.log(),
             .none, .v2, .snapshot_store => unreachable,

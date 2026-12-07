@@ -3,8 +3,9 @@
 # src/core/session/session_sink.zig. The sink's journal and snapshot store
 # cases are opaque handles that only the sink opens, so the build refuses
 # every reach into them; this checks that no file in src/acp imports the
-# libfx journal or the snapshot store, which a cast would need, and that no
-# code there switches over the sink or takes its session log with @field.
+# libfx journal, the snapshot store, or session_persistence.zig, whose
+# JsHostSessionStore also reaches the snapshot store, and that no code there
+# switches over the sink or takes its session log with @field.
 # So no code in src/acp holds a store, and every fact a session keeps names
 # its barrier once (RULES.md R6.6). Zig's own parser reads the imports and
 # which text is code; scripts/check_boundaries.py holds the rule and runs the

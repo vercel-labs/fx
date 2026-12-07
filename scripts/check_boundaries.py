@@ -305,7 +305,9 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 # itself, whose `inline else` takes any case. session_sink.zig's test finds a
 # `.v2` field. The journal's and the snapshot store's cases are opaque handles
 # that only session_sink.zig opens, so the build refuses every reach into
-# them, and the rule checks only that src/acp imports neither store's file.
+# them, and the rule checks only that src/acp imports no file that holds a
+# store: the journal's, the snapshot store's, and session_persistence.zig,
+# whose JsHostSessionStore also loads and commits the host's snapshots.
 SESSION_LOG_NAMES = (
     r"@field\s*\([^,]*,\s*\"v2\"",
     r"\bswitch\s*\([^()]*\bsink\s*\)",
@@ -568,7 +570,12 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     "session-store": (
         NoReach(
             "src/acp",
-            ("src/core/session/libfx_journal.zig", "src/core/session/js_host_session_store.zig"),
+            (
+                "src/core/session/libfx_journal.zig",
+                "src/core/session/js_host_session_store.zig",
+                # Its JsHostSessionStore reaches the wasm host's snapshot store too.
+                "src/core/session/session_persistence.zig",
+            ),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
             "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md R6.6). "
             "Call the sink:",
