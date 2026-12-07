@@ -5589,10 +5589,7 @@ fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !
 /// named theme records its source so the presentation layer can resolve it
 /// once terminal detection picks the variant.
 fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
-    var configured: ?[]const u8 = settings_theme;
-    if (io_mod.getenv("FX_THEME")) |value| {
-        if (value.len > 0) configured = value;
-    }
+    const configured: ?[]const u8 = themes.envOverride() orelse settings_theme;
     const value = if (configured) |text| themes.parseValue(text) orelse return else return;
     switch (value) {
         inline .light, .dark => |_, tag| {

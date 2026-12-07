@@ -1,6 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const agent_steps = @import("agent_steps.zig");
+const auto_compact_percent = @import("auto_compact_percent.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -280,6 +281,8 @@ pub const ConfigDiagnosticCause = enum {
     invalid_provider_strict_override,
     invalid_review_model_override,
     invalid_permission_mode_override,
+    invalid_max_agent_steps_override,
+    invalid_auto_compact_percent_override,
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
@@ -412,15 +415,7 @@ pub fn discoverPathsFromHome(alloc: Allocator, home_dir: []const u8, workspace_r
     return discoverPathsWithOptionalHome(alloc, home_dir, workspace_root);
 }
 
-/// The text of an `FX_*` override, trimmed, or null when it is unset or
-/// blank: a blank override names no value, so it never applies and is never
-/// refused. Every reader of an override's text goes through it. Borrows
-/// process environment storage.
-fn envOverrideText(name: []const u8) ?[]const u8 {
-    const raw = io_mod.getenv(name) orelse return null;
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    return if (trimmed.len > 0) trimmed else null;
-}
+const envOverrideText = io_mod.envOverrideText;
 
 /// FX_PROVIDER, by `envOverrideText`.
 pub fn providerEnvOverride() ?[]const u8 {
@@ -1257,6 +1252,16 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         debug_trace.logf("config", "refusing invalid FX_PERMISSION_MODE value", .{});
         refused.insert(.permission_mode);
     }
+    // Applied where they are used (`resolveMaxAgentSteps`,
+    // `resolveAutoCompactPercent`), as FX_PERMISSION_MODE is.
+    if (maxAgentStepsEnvOverride() == .invalid) {
+        debug_trace.logf("config", "refusing invalid FX_MAX_AGENT_STEPS value", .{});
+        refused.insert(.max_agent_steps);
+    }
+    if (autoCompactPercentEnvOverride() == .invalid) {
+        debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
+        refused.insert(.auto_compact_percent);
+    }
     var refused_overrides = refused.iterator();
     while (refused_overrides.next()) |override| {
         try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });
@@ -1324,6 +1329,42 @@ pub fn ultrafastModeEnvOverride() EnvBool {
 /// FX_PROVIDER_STRICT.
 pub fn providerStrictEnvOverride() EnvBool {
     return envBoolOverride("FX_PROVIDER_STRICT");
+}
+
+/// FX_PROVIDER_ORDER's text, by `envOverrideText`; `provider_order.parse`
+/// reads it.
+pub fn providerOrderEnvOverride() ?[]const u8 {
+    return envOverrideText("FX_PROVIDER_ORDER");
+}
+
+/// FX_MAX_AGENT_STEPS, which startup refuses when it is not a whole number.
+pub fn maxAgentStepsEnvOverride() agent_steps.Override {
+    return agent_steps.parseOverride(envOverrideText("FX_MAX_AGENT_STEPS"));
+}
+
+/// FX_AUTO_COMPACT_PERCENT, which startup refuses outside its range.
+pub fn autoCompactPercentEnvOverride() auto_compact_percent.Override {
+    return auto_compact_percent.parseOverride(envOverrideText("FX_AUTO_COMPACT_PERCENT"));
+}
+
+/// The step limit a run uses: `FX_MAX_AGENT_STEPS`, else `configured`, else
+/// `fallback`. Startup refuses an `FX_MAX_AGENT_STEPS` that is not a whole
+/// number, so only a diagnostic command, such as `fx doctor`, goes past one.
+pub fn resolveMaxAgentSteps(configured: ?usize, fallback: usize) usize {
+    return switch (maxAgentStepsEnvOverride()) {
+        .value => |steps| steps,
+        .unset, .invalid => agent_steps.resolveMaxAgentSteps(configured, fallback),
+    };
+}
+
+/// The automatic compaction percent a run uses: `FX_AUTO_COMPACT_PERCENT`,
+/// else `configured`, else the default. Startup refuses a value outside the
+/// range, as `resolveMaxAgentSteps` says.
+pub fn resolveAutoCompactPercent(configured: ?u8) u8 {
+    return switch (autoCompactPercentEnvOverride()) {
+        .value => |percent| percent,
+        .unset, .invalid => configured orelse auto_compact_percent.default_percent,
+    };
 }
 
 pub const ReviewModelEnv = union(enum) {
@@ -2094,7 +2135,7 @@ pub const SettingOverride = struct {
 /// records it for startup to refuse.
 fn applyEnvSettingOverrides(alloc: Allocator, settings: *Settings) !std.EnumSet(types.RefusedEnvOverride) {
     var refused: std.EnumSet(types.RefusedEnvOverride) = .empty;
-    if (io_mod.getenv("FX_PROVIDER_ORDER")) |order_override| {
+    if (providerOrderEnvOverride()) |order_override| {
         switch (try provider_order.parse(alloc, order_override)) {
             .unset => {},
             .list => |order| {
@@ -5991,7 +6032,7 @@ test "every FX_* override reads blank text as unset, and trims what it reads" {
     const alloc = std.testing.allocator;
     const home = try TestHome.install(alloc, null);
     defer home.deinit();
-    const names = [_][]const u8{ "FX_PROVIDER", "FX_MODEL", "FX_ULTRAFAST", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL", "FX_PERMISSION_MODE", "FX_PROVIDER_ORDER" };
+    const names = [_][]const u8{ "FX_PROVIDER", "FX_MODEL", "FX_ULTRAFAST", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL", "FX_PERMISSION_MODE", "FX_PROVIDER_ORDER", "FX_MAX_AGENT_STEPS", "FX_AUTO_COMPACT_PERCENT" };
     for ([_][]const u8{ "", " \t\r\n" }) |blank| {
         for (names) |name| try home.map.put(name, blank);
         try std.testing.expect(providerEnvOverride() == null);
@@ -6000,6 +6041,11 @@ test "every FX_* override reads blank text as unset, and trims what it reads" {
         try std.testing.expect(providerStrictEnvOverride() == .unset);
         try std.testing.expect(reviewModelEnvOverride() == .unset);
         try std.testing.expect(permissionModeEnvOverride() == .unset);
+        try std.testing.expect(providerOrderEnvOverride() == null);
+        try std.testing.expect(maxAgentStepsEnvOverride() == .unset);
+        try std.testing.expect(autoCompactPercentEnvOverride() == .unset);
+        try std.testing.expectEqual(@as(usize, 7), resolveMaxAgentSteps(7, 0));
+        try std.testing.expectEqual(@as(u8, 40), resolveAutoCompactPercent(40));
         var settings = Settings{};
         defer settings.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), (try applyEnvSettingOverrides(alloc, &settings)).count());
@@ -6010,6 +6056,45 @@ test "every FX_* override reads blank text as unset, and trims what it reads" {
     try std.testing.expectEqual(EnvBool{ .value = true }, ultrafastModeEnvOverride());
     try home.map.put("FX_REVIEW_MODEL", " openai/reviewer\n");
     try std.testing.expectEqualStrings("openai/reviewer", reviewModelEnvOverride().model);
+    try home.map.put("FX_PROVIDER_ORDER", " azure,anthropic\n");
+    try std.testing.expectEqualStrings("azure,anthropic", providerOrderEnvOverride().?);
+    try home.map.put("FX_MAX_AGENT_STEPS", " 0\t");
+    try std.testing.expectEqual(@as(usize, 0), resolveMaxAgentSteps(7, 25));
+    try home.map.put("FX_AUTO_COMPACT_PERCENT", "\n25 ");
+    try std.testing.expectEqual(@as(u8, 25), resolveAutoCompactPercent(40));
+}
+
+test "an FX_MAX_AGENT_STEPS or FX_AUTO_COMPACT_PERCENT fx cannot read is refused, and the saved setting is not used in its place" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"max_agent_steps\":7,\"auto_compact_percent\":40}\n");
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+    for ([_][2][]const u8{ .{ "many", "5" }, .{ "-1", "half" }, .{ "2.5", "81" } }) |values| {
+        try home.map.put("FX_MAX_AGENT_STEPS", values[0]);
+        try home.map.put("FX_AUTO_COMPACT_PERCENT", values[1]);
+        var refused = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer refused.deinit(alloc);
+        const named = refusedOverridesForTest(refused.diagnostics);
+        try std.testing.expect(named.contains(.max_agent_steps) and named.contains(.auto_compact_percent));
+        try std.testing.expectEqual(@as(usize, 2), named.count());
+    }
+
+    try home.map.put("FX_MAX_AGENT_STEPS", " 12 ");
+    try home.map.put("FX_AUTO_COMPACT_PERCENT", "  ");
+    var accepted = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer accepted.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), refusedOverridesForTest(accepted.diagnostics).count());
+    try std.testing.expectEqual(@as(usize, 12), resolveMaxAgentSteps(accepted.settings.max_agent_steps, 0));
+    try std.testing.expectEqual(@as(u8, 40), resolveAutoCompactPercent(accepted.settings.auto_compact_percent));
 }
 
 fn applyReviewModelOverrideForAllocationFailures(alloc: Allocator) !void {

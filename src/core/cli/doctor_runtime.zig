@@ -7,7 +7,6 @@ const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
-const agent_steps = @import("../config/agent_steps.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -168,7 +167,6 @@ pub fn collect(
     try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
     try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);
     try appendUnknownSettingChecks(&checks, alloc, paths);
-    try appendEnvChecks(&checks, alloc, detailed.settings.max_agent_steps, default_agent_step_limit);
     try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
     try appendMcpIssueChecks(&checks, alloc, mcp_issues);
     try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
@@ -371,6 +369,8 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .invalid_provider_strict_override,
             .invalid_review_model_override,
             .invalid_permission_mode_override,
+            .invalid_max_agent_steps_override,
+            .invalid_auto_compact_percent_override,
             => return false,
         }
     }
@@ -807,25 +807,6 @@ fn appendOtherFxCheck(checks: *std.ArrayList(Check), alloc: Allocator, candidate
     );
 }
 
-/// FX_ values that startup cannot read and replaces silently. A value that
-/// startup refuses, such as an `FX_PERMISSION_MODE` that names no mode, fails
-/// its own check (`appendConfigDiagnosticChecks`).
-fn appendEnvChecks(
-    checks: *std.ArrayList(Check),
-    alloc: Allocator,
-    configured_steps: ?usize,
-    default_steps: usize,
-) !void {
-    if (io_mod.getenv("FX_MAX_AGENT_STEPS")) |raw| if (agent_steps.parseMaxAgentSteps(raw) == null) {
-        const used = agent_steps.resolveMaxAgentSteps(configured_steps, default_steps);
-        const detail = if (used == 0)
-            try fmt_rt.allocPrint(alloc, "FX_MAX_AGENT_STEPS={s} is not a whole number; fx uses no step limit", .{raw})
-        else
-            try fmt_rt.allocPrint(alloc, "FX_MAX_AGENT_STEPS={s} is not a whole number; fx uses {d}", .{ raw, used });
-        try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set it to a whole number, or unset it");
-    };
-}
-
 /// Skill files that skill discovery skips, with their paths.
 fn appendSkillChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, root_policy: skill_contract.RootPolicy) !void {
     var loaded = try skill_loading.loadSkills(alloc, workspace_root, root_policy);
@@ -943,11 +924,7 @@ fn joinNames(alloc: Allocator, items: []const []const u8) ![]u8 {
 }
 
 fn resolveAgentStepLimit(fallback: usize, configured: ?usize) !usize {
-    return agent_steps.resolveMaxAgentStepsWithOverride(
-        configured,
-        fallback,
-        io_mod.getenv("FX_MAX_AGENT_STEPS"),
-    );
+    return config_runtime.resolveMaxAgentSteps(configured, fallback);
 }
 
 fn appendCheck(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8, status: CheckStatus, detail: []const u8) !void {
@@ -1612,6 +1589,8 @@ test "a refused FX_ value fails doctor's env check and names the variable, not a
         .{ .cause = .invalid_provider_order_override, .fix = "fix or unset FX_PROVIDER_ORDER, then run fx doctor again" },
         .{ .cause = .invalid_ultrafast_mode_override, .fix = "fix or unset FX_ULTRAFAST, then run fx doctor again" },
         .{ .cause = .invalid_permission_mode_override, .fix = "fix or unset FX_PERMISSION_MODE, then run fx doctor again" },
+        .{ .cause = .invalid_max_agent_steps_override, .fix = "fix or unset FX_MAX_AGENT_STEPS, then run fx doctor again" },
+        .{ .cause = .invalid_auto_compact_percent_override, .fix = "fix or unset FX_AUTO_COMPACT_PERCENT, then run fx doctor again" },
     }) |case| {
         const diagnostic: config_runtime.ConfigDiagnostic = .{ .layer = .user, .cause = case.cause };
         try appendConfigDiagnosticChecks(&checks, alloc, &.{diagnostic});
@@ -1623,7 +1602,7 @@ test "a refused FX_ value fails doctor's env check and names the variable, not a
         // The settings file still applies.
         try std.testing.expect(!configLayerRejected(&.{diagnostic}, .user));
     }
-    try std.testing.expectEqual(@as(usize, 3), checks.items.len);
+    try std.testing.expectEqual(@as(usize, 5), checks.items.len);
 }
 
 fn checkUnknownSettings(alloc: Allocator, path: []const u8) !void {
@@ -1818,26 +1797,6 @@ fn checkEveryMcpIssue(alloc: Allocator) !void {
 
 test "the MCP issue checks that run out of memory at any allocation leak nothing, for a mod or not" {
     try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkEveryMcpIssue, .{});
-}
-
-fn checkBadEnv(alloc: Allocator, default_steps: usize) !void {
-    var checks: std.ArrayList(Check) = .empty;
-    defer releaseChecks(alloc, &checks);
-    try appendEnvChecks(&checks, alloc, null, default_steps);
-    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
-    try std.testing.expectEqualStrings("set it to a whole number, or unset it", checks.items[0].fix.?);
-}
-
-test "the env checks that run out of memory at any allocation leak nothing" {
-    const alloc = std.testing.allocator;
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("FX_MAX_AGENT_STEPS", "many");
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-    // Both words for the step limit: a limit of 0 is no limit.
-    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkBadEnv, .{@as(usize, 40)});
-    try std.testing.checkAllAllocationFailures(checks_oom_allocator, checkBadEnv, .{@as(usize, 0)});
 }
 
 test "doctor reports command auth program resolution without running it" {
