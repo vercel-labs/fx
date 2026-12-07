@@ -95,6 +95,14 @@ pub fn allowRulesPaused() bool {
     return guard_mod.allowRulesPaused();
 }
 
+/// Whether every action needs the person's approval: a start found a hook item or the permission rules changed in a
+/// way it could not judge, and the person has not decided. Permission checks then ask for every action, and where no
+/// person can answer the action does not run.
+pub fn actionsNeedPerson() bool {
+    if (comptime is_wasm) return false;
+    return guard_mod.actionsNeedPerson();
+}
+
 /// libfx, in wasm or as the Node addon's kernel, reads no control file: its host passes the providers, the mode, and
 /// the MCP servers, and hooks, mods, profiles, and skills are built out. Every call is a no-op there, and the guard's
 /// code is not built into it.

@@ -1781,6 +1781,7 @@ jobs:
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
+            scripts/check-control-files-boundary.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-indexer-boundary.sh

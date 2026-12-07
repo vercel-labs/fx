@@ -34,7 +34,7 @@ pub fn keyAddedNarrows(key: []const u8, value: []const u8) bool {
 pub fn keyRemovedNarrows(arena: std.mem.Allocator, key: []const u8, value: []const u8) std.mem.Allocator.Error!bool {
     if (std.mem.eql(u8, key, "enableAllProjectMcpServers") or std.mem.eql(u8, key, "yolo_acknowledged")) return !std.mem.eql(u8, value, "false");
     // No rules left: only allow rules may go. No flags left: each turns off.
-    if (std.mem.eql(u8, key, "permission")) return rulesOnlyTighten(parse(arena, value) orelse return false, .{ .object = .empty });
+    if (std.mem.eql(u8, key, "permission")) return rulesOnlyTighten(arena, parse(arena, value) orelse return false, .{ .object = .empty });
     if (std.mem.eql(u8, key, "experimental")) return (parse(arena, value) orelse return false) == .object;
     return std.mem.eql(u8, key, "enabledMcpjsonServers") or
         std.mem.eql(u8, key, "additional_directories") or
@@ -60,26 +60,100 @@ pub fn keyNarrows(arena: std.mem.Allocator, key: []const u8, old_text: []const u
     }
     if (std.mem.eql(u8, key, "disabledMcpjsonServers")) return try isSubset(arena, old, new);
     if (std.mem.eql(u8, key, "experimental")) return flagsOnlyTurnedOff(old, new);
-    if (std.mem.eql(u8, key, "permission")) return rulesOnlyTighten(old, new);
+    if (std.mem.eql(u8, key, "permission")) return rulesOnlyTighten(arena, old, new);
     return false;
 }
 
-/// The `permission` rules in `text` with every rule that does not deny or ask taken out, as canonical JSON: what the
-/// rules forbid, and nothing they allow. Null when `text` is not rules fx reads.
-pub fn rulesWithoutAllows(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!?[]const u8 {
-    const value = parse(arena, text) orelse return null;
-    if (value != .object) return null;
-    var out: std.json.ObjectMap = .empty;
-    for (value.object.keys(), value.object.values()) |category, patterns| {
-        if (patterns != .object) return null;
-        var kept: std.json.ObjectMap = .empty;
-        for (patterns.object.keys(), patterns.object.values()) |pattern, action| {
-            const rank = actionRank(action) orelse continue;
-            if (rank < 2) try kept.put(arena, pattern, action);
+/// Both `permission` rule sets at once, as JSON in the order fx reads it: every deny and ask of either, the stricter
+/// where both name a pattern, and no allow. fx takes the last rule that matches, so every ask comes before every deny,
+/// and an ask that could not is made a deny: a call that either side denies is denied, and one that either side asks
+/// about is asked. Null when either is not rules fx reads: then no safe combination is known.
+pub fn rulesStrictest(arena: std.mem.Allocator, a_text: ?[]const u8, b_text: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+    var both: std.ArrayList(Rule) = .empty;
+    for ([_]?[]const u8{ a_text, b_text }) |maybe| {
+        const text = maybe orelse continue;
+        const rules = try ruleList(arena, parse(arena, text) orelse return null) orelse return null;
+        for (rules) |rule| {
+            if (rule.rank == allow_rank) continue;
+            if (findRule(both.items, rule)) |index| {
+                both.items[index].rank = @min(both.items[index].rank, rule.rank);
+            } else try both.append(arena, rule);
         }
-        if (kept.count() > 0) try out.put(arena, category, .{ .object = kept });
     }
-    return try keys.canonical(arena, .{ .object = out });
+    // Categories that only ask first, then the others, each with its asks before its denies.
+    var categories: std.ArrayList([]const u8) = .empty;
+    for ([_]bool{ false, true }) |with_denies| {
+        for (both.items) |rule| {
+            if (containsString(categories.items, rule.category)) continue;
+            if (categoryDenies(both.items, rule.category) == with_denies) try categories.append(arena, rule.category);
+        }
+    }
+    var out: std.json.ObjectMap = .empty;
+    var denied = false;
+    for (categories.items) |category| {
+        var patterns: std.json.ObjectMap = .empty;
+        var category_denies = false;
+        for ([_]u2{ ask_rank, deny_rank }) |rank| {
+            for (both.items) |rule| {
+                if (rule.rank != rank or !std.mem.eql(u8, rule.category, category)) continue;
+                const kept: u2 = if (rank == ask_rank and denied) deny_rank else rank;
+                try patterns.put(arena, rule.pattern, .{ .string = if (kept == deny_rank) "deny" else "ask" });
+                category_denies = category_denies or kept == deny_rank;
+            }
+        }
+        denied = denied or category_denies;
+        try out.put(arena, category, .{ .object = patterns });
+    }
+    return try keys.ordered(arena, .{ .object = out });
+}
+
+const deny_rank: u2 = 0;
+const ask_rank: u2 = 1;
+const allow_rank: u2 = 2;
+
+/// One permission rule as fx's loader reads it (`config_runtime.parsePermissionConfig`).
+const Rule = struct { category: []const u8, pattern: []const u8, rank: u2 };
+
+/// The rules of a `permission` value in the loader's order: a bare action is every tool's `*`, a tool's bare action is
+/// its `*`, names and patterns are trimmed, and actions are read in any case. Null when the loader refuses the value,
+/// or when two rules name the same tool and pattern, which fx cannot tell apart.
+fn ruleList(arena: std.mem.Allocator, value: Value) std.mem.Allocator.Error!?[]const Rule {
+    var out: std.ArrayList(Rule) = .empty;
+    switch (value) {
+        .string => try out.append(arena, .{ .category = "*", .pattern = "*", .rank = actionRank(value) orelse return null }),
+        .object => |categories| for (categories.keys(), categories.values()) |raw_category, patterns| {
+            const category = std.mem.trim(u8, raw_category, " \t\r\n");
+            if (category.len == 0) return null;
+            switch (patterns) {
+                .string => try out.append(arena, .{ .category = category, .pattern = "*", .rank = actionRank(patterns) orelse return null }),
+                .object => |pattern_map| for (pattern_map.keys(), pattern_map.values()) |raw_pattern, action| {
+                    const rule: Rule = .{ .category = category, .pattern = std.mem.trim(u8, raw_pattern, " \t\r\n"), .rank = actionRank(action) orelse return null };
+                    if (findRule(out.items, rule) != null) return null;
+                    try out.append(arena, rule);
+                },
+                else => return null,
+            }
+        },
+        else => return null,
+    }
+    return out.items;
+}
+
+fn findRule(rules: []const Rule, wanted: Rule) ?usize {
+    for (rules, 0..) |rule, index| {
+        if (std.mem.eql(u8, rule.category, wanted.category) and std.mem.eql(u8, rule.pattern, wanted.pattern)) return index;
+    }
+    return null;
+}
+
+fn categoryDenies(rules: []const Rule, category: []const u8) bool {
+    for (rules) |rule| if (rule.rank == deny_rank and std.mem.eql(u8, rule.category, category)) return true;
+    return false;
+}
+
+fn containsString(list: []const []const u8, wanted: []const u8) bool {
+    for (list) |name| if (std.mem.eql(u8, name, wanted)) return true;
+    return false;
 }
 
 fn parse(arena: std.mem.Allocator, text: []const u8) ?Value {
@@ -126,35 +200,30 @@ fn flagsOnlyTurnedOff(old: Value, new: Value) bool {
 
 fn actionRank(value: Value) ?u2 {
     if (value != .string) return null;
-    if (std.mem.eql(u8, value.string, "deny")) return 0;
-    if (std.mem.eql(u8, value.string, "ask")) return 1;
-    if (std.mem.eql(u8, value.string, "allow")) return 2;
+    if (std.ascii.eqlIgnoreCase(value.string, "deny")) return deny_rank;
+    if (std.ascii.eqlIgnoreCase(value.string, "ask")) return ask_rank;
+    if (std.ascii.eqlIgnoreCase(value.string, "allow")) return allow_rank;
     return null;
 }
 
-/// Whether the `permission` rules (`{category: {pattern: action}}`) only got stricter: each rule kept or made
-/// stricter, a new rule is a deny, and a removed rule was an allow.
-fn rulesOnlyTighten(old: Value, new: Value) bool {
-    if (old != .object or new != .object) return false;
-    for (new.object.keys(), new.object.values()) |category, patterns| {
-        if (patterns != .object) return false;
-        const before = old.object.get(category);
-        for (patterns.object.keys(), patterns.object.values()) |pattern, action| {
-            const new_rank = actionRank(action) orelse return false;
-            const old_action = if (before) |b| (if (b == .object) b.object.get(pattern) else null) else null;
-            if (old_action) |previous| {
-                const old_rank = actionRank(previous) orelse return false;
-                if (new_rank > old_rank) return false;
-            } else if (new_rank != 0) return false;
-        }
+/// Whether the `permission` rules only got stricter. fx takes the last rule that matches, and a stricter action
+/// matches at least the calls a looser one does, so they do when each kept rule's action stays or gets stricter and the
+/// kept rules keep their order, every new rule is a deny, and every removed rule was an allow.
+fn rulesOnlyTighten(arena: std.mem.Allocator, old_value: Value, new_value: Value) std.mem.Allocator.Error!bool {
+    const old = try ruleList(arena, old_value) orelse return false;
+    const new = try ruleList(arena, new_value) orelse return false;
+    var last_kept: ?usize = null;
+    for (new) |rule| {
+        const index = findRule(old, rule) orelse {
+            if (rule.rank != deny_rank) return false;
+            continue;
+        };
+        if (rule.rank > old[index].rank) return false;
+        if (last_kept) |previous| if (index < previous) return false;
+        last_kept = index;
     }
-    for (old.object.keys(), old.object.values()) |category, patterns| {
-        if (patterns != .object) return false;
-        const after = new.object.get(category);
-        for (patterns.object.keys(), patterns.object.values()) |pattern, action| {
-            const kept = if (after) |a| (if (a == .object) a.object.get(pattern) else null) else null;
-            if (kept == null and !std.mem.eql(u8, if (action == .string) action.string else "", "allow")) return false;
-        }
+    for (old) |rule| {
+        if (findRule(new, rule) == null and rule.rank != allow_rank) return false;
     }
     return true;
 }
@@ -303,4 +372,46 @@ test "removing the rules or the flags narrows only when no deny or ask rule goes
     const none = try entriesOf(arena, "{}");
     try std.testing.expectEqual(plan.Change.narrows, try classifyKeys(arena, allows, none));
     try std.testing.expectEqual(plan.Change.widens, try classifyKeys(arena, denies, none));
+}
+
+test "permission rules moved so an allow comes after a deny widens, since fx takes the last rule that matches" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const denied_last = try entriesOf(arena, "{\"permission\":{\"read\":{\"*\":\"allow\",\"secret*\":\"deny\"}}}");
+    const allowed_last = try entriesOf(arena, "{\"permission\":{\"read\":{\"secret*\":\"deny\",\"*\":\"allow\"}}}");
+    try testing.expectEqual(plan.Change.widens, try classifyKeys(arena, denied_last, allowed_last));
+    // A deny put in anywhere, and an allow taken out, still only narrow.
+    const deny_first = try entriesOf(arena, "{\"permission\":{\"read\":{\"*.env\":\"deny\",\"*\":\"allow\",\"secret*\":\"deny\"}}}");
+    try testing.expectEqual(plan.Change.narrows, try classifyKeys(arena, denied_last, deny_first));
+}
+
+test "permission rules are read as fx's loader reads them: bare actions, spaces and any case" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(try keyNarrows(arena, "permission", "{\"read\":{\"*\":\"allow\"}}", "{\"read\":\"deny\"}"));
+    try testing.expect(try keyNarrows(arena, "permission", "{\"read\":{\"*\":\"allow\"}}", "{\" read \":{\" * \":\"Deny\"}}"));
+    try testing.expect(!try keyNarrows(arena, "permission", "{\"read\":\"deny\"}", "{\"read\":{\"*\":\"allow\"}}"));
+    try testing.expect(try keyNarrows(arena, "permission", "\"allow\"", "\"ask\""));
+    // Rules fx's loader refuses, or two rules it cannot tell apart, never narrow.
+    try testing.expect(!try keyNarrows(arena, "permission", "{}", "{\"read\":{\"*\":\"maybe\"}}"));
+    try testing.expect(!try keyNarrows(arena, "permission", "{}", "{\"read\":{\"a\":\"deny\",\" a\":\"deny\"}}"));
+}
+
+test "both rule sets at once keep every deny and ask of either, in an order where no ask outranks a deny" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "{\"read\":{\"*.txt\":\"ask\",\"secret.txt\":\"deny\"},\"web_search\":{\"*\":\"deny\"}}",
+        (try rulesStrictest(arena, "{\"read\":{\"secret.txt\":\"deny\"}}", "{\"web_search\":\"deny\",\"read\":{\"*.txt\":\"ask\",\"*\":\"allow\"}}")).?,
+    );
+    // An ask that would come after another tool's deny becomes a deny: the call is never asked where a side denies it.
+    try testing.expectEqualStrings(
+        "{\"bash\":{\"x\":\"ask\"},\"read\":{\"a\":\"deny\"},\"write\":{\"y\":\"deny\",\"z\":\"deny\"}}",
+        (try rulesStrictest(arena, "{\"read\":{\"a\":\"deny\"}}", "{\"bash\":{\"x\":\"ask\"},\"write\":{\"y\":\"ask\",\"z\":\"deny\"}}")).?,
+    );
+    try testing.expectEqualStrings("{\"*\":{\"*\":\"deny\"}}", (try rulesStrictest(arena, "\"deny\"", "{\"read\":{\"a\":\"allow\"}}")).?);
+    try testing.expect((try rulesStrictest(arena, "{\"read\":{\"a\":\"deny\"}}", "{\"read\":7}")) == null);
 }

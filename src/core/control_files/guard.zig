@@ -67,6 +67,15 @@ pub fn allowRulesPaused() bool {
 /// At the guard's stop: the next run reads the accepted rules at its start.
 pub fn resumeAllowRules() void {
     allow_rules_paused.store(false, .release);
+    actions_need_person.store(false, .release);
+}
+
+/// A start could not tell which state of a hook item, or of the permission rules, the person accepted, and the person
+/// has not decided yet: every action needs their approval, so no action evades a hook that fx may not load.
+var actions_need_person = std.atomic.Value(bool).init(false);
+
+pub fn actionsNeedPerson() bool {
+    return actions_need_person.load(.acquire);
 }
 
 fn noteNarrowingTaken(item: Item, changed_keys: []const []const u8) void {
@@ -94,6 +103,8 @@ const Slot = struct {
     /// plans the change in the window the load found it in, even when the mods folder itself did not change, as when
     /// a tree is rewritten in place, and even when that check runs inside the agent's next step.
     held_unplanned: ?plan.Window = null,
+    /// The start served what the record and the disk both allow, which drops a guard, until the person decides.
+    blocks_actions: bool = false,
     /// What the person's last step wrote, until a check takes it. Guarded by `Guard.person_mutex`, not the guard's.
     person_write: ?PersonWrite = null,
 
@@ -407,6 +418,7 @@ pub const Guard = struct {
 
     fn checkLocked(self: *Guard, arena: Allocator, out: *Collector) !void {
         defer self.markIfHeld();
+        defer self.noteBlockedActions();
         if (!self.started) {
             try self.startLocked(arena, out);
             return;
@@ -500,7 +512,8 @@ pub const Guard = struct {
             differs = true;
             // Any process of the person's can write the record, so while the person has not decided, loaders get
             // only what the record and the disk both allow, never a grant of the record's alone.
-            var both = if (window == .after_unclean_exit) try fromEntries(self.gpa, try meet.narrower(arena, item, entries, now.entries)) else null;
+            const narrower = if (window == .after_unclean_exit) try meet.narrower(arena, item, entries, now.entries) else null;
+            var both = if (narrower) |value| try fromEntries(self.gpa, value.entries) else null;
             errdefer if (both) |*value| value.deinit();
             slot.replaceAccepted(try fromEntries(self.gpa, entries));
             try self.carryOut(arena, out, item, &now, result, window, 0);
@@ -509,7 +522,11 @@ pub const Guard = struct {
                 if (slot.state == .accepted) {
                     var unused = value;
                     unused.deinit();
-                } else slot.replaceAccepted(value);
+                } else {
+                    slot.replaceAccepted(value);
+                    slot.blocks_actions = narrower.?.blocks;
+                    if (slot.blocks_actions) try out.addBlocked(self, item);
+                }
             }
         }
         self.forgetPastIfAnswered();
@@ -840,7 +857,20 @@ pub const Guard = struct {
             }
         }
         self.forgetPastIfAnswered();
+        self.noteBlockedActions();
         return out.outcome();
+    }
+
+    /// Whether a start's held state still blocks actions: until the person decides about each such item.
+    fn noteBlockedActions(self: *Guard) void {
+        var blocked = false;
+        for (&self.slots) |*slot| {
+            if (slot.state == .accepted) slot.blocks_actions = false;
+            blocked = blocked or slot.blocks_actions;
+        }
+        if (actions_need_person.swap(blocked, .acq_rel) != blocked) {
+            debug_trace.logf("control_files", "actions need the person={}", .{blocked});
+        }
     }
 
     /// Records what a person's step wrote to `item`. The writer calls it under the file's writer lock, right after
@@ -1356,6 +1386,21 @@ const Collector = struct {
             .keys = try self.arena.dupe([]const u8, changed_keys),
             .held_copy = held_copy,
             .text = text,
+        });
+    }
+
+    /// A start could not tell which state of `item` the person accepted, and it holds a guard: no hook loads from it,
+    /// and every action waits for the person.
+    fn addBlocked(self: *Collector, guard: *Guard, item: Item) !void {
+        const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+        try self.notices.append(self.arena, .{
+            .action = .held,
+            .item = item,
+            .file = guard.slots[@backingInt(item)].path,
+            .text = try self.arena.print("{f} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. {s}", .{
+                text_utils.terminalSafe(file),
+                if (guard.config.surface.personAnswers()) "Answer its question to decide." else "Run fx in a terminal to decide.",
+            }),
         });
     }
 
@@ -2012,4 +2057,42 @@ test "after an unclean exit a record that trusts more than the disk is no author
         }
         record.removeMarker(stale);
     }
+}
+
+test "a start beside another run or after an unclean exit with the trust file changed loads no hooks and blocks actions until the person decides" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[\"/w\"]}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        actedOnce(first);
+        first.deinit();
+    }
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 9 });
+    defer alloc.free(stale);
+    // A leftover process took the folder's trust away, as an agent would to drop its guard hooks.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = "{\"version\":1,\"folders\":[]}" });
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    defer resumeAllowRules();
+    try guard.checkAndKeep(arena);
+    try std.testing.expect(actionsNeedPerson());
+    try std.testing.expectEqual(AcceptedBytes.absent, try guard.acceptedBytes(alloc, .hooks_trust));
+    const asked = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    try std.testing.expect(actionsNeedPerson());
+    _ = try guard.answer(arena, asked.questions[0].id, true);
+    try std.testing.expect(!actionsNeedPerson());
 }

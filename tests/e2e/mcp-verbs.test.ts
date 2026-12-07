@@ -1214,7 +1214,7 @@ describe("/mcp in the shell", () => {
     // at the next prompt's start, and the person keeps it.
     expect((await mcp(root, "add", "outside", "--", process.execPath, MODERN_FIXTURE)).code).toBe(0);
     await tui.sendText("first prompt");
-    await tui.waitForText("Keep it?", 15_000);
+    await tui.waitForText("~/.fx/mcp.json changed outside this session. Keep it?", 15_000);
     await tui.sendLiteralText("1");
     await tui.waitForReplyAndTurnEnd("first done", 15_000);
     expect(gateway.requests).toHaveLength(1);
@@ -1226,7 +1226,9 @@ describe("/mcp in the shell", () => {
     await tui.sendText("second prompt");
     await tui.waitForReplyAndTurnEnd("second done", 15_000);
     expect(gateway.requests).toHaveLength(2);
-    expect(`${menu(gateway.requests[1]!.body)}\n${notedServers(gateway.requests[1]!.body)}`).toContain("outside");
+    // The menu stays as first sent, and a note names the servers the toolbox holds now.
+    expect(menu(gateway.requests[1]!.body)).toBe(firstMenu);
+    expect(notedServers(gateway.requests[1]!.body)).toBe("fixture, outside");
 
     // Removed the same way, it only takes access away: it's gone by the next prompt, with no question. The menu stays
     // as first sent, so nothing earlier requests sent changes, and a note names the servers toolbox holds now.

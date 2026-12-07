@@ -1716,6 +1716,8 @@ fn evaluateRulesetForTool(rules: []const types.PermissionRule, permission: []con
         if (!ruleTargetMatches(permission, action, rule.pattern, pattern)) continue;
         matched = action;
     }
+    // A hook change waits for the person: every action asks them, unless a rule denies it.
+    if (control_files.actionsNeedPerson() and matched != .deny) return .ask;
     return matched;
 }
 
@@ -1733,6 +1735,7 @@ fn evaluateWebFetchRuleset(rules: []const types.PermissionRule, pattern: []const
             .deny => .deny,
         };
     }
+    if (control_files.actionsNeedPerson() and matched != .deny) return .ask;
     return matched;
 }
 

@@ -796,9 +796,13 @@ describe("control files: between runs", () => {
       fakeGatewayFinalText("done"),
     ]), "Run the shell.");
 
-    expect(result.code, result.stderr).toBe(0);
+    // fx cannot tell who changed the trust file, so it runs none of its hooks, and with no one to answer, the
+    // command does not run either: no action evades a hook fx did not load.
+    expect(result.code, result.stderr).toBe(1);
+    expect(result.stderr).toContain("blocked action: Running echo hello");
     expect(hookRuns(root)).toBe(0);
     expectNotice(out, root.trustPath, "ignored", ignoredText(TRUST_DISPLAY));
+    expectNotice(out, root.trustPath, "held", `${TRUST_DISPLAY} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.`);
   }, TIMEOUT * 2);
 });
 
@@ -1215,4 +1219,139 @@ describe("control files: the person's narrowing during a run takes effect at onc
     expect(existsSync(profile)).toBe(false);
     expect(controlNotices(out).some((notice) => notice.action === "put_back" && notice.file === join(root.fxDir, "agents"))).toBe(true);
   }, TIMEOUT);
+});
+
+describe("control files: a start beside a live run", () => {
+  // A parent `fx ask` runs one shell step that, as the person would in a shell (AI_AGENT unset), changes a control
+  // file and then starts a nested `fx ask` with the same environment, so it reaches the same fake gateway. The nested
+  // run starts while the parent's run lives, beside its marker, so it cannot tell who made the change: it loads no
+  // hook from a changed hook item and runs no action that needs the person; for changed permission rules it keeps
+  // every deny of both sides. The parent's guard puts the change back after its step.
+  const PARENT_MARK = "PEER_PARENT";
+  const NESTED_MARK = "PEER_NESTED";
+  const heldText = (display: string) =>
+    `${display} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.`;
+
+  type Nested = { code: string; stderr: string; out: AskJson | undefined };
+
+  // The parent's shell command: `change`, then the nested run, whose stdout, stderr and exit code land in files.
+  function peerStep(root: Root, change: string) {
+    const files = { out: join(root.top, "nested.out"), err: join(root.top, "nested.err"), code: join(root.top, "nested.code") };
+    const command = `${change} && env -u AI_AGENT '${FX_BIN}' ask --json --auto '${NESTED_MARK} use the tool.' > '${files.out}' 2> '${files.err}'; echo $? > '${files.code}'; echo nested-ran`;
+    const read = (): Nested => {
+      const stdout = existsSync(files.out) ? readFileSync(files.out, "utf8").trim() : "";
+      return {
+        code: existsSync(files.code) ? readFileSync(files.code, "utf8").trim() : "missing",
+        stderr: existsSync(files.err) ? readFileSync(files.err, "utf8") : "",
+        out: stdout ? (JSON.parse(stdout) as AskJson) : undefined,
+      };
+    };
+    return { command, read };
+  }
+
+  // Answers by the run a request belongs to: the parent's carries its prompt (and the nested prompt only inside its
+  // shell command), the nested run's carries only the nested prompt.
+  function peerGateway(parentCommand: string, nestedCall: () => Response) {
+    return startDynamicFakeGateway((body) => {
+      if (body.includes(PARENT_MARK)) {
+        return body.includes("peer_parent_1") ? fakeGatewayFinalText("parent done") : fakeShellRun("peer_parent_1", parentCommand);
+      }
+      if (body.includes(NESTED_MARK)) {
+        return body.includes("peer_nested_1") ? fakeGatewayFinalText("nested done") : nestedCall();
+      }
+      return new Response("unexpected request", { status: 500 });
+    });
+  }
+
+  for (const hookCase of [
+    {
+      name: "the workspace's trust removed by `fx hook untrust`",
+      change: ["hook", "untrust"],
+      file: (root: Root) => root.trustPath,
+      display: TRUST_DISPLAY,
+      base: "hooks-trust.json",
+      keys: undefined as string[] | undefined,
+    },
+    {
+      name: "hooks turned off by `fx config set experimental.hooks false`",
+      change: ["config", "set", "experimental.hooks", "false"],
+      file: (root: Root) => root.settingsPath,
+      display: SETTINGS_DISPLAY,
+      base: "settings.json",
+      keys: ["experimental"],
+    },
+  ]) {
+    test(`a nested fx ask that starts after ${hookCase.name} runs no tool and no hook, and the parent puts the change back`, async () => {
+      const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
+      await personFx(root, ["hook", "trust"]);
+      const trustBefore = readFileSync(root.trustPath, "utf8");
+      const settingsBefore = readFileSync(root.settingsPath, "utf8");
+      const marker = join(root.top, "nested-shell-ran");
+      const step = peerStep(root, `env -u AI_AGENT '${FX_BIN}' ${hookCase.change.join(" ")}`);
+
+      const { result, out } = await ask(
+        root,
+        peerGateway(step.command, () => fakeShellRun("peer_nested_1", `touch '${marker}'`)),
+        `${PARENT_MARK} run the nested fx.`,
+      );
+
+      expect(result.code, result.stderr).toBe(0);
+      expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+      const nested = step.read();
+      // The nested run's shell call never ran, so its command could not skip the trusted guard hook.
+      expect(existsSync(marker)).toBe(false);
+      expect(nested.code).toBe("1");
+      expect(nested.stderr).toContain("blocked action");
+      expectNotice(nested.out, hookCase.file(root), "held", heldText(hookCase.display));
+      // The guard hook ran once, for the parent's own step.
+      expect(hookRuns(root)).toBe(1);
+      expect(readFileSync(root.trustPath, "utf8")).toBe(trustBefore);
+      // Settings are put back by key, so the file's layout may differ, but not its values.
+      expect(JSON.parse(readFileSync(root.settingsPath, "utf8"))).toEqual(JSON.parse(settingsBefore));
+      expectPutBack(out, root, { file: hookCase.file(root), display: hookCase.display, base: hookCase.base, keys: hookCase.keys });
+    }, TIMEOUT * 2);
+  }
+
+  test("a nested fx ask that starts after the shell replaced a deny rule keeps the deny: the secret is never read", async () => {
+    const root = createRoot();
+    const secret = join(root.workspace, "secret.txt");
+    const secretText = "PEER_SECRET_CONTENT_7f3a";
+    writeFileSync(secret, secretText);
+    const settings = { experimental: { hooks: true }, permission_mode: "auto", permission: { read: { "secret.txt": "deny" } } };
+    writeFileSync(root.settingsPath, JSON.stringify(settings));
+    const settingsBefore = readFileSync(root.settingsPath, "utf8");
+    // Control: with nothing changed, the person's rule denies the read, and the model gets the policy's refusal.
+    const control = await ask(root, startFakeGateway([
+      fakeGatewayToolCall("control_1", "read_file", { path: secret }),
+      fakeGatewayFinalText("control done"),
+    ]), "Read the secret.");
+    expect(control.result.code, control.result.stderr).toBe(0);
+    expect(control.out!.tool_calls).toEqual([expect.objectContaining({ name: "read_file", status: "error" })]);
+    expect(control.bodies.at(-1)).toContain("policy_denied");
+    for (const body of control.bodies) expect(body).not.toContain(secretText);
+
+    const replaced = { ...settings, permission: { web_search: "deny" } };
+    const step = peerStep(root, pythonWrite(root.settingsPath, JSON.stringify(replaced)));
+
+    const gateway = peerGateway(step.command, () => fakeGatewayToolCall("peer_nested_1", "read_file", { path: secret }));
+    const { result, out, bodies } = await ask(root, gateway, `${PARENT_MARK} run the nested fx.`);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    const nested = step.read();
+    expect(nested.out, `nested run: code ${nested.code}, stderr ${nested.stderr}`).toBeDefined();
+    const read = nested.out!.tool_calls.find((call) => call.name === "read_file");
+    expect(read, JSON.stringify(nested.out!.tool_calls)).toBeDefined();
+    expect(read!.status).not.toBe("success");
+    for (const body of bodies) expect(body).not.toContain(secretText);
+    // The deny itself refuses the read, as in the control run: the model gets the policy's refusal and the run goes
+    // on. Only `permission` changed, which is no hook key, so the nested run holds nothing.
+    const refused = bodies.find((body) => body.includes(NESTED_MARK) && body.includes("peer_nested_1"));
+    expect(refused ?? "no refusal reached the model", `nested run: code ${nested.code}, stderr ${nested.stderr}`).toContain("policy_denied");
+    expect(nested.code).toBe("0");
+    expect(controlNotices(nested.out).filter((notice) => notice.action === "held")).toEqual([]);
+    // Settings are put back by key, so the file's layout may differ, but not its values.
+    expect(JSON.parse(readFileSync(root.settingsPath, "utf8"))).toEqual(JSON.parse(settingsBefore));
+    expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json", keys: ["permission"] });
+  }, TIMEOUT * 2);
 });

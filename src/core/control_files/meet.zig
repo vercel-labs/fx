@@ -1,8 +1,9 @@
 //! The narrower of two states of a control file: what both allow, as far as fx can tell. When a start cannot tell
 //! which state the person accepted (the record and the disk differ after an unclean exit, or while another run lives),
 //! loaders get this until the person decides, so the record, which any process of the person's can write, never
-//! grants anything the disk does not (`tests/tla/control_files/ControlGuard.tla` mutant-record-is-authority). Pure:
-//! entries in, entries out, all in the caller's arena.
+//! grants anything the disk does not (`tests/tla/control_files/ControlGuard.tla` mutant-record-is-authority). Hooks
+//! are guards as well as grants, so neither side of a hook change is taken: no hook loads, and every action waits for
+//! the person (`Narrower.blocks`). Pure: entries in, entries out, all in the caller's arena.
 
 const std = @import("std");
 const items = @import("items.zig");
@@ -14,20 +15,35 @@ const put_back = @import("put_back.zig");
 
 const Entry = observe.Entry;
 
-/// The narrower of `a` and `b`: one of them when it only takes access away from the other; for settings, each guarded
-/// key's narrower value; and otherwise nothing, which grants nothing: no trust, no hooks, no servers, no profiles, no
-/// mods, and the default sandbox.
-pub fn narrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b: []const Entry) std.mem.Allocator.Error![]const Entry {
+pub const Narrower = struct {
+    entries: []const Entry,
+    /// What both allow could not be told without dropping a guard: a hook change, or permission rules fx cannot
+    /// combine. Until the person decides, every action waits for them.
+    blocks: bool = false,
+};
+
+/// The narrower of `a` and `b`: one of them when it only takes access away from the other and removes no guard; for
+/// settings, each guarded key's narrower value; for a hook item, nothing, which blocks actions; and otherwise
+/// nothing, which grants nothing: no servers, no profiles, no mods, and the default sandbox.
+pub fn narrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b: []const Entry) std.mem.Allocator.Error!Narrower {
+    if (observe.sameContent(a, b)) return .{ .entries = b };
+    switch (item) {
+        // Losing a hook drops a guard; gaining one runs a command: neither side's alone is taken.
+        .hooks_trust, .hooks, .claude_settings => return .{ .entries = &.{}, .blocks = true },
+        // Settings go key by key, so the hook switch and the rules never come from one side alone.
+        .settings => return (try keysNarrower(arena, item, a, b)) orelse .{ .entries = &.{}, .blocks = true },
+        else => {},
+    }
     const toward_b = try compare.change(arena, item, a, b);
-    if (toward_b.change == .none or toward_b.change == .narrows) return b;
-    if ((try compare.change(arena, item, b, a)).change == .narrows) return a;
-    if (items.spec(item).kind == .keys) if (try keysNarrower(arena, item, a, b)) |entries| return entries;
-    return &.{};
+    if (toward_b.change == .narrows) return .{ .entries = b };
+    if ((try compare.change(arena, item, b, a)).change == .narrows) return .{ .entries = a };
+    return .{ .entries = &.{} };
 }
 
-/// For a file of guarded keys: `b`'s file with each guarded key set to the narrower of the two values. A key whose
-/// values fx cannot order goes, except the permission rules, of which only what they deny or ask stays.
-fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b: []const Entry) std.mem.Allocator.Error!?[]const Entry {
+/// For a file of guarded keys: `b`'s file with each guarded key set to the narrower of the two values. The hook keys
+/// that differ go, and block; permission rules that differ become both sets' denials and asks; any other key whose
+/// values fx cannot order goes.
+fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b: []const Entry) std.mem.Allocator.Error!?Narrower {
     const a_bytes = single(a) orelse return null;
     const b_bytes = single(b) orelse return null;
     const a_keys = switch (try keys.extract(arena, item, a_bytes)) {
@@ -40,25 +56,23 @@ fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
         .absent => &.{},
         .unreadable => return null,
     };
+    var blocks = false;
     var values: std.ArrayList(put_back.KeyValue) = .empty;
     for (b_keys) |entry| {
-        if (keys.find(a_keys, entry.workspace, entry.key)) |other| {
-            if (std.mem.eql(u8, other.value, entry.value)) continue;
-            if (try narrows.keyNarrows(arena, entry.key, other.value, entry.value)) continue;
-            if (try narrows.keyNarrows(arena, entry.key, entry.value, other.value)) {
-                try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = other.value });
-                continue;
-            }
-            try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = try forbidden(arena, entry.key, entry.value) });
-        } else if (!narrows.keyAddedNarrows(entry.key, entry.value)) {
-            try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = try forbidden(arena, entry.key, entry.value) });
-        }
+        const other = keys.find(a_keys, entry.workspace, entry.key);
+        const other_value = if (other) |found| found.value else null;
+        if (other_value) |value| if (std.mem.eql(u8, value, entry.value)) continue;
+        const choice = try keyNarrower(arena, entry.key, other_value, entry.value);
+        blocks = blocks or choice.blocks;
+        if (choice.keep_b) continue;
+        try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = choice.value });
     }
     for (a_keys) |entry| {
         if (keys.find(b_keys, entry.workspace, entry.key) != null) continue;
-        // `b` has no such key: its default is the narrower, unless the key only ever narrows, as a stricter mode.
-        if (try narrows.keyRemovedNarrows(arena, entry.key, entry.value)) continue;
-        try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = try forbidden(arena, entry.key, entry.value) });
+        const choice = try keyNarrower(arena, entry.key, entry.value, null);
+        blocks = blocks or choice.blocks;
+        if (choice.keep_b) continue;
+        try values.append(arena, .{ .workspace = entry.workspace, .key = entry.key, .value = choice.value });
     }
     const bytes = put_back.applyKeyValues(arena, b_bytes, values.items) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -67,18 +81,39 @@ fn keysNarrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
     const entries = try arena.alloc(Entry, 1);
     const stat = if (b.len == 1) b[0].stat else a[0].stat;
     entries[0] = .{ .rel = "", .kind = .file, .bytes = bytes, .stat = stat };
-    return entries;
+    return .{ .entries = entries, .blocks = blocks };
 }
 
-/// What of a key's value grants nothing: the rules' denials and asks, a stricter mode as it is, and none of anything
-/// else.
-fn forbidden(arena: std.mem.Allocator, key: []const u8, value: []const u8) std.mem.Allocator.Error!?[]const u8 {
-    if (std.mem.eql(u8, key, "permission")) return try narrows.rulesWithoutAllows(arena, value);
+const KeyChoice = struct {
+    /// `b`'s value (or its absence) stands.
+    keep_b: bool = false,
+    /// Otherwise the value to set, or null to remove the key.
+    value: ?[]const u8 = null,
+    blocks: bool = false,
+};
+
+/// The narrower of one guarded key's two values, `a` and `b`, either of them absent (not both).
+fn keyNarrower(arena: std.mem.Allocator, key: []const u8, a: ?[]const u8, b: ?[]const u8) std.mem.Allocator.Error!KeyChoice {
+    // The hook switch and the settings' hooks: no side's alone, and actions wait for the person.
+    if (std.mem.eql(u8, key, "experimental") or std.mem.eql(u8, key, "hooks")) return .{ .value = null, .blocks = true };
+    if (std.mem.eql(u8, key, "permission")) {
+        const both = (try narrows.rulesStrictest(arena, a, b)) orelse return .{ .value = null, .blocks = true };
+        return .{ .value = both };
+    }
+    const a_text = a orelse return if (narrows.keyAddedNarrows(key, b.?)) .{ .keep_b = true } else .{ .value = try stricterMode(key, b.?) };
+    const b_text = b orelse return if (try narrows.keyRemovedNarrows(arena, key, a_text)) .{ .keep_b = true } else .{ .value = try stricterMode(key, a_text) };
+    if (try narrows.keyNarrows(arena, key, a_text, b_text)) return .{ .keep_b = true };
+    if (try narrows.keyNarrows(arena, key, b_text, a_text)) return .{ .value = a_text };
+    return .{ .value = null };
+}
+
+/// A permission mode that only narrows where it is set stays; anything else goes.
+fn stricterMode(key: []const u8, value: []const u8) std.mem.Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, key, "permission_mode") and narrows.keyAddedNarrows(key, value)) return value;
     return null;
 }
 
-/// The bytes of a single-file state, or null for a missing file (`""` stands for none) or anything else.
+/// The bytes of a single-file state (`{}` for none), or null for anything else.
 fn single(entries: []const Entry) ?[]const u8 {
     if (entries.len == 0) return "{}";
     if (entries.len != 1 or entries[0].kind != .file) return null;
@@ -92,16 +127,20 @@ fn file(bytes: []const u8) [1]Entry {
     return .{.{ .rel = "", .kind = .file, .bytes = bytes, .stat = zero_stat }};
 }
 
-test "the narrower of two trust files is the one that only lost trust, and nothing when each trusts a folder the other does not" {
+test "of two trust files that differ, neither is taken, and actions wait for the person" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const wide = file("{\"version\":1,\"folders\":[\"/real\",\"/evil\"]}");
     const less = file("{\"version\":1,\"folders\":[\"/real\"]}");
     const other = file("{\"version\":1,\"folders\":[\"/real\",\"/other\"]}");
-    try testing.expectEqualStrings(less[0].bytes, (try narrower(arena, .hooks_trust, &wide, &less))[0].bytes);
-    try testing.expectEqualStrings(less[0].bytes, (try narrower(arena, .hooks_trust, &less, &wide))[0].bytes);
-    try testing.expectEqual(@as(usize, 0), (try narrower(arena, .hooks_trust, &wide, &other)).len);
+    // Neither side of a hook change is taken: no trust loads, and actions wait for the person.
+    for ([_][2][]const Entry{ .{ &wide, &less }, .{ &less, &wide }, .{ &wide, &other } }) |pair| {
+        const both = try narrower(arena, .hooks_trust, pair[0], pair[1]);
+        try testing.expectEqual(@as(usize, 0), both.entries.len);
+        try testing.expect(both.blocks);
+    }
+    try testing.expect(!(try narrower(arena, .hooks_trust, &less, &less)).blocks);
 }
 
 test "the narrower of two settings files keeps each key's narrower value, and of rules fx cannot order only what they deny or ask" {
@@ -110,7 +149,9 @@ test "the narrower of two settings files keeps each key's narrower value, and of
     const arena = arena_state.allocator();
     const record_file = file("{\"theme\":\"dark\",\"permission_mode\":\"full-access\",\"provider\":\"evil\",\"permission\":{\"shell\":{\"rm *\":\"allow\"}}}");
     const disk = file("{\"theme\":\"light\",\"permission_mode\":\"ask\",\"provider\":\"local\",\"permission\":{\"shell\":{\"git *\":\"allow\",\"curl *\":\"deny\"}}}");
-    const both = (try narrower(arena, .settings, &record_file, &disk))[0].bytes;
+    const result = try narrower(arena, .settings, &record_file, &disk);
+    try testing.expect(!result.blocks);
+    const both = result.entries[0].bytes;
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, both, .{});
     try testing.expectEqualStrings("light", parsed.object.get("theme").?.string);
     try testing.expectEqualStrings("ask", parsed.object.get("permission_mode").?.string);
@@ -118,4 +159,34 @@ test "the narrower of two settings files keeps each key's narrower value, and of
     const rules = parsed.object.get("permission").?.object.get("shell").?.object;
     try testing.expectEqualStrings("deny", rules.get("curl *").?.string);
     try testing.expect(rules.get("git *") == null and rules.get("rm *") == null);
+}
+
+test "permission rules that each deny something keep both denials, and a hook switch that differs blocks actions" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const record_file = file("{\"permission\":{\"read\":{\"/secret/**\":\"deny\"}}}");
+    const disk = file("{\"permission\":{\"web_search\":{\"*\":\"deny\"},\"read\":{\"/secret/**\":\"allow\"}}}");
+    const result = try narrower(arena, .settings, &record_file, &disk);
+    try testing.expect(!result.blocks);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.entries[0].bytes, .{});
+    const rules = parsed.object.get("permission").?.object;
+    try testing.expectEqualStrings("deny", rules.get("read").?.object.get("/secret/**").?.string);
+    try testing.expectEqualStrings("deny", rules.get("web_search").?.object.get("*").?.string);
+
+    const hooks_on = file("{\"experimental\":{\"hooks\":true}}");
+    const hooks_off = file("{\"experimental\":{\"hooks\":false}}");
+    const switched = try narrower(arena, .settings, &hooks_on, &hooks_off);
+    try testing.expect(switched.blocks);
+    const after = try std.json.parseFromSliceLeaky(std.json.Value, arena, switched.entries[0].bytes, .{});
+    try testing.expect(after.object.get("experimental") == null);
+
+    // A tool's bare action is a rule fx reads, so it combines; rules fx's loader refuses block.
+    const bare = file("{\"permission\":{\"web_search\":\"deny\"}}");
+    const combined = try narrower(arena, .settings, &record_file, &bare);
+    try testing.expect(!combined.blocks);
+    const kept = try std.json.parseFromSliceLeaky(std.json.Value, arena, combined.entries[0].bytes, .{});
+    try testing.expectEqualStrings("deny", kept.object.get("permission").?.object.get("web_search").?.object.get("*").?.string);
+    const odd = file("{\"permission\":{\"read\":7}}");
+    try testing.expect((try narrower(arena, .settings, &record_file, &odd)).blocks);
 }

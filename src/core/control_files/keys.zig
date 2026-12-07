@@ -44,7 +44,9 @@ pub fn extract(arena: std.mem.Allocator, item: items.Item, bytes: ?[]const u8) s
 fn appendScope(arena: std.mem.Allocator, out: *std.ArrayList(Entry), item: items.Item, workspace: ?[]const u8, object: std.json.ObjectMap) !void {
     for (items.guardedKeys(item)) |key| {
         const value = object.get(key) orelse continue;
-        try out.append(arena, .{ .workspace = workspace, .key = key, .value = try canonical(arena, value) });
+        // fx takes the last permission rule that matches, so the rules' order is part of their meaning.
+        const text = if (std.mem.eql(u8, key, "permission")) try ordered(arena, value) else try canonical(arena, value);
+        try out.append(arena, .{ .workspace = workspace, .key = key, .value = text });
     }
 }
 
@@ -77,24 +79,38 @@ pub fn sameEntries(a: []const Entry, b: []const Entry) bool {
 /// `value` as compact JSON with object keys sorted, so two files that differ only in key order or spacing compare
 /// equal. Memory belongs to `arena`.
 pub fn canonical(arena: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error![]const u8 {
+    return compact(arena, value, .sorted);
+}
+
+/// `value` as compact JSON with object keys in their order in the file, for values whose order has meaning.
+pub fn ordered(arena: std.mem.Allocator, value: std.json.Value) std.mem.Allocator.Error![]const u8 {
+    return compact(arena, value, .as_written);
+}
+
+const KeyOrder = enum { sorted, as_written };
+
+fn compact(arena: std.mem.Allocator, value: std.json.Value, order: KeyOrder) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    writeCanonical(arena, &out.writer, value) catch |err| switch (err) {
+    writeCompact(arena, &out.writer, value, order) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         error.OutOfMemory => return error.OutOfMemory,
     };
     return out.written();
 }
 
-fn writeCanonical(arena: std.mem.Allocator, writer: *std.Io.Writer, value: std.json.Value) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+fn writeCompact(arena: std.mem.Allocator, writer: *std.Io.Writer, value: std.json.Value, order: KeyOrder) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
     switch (value) {
         .object => |object| {
             try writer.writeByte('{');
-            const names = try sortedKeys(arena, object);
+            const names = switch (order) {
+                .sorted => try sortedKeys(arena, object),
+                .as_written => object.keys(),
+            };
             for (names, 0..) |name, index| {
                 if (index > 0) try writer.writeByte(',');
                 try std.json.Stringify.value(name, .{}, writer);
                 try writer.writeByte(':');
-                try writeCanonical(arena, writer, object.get(name).?);
+                try writeCompact(arena, writer, object.get(name).?, order);
             }
             try writer.writeByte('}');
         },
@@ -102,7 +118,7 @@ fn writeCanonical(arena: std.mem.Allocator, writer: *std.Io.Writer, value: std.j
             try writer.writeByte('[');
             for (array.items, 0..) |element, index| {
                 if (index > 0) try writer.writeByte(',');
-                try writeCanonical(arena, writer, element);
+                try writeCompact(arena, writer, element, order);
             }
             try writer.writeByte(']');
         },
