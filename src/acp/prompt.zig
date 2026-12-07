@@ -8673,6 +8673,8 @@ const AcpRoutedChildCase = struct {
     libfx_host: bool = true,
     /// The live session holds a ready Grok login of its own.
     live_grok_login: bool = false,
+    /// When that login is due for a refresh; null when never.
+    live_refresh_after_ms: ?i64 = null,
     /// Runs the adapter with ACP's route rule on this copy of the parent's
     /// sign-in, the copy `runSubagentChild` holds when the client switched
     /// the session after it was taken.
@@ -8739,8 +8741,10 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
         secret.zeroAndFree(alloc, state.api_key);
         state.api_key = try alloc.dupe(u8, "live-grok-token");
         state.credential_source = .grok_subscription;
+        state.credential_refresh_after_ms = case.live_refresh_after_ms;
         active.api_key = state.api_key;
         active.credential_source = .grok_subscription;
+        active.credential_refresh_after_ms = case.live_refresh_after_ms;
     } else if (parent_provider != .gateway) {
         // The parent's turn on a route the host manages left the host marker.
         secret.zeroAndFree(alloc, state.api_key);
@@ -8848,6 +8852,36 @@ test "a subagent never sends its copy of the Gateway key on a Grok route that th
     try std.testing.expectEqual(types.CredentialSource.grok_subscription, grok.source.?);
     try std.testing.expect(!std.mem.eql(u8, grok.secret(), "gateway-key"));
     try std.testing.expectEqualStrings("stored-access", grok.secret());
+}
+
+test "a subagent signs in again when its copy of the Grok login is due for a refresh, and keeps the copy before then" {
+    // A refresh time long past: the copy is due, so the child reads the stored login.
+    const refreshed = try runAcpRoutedChildForTest(.{
+        .parent_provider = .grok,
+        .child_provider = .grok,
+        .child_model = "grok-4.5",
+        .libfx_host = false,
+        .live_grok_login = true,
+        .live_refresh_after_ms = 1,
+    });
+    try std.testing.expectEqual(@as(usize, 1), refreshed.requests);
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, refreshed.source.?);
+    try std.testing.expectEqualStrings("stored-access", refreshed.secret());
+
+    // A refresh time in 2100: the copy is not due, so the child sends it and reads nothing.
+    const kept = try runAcpRoutedChildForTest(.{
+        .parent_provider = .grok,
+        .child_provider = .grok,
+        .child_model = "grok-4.5",
+        .libfx_host = false,
+        .live_grok_login = true,
+        .live_refresh_after_ms = 4102444800000,
+    });
+    try std.testing.expectEqual(@as(usize, 1), kept.requests);
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, kept.source.?);
+    try std.testing.expectEqualStrings("live-grok-token", kept.secret());
+    try std.testing.expectEqual(@as(usize, 0), kept.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), kept.store_calls);
 }
 
 test "ACP refreshes typed registry context and propagates enabled gathering errors" {
