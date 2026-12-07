@@ -5,6 +5,7 @@ const login_flow = @import("../../core/auth/login_flow.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
@@ -1001,6 +1002,7 @@ pub fn composeFilePickerOptionRow(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
@@ -1041,6 +1043,7 @@ pub fn composePickerStatusRowWithProvider(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
@@ -1432,6 +1435,7 @@ pub fn composeSlashCompletionOptionRow(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0) return row;
 
@@ -1508,6 +1512,7 @@ fn composeSkillCompletionOptionRow(
     width: u16,
 ) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
     const width_usize: usize = width;
     if (width_usize == 0) return row;
 
@@ -3118,4 +3123,29 @@ test "Google sign-in renders browser and manual callback URL entry modes" {
         try manual_grid.rowTextTrimmed(@intCast(row_index), &row);
         try std.testing.expectEqualStrings(expected, row.items);
     }
+}
+
+fn composePickerRowsAndFree(alloc: Allocator, item: file_index.SearchResult, skills: []const skill_runtime.Skill) !void {
+    var file_row = try composeFilePickerOptionRow(alloc, 3, item, true, 300);
+    file_row.deinit(alloc);
+    var status_row = try composePickerStatusRowWithProvider(alloc, .copy_stage, .model, .provider, false, true, 3, 300);
+    status_row.deinit(alloc);
+    var slash_row = try composeSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/mo", 0, true, 3, 120, 300);
+    slash_row.deinit(alloc);
+    var skill_row = try composeMixedSlashCompletionOptionRow(alloc, picker_test_slash_registry, "/fx-test", skills, 0, true, 3, 120, 300);
+    skill_row.deinit(alloc);
+}
+
+test "picker rows that run out of memory while they grow are freed" {
+    // Rows long enough to grow more than once, so a later growth can fail
+    // after an earlier one.
+    const spans = [_]file_index.MatchSpan{ .{ .byte_start = 4, .byte_end = 5 }, .{ .byte_start = 40, .byte_end = 44 } };
+    const item: file_index.SearchResult = .{ .path = "src/" ++ text_utils.repeat("deep/", 40) ++ "main", .kind = .directory, .matched_spans = &spans };
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "fx-test-strategy",
+        .description = text_utils.repeat("coverage help ", 12),
+        .path = "/tmp/.codex/skills/fx-test-strategy",
+        .source = .global_codex,
+    }};
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composePickerRowsAndFree, .{ item, @as([]const skill_runtime.Skill, &skills) });
 }
