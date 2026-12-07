@@ -4571,7 +4571,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     // A failed catalog lookup cannot name the supported set, so the effort
     // stands (`model_capabilities.effortVerdict`); the turn-time capability
     // check remains the backstop.
-    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.catalogEntries() != null, effort, state.selected_model) catch {
+    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.answered(), effort, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -4615,9 +4615,9 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     } else {
         capabilities = state.capability_resolver.available(state.selected_model, fallback);
     }
-    // A failed catalog lookup cannot confirm a fast path; the turn-time
-    // capability gate remains the backstop.
-    if (state.capability_resolver.state == .failed) return true;
+    // A catalog that did not answer cannot confirm a fast path; the
+    // turn-time capability gate remains the backstop.
+    if (!state.capability_resolver.answered()) return true;
 
     const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
@@ -4692,7 +4692,7 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     const catalog_provider = catalogProviderFor(state, state.provider) orelse
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    if (state.capability_resolver.state == .failed) {
+    if (!state.capability_resolver.answered()) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode requires a verified Gateway model catalog");
     }
     const rejection = try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);

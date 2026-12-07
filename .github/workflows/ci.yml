@@ -197,6 +197,9 @@ jobs:
       - name: Check turn settings boundary
         run: ./scripts/check-turn-settings-boundary.sh
 
+      - name: Check capability resolver boundary
+        run: ./scripts/check-capability-resolver-boundary.sh
+
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
 
@@ -1766,6 +1769,7 @@ jobs:
           scripts=(
             benchmarks/startup.sh
             scripts/check-agents-boundary.sh
+            scripts/check-capability-resolver-boundary.sh
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh

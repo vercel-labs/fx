@@ -564,6 +564,27 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             outside_tests=True,
             allowed=("src/core/agent/worker_runtime.zig",),
         ),
+        Scan(
+            "src",
+            # The same field named by a string: @field(worker, "agent_turn_settings").
+            (r"@field\([^)]*\bagent_turn_settings\b",),
+            "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
+            "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
+            "turnSettingsCopy, or a syncQueuedPrompt setter:",
+            outside_tests=True,
+            view="code_and_strings",
+            allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+    ),
+    "capability-resolver": (
+        Scan(
+            "src",
+            (r"\b\w*resolver\.state\b",),
+            "Only CapabilityResolver reads its own state. Ask it whether the catalog answered with answered(), the one "
+            "rule for every check that depends on the catalog, or for the models it lists with catalogEntries():",
+            until_test=False,
+            allowed=("src/core/gateway/gateway_provider.zig",),
+        ),
     ),
 }
 
