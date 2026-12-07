@@ -1560,7 +1560,7 @@ fn resolveOrdinaryPermissionOutcome(
                     false,
                 ))
             {
-                switch (startupNamesForAuto(input, command)) {
+                switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
                     .clear => |grant_epoch| return withShellGrantEpoch(
                         shellPermissionOutcome(command, .once, .auto_mode),
                         grant_epoch,
@@ -2809,11 +2809,16 @@ const StartupNames = union(enum) {
 /// snapshot the command will run with rather than check before its first
 /// capture, and a command that runs the startup files in full is never
 /// known (`tests/tla/terminal/ShellSnapshot.tla` `AutoRunsOnCheckedNames`).
-fn startupNamesForAuto(input: Input, command: command_admission.CommandContext) StartupNames {
+/// A call that asks to reload the startup files runs them again after
+/// admission, so the names it runs with are not the ones admission could
+/// check, and the epoch it would bind is gone before it runs: it goes to
+/// review, which binds no epoch, as a person's answer to a reload call does.
+fn startupNamesForAuto(input: Input, command: command_admission.CommandContext, reload: bool) StartupNames {
     const shell_path = switch (command.environment) {
         .user => |path| path,
         else => return .{ .clear = null },
     };
+    if (reload) return .review;
     // A build that never runs from the snapshot must not reach its capture.
     if (comptime !command_runner.runs_from_snapshot) return .review;
     if (!command_runner.snapshotEligible(shell_path, command.command)) return .review;
@@ -8355,6 +8360,56 @@ test "a routine command that skips review holds only under the snapshot epoch it
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_after.source);
     try std.testing.expectEqual(@as(?u64, 1), shell_after.grant_epoch);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+// The #4550 deep review: a reload call checked the names before its own
+// reload and bound that epoch, so the runner refused it with exit 126 on
+// every try.
+test "a routine command that asks to reload the startup files goes to review and binds no epoch" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    for ([_][]const u8{
+        "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git status --short\",\"reload\":true}",
+    }, 1..) |arguments, calls| {
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena_state.allocator(),
+            .{ .id = "reload", .name = "shell", .arguments_json = arguments },
+            .auto,
+            &.{},
+        );
+        const shell = outcome.execution_authority.?.run_command.shell_allowed;
+        try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, shell.source);
+        try std.testing.expectEqual(@as(?u64, null), shell.grant_epoch);
+        try std.testing.expectEqual(calls, fake.calls);
+    }
+    // Without the reload, the same command still skips review.
+    const routine = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":false}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_mode,
+        routine.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
 fn failedSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
