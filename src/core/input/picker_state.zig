@@ -33,6 +33,24 @@ pub const InlinePickerKind = enum {
     skill,
 };
 
+/// The level an untouched Enter wrote into the `/model` text, and that text.
+pub const UntouchedEffort = struct {
+    level: types.ReasoningEffort,
+    text_len: usize,
+    text_hash: u64,
+
+    pub fn of(level: types.ReasoningEffort, text: []const u8) UntouchedEffort {
+        return .{ .level = level, .text_len = text.len, .text_hash = std.hash.Wyhash.hash(0, text) };
+    }
+
+    /// The text still starts with the text the level was written in, so
+    /// only the speed query after it changed.
+    pub fn holds(self: UntouchedEffort, text: []const u8) bool {
+        if (text.len < self.text_len) return false;
+        return std.hash.Wyhash.hash(0, text[0..self.text_len]) == self.text_hash;
+    }
+};
+
 pub const model_picker_speed_options = [_][]const u8{ "normal", "fast", "ultrafast" };
 
 /// `/copy` and its picker read at most this many of the newest replies.
@@ -174,8 +192,9 @@ pub const State = struct {
     model_picker_fast_window_start: usize = 0,
     /// The level an Enter in the effort column wrote while nothing was moved
     /// or typed there: the level in use. A pick that still holds it keeps
-    /// the saved effort, which this model may not offer.
-    untouched_effort: ?types.ReasoningEffort = null,
+    /// the saved effort, which this model may not offer. An edit of the text
+    /// it was written in forgets it.
+    untouched_effort: ?UntouchedEffort = null,
     provider_picker_stage: ProviderPickerStage = .provider,
     provider_picker_pending_provider: std.ArrayList(u8) = .empty,
     provider_picker_pending_method: std.ArrayList(u8) = .empty,
@@ -263,6 +282,9 @@ pub const State = struct {
         // The highlights belong to the `/model` or `/effort ` command they
         // were made in, so a text that is no longer one forgets them.
         if (rawModelCommand(editor) == null) self.clearModelPickerFlow();
+        if (self.untouched_effort) |untouched| {
+            if (!untouched.holds(editor.input.items)) self.untouched_effort = null;
+        }
         self.reconcileProviderPickerAfterEdit(editor);
     }
 

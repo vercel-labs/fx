@@ -8285,7 +8285,13 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
     var projected: [32][]const u8 = undefined;
     const model_column = columns.modelColumn(&app, "", &projected);
     try std.testing.expectEqual(@as(usize, 6), model_column.index);
-    try std.testing.expectEqual(@as(usize, 1), model_column.window_start);
+    // The footer fits the stored first row to the rows it draws.
+    try std.testing.expectEqual(@as(usize, 1), list_window.updateEdgeStart(
+        model_column.window_start,
+        model_column.rows.len,
+        model_column.index,
+        list_window.default_max_picker_rows,
+    ));
     try std.testing.expectEqualStrings(current_model, app.selected_model.items);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
     try std.testing.expect(!app.fast_mode);
@@ -9047,6 +9053,114 @@ test "app_input_runtime model picker window moves up before reverse scrolling" {
     try Runtime(RoutingFakeApp).navigateModelPicker(&app, -1, list_window.default_max_picker_rows);
     try std.testing.expectEqual(@as(usize, 5), modelColumnForTest(&app).index);
     try std.testing.expectEqual(@as(usize, 1), modelColumnForTest(&app).window_start);
+}
+
+test "app_input_runtime model and effort columns on a short terminal scroll up without jumping" {
+    const alloc = std.testing.allocator;
+    const model = "provider/model-7";
+    const completions: []const []const u8 = &.{
+        "provider/model-0", "provider/model-1", "provider/model-2", "provider/model-3",
+        "provider/model-4", "provider/model-5", "provider/model-6", model,
+    };
+    const efforts = [_]types.ReasoningEffort{
+        types.ReasoningEffort.literal("low"),  types.ReasoningEffort.literal("medium"),
+        types.ReasoningEffort.literal("high"), types.ReasoningEffort.literal("xhigh"),
+    };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    // 8 rows leave each picker three rows.
+    app.shell.layout.rows = 8;
+    app.model_completion_values = completions;
+    app.setGatewayControls(model, &efforts, false);
+
+    // Past the rows a six-row list would hold, Up stays inside the drawn rows.
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+    for (0..6) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
+    try std.testing.expectEqual(@as(usize, 6), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_window_start);
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+    try std.testing.expectEqual(@as(usize, 5), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_window_start);
+    // The footer gets the same first row, and fits it to the rows it draws.
+    try std.testing.expectEqual(@as(usize, 4), modelColumnForTest(&app).window_start);
+
+    // The effort column lists five rows: default and four levels.
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+    for (0..4) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_window_start);
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+    try std.testing.expectEqualStrings("high", app.input_runtime.picker.effort_highlight.?.displayLabel());
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_window_start);
+    const effort_column = input_completion_runtime.CompletionRuntime(RoutingFakeApp).effortColumn(&app, modelPickerQueryForTest(&app).?);
+    try std.testing.expectEqual(@as(usize, 2), effort_column.window_start);
+}
+
+test "app_input_runtime Enter, Tab, and the status line take the highlighted row over an exact typed match" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.8";
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("high"), types.ReasoningEffort.literal("xhigh") };
+    {
+        // Down to xhigh, then type high: xhigh stays highlighted, and Tab writes it.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, false);
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
+        try app.input_runtime.insertionState().insertSlice(alloc, "high");
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model " ++ model ++ " xhigh", app.input_runtime.edit_state.input.items);
+    }
+    {
+        // /effort high, then Down: Tab writes the highlighted xhigh.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, false);
+        app.selected_model.clearRetainingCapacity();
+        try app.selected_model.appendSlice(alloc, model);
+        try app.input_runtime.textReplacementState().replace(alloc, "/effort high");
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/effort xhigh", app.input_runtime.edit_state.input.items);
+    }
+    {
+        // A typed model id that another id extends: Down, then Tab, writes the longer one.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.model_completion_values = &.{ "openai/gpt-5", "openai/gpt-5-mini" };
+        try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5");
+        try std.testing.expectEqualStrings("openai/gpt-5", modelColumnForTest(&app).rows[modelColumnForTest(&app).index]);
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model openai/gpt-5-mini", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "app_input_runtime an edit of the effort word in place makes the pick the person's own" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.7";
+    // The model lists low and high, so the saved xhigh runs at high.
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.setGatewayControls(model, &efforts, true);
+    app.model_completion_values = &.{model};
+    app.agent().effort = types.ReasoningEffort.literal("xhigh");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqualStrings("/model " ++ model ++ " high ", app.input_runtime.edit_state.input.items);
+
+    // high -> hgh -> high, with the cursor inside the word.
+    const after_hi = ("/model " ++ model ++ " hi").len;
+    _ = app.input_runtime.edit_state.setCursor(after_hi);
+    try std.testing.expect(app.input_runtime.deletionState(null).delete(alloc, .character_left));
+    try app.input_runtime.insertionState().insertSlice(alloc, "i");
+    try std.testing.expectEqualStrings("/model " ++ model ++ " high ", app.input_runtime.edit_state.input.items);
+    _ = app.input_runtime.edit_state.setCursor(app.input_runtime.edit_state.input.items.len);
+
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("high", app.agent().effort.displayLabel());
 }
 
 test "app_input_runtime model picker on a short terminal moves up without jumping" {
