@@ -134,6 +134,9 @@ pub const Status = struct {
     state: State,
     version: ?[]const u8 = null,
     tools: usize = 0,
+    /// fx accepted a tool list of this server at least once, so `tools` counts a list the server sent, also while
+    /// the server is idle (`engine.Status.tools_known`). Not `tools > 0`: a server can list no tools.
+    tools_known: bool = false,
     last_error: ?[]const u8 = null,
     /// Why fx refused the last tool list the server answered, in the words of `mcp.tools.Refusal`, which may name
     /// the HTTP status fx read: set only for a server that is `ready`. It is no failure of the server, so
@@ -2859,6 +2862,7 @@ pub const Runtime = struct {
             };
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
+            o.tools_known = st.tools_known;
             // The engine keeps its last failure; it explains a server that is
             // down, not one that is back or stopped to wait for a sign-in.
             o.last_error = if (explainsFailure(st.phase)) try r.failureText(a, i) else null;
@@ -2888,9 +2892,12 @@ pub const Runtime = struct {
             if (o.state == .ready) {
                 o.tools_pending = st.tools_pending;
                 o.dropped = st.dropped;
-                // The tools it counts are the ones it lists and the model gets: the host's reading keeps them.
+            }
+            // The tools it counts are the ones it lists and the model gets: the host's reading keeps them. An idle
+            // server says the count its ready row said.
+            if (o.state == .ready or (o.state == .idle and o.tools_known)) {
                 if (r.hostReading(i, s.name)) |read| {
-                    o.dropped.merge(read.dropped);
+                    if (o.state == .ready) o.dropped.merge(read.dropped);
                     o.tools = read.kept;
                 }
             }
@@ -4660,7 +4667,7 @@ test "running refuses a pid that names no one process before it probes" {
     try testing.expectError(error.NotOneProcess, running(-1));
 }
 
-test "an idle server stops, a tool list comes from the kept list, and the next call starts it again" {
+test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -4674,6 +4681,8 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
     defer arena.deinit();
     const a = arena.allocator();
 
+    // Never started: no list is known yet.
+    try testing.expect(!(try r.statuses(a))[0].tools_known);
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
     const first = try testing_pid.parse(try pidOf(&r, a, "fake"));
     // Idle for 300 ms, then the stop: stdin closes and the fake exits.
@@ -4683,7 +4692,11 @@ test "an idle server stops, a tool list comes from the kept list, and the next c
         // Polls the server process's exit, bounded by the deadline above.
         try testing.io.sleep(.fromMilliseconds(20), .awake);
     }
-    try testing.expectEqual(State.idle, (try r.statuses(a))[0].state);
+    const stopped = (try r.statuses(a))[0];
+    try testing.expectEqual(State.idle, stopped.state);
+    // The count of its ready row stays: fx still knows the list (`status_words` says `idle · 1 tool · starts on demand`).
+    try testing.expect(stopped.tools_known);
+    try testing.expectEqual(@as(usize, 1), stopped.tools);
 
     // A toolbox search asks for every server's tools: the kept list answers,
     // and nothing starts.

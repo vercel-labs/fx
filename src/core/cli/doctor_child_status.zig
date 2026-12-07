@@ -7,10 +7,12 @@ const ChildStatus = struct {
     status: []const u8,
     err: ?[]const u8 = null,
     tools: usize = 0,
+    /// `"login":"saved"`: the server holds a login no server took yet (`status_words.login`).
+    saved_login: bool = false,
 };
 
 /// Reads `fx mcp show NAME --json` output as it arrives and keeps only what
-/// doctor reports: the status, the error, and how many tools there are. Its
+/// doctor reports: the status, the error, the saved login, and how many tools there are. Its
 /// memory is fixed, so an answer of any size is read whole. Strings longer
 /// than doctor shows are cut at a whole character.
 pub const ChildStatusReader = struct {
@@ -22,6 +24,8 @@ pub const ChildStatusReader = struct {
     const name_capacity = 8;
     const status_capacity = 64;
     const error_capacity = 1024;
+    /// Room for `saved`, the one login value doctor reads, and a byte to tell a longer value apart.
+    const login_capacity = 8;
     /// The scanner's stack height after a token: inside the top-level
     /// object, inside a member's array or object, and inside one element of
     /// that array.
@@ -29,7 +33,7 @@ pub const ChildStatusReader = struct {
     const in_member = 2;
     const in_element = 3;
 
-    const Member = enum { other, status, err, tools };
+    const Member = enum { other, status, err, tools, login };
     /// Which part of a string a token holds.
     const Part = enum { middle, last };
 
@@ -48,6 +52,8 @@ pub const ChildStatusReader = struct {
     status_is_string: bool = false,
     err: Text(error_capacity) = .{},
     err_is_string: bool = false,
+    login: Text(login_capacity) = .{},
+    login_is_string: bool = false,
     in_tools: bool = false,
     tools: usize = 0,
 
@@ -81,6 +87,7 @@ pub const ChildStatusReader = struct {
             .status = self.status.slice(),
             .err = if (self.err_is_string) self.err.slice() else null,
             .tools = self.tools,
+            .saved_login = self.login_is_string and !self.login.full and std.mem.eql(u8, self.login.slice(), "saved"),
         };
     }
 
@@ -162,6 +169,10 @@ pub const ChildStatusReader = struct {
                     self.tools = 0;
                     self.in_tools = false;
                 },
+                .login => {
+                    self.login = .{};
+                    self.login_is_string = false;
+                },
                 .other => {},
             }
             return;
@@ -170,11 +181,13 @@ pub const ChildStatusReader = struct {
             switch (self.member) {
                 .status => self.status.append(bytes),
                 .err => self.err.append(bytes),
+                .login => self.login.append(bytes),
                 .tools, .other => {},
             }
             if (part == .middle) return;
             if (self.member == .status) self.status_is_string = true;
             if (self.member == .err) self.err_is_string = true;
+            if (self.member == .login) self.login_is_string = true;
             self.want_name = true;
             return;
         }
@@ -187,6 +200,7 @@ pub const ChildStatusReader = struct {
         if (std.mem.eql(u8, text, "status")) return .status;
         if (std.mem.eql(u8, text, "error")) return .err;
         if (std.mem.eql(u8, text, "tools")) return .tools;
+        if (std.mem.eql(u8, text, "login")) return .login;
         return .other;
     }
 };
@@ -234,6 +248,13 @@ test "child status parser reads fx mcp show output and refuses anything else" {
     try std.testing.expectEqual(@as(usize, 2), ready.tools);
     const failed = try parseChildStatus(&reader, "{\"status\":\"failed\",\"error\":\"boom\"}");
     try std.testing.expectEqualStrings("boom", failed.err.?);
+    try std.testing.expect(!failed.saved_login);
+    const saved = try parseChildStatus(&reader, "{\"status\":\"idle\",\"login\":\"saved\",\"error\":null,\"tools\":[]}");
+    try std.testing.expect(saved.saved_login);
+    inline for ([_][]const u8{ "null", "\"savedx\"", "\"save\"", "1", "{\"login\":\"saved\"}" }) |other| {
+        const body = "{\"status\":\"idle\",\"login\":" ++ other ++ "}";
+        try std.testing.expect(!(try parseChildStatus(&reader, body)).saved_login);
+    }
     const escaped = try parseChildStatus(&reader, "{\"st\\u0061tus\":\"ready\",\"tools\":[1,\"two\",[3],null,{\"tools\":[4,5]}],\"other\":{\"status\":\"no\"}}");
     try std.testing.expectEqualStrings("ready", escaped.status);
     try std.testing.expectEqual(@as(usize, 5), escaped.tools);
@@ -288,6 +309,7 @@ fn fuzzChildStatus(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(want.err == null, have.err == null);
     if (want.err) |text| try std.testing.expectEqualStrings(text, have.err.?);
     try std.testing.expectEqual(want.tools, have.tools);
+    try std.testing.expectEqual(want.saved_login, have.saved_login);
     // A status fx reads came from the bytes, so it is no longer than them.
     try std.testing.expect(want.status.len <= bytes.len);
 }
@@ -298,6 +320,7 @@ test "doctor child status parser tolerates arbitrary bytes" {
     const seeds = @import("fuzz_seed").slicesThen(.{
         "{\"name\":\"a\",\"status\":\"ready\",\"error\":null,\"tools\":[{\"name\":\"x\"}]}",
         "{\"status\":\"needs_login\",\"error\":\"sign in\"}",
+        "{\"status\":\"idle\",\"login\":\"saved\",\"tools\":[]}",
         "{\"status\":\"ready\"",
         "[]",
         "\xff\x00{",

@@ -1022,10 +1022,12 @@ describe("MCP login", () => {
     SSH_CONNECTION: undefined,
     FX_NO_OPEN_BROWSER: undefined,
   });
+  /** The first server's `status` and `login` in `fx mcp list --json`: `["idle", "saved"]` for one that holds a saved login. */
   const statusOf = async (root: ReturnType<typeof createRoot>) => {
     const list = await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env: v2Env(root) });
     expect(list.code).toBe(0);
-    return JSON.parse(list.stdout).servers[0].status;
+    const server = JSON.parse(list.stdout).servers[0];
+    return [server.status, server.login];
   };
   // What the model is told to ask for depends on where the user is.
   const searchNeedingLogin = () => startFakeGateway([
@@ -1131,7 +1133,7 @@ describe("MCP login", () => {
     auth = startAuthFixture(upstream.url, { revokeDelayMs: 500 });
     const root = createRoot(auth);
     const env = v2Env(root);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
 
     const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(login.stderr).toBe("");
@@ -1143,7 +1145,7 @@ describe("MCP login", () => {
     expect(new URL(opened.searchParams.get("redirect_uri")!).hostname).toBe("127.0.0.1");
     expect(auth.tokenExchanges).toBe(1);
     expect(login.stdout).not.toContain(ACCESS_INITIAL);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
 
     const show = await runFx(["mcp", "show", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(show.stderr).toBe("");
@@ -1160,7 +1162,7 @@ describe("MCP login", () => {
     // exits: hanging up loses the revocation on a real network.
     expect(auth.revocations).toBe(1);
     expect(logoutMs).toBeGreaterThanOrEqual(500);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 60_000);
 
   // Before, a logout that sent no revocation, as for a server whose
@@ -1172,14 +1174,14 @@ describe("MCP login", () => {
     const root = createRoot(auth);
     const env = v2Env(root);
     seedV2Credential(root, auth, { revocation_endpoint: null });
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
 
     const logout = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(logout.stdout).toBe("Signed out of fixture here, but the login wasn't revoked at its server, so its tokens stay valid until they expire.\n");
     expect(logout.stderr).toBe("");
     expect(logout.code).toBe(0);
     expect(auth.revocations).toBe(0);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 60_000);
 
   test("a saved login whose server name, address or credential is a list of bytes is never read, and the store stays", async () => {
@@ -1187,7 +1189,7 @@ describe("MCP login", () => {
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
     const path = seedV2Credential(root, auth);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
     const saved = readFileSync(path, "utf8");
     const store = JSON.parse(saved);
     // Each as an array of its bytes, which fx never writes.
@@ -1196,11 +1198,11 @@ describe("MCP login", () => {
       const damaged = JSON.stringify({ ...store, servers: [{ ...server, [key]: [...Buffer.from(server[key])] }] });
       writeFileSync(path, damaged, { mode: 0o600 });
       // fx reads no login there, and never writes over a store it can't read.
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
       expect(readFileSync(path, "utf8")).toBe(damaged);
     }
     writeFileSync(path, saved, { mode: 0o600 });
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
   }, 60_000);
 
   // A revocation the server refused, or didn't answer before fx stopped
@@ -1226,7 +1228,7 @@ describe("MCP login", () => {
       expect(logout.stderr).toBe("");
       expect(logout.code).toBe(0);
       expect(auth.revocations).toBe(1);
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
       // Kept in a private file, with the refresh token the revocation sent.
       expect(statSync(keptSignOuts(root)).mode & 0o777).toBe(0o600);
       expect(readFileSync(keptSignOuts(root), "utf8")).toContain(`"refresh_token":"${REFRESH_INITIAL}"`);
@@ -1247,7 +1249,7 @@ describe("MCP login", () => {
     expect(logout.stderr).toBe("");
     expect(logout.code).toBe(0);
     expect(auth.revocations).toBe(0);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
     expect(existsSync(keptSignOuts(root))).toBe(true);
   }, 60_000);
 
@@ -1413,7 +1415,7 @@ describe("MCP login", () => {
       holdMs: 1_500,
     });
     expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
   test("FXC-2568: fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
@@ -1429,7 +1431,7 @@ describe("MCP login", () => {
       stdin: "devnull",
     });
     expect(run).toMatchObject({ needleSeen: true, killed: false, status: 129, stderr: "" });
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
   for (const stdin of ["devnull", "pipe"] as const) {
@@ -1447,7 +1449,7 @@ describe("MCP login", () => {
         holdMs: 1_500,
       });
       expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
     }, 30_000);
   }
 
@@ -1465,7 +1467,7 @@ describe("MCP login", () => {
       holdMs: 1_500,
     });
     expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
   // `add` waits for the browser when it signs in, so a terminal that hangs up
@@ -1508,7 +1510,7 @@ describe("MCP login", () => {
     // After the sign-in, the kept revocation goes, and nothing stays kept.
     expect(revokedTokens(auth)).toEqual([REFRESH_INITIAL, REFRESH_INITIAL]);
     expect(existsSync(keptSignOuts(root))).toBe(false);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
   }, 60_000);
 
   // The kept sign-outs go before the sign-in starts, as for fx login, so a
@@ -1569,7 +1571,7 @@ describe("MCP login", () => {
 
   // `list` never connects: a login it finds saved is only saved, so it says that. A server fx connected, and
   // that took the login, is ready.
-  test("fx mcp list says saved login for a server it hasn't started, and show says ready once it connected", async () => {
+  test("fx mcp list says idle with a saved login for a server it hasn't started, and show says ready once it connected", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
@@ -1577,20 +1579,20 @@ describe("MCP login", () => {
     seedV2Credential(root, auth);
     const list = await runFx(["mcp", "list"], { cwd: root.workspace, env });
     expect(list.code).toBe(0);
-    expect(list.stdout).toMatch(/^fixture +~\/\.fx\/mcp\.json +http +saved login$/m);
+    expect(list.stdout).toMatch(/^fixture +~\/\.fx\/mcp\.json +http +idle · saved login$/m);
     expect(list.stdout).not.toContain("signed in");
     const listJson = await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env });
     expect(listJson.code).toBe(0);
     expect(JSON.parse(listJson.stdout).servers).toHaveLength(1);
-    expect(JSON.parse(listJson.stdout).servers[0]).toMatchObject({ name: "fixture", transport: "http", status: "saved_login" });
+    expect(JSON.parse(listJson.stdout).servers[0]).toMatchObject({ name: "fixture", transport: "http", status: "idle", login: "saved", tools: null });
     expect(auth.protectedToolCalls).toBe(0);
     // The same saved login, once fx connected and the server accepted it.
     const show = await runFx(["mcp", "show", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(show.code).toBe(0);
-    expect(show.stdout).toMatch(/^ {2}status {5}ready, 1 tool$/m);
+    expect(show.stdout).toMatch(/^ {2}status {5}ready · 1 tool$/m);
     expect(show.stdout).not.toContain("saved login");
     const showJson = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
-    expect(JSON.parse(showJson.stdout)).toMatchObject({ name: "fixture", status: "ready" });
+    expect(JSON.parse(showJson.stdout)).toMatchObject({ name: "fixture", status: "ready", login: null });
   }, 60_000);
 
   test("fx mcp login says why the server refused the sign-in, in its words", async () => {
@@ -1603,7 +1605,7 @@ describe("MCP login", () => {
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant).\n");
     // The one exchange, refused.
     expect(auth.tokenExchanges).toBe(1);
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
   }, 30_000);
 
   // A token endpoint may write `token_type` with a JSON escape, which is the same string. The
@@ -1618,7 +1620,7 @@ describe("MCP login", () => {
       expect(login.stderr).toBe("");
       expectExit0(login);
       expect(login.stdout).toContain("Signed in to fixture.");
-      expect(await statusOf(root)).toBe("saved_login");
+      expect(await statusOf(root)).toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1640,7 +1642,7 @@ describe("MCP login", () => {
     const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
     expect(login.code).toBe(1);
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (invalid_grant: expired).\n");
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
   }, 60_000);
 
   test("fx mcp login shows no error code that an escape spells as a control character", async () => {
@@ -1858,7 +1860,7 @@ describe("MCP login", () => {
       expect(login.code).toBe(1);
       expect(login.stdout).not.toContain("Signed in");
       expect(auth.authorizationRequests).toBe(0);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1892,7 +1894,7 @@ describe("MCP login", () => {
       const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
       expect(login.code).toBe(1);
       expect(login.stderr).toBe(`Couldn't sign in to fixture: it didn't accept the sign-in (${words}).\n`);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1912,7 +1914,7 @@ describe("MCP login", () => {
       expect(login.code).toBe(1);
       expect(login.stderr).toBe(`Couldn't sign in to fixture: it didn't accept the sign-in (${words}).\n`);
       expect(auth.tokenExchanges).toBe(1);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     }, 60_000);
   }
 
@@ -1945,7 +1947,7 @@ describe("MCP login", () => {
     expect(login.stdout + login.stderr).not.toContain("Signed out");
     // The server was asked once with the new token, and the refused token was never saved.
     expect(auth.requests.filter((r) => r.authorization === `Bearer ${ACCESS_INITIAL}`).length).toBeGreaterThan(0);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 60_000);
 
   // The server refuses the new token with a 401, and the token endpoint then fails the refresh that
@@ -1967,7 +1969,7 @@ describe("MCP login", () => {
       expect(login.stdout).not.toContain("Signed in");
       // The store holds nothing: the refused token was never written.
       expect(existsSync(store)).toBe(false);
-      expect(await statusOf(root)).toBe("not_started");
+      expect(await statusOf(root)).toEqual(["idle", null]);
       expect(login.stderr).toBe(`Couldn't sign in to fixture: ${REFUSED_NEW}.\n`);
       // The 401 did start a refresh, and it was the one that failed.
       expect(auth.refreshes).toBe(1);
@@ -2004,7 +2006,7 @@ describe("MCP login", () => {
     expect(auth.refreshes).toBe(1);
     expect(auth.revocations).toBe(0);
     expect(existsSync(store)).toBe(false);
-    expect(await statusOf(root)).toBe("not_started");
+    expect(await statusOf(root)).toEqual(["idle", null]);
   }, 150_000);
 
   test("a new login the server refuses, whose refresh then fails, leaves the saved login as it was", async () => {
@@ -2856,7 +2858,7 @@ describe("MCP login", () => {
       expect(auth.authorizationRequests).toBe(0);
       expect(auth.tokenExchanges).toBe(0);
       expect(existsSync(root.openLog)).toBe(false);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     } finally {
       await pty.dispose();
     }
@@ -2919,7 +2921,7 @@ describe("MCP login", () => {
       expect(auth.authorizationRequests).toBe(0);
       expect(auth.tokenExchanges).toBe(0);
       expect(existsSync(root.openLog)).toBe(false);
-      expect(await statusOf(root)).not.toBe("saved_login");
+      expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     } finally {
       await pty.dispose();
     }
@@ -3266,7 +3268,7 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
     await tui.sendText("/mcp list");
     // The sign-in ended when the server answered a request with the new login, so it is up.
-    await tui.waitForText("ready, 1 tool", 10_000);
+    await tui.waitForText("ready · 1 tool", 10_000);
     const pane = await tui.captureFullScrollback();
     expect(pane).not.toContain(ACCESS_INITIAL);
   }, 60_000);
@@ -3802,7 +3804,7 @@ describe("MCP login", () => {
     expect(login.code).toBe(1);
     expect(login.stderr).toBe("Couldn't sign in to fixture: it didn't accept the sign-in (its token has characters OAuth doesn't allow).\n");
     expect(auth.tokenExchanges).toBe(1);
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
     const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
     expect(show.signal).toBeNull();
     expect(JSON.parse(show.stdout).status).toBe("needs_login");
@@ -4637,7 +4639,7 @@ describe("MCP login", () => {
     expect(login.stderr).toBe("");
     expectExit0(login);
     expect(auth.tokenExchanges).toBe(1);
-    expect(await statusOf(root)).toBe("saved_login");
+    expect(await statusOf(root)).toEqual(["idle", "saved"]);
   }, 60_000);
 
   test("fx mcp login explains servers it can't sign in to", async () => {
@@ -4803,7 +4805,7 @@ describe("MCP login", () => {
     expect(auth.refreshes).toBe(0);
     expect(auth.protectedToolCalls).toBe(0);
     expect(readFileSync(store, "utf8")).not.toContain("\"name\":\"fixture\"");
-    expect(await statusOf(root)).not.toBe("saved_login");
+    expect(await statusOf(root)).not.toEqual(["idle", "saved"]);
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp logout with no saved login says so and leaves the running server alone", async () => {
