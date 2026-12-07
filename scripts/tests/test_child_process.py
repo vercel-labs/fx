@@ -245,9 +245,11 @@ class ChildProcessTests(Scratch):
         self.assertEqual(b"in", b"".join(seen))
 
     def test_a_feed_of_a_buffer_that_is_not_bytes_sends_all_its_bytes(self) -> None:
-        # The #4586 gate (N4): an array of 4-byte items sent 4096 of its
-        # 16384 bytes, because each write's byte count cut the view by items.
-        data = array.array("i", range(4096))
+        # The #4586 gate (N4): an array of 4-byte items sent a quarter of its
+        # bytes, because each write's byte count cut the view by items. The
+        # array is four writes of items long, so this holds whatever the
+        # platform's write size is.
+        data = array.array("i", range(4 * child_process.WRITE_BYTES))
         seen = []
         with child_process.started(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             child.feed(data)
