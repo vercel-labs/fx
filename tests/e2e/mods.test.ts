@@ -2114,6 +2114,43 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  test.skipIf(!tmuxAvailable())("/close on an instance whose prompts wait for a skill refresh says on the instance left that they were not sent", async () => {
+    // The worker never had them, so no session keeps them (RULES.md R3.8).
+    const f = fixture(body => completion(body.model, "locked reply"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath);
+      const session = held.session;
+      const first = f.requests.length;
+      await session.sendText("/launch");
+      await waitForPane(session, p => p.includes("fx 2/2"));
+      await session.waitForComposer(TIMEOUT_MS);
+      await sendAndWaitForAdoption(session, tracePath, "first on the second instance");
+      await session.sendText("second on the second instance");
+      await waitForPane(session, p => p.includes("┋ second on the second instance"));
+
+      await session.sendText("/close");
+      const notice = "Your last 2 prompts had not started, so they were not sent.";
+      const pane = await waitForPane(session, p => p.includes(notice) && !p.includes("fx 2/2"));
+      expect(pane).toContain(notice);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toMatch(/event=pending_prompt_cleared turn_id=\d+ reason=agent_closed phase=adopted/);
+      expect(trace).toMatch(/event=held_prompt_dropped turn_id=\d+ kind=prompt prompt_bytes=\d+ images=0 reason=agent_closed/);
+
+      held.locks.release();
+      await session.sendText("third on the first instance");
+      await session.waitForReplyAndTurnEnd("locked reply", TIMEOUT_MS);
+      const sent = sentSince(f, first);
+      expect(sent).toContain("third on the first instance");
+      expect(sent).not.toContain("on the second instance");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {
