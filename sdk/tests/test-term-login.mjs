@@ -301,8 +301,8 @@ await exit(second.runtime, "second terminal");
 const redirectedToken = "term-login-redirected-token-sentinel";
 const loginStream = "https://ai-gateway.vercel.sh/v4/ai/language-model";
 const redirectProblems = [];
-async function redirectedTerminal(label, redirectedUrl, send, act) {
-  const issuer = await redirectingIssuer({ access_token: redirectedToken, refresh_token: redirectedToken, expires_in: 3600, token_type: "Bearer" });
+async function redirectedTerminal(label, redirectedUrl, send, act, redirectBody) {
+  const issuer = await redirectingIssuer({ access_token: redirectedToken, refresh_token: redirectedToken, expires_in: 3600, token_type: "Bearer" }, { redirectBody });
   const redirecting = (input, init = {}) => String(input) === redirectedUrl ? issuer[send](input, init) : stubFetch(input, init);
   try {
     const terminal = await start({ AI_GATEWAY_API_KEY: placeholder }, redirecting);
@@ -327,6 +327,9 @@ const signIn = async ({ capture, runtime }, issuer, label, follows) => {
   );
   if (capture.transcript().includes("Signed in to Vercel.")) redirectProblems.push(`${label}: signed the terminal in`);
   if (!follows && issuer.reached.length !== 0) redirectProblems.push(`${label}: the device code reached the redirect's target`);
+  // The 307 says authorization_pending, which fx must not read as the
+  // issuer's answer: the first poll ends the sign-in.
+  if (issuer.redirected.length !== 1) redirectProblems.push(`${label}: fx sent the device code ${issuer.redirected.length} times, not once`);
 };
 
 const prompt = async ({ capture, runtime }, issuer, label, follows) => {
@@ -356,7 +359,7 @@ for (const follows of [false, true]) {
   const how = follows ? "followed redirect" : "redirect";
   const send = follows ? "follow" : "send";
   await redirectedTerminal(`sign-in ${how}`, "https://api.vercel.com/login/oauth/token", send,
-    (terminal, issuer) => signIn(terminal, issuer, `sign-in ${how}`, follows));
+    (terminal, issuer) => signIn(terminal, issuer, `sign-in ${how}`, follows), { error: "authorization_pending" });
   await redirectedTerminal(`model request ${how}`, loginStream, send,
     (terminal, issuer) => prompt(terminal, issuer, `model request ${how}`, follows));
 }

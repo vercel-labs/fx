@@ -3965,6 +3965,62 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  // RULES.md R4.8: a redirect's body is not the issuer's answer, so an
+  // authorization_pending in it must not make fx send the device code again.
+  test(
+    "fx login vercel stops at its first device code poll when the token endpoint answers with a redirect",
+    async () => {
+      const home = createIsolatedTestHome();
+      const polls: string[] = [];
+      const reachedTarget: string[] = [];
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const base = `http://127.0.0.1:${issuer.port}`;
+          if (url.pathname === "/.well-known/openid-configuration") {
+            return Response.json({ issuer: base, device_authorization_endpoint: `${base}/oauth/device`, token_endpoint: `${base}/oauth/token` });
+          }
+          if (url.pathname === "/oauth/device") {
+            return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${base}/verify`, expires_in: 5, interval: 1 });
+          }
+          if (url.pathname === "/oauth/token") {
+            polls.push(await request.text());
+            return Response.json({ error: "authorization_pending" }, { status: 307, headers: { location: `${base}/elsewhere` } });
+          }
+          if (url.pathname === "/elsewhere") reachedTarget.push(await request.text());
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+          cwd: home,
+          env: {
+            HOME: home,
+            PATH: "/usr/bin:/bin",
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}`,
+          },
+          stdin: new Response(""),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const code = await fx.exited;
+        expect({ code, polls: polls.length, reachedTarget: reachedTarget.length }).toEqual({ code: 1, polls: 1, reachedTarget: 0 });
+        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      } finally {
+        issuer.stop(true);
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
   // The hang-up check comes before the kept sign-outs go out
   // (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
   test.skipIf(!Bun.which("python3"))(
