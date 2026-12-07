@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, profile_evidence, sha256_file
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, present, profile_evidence, sha256_file
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -54,7 +54,9 @@ REQUIRED_HYPERFINE_VERSION = "1.20.0"
 def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
     try:
-        if path.exists():
+        # `present`, not exists(): on Python 3.14 exists() is False for a path
+        # in a folder without search permission, so that path passed as new.
+        if present(path):
             if not path.is_dir():
                 raise PgsoError(f"PGSO output is not a directory: {path}")
             if any(path.iterdir()):

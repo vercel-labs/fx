@@ -438,15 +438,14 @@ def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
 def _copy_seed_control_link(seed_logs: pathlib.Path, logs: pathlib.Path) -> None:
     """Linux links the candidate by replaying the seed control's link, which
     names the seed's C runtime and libc by path and checks their hashes. A
-    seed with no record has none to copy; a record that cannot be checked is
-    an error that names it."""
+    seed with no record has none to copy; a record that cannot be checked or
+    copied, such as one without read permission, is an error that names it."""
     control_link = seed_logs / "control-link.json"
     try:
-        recorded = checked_is_file(control_link)
+        if checked_is_file(control_link):
+            shutil.copy2(control_link, logs / control_link.name)
     except OSError as error:
         raise PgsoError(f"could not read seed control link record: {path_error(control_link, error)}") from error
-    if recorded:
-        shutil.copy2(control_link, logs / control_link.name)
 
 
 def _parse_names(value: str) -> tuple[str, ...]:
@@ -828,7 +827,9 @@ def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathli
             name, attempt = version.group(1), int(version.group(2))
             if attempt < 1:
                 raise PgsoError(f"invalid artifact attempt: {entry.name}")
-        elif checked_is_dir(entry) and not entry.is_symlink():
+        # A link is skipped before its target is checked, so a stray link,
+        # even a loop, in the shard root is not a shard and not an error.
+        elif not entry.is_symlink() and checked_is_dir(entry):
             name, attempt = entry.name, 0
         else:
             continue
