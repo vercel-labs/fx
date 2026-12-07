@@ -508,7 +508,7 @@ export interface FxSharedOptions<Event> {
   /** The complete host-owned system context, up to 64 KiB of UTF-8. An array is joined with blank lines. */
   instructions?: string | readonly string[];
   tools?: FxTools;
-  /** Replaces the global `fetch` for model and catalog requests. */
+  /** Replaces the global `fetch` for model and catalog requests. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
   /** The Gateway model catalog, as the response's `{ data }` or the entries alone, so the agent makes no catalog request. */
   modelCatalog?: readonly FxModelCatalogEntry[] | { readonly data: readonly FxModelCatalogEntry[] };
