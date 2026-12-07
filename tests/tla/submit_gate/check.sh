@@ -11,13 +11,18 @@
 # the design that its rule must catch: the held prompts sent after the
 # turn-start hold is let go, or before the pending prompt, are out of order;
 # held prompts dropped on Ctrl+C are lost; and a list with no cap passes it.
+# current-foreign-credential.cfg shows fx before the change queuing a prompt
+# with the credential another agent's check chose while it was hidden, and
+# mutant-finalize-foreign.cfg plants the same bug in the design.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
 # the prompt was not sent", "a prompt sent while another waits for a skill
-# refresh shows as queued and reaches the model after it", and "Ctrl+C on a
-# prompt that waits for a skill refresh lets the prompt held behind it go" in
-# tests/e2e/mods.test.ts run the real binary through the adopted phase.
+# refresh shows as queued and reaches the model after it", "a prompt that
+# waits for a skill refresh reaches the model while another instance is on
+# screen", and "Ctrl+C on a prompt that waits for a skill refresh lets the
+# prompt held behind it go" in tests/e2e/mods.test.ts run the real binary
+# through the adopted phase.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -39,4 +44,6 @@ SubmitGate mutant-flush-after-release InOrder
 SubmitGate mutant-flush-before-finalize InOrder
 SubmitGate mutant-drop-held-on-cancel PromptKept
 SubmitGate mutant-no-cap HeldCapped
+SubmitGate current-foreign-credential NoForeignCredential
+SubmitGate mutant-finalize-foreign NoForeignCredential
 CHECKS

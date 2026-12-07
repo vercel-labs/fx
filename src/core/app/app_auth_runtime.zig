@@ -10,6 +10,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const credentials = @import("../auth/credentials.zig");
+const submission_state = @import("../session/submission_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const login_flow = @import("../auth/login_flow.zig");
@@ -402,11 +403,39 @@ pub const PendingPromptCredentialReadiness = enum {
     rejected,
 };
 
+/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds a credential from
+/// `source`. The worker gets that credential when the prompt is queued, and another agent's check can have chosen
+/// one for another provider since, so it must still serve the prompt's own `provider` (R4.8). A configured
+/// connection's credential does not say which connection it is for, so that check holds only on screen, and a
+/// tick off screen clears it.
+fn credentialCheckHolds(provider: model_provider.ProviderId, source: ?credentials.Source, view: submission_state.PromptView) bool {
+    if (provider == .configured) return view == .on_screen;
+    return model_provider.authorizesCredential(provider, source);
+}
+
+test "a waiting prompt's credential check holds only while the credential serves its provider" {
+    try std.testing.expect(credentialCheckHolds(.gateway, .fx_login, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .ai_gateway_api_key, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, null, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.codex, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.codex, .ai_gateway_api_key, .on_screen));
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    try std.testing.expect(credentialCheckHolds(connection, .configured, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .configured, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .host_managed, .off_screen));
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         fn compactionOwnsCredentialFeedback(_: *const App, agent: *const AppAgent) bool {
             return if (comptime agents.hasAgentField(App, "submission")) agent.submission.compaction_pending else false;
+        }
+
+        /// `credentialCheckHolds` for `agent`'s waiting prompt and the credential `app.auth` holds now.
+        pub fn waitingPromptCredentialHolds(app: *App, agent: *AppAgent, view: submission_state.PromptView) bool {
+            return credentialCheckHolds(provider_runtime.providerOf(app, agent), app.auth.credentialSource(), view);
         }
 
         fn ensurePromptCredential(app: *App, agent: *AppAgent) !bool {

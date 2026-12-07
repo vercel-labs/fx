@@ -1288,6 +1288,25 @@ pub fn Runtime(comptime App: type) type {
             if (deferred > 0) debug_trace.eventf("host", "hidden_tick_deferred", .{}, "reason=scrollback_handoff_pending agents={d}", .{deferred});
         }
 
+        /// Runs `body` for every hidden agent with a prompt waiting to start, each in its own context, so the
+        /// prompt goes on while another agent is on screen. While a scrollback handoff is pending it waits for a
+        /// later pass, as `tickChildren` does. A closed first instance has no prompt.
+        pub fn visitHiddenWaitingPrompts(
+            app: *App,
+            context: anytype,
+            comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
+        ) !void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+            if (firstOpen(app) and app.agent_on_screen != null and app.main_agent.submission.pending != null) {
+                try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
+            }
+            for (app.child_agents.items) |child| {
+                if (child == app.agent_on_screen or child.agent.submission.pending == null) continue;
+                try visit(app, child, context, body);
+            }
+        }
+
         /// The first instance's worker queue outlives it: every instance's
         /// turn-end and attention cues go there
         /// (`builtins/hooks/notifications.zig` `enqueue`). Once the first

@@ -1673,6 +1673,10 @@ const App = struct {
         return AuthAppRuntime.collectPendingPromptCredential(self, agent);
     }
 
+    pub fn waitingPromptCredentialHolds(self: *App, agent: *agents.Agent, view: input_submit_runtime.PromptView) bool {
+        return AuthAppRuntime.waitingPromptCredentialHolds(self, agent, view);
+    }
+
     pub fn retryPendingPromptCredential(
         self: *App,
         agent: *agents.Agent,
@@ -4019,6 +4023,10 @@ const App = struct {
         };
     }
 
+    fn collectHiddenPendingSubmissionInContext(_: void, self: *App, agent: *agents.Agent) anyerror!void {
+        InputSubmitRuntime.collectHiddenPendingSubmissionFacts(self, agent);
+    }
+
     pub fn loopCollectFacts(ctx: *anyopaque) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
@@ -4046,6 +4054,8 @@ const App = struct {
         // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
         try app_commands.Handlers(App).collectHookGateFacts(self);
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
+        // After the agent on screen, so a hidden prompt reads the credential that agent's check chose.
+        try AgentsAppRuntime.visitHiddenWaitingPrompts(self, {}, collectHiddenPendingSubmissionInContext);
         try InputSubmitRuntime.collectLaunchPromptFacts(self, max_prompt_history);
         InputAppRuntime.collectFilePickerFacts(self, self.screenAgent());
         if (comptime !host_target.is_wasm) try InputAppRuntime.collectClipboardImageFacts(self);
@@ -7345,6 +7355,39 @@ test "closing the agent that asked makes its clipboard read finish without it" {
     var owned = app.clipboard_read.take() orelse return error.ReadNeverStarted;
     defer owned.outcome.deinit(alloc);
     try std.testing.expect(owned.requester == null);
+}
+
+/// Gives `agent` a prompt that passed its credential check and waits, as one waiting for its skill refresh does.
+fn giveTestAdmittedPrompt(alloc: Allocator, agent: *agents.Agent, turn_id: u64) !void {
+    agent.submission.pending = .{
+        .draft = .{ .turn_id = turn_id, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} },
+        .phase = .adopted,
+        .credential_admitted = true,
+    };
+}
+
+test "the hidden pass visits each hidden agent's waiting prompt and leaves the one on screen to its own step" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &app.main_agent, "test_cleanup");
+    const second = try addTestInstanceAgent(&app, "second");
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &second.agent, "test_cleanup");
+    try giveTestAdmittedPrompt(alloc, &app.main_agent, 1);
+    try giveTestAdmittedPrompt(alloc, &second.agent, 2);
+
+    // The app holds no credential, so the hidden prompt's check no longer holds: the pass clears it, and the
+    // prompt waits for its screen (R4.8).
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+
+    try std.testing.expect(!second.agent.submission.pending.?.credential_admitted);
+    try std.testing.expectEqual(input_submit_runtime.PendingPhase.adopted, second.agent.submission.pending.?.phase);
+    try std.testing.expect(app.main_agent.submission.pending.?.credential_admitted);
 }
 
 test "closing a subagent frees its waiting prompt and the prompts held behind it, and drops their image snapshots" {

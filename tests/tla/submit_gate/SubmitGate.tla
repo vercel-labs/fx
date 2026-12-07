@@ -17,6 +17,12 @@
 (* Ctrl+C, or a failure before the worker has it, takes the pending prompt *)
 (* away (`cancelPendingSubmission`, `finishPendingSubmissionFailure`).     *)
 (*                                                                         *)
+(* The person can show another agent while the prompt waits, and show this *)
+(* one again. The prompt's credential check, which runs only on screen,    *)
+(* chooses the app's one credential for its provider; while this agent is *)
+(* hidden, another agent's check can choose one for another provider. The  *)
+(* worker gets the app's credential when the prompt is queued.             *)
+(*                                                                         *)
 (* Each prompt gets the number of its Enter, so the order the worker gets  *)
 (* them in can be checked against the order the person sent them.         *)
 (*                                                                         *)
@@ -32,6 +38,11 @@
 (* pending prompt leaves before the worker has it, the first held prompt   *)
 (* takes its place with the hold (`promoteHeldPrompt`). It runs a local    *)
 (* command in every phase and says when a session change drops prompts.   *)
+(* In "current" only the agent on screen moves its prompt on, with         *)
+(* whatever credential the app holds. In "design" a hidden agent's prompt  *)
+(* goes on too (`collectHiddenPendingSubmissionFacts`), and a passed check *)
+(* holds only while the app's credential serves the prompt's provider      *)
+(* (src/core/app/app_auth_runtime.zig `credentialCheckHolds`).             *)
 (* Mutant plants one bug in the design.                                    *)
 (*                                                                         *)
 (* Rules:                                                                  *)
@@ -51,6 +62,8 @@
 (*   HeldCapped: no more than HeldCap prompts are held (R3.7).             *)
 (*   HeldOnlyBeforeWorker: prompts are held only while the pending prompt  *)
 (*     waits and the worker does not have it.                              *)
+(*   NoForeignCredential: the worker never gets a prompt with a credential *)
+(*     for another provider (R4.8).                                        *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, TLC
 
@@ -60,7 +73,7 @@ CONSTANTS
 
 Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "flush_after_release", "flush_before_finalize",
-            "drop_held_on_cancel", "no_cap"}
+            "drop_held_on_cancel", "no_cap", "finalize_foreign"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -88,10 +101,16 @@ VARIABLES
   pendingId,      \* the pending prompt, or 0
   heldPrompts,    \* the prompts held behind the pending one, in order
   arrived,        \* the prompts in the order the worker got them
-  accounted       \* prompts that left with a notice or by the person's Ctrl+C
+  accounted,      \* prompts that left with a notice or by the person's Ctrl+C
+  shown,          \* the prompt's agent is on screen
+  admitted,       \* the pending prompt passed its credential check
+  credServes,     \* the app's credential serves the prompt's provider
+  foreign         \* a prompt reached the worker with another provider's credential
 
-vars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-          arrived, accounted>>
+promptVars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
+                arrived, accounted>>
+screenVars == <<shown, admitted, credServes, foreign>>
+vars == <<promptVars, screenVars>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -105,6 +124,10 @@ Init ==
   /\ heldPrompts = <<>>
   /\ arrived = <<>>
   /\ accounted = {}
+  /\ shown = TRUE
+  /\ admitted = FALSE
+  /\ credServes = TRUE
+  /\ foreign = FALSE
 
 (* ------------------------------ The prompt ------------------------------ *)
 
@@ -115,12 +138,23 @@ Advance ==
      \/ phase = "awaiting_auth" /\ phase' = "adopted"
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                  arrived, accounted>>
+  /\ UNCHANGED screenVars
 
 (* `collectPendingSubmissionFacts`: the pending prompt is queued in the    *)
 (* worker, the held prompts go after it, and then the turn-start hold is   *)
 (* let go. Once the hold is gone the worker may begin the turn.            *)
+(* Who may queue the prompt, and with which credential.                   *)
+FinalizeAllowed ==
+  IF Design = "current" THEN shown
+  ELSE IF Mutant = "finalize_foreign" THEN TRUE
+  ELSE credServes
+
 Finalize ==
   /\ phase \in {"adopted", "awaiting_auth", "awaiting_hook_check"}
+  /\ admitted
+  /\ FinalizeAllowed
+  /\ foreign' = (foreign \/ ~credServes)
+  /\ UNCHANGED <<shown, admitted, credServes>>
   /\ phase' = "queued"
   /\ IF Mutant = "flush_before_finalize"
        THEN /\ arrived' = arrived \o heldPrompts \o <<pendingId>>
@@ -140,6 +174,7 @@ LateFlush ==
   /\ arrived' = arrived \o heldPrompts
   /\ heldPrompts' = <<>>
   /\ UNCHANGED <<phase, pendingCount, held, silentDrop, sent, pendingId, accounted>>
+  /\ UNCHANGED screenVars
 
 WorkerBegins ==
   /\ phase = "queued"
@@ -147,12 +182,14 @@ WorkerBegins ==
   /\ pendingCount' = 0
   /\ pendingId' = 0
   /\ UNCHANGED <<held, silentDrop, sent, heldPrompts, arrived, accounted>>
+  /\ UNCHANGED screenVars
 
 TurnEnds ==
   /\ phase = "running"
   /\ phase' = "idle"
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                  arrived, accounted>>
+  /\ UNCHANGED screenVars
 
 (* Ctrl+C, or a failure with its notice, takes the pending prompt away.    *)
 (* Before the worker has it, the first held prompt takes its place and     *)
@@ -169,7 +206,8 @@ PendingLeaves ==
             /\ pendingId' = 0
             /\ heldPrompts' = <<>>
             /\ pendingCount' = 0
-  /\ UNCHANGED <<held, silentDrop, sent, arrived>>
+  /\ admitted' = FALSE
+  /\ UNCHANGED <<held, silentDrop, sent, arrived, shown, credServes, foreign>>
 
 (* ------------------------------- Enter ---------------------------------- *)
 
@@ -181,31 +219,33 @@ Install(id) ==
     THEN /\ phase' = "awaiting_frame"
          /\ pendingCount' = 1
          /\ pendingId' = id
+         /\ admitted' = FALSE
          /\ UNCHANGED <<heldPrompts, arrived, accounted>>
   ELSE IF phase \in {"running", "queued"}
     THEN /\ arrived' = Append(arrived, id)
-         /\ UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, accounted>>
+         /\ UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, accounted, admitted>>
   \* The second install trips the assert, which ends fx: nothing follows it.
   ELSE IF Design = "current" \/ Mutant = "install_asserts"
     THEN /\ pendingCount < 2
          /\ pendingCount' = pendingCount + 1
-         /\ UNCHANGED <<phase, pendingId, heldPrompts, arrived, accounted>>
+         /\ UNCHANGED <<phase, pendingId, heldPrompts, arrived, accounted, admitted>>
   ELSE IF Len(heldPrompts) < HeldCap \/ Mutant = "no_cap"
     THEN /\ heldPrompts' = Append(heldPrompts, id)
-         /\ UNCHANGED <<phase, pendingCount, pendingId, arrived, accounted>>
+         /\ UNCHANGED <<phase, pendingCount, pendingId, arrived, accounted, admitted>>
   \* Past the cap the text stays in the composer, with a notice.
   ELSE /\ accounted' = accounted \cup {id}
-       /\ UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived>>
+       /\ UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived, admitted>>
 
 (* Before the change the gate kept every prompt in the composer while one  *)
 (* waited, with only a trace line (`keep_waiting`).                        *)
 EnterPrompt ==
+  /\ shown
   /\ sent < MaxSent
   /\ sent' = sent + 1
   /\ IF Design = "current" /\ phase \in Waiting
-       THEN UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived, accounted>>
+       THEN UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived, accounted, admitted>>
        ELSE Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop>>
+  /\ UNCHANGED <<held, silentDrop, shown, credServes, foreign>>
 
 (* Whether submit lets a local command through in this phase.             *)
 Routes(p) ==
@@ -218,15 +258,17 @@ EnterLocalCommand ==
   /\ held' = (held \/ ~Routes(phase))
   /\ UNCHANGED <<phase, pendingCount, silentDrop, sent, pendingId, heldPrompts,
                  arrived, accounted>>
+  /\ UNCHANGED screenVars
 
 (* The command runs only when it is routed; its prompt then reaches        *)
 (* installPendingSubmission.                                               *)
 EnterPromptCommand ==
+  /\ shown
   /\ Routes(phase)
   /\ sent < MaxSent
   /\ sent' = sent + 1
   /\ Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop>>
+  /\ UNCHANGED <<held, silentDrop, shown, credServes, foreign>>
 
 (* A session change, such as /new, runs only when it is routed. It clears  *)
 (* the waiting prompt and the ones held behind it; one the worker has      *)
@@ -234,7 +276,10 @@ EnterPromptCommand ==
 SaysDrop == Design = "design" /\ Mutant # "drop_silently"
 
 EnterSessionChange ==
+  /\ shown
   /\ Routes(phase)
+  /\ admitted' = FALSE
+  /\ UNCHANGED <<shown, credServes, foreign>>
   /\ phase' = "idle"
   /\ pendingCount' = 0
   /\ pendingId' = 0
@@ -244,6 +289,46 @@ EnterSessionChange ==
                     THEN accounted \cup {pendingId} \cup Range(heldPrompts)
                     ELSE accounted
   /\ UNCHANGED <<held, sent, arrived>>
+
+(* ------------------------- The screen and the credential ---------------- *)
+
+Hide ==
+  /\ shown
+  /\ shown' = FALSE
+  /\ UNCHANGED <<promptVars, admitted, credServes, foreign>>
+
+Show ==
+  /\ ~shown
+  /\ shown' = TRUE
+  /\ UNCHANGED <<promptVars, admitted, credServes, foreign>>
+
+(* The agent on screen, another one, runs its own credential check, which  *)
+(* chooses a credential for its own provider: one that serves this prompt  *)
+(* or one that does not.                                                   *)
+OtherAgentCheck ==
+  /\ ~shown
+  /\ credServes' = ~credServes
+  /\ UNCHANGED <<promptVars, shown, admitted, foreign>>
+
+(* The prompt's own check runs only on screen and chooses its provider's    *)
+(* credential.                                                             *)
+CredentialCheck ==
+  /\ shown
+  /\ phase = "adopted"
+  /\ ~admitted
+  /\ admitted' = TRUE
+  /\ credServes' = TRUE
+  /\ UNCHANGED <<promptVars, shown, foreign>>
+
+(* A passed check that no longer holds is cleared, so the check runs again *)
+(* on screen (`collectWaitingPrompt`).                                     *)
+ClearCheck ==
+  /\ Design = "design"
+  /\ Mutant # "finalize_foreign"
+  /\ admitted
+  /\ ~credServes
+  /\ admitted' = FALSE
+  /\ UNCHANGED <<promptVars, shown, credServes, foreign>>
 
 Next ==
   \/ Advance
@@ -256,6 +341,11 @@ Next ==
   \/ EnterLocalCommand
   \/ EnterPromptCommand
   \/ EnterSessionChange
+  \/ Hide
+  \/ Show
+  \/ OtherAgentCheck
+  \/ CredentialCheck
+  \/ ClearCheck
 
 Spec == Init /\ [][Next]_vars
 
@@ -279,6 +369,8 @@ HeldCapped == Len(heldPrompts) <= HeldCap
 
 HeldOnlyBeforeWorker == heldPrompts # <<>> => phase \in BeforeWorker
 
+NoForeignCredential == ~foreign
+
 TypeOK ==
   /\ phase \in Phases
   /\ pendingCount \in 0..2
@@ -289,4 +381,8 @@ TypeOK ==
   /\ Len(heldPrompts) <= MaxSent
   /\ Len(arrived) <= MaxSent
   /\ accounted \subseteq 1..MaxSent
+  /\ shown \in BOOLEAN
+  /\ admitted \in BOOLEAN
+  /\ credServes \in BOOLEAN
+  /\ foreign \in BOOLEAN
 =============================================================================
