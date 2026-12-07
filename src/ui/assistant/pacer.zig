@@ -139,6 +139,15 @@ fn revealSteps(
     return revealPlan(backlog, rate_steps_per_s, tick_elapsed_ns, finish_remaining_ns, 0).steps;
 }
 
+/// An SGR parameter's value, as a terminal reads it: the digits before any
+/// colon subparameter, with no digits read as 0, and a value too large for a
+/// parameter read as the largest, which no code uses.
+fn sgrParameterValue(param: []const u8) u16 {
+    const head = param[0 .. std.mem.findScalar(u8, param, ':') orelse param.len];
+    if (head.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, head, 10) catch std.math.maxInt(u16);
+}
+
 pub const SgrState = struct {
     /// The tracked foreground open. Theme-owned slots re-resolve at restore
     /// time so live theme flips retint mid-stream; anything else restores
@@ -166,29 +175,30 @@ pub const SgrState = struct {
         if (seq[0] != 0x1b or seq[1] != '[') return;
         if (seq[seq.len - 1] != 'm') return;
         const body = seq[2 .. seq.len - 1];
-        // A private marker, such as `ESC[>4;0m`, makes it no SGR.
-        if (body.len > 0 and body[0] >= '<' and body[0] <= '?') return;
+        // Only digits and separators make an SGR, as the terminal engine and
+        // `sgrEndsStyles` read it: a private marker, such as `ESC[>4;0m`, or
+        // any other byte makes it none.
+        for (body) |byte| switch (byte) {
+            '0'...'9', ';', ':' => {},
+            else => return,
+        };
 
         // Each parameter in order, by its value, as a terminal reads it: 0
         // or an empty one resets, so `ESC[00m` and `ESC[;m` do, and an off
         // code turns its style off in a multi-parameter SGR too, such as the
-        // 22 of `ESC[22;39m`. A color's parameters are not attributes.
-        var sets_fg = false;
+        // 22 of `ESC[22;39m`. A color's parameters are not attributes, and
+        // the foreground keeps only its own, so restoring it never turns on
+        // an attribute the same SGR set and a later one ended.
+        const parameter_count = std.mem.count(u8, body, ";") + 1;
+        var foreground: ?[]const u8 = null;
         var params = std.mem.splitScalar(u8, body, ';');
-        while (params.next()) |param| {
-            if (std.mem.eql(u8, param, "38") or std.mem.eql(u8, param, "48") or std.mem.eql(u8, param, "58")) {
-                if (param[0] == '3') sets_fg = true;
-                if (params.next()) |space| {
-                    const skip: usize = if (std.mem.eql(u8, space, "2")) 3 else 1;
-                    for (0..skip) |_| _ = params.next();
-                }
-                continue;
-            }
-            const value = if (param.len == 0) 0 else std.fmt.parseInt(u16, param, 10) catch continue;
+        var index: usize = 0;
+        while (params.next()) |param| : (index += 1) {
+            const value = sgrParameterValue(param);
             switch (value) {
                 0 => {
                     self.* = .{};
-                    sets_fg = false;
+                    foreground = null;
                 },
                 1 => self.bold = true,
                 2 => self.dim = true,
@@ -202,24 +212,57 @@ pub const SgrState = struct {
                 23 => self.italic = false,
                 24 => self.underline = false,
                 29 => self.strike = false,
-                30...37, 90...97 => sets_fg = true,
+                30...37, 90...97 => foreground = param,
                 39 => {
                     self.fg = .none;
-                    sets_fg = false;
+                    foreground = null;
+                },
+                38, 48, 58 => {
+                    // The colon form holds its own operands. `38;5;N` and
+                    // `38;2;R;G;B` take theirs when that many follow; any
+                    // other form is the introducer alone, which sets no
+                    // color, and the parameters after it count on their own
+                    // (`vt_emulator.Grid.extendedColorAt`).
+                    var color = param;
+                    if (std.mem.findScalar(u8, param, ':') == null) {
+                        const operands: usize = if (params.peek()) |mode| switch (sgrParameterValue(mode)) {
+                            5 => 2,
+                            2 => 4,
+                            else => 0,
+                        } else 0;
+                        if (operands == 0 or parameter_count - index - 1 < operands) continue;
+                        for (0..operands) |_| {
+                            const operand = params.next().?;
+                            color = body[@intFromPtr(param.ptr) - @intFromPtr(body.ptr) .. @intFromPtr(operand.ptr) - @intFromPtr(body.ptr) + operand.len];
+                            index += 1;
+                        }
+                    }
+                    if (value == 38) foreground = color;
                 },
                 else => {},
             }
         }
-        if (sets_fg) {
-            if (std.mem.eql(u8, seq, shared_theme.current().inline_code_open)) {
-                self.fg = .inline_code;
-            } else if (std.mem.eql(u8, seq, shared_theme.current().link_style)) {
-                self.fg = .link;
-            } else if (seq.len <= self.fg_buf.len) {
-                @memcpy(self.fg_buf[0..seq.len], seq);
-                self.fg_len = @intCast(seq.len);
-                self.fg = .other;
-            }
+        if (foreground) |parameters| self.setForeground(parameters);
+    }
+
+    /// Tracks the foreground that `parameters`, an SGR's color parameters
+    /// alone, open: a theme slot when they open it, or else their own bytes.
+    /// One too long to keep leaves no foreground, so a row never opens a
+    /// color its text did not set.
+    fn setForeground(self: *SgrState, parameters: []const u8) void {
+        var open: [shared_theme.max_restorable_open_bytes]u8 = undefined;
+        const bytes = std.mem.print(&open, "\x1b[{s}m", .{parameters}) catch {
+            self.fg = .none;
+            return;
+        };
+        if (std.mem.eql(u8, bytes, shared_theme.current().inline_code_open)) {
+            self.fg = .inline_code;
+        } else if (std.mem.eql(u8, bytes, shared_theme.current().link_style)) {
+            self.fg = .link;
+        } else {
+            @memcpy(self.fg_buf[0..bytes.len], bytes);
+            self.fg_len = @intCast(bytes.len);
+            self.fg = .other;
         }
     }
 
@@ -1881,8 +1924,27 @@ test "sgr state reads each parameter by its value, as a terminal does" {
     // From #4802's ship gate: an off code in a multi-parameter SGR, and a
     // reset with a leading zero, left the style on, so a wrapped tool
     // status row opened again a style its text had ended.
-    const Case = struct { opens: []const u8, then: []const u8, bold: bool, italic: bool = false, underline: bool = false, fg: bool = false };
+    const Case = struct { opens: []const u8, then: []const u8, bold: bool, dim: bool = false, italic: bool = false, underline: bool = false, fg: bool = false };
     for ([_]Case{
+        // From #4802's review: a color introducer takes its operands only
+        // after a 5 or a 2 that as many parameters follow, so the 0 of
+        // `48;0` and `58;0` resets, and a mode is read by its value.
+        .{ .opens = "\x1b[1m", .then = "\x1b[48;0m", .bold = false },
+        .{ .opens = "\x1b[1m", .then = "\x1b[58;0m", .bold = false },
+        .{ .opens = "\x1b[1m", .then = "\x1b[38;0m", .bold = false },
+        .{ .opens = "\x1b[1m", .then = "\x1b[38;5m", .bold = true },
+        .{ .opens = "", .then = "\x1b[038;5;1m", .bold = false, .fg = true },
+        .{ .opens = "", .then = "\x1b[38;02;1;2;3m", .bold = false, .fg = true },
+        .{ .opens = "", .then = "\x1b[38:5:1m", .bold = false, .fg = true },
+        // Too few operands for `38;2`: the introducer stands alone, and
+        // the 2, 1, and 2 after it are dim and bold.
+        .{ .opens = "", .then = "\x1b[38;2;1;2m", .bold = true, .dim = true },
+        // Only digits and separators make an SGR.
+        .{ .opens = "\x1b[1m", .then = "\x1b[0;>1m", .bold = true },
+        .{ .opens = "", .then = "\x1b[+1m", .bold = false },
+        // `parseUnsigned` reads `_` as a digit separator, so `0_1` would
+        // read as 1.
+        .{ .opens = "", .then = "\x1b[0_1m", .bold = false },
         .{ .opens = "\x1b[1;38;5;1m", .then = "\x1b[22;39m", .bold = false },
         .{ .opens = "\x1b[1m", .then = "\x1b[1;22m", .bold = false },
         .{ .opens = "\x1b[4;1m", .then = "\x1b[24;39m", .bold = true },
@@ -1900,9 +1962,34 @@ test "sgr state reads each parameter by its value, as a terminal does" {
         if (case.opens.len > 0) sgr.apply(case.opens);
         sgr.apply(case.then);
         try std.testing.expectEqual(case.bold, sgr.bold);
+        try std.testing.expectEqual(case.dim, sgr.dim);
         try std.testing.expectEqual(case.italic, sgr.italic);
         try std.testing.expectEqual(case.underline, sgr.underline);
         try std.testing.expectEqual(case.fg, sgr.fg != .none);
+    }
+}
+
+test "a foreground set with an attribute opens again without it once the attribute ends" {
+    // From #4802's review: the foreground kept the whole SGR that set it, so
+    // after `ESC[1;31m` and `ESC[22m` a wrapped row opened bold again.
+    const Case = struct { opens: []const u8, end: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .opens = "\x1b[1;31m", .end = "\x1b[22m", .want = "\x1b[31m" },
+        .{ .opens = "\x1b[1;38;5;245m", .end = "\x1b[22m", .want = "\x1b[38;5;245m" },
+        .{ .opens = "\x1b[2;31m", .end = "\x1b[22m", .want = "\x1b[31m" },
+        .{ .opens = "\x1b[3;31m", .end = "\x1b[23m", .want = "\x1b[31m" },
+        .{ .opens = "\x1b[4;31m", .end = "\x1b[24m", .want = "\x1b[31m" },
+        .{ .opens = "\x1b[9;38;2;1;2;3m", .end = "\x1b[29m", .want = "\x1b[38;2;1;2;3m" },
+        .{ .opens = "\x1b[1;38:5:1m", .end = "\x1b[22m", .want = "\x1b[38:5:1m" },
+        // A later color in the same SGR is the one that holds.
+        .{ .opens = "\x1b[31;1;38;5;2m", .end = "\x1b[22m", .want = "\x1b[38;5;2m" },
+    }) |case| {
+        errdefer std.debug.print("opens {s} end {s}\n", .{ case.opens[1..], case.end[1..] });
+        var sgr: SgrState = .{};
+        sgr.apply(case.opens);
+        sgr.apply(case.end);
+        var opens: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(case.want, opens[0..sgr.writeOpens(&opens)]);
     }
 }
 
@@ -1948,12 +2035,13 @@ test "any foreground color restores after a row reset, not just known opens" {
     const opens_len = sgr.writeOpens(&opens);
     try std.testing.expectEqualStrings("\x1b[38;5;204m", opens[0..opens_len]);
 
-    // Combined forms carry the color with the attribute.
+    // Combined forms carry the color with the attribute; the color restores
+    // on its own.
     sgr.apply("\x1b[1;38;2;255;0;0m");
     try std.testing.expect(sgr.fg == .other);
     try std.testing.expect(sgr.bold);
     const combined_len = sgr.writeOpens(&opens);
-    try std.testing.expectEqualStrings("\x1b[1m\x1b[1;38;2;255;0;0m", opens[0..combined_len]);
+    try std.testing.expectEqualStrings("\x1b[1m\x1b[38;2;255;0;0m", opens[0..combined_len]);
 
     sgr.apply("\x1b[39m");
     try std.testing.expect(sgr.fg == .none);
