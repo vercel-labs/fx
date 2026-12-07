@@ -27,6 +27,18 @@
 (* A second process is not modeled: the core lives in one fx process, and  *)
 (* a second fx process has its own bridge, socket, and tokens.             *)
 (*                                                                         *)
+(* A command may also ask about its own session with a context request     *)
+(* (ContextRequest): hello, info, or status. Not built yet: the core takes *)
+(* no context request, so the drivers walk only the configs that send      *)
+(* none. It is checked like a request (closed, token, version) but takes   *)
+(* no entry, no room, and no turn, and never reaches the permission check  *)
+(* or a call: it is answered in its own step with the session and agent of *)
+(* the token's owner. status also sets the owner's one status, which       *)
+(* leaves with the owner. Each owner belongs to one session, so two        *)
+(* sessions in one process (ACP) each hear about their own. ContextOps and *)
+(* Sessions bound this part; MCContext.cfg checks it, and the other        *)
+(* configs set ContextOps = {} and one session.                            *)
+(*                                                                         *)
 (* open, registered, turning, next, and entries are `abstract(state)` in   *)
 (* the code. out is the effects the step returned, and act is the event    *)
 (* the step took, recorded so the laws can name it. Tokens are names here; *)
@@ -37,7 +49,13 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     MaxInFlight,   \* calls in flight at once: calling, replying, abandoned_call
     MaxEntries,    \* requests the core holds at once, in any stage
-    MaxIds         \* the model's bound on requests per process
+    MaxIds,        \* the model's bound on requests per process
+    ContextOps,    \* the context requests a client may send
+    Sessions       \* the sessions in the process; the bridge's own owner is in s1
+
+Ops == {"hello", "info", "status"}
+ASSUME ContextOps \subseteq Ops
+ASSUME "s1" \in Sessions
 
 Owners == {"main", "child"}
 Agents == {"a1", "a2"}
@@ -59,17 +77,18 @@ Reasons == {"closed", "unauthorized", "unsupported_version", "busy"}
 Drops == {"stale", "result_dropped", "reply_lost"}
 
 Entries == [id: Ids, owner: Owners, stage: Stages]
-Registrations == [owner: Owners, token: Tokens, agent: Agents]
+Registrations == [owner: Owners, token: Tokens, agent: Agents, session: Sessions]
 
 Effects == [kind: {"refuse"}, reason: Reasons]
            \cup [kind: {"authorize", "call"}, id: Ids, owner: Owners]
            \cup [kind: {"withdraw", "cancel"}, id: Ids]
            \cup [kind: {"reply"}, id: Ids, outcome: ReplyOutcomes]
            \cup [kind: {"log"}, id: Ids, what: Drops]
+           \cup [kind: {"answer"}, op: Ops, owner: Owners, session: Sessions, agent: Agents]
 
 Acts == [name: {"Init", "Stopped", "Crash"}]
         \cup [name: {"Started"}, token: Tokens]
-        \cup [name: {"OwnerAdded"}, owner: Owners, token: Tokens, agent: Agents]
+        \cup [name: {"OwnerAdded"}, owner: Owners, token: Tokens, agent: Agents, session: Sessions]
         \cup [name: {"OwnerRemoved"}, owner: Owners]
         \cup [name: {"TurnStarted", "TurnEnded"}, agent: Agents]
         \cup [name: {"Request"}, token: Presented, version: Versions]
@@ -77,10 +96,13 @@ Acts == [name: {"Init", "Stopped", "Crash"}]
         \cup [name: {"CallFinished"}, id: Ids, outcome: Outcomes]
         \cup [name: {"ReplyDone"}, id: Ids, delivered: BOOLEAN]
         \cup [name: {"ClientGone", "QueueTimeout", "TurnWaitTimeout"}, id: Ids]
+        \cup [name: {"ContextRequest"}, token: Presented, version: Versions, op: Ops]
 
-VARIABLES open, registered, turning, next, entries, out, act
+\* statuses: how many statuses each owner holds; the design keeps at most one.
+VARIABLES open, registered, turning, next, entries, out, act, statuses
 
-vars == <<open, registered, turning, next, entries, out, act>>
+vars == <<open, registered, turning, next, entries, out, act, statuses>>
+NoStatus == [o \in Owners |-> 0]
 
 EntryIds == {e.id : e \in entries}
 Entry(i) == CHOOSE e \in entries : e.id = i
@@ -97,6 +119,10 @@ TokenOwner(t) == IF \E r \in registered : r.token = t
 AgentOf(o) == IF \E r \in registered : r.owner = o
               THEN (CHOOSE r \in registered : r.owner = o).agent
               ELSE "none"
+\* The session an owner belongs to; a gone owner belongs to none.
+SessionOf(o) == IF \E r \in registered : r.owner = o
+                THEN (CHOOSE r \in registered : r.owner = o).session
+                ELSE "none"
 
 SetStage(i, s) == {IF e.id = i THEN [e EXCEPT !.stage = s] ELSE e : e \in entries}
 
@@ -142,6 +168,11 @@ FirstRefusal(t, v) ==
       [] Cardinality(entries) >= MaxEntries -> "busy"
       [] OTHER -> "none"
 
+\* `context_refusal`: a request's checks but the last. A context request
+\* takes no entry, so it is never busy.
+ContextRefusal(t, v) ==
+    LET reason == FirstRefusal(t, v) IN IF reason = "busy" THEN "none" ELSE reason
+
 Init ==
     /\ open = FALSE
     /\ registered = {}
@@ -150,6 +181,7 @@ Init ==
     /\ entries = {}
     /\ out = {}
     /\ act = [name |-> "Init"]
+    /\ statuses = NoStatus
 
 \* The shell opened the bridge and made its own token, which acts for agent
 \* a1. Requests of an earlier run in this process may still be draining. An
@@ -160,8 +192,8 @@ Started(t) ==
     /\ IF open
        THEN UNCHANGED <<open, registered>>
        ELSE /\ open' = TRUE
-            /\ registered' = {[owner |-> "main", token |-> t, agent |-> "a1"]}
-    /\ UNCHANGED <<turning, next, entries>>
+            /\ registered' = {[owner |-> "main", token |-> t, agent |-> "a1", session |-> "s1"]}
+    /\ UNCHANGED <<turning, next, entries, statuses>>
 
 \* The bridge stops after its last command: every token is revoked and all
 \* work in flight is let go.
@@ -171,18 +203,20 @@ Stopped ==
        THEN /\ open' = FALSE
             /\ registered' = {}
             /\ AbandonAll(entries)
+            /\ statuses' = NoStatus
        ELSE /\ out' = {}
-            /\ UNCHANGED <<open, registered, entries>>
+            /\ UNCHANGED <<open, registered, entries, statuses>>
     /\ UNCHANGED <<turning, next>>
 
-\* A command starts and gets its own token, acting for the agent that ran it.
-OwnerAdded(o, t, a) ==
-    /\ act' = [name |-> "OwnerAdded", owner |-> o, token |-> t, agent |-> a]
+\* A command starts and gets its own token, acting for the agent that ran it
+\* in session s.
+OwnerAdded(o, t, a, s) ==
+    /\ act' = [name |-> "OwnerAdded", owner |-> o, token |-> t, agent |-> a, session |-> s]
     /\ out' = {}
     /\ IF open /\ o \notin RegOwners /\ t \notin InUse
-       THEN registered' = registered \cup {[owner |-> o, token |-> t, agent |-> a]}
+       THEN registered' = registered \cup {[owner |-> o, token |-> t, agent |-> a, session |-> s]}
        ELSE UNCHANGED registered
-    /\ UNCHANGED <<open, turning, next, entries>>
+    /\ UNCHANGED <<open, turning, next, entries, statuses>>
 
 \* A command ends: its token is revoked and its work let go. The bridge's
 \* own owner leaves only with Stopped.
@@ -191,8 +225,9 @@ OwnerRemoved(o) ==
     /\ IF o # "main" /\ o \in RegOwners
        THEN /\ registered' = {r \in registered : r.owner # o}
             /\ AbandonAll({e \in entries : e.owner = o})
+            /\ statuses' = [statuses EXCEPT ![o] = 0]
        ELSE /\ out' = {}
-            /\ UNCHANGED <<registered, entries>>
+            /\ UNCHANGED <<registered, entries, statuses>>
     /\ UNCHANGED <<open, turning, next>>
 
 \* A turn of agent a starts, so a person can answer its prompts: each of its
@@ -204,14 +239,14 @@ TurnStarted(a) ==
     /\ LET waiting == {e \in entries : e.stage = "awaiting_turn" /\ AgentOf(e.owner) = a} IN
        /\ entries' = {IF e \in waiting THEN [e EXCEPT !.stage = "authorizing"] ELSE e : e \in entries}
        /\ out' = {[kind |-> "authorize", id |-> e.id, owner |-> e.owner] : e \in waiting}
-    /\ UNCHANGED <<open, registered, next>>
+    /\ UNCHANGED <<open, registered, next, statuses>>
 
 \* The turn ends; requests that need a person wait for the next one.
 TurnEnded(a) ==
     /\ act' = [name |-> "TurnEnded", agent |-> a]
     /\ turning' = turning \ {a}
     /\ out' = {}
-    /\ UNCHANGED <<open, registered, next, entries>>
+    /\ UNCHANGED <<open, registered, next, entries, statuses>>
 
 \* A client sent one complete request line.
 Request(t, v) ==
@@ -226,6 +261,22 @@ Request(t, v) ==
             /\ next' = next + 1
             /\ out' = {[kind |-> "authorize", id |-> e.id, owner |-> e.owner]}
             /\ UNCHANGED <<open, registered, turning>>
+    /\ UNCHANGED statuses
+
+\* A client asked about its own session. It is checked like a request, but
+\* it takes no entry, so it is never busy and never waits; it is answered at
+\* once with the session and agent of the token's owner. status also sets
+\* the owner's one status: the latest replaces the one before.
+ContextRequest(t, v, op) ==
+    /\ act' = [name |-> "ContextRequest", token |-> t, version |-> v, op |-> op]
+    /\ LET reason == ContextRefusal(t, v) IN
+       IF reason # "none"
+       THEN /\ out' = {[kind |-> "refuse", reason |-> reason]}
+            /\ UNCHANGED statuses
+       ELSE LET o == TokenOwner(t) IN
+            /\ out' = {[kind |-> "answer", op |-> op, owner |-> o, session |-> SessionOf(o), agent |-> AgentOf(o)]}
+            /\ statuses' = IF op = "status" THEN [statuses EXCEPT ![o] = 1] ELSE statuses
+    /\ UNCHANGED <<open, registered, turning, next, entries>>
 
 \* The permission check answered. An allowed request joins the queue, and
 \* runs at once only when it is first and a call fits. A check that needs a
@@ -250,7 +301,7 @@ Authorized(i, d) ==
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, turning, next>>
+    /\ UNCHANGED <<open, registered, turning, next, statuses>>
 
 \* The MCP call ended. A call cancelled before it finished ends "failed",
 \* and one that never found room on its server ends "busy".
@@ -264,7 +315,7 @@ CallFinished(i, o) ==
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, turning, next>>
+    /\ UNCHANGED <<open, registered, turning, next, statuses>>
 
 \* The shell finished writing a reply, or could not.
 ReplyDone(i, delivered) ==
@@ -273,7 +324,7 @@ ReplyDone(i, delivered) ==
        THEN Settle(Remove(i), IF delivered THEN {} ELSE {Log(i, "reply_lost")})
        ELSE /\ entries' = entries
             /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, turning, next>>
+    /\ UNCHANGED <<open, registered, turning, next, statuses>>
 
 \* The client's connection closed: the command ended or was cancelled. A
 \* request that waits for room or for a turn ran nothing, so it just leaves.
@@ -288,7 +339,7 @@ ClientGone(i) ==
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {}
-    /\ UNCHANGED <<open, registered, turning, next>>
+    /\ UNCHANGED <<open, registered, turning, next, statuses>>
 
 \* A request waited its full time for room: it ran nothing, and its client
 \* hears that fx is busy and why.
@@ -299,7 +350,7 @@ QueueTimeout(i) ==
             /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "busy"]}
        ELSE /\ entries' = entries
             /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, turning, next>>
+    /\ UNCHANGED <<open, registered, turning, next, statuses>>
 
 \* A request waited its full time for a turn of its agent: it ran nothing,
 \* and its client hears that it needed a person and no turn came to ask.
@@ -310,7 +361,7 @@ TurnWaitTimeout(i) ==
             /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "no_turn"]}
        ELSE /\ entries' = entries
             /\ out' = {Log(i, "stale")}
-    /\ UNCHANGED <<open, registered, turning, next>>
+    /\ UNCHANGED <<open, registered, turning, next, statuses>>
 
 \* The process dies; the next one starts from the core's zero state. Its
 \* clients' connections and its agents' turns die with it.
@@ -322,11 +373,12 @@ Crash ==
     /\ next' = 0
     /\ entries' = {}
     /\ out' = {}
+    /\ statuses' = NoStatus
 
 Next ==
     \/ \E t \in Tokens : Started(t)
     \/ Stopped
-    \/ \E o \in Owners, t \in Tokens, a \in Agents : OwnerAdded(o, t, a)
+    \/ \E o \in Owners, t \in Tokens, a \in Agents, s \in Sessions : OwnerAdded(o, t, a, s)
     \/ \E o \in Owners : OwnerRemoved(o)
     \/ \E a \in Agents : TurnStarted(a) \/ TurnEnded(a)
     \/ \E t \in Presented, v \in Versions : Request(t, v)
@@ -336,6 +388,7 @@ Next ==
     \/ \E i \in Ids : ClientGone(i)
     \/ \E i \in Ids : QueueTimeout(i)
     \/ \E i \in Ids : TurnWaitTimeout(i)
+    \/ \E t \in Presented, v \in Versions, op \in ContextOps : ContextRequest(t, v, op)
     \/ Crash
 
 \* What the shell owes for each request it holds: a permission answer (a
@@ -392,6 +445,7 @@ TypeOK ==
     /\ entries \subseteq Entries
     /\ out \subseteq Effects
     /\ act \in Acts
+    /\ statuses \in [Owners -> 0..2]
 
 \* L13: the table, the step's effects, and the registrations are bounded and
 \* keyed: one entry per id, one token per owner, one owner per token.
@@ -442,7 +496,7 @@ AdmitOnlyValid ==
 \* waits on a shell call: a command's token is enough (B13).
 RefusalsAreQuiet ==
     [][(\E e \in out' : e.kind = "refuse") =>
-          /\ act'.name = "Request"
+          /\ act'.name \in {"Request", "ContextRequest"}
           /\ Cardinality(out') = 1
           /\ UNCHANGED <<open, registered, turning, next, entries>>
           /\ LET reason == (CHOOSE e \in out' : TRUE).reason
@@ -552,6 +606,51 @@ WorkConserving ==
 GoneLetsGo ==
     [][act'.name = "ClientGone" =>
           ~\E e \in entries' : e.id = act'.id /\ e.stage \in Live \cup Waiting]_vars
+
+\* L22: a context request with a token in force, the supported version, and
+\* an open bridge is answered in its own step: it waits for no room and no
+\* turn, and is never refused busy, however full the table is.
+ContextNeverWaits ==
+    [][(act'.name = "ContextRequest" /\ open /\ act'.version = 1 /\ \E r \in registered : r.token = act'.token)
+          => \E e \in out' : e.kind = "answer" /\ e.op = act'.op]_vars
+
+\* L23: an answer names exactly the session and agent of the token's owner,
+\* so two sessions in one process each hear about their own.
+ContextNamesOwnSession ==
+    [][\A e \in out' : e.kind = "answer" =>
+          /\ act'.name = "ContextRequest"
+          /\ \E r \in registered : /\ r.token = act'.token
+                                    /\ r.owner = e.owner
+                                    /\ r.session = e.session
+                                    /\ r.agent = e.agent]_vars
+
+\* L24: a context request never acts: it starts no permission check and no
+\* call, and adds no entry and takes no id.
+ContextNeverActs ==
+    [][act'.name = "ContextRequest" =>
+          /\ \A e \in out' : e.kind \notin {"authorize", "call"}
+          /\ entries' = entries
+          /\ next' = next]_vars
+
+\* L25: each owner holds at most one status, and only while it is
+\* registered: OwnerRemoved, Stopped, and Crash take it away.
+StatusBounded ==
+    \A o \in Owners : /\ statuses[o] <= 1
+                      /\ (~\E r \in registered : r.owner = o) => statuses[o] = 0
+
+\* L26: a refused context request (closed, a token not in force, another
+\* version) changes no status.
+RefusedContextChangesNothing ==
+    [][(act'.name = "ContextRequest" /\ \E e \in out' : e.kind = "refuse") => statuses' = statuses]_vars
+
+\* L27: as L1 admits a request, a context request is answered only on an
+\* open bridge, with a token in force and the supported version.
+ContextAnswersOnlyValid ==
+    [][(\E e \in out' : e.kind = "answer") =>
+          /\ act'.name = "ContextRequest"
+          /\ open
+          /\ \E r \in registered : r.token = act'.token
+          /\ act'.version = 1]_vars
 
 -----------------------------------------------------------------------------
 \* MCQueue.cfg's environment. Its three entries let two requests wait at once,
