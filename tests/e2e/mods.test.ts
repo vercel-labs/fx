@@ -1814,8 +1814,10 @@ describe("mods change a running fx", () => {
       const first = f.requests.length;
       await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
       await held.session.sendText("/trace");
-      const pane = await waitForPane(held.session, p => p.includes("fx-trace-"));
-      expect(pane).toContain("fx-trace-");
+      // macOS copies the report to the clipboard; Linux saves it in a file.
+      const traced = process.platform === "darwin" ? "Trace copied to clipboard" : "Trace saved at";
+      const pane = await waitForPane(held.session, p => p.includes(traced));
+      expect(pane).toContain(traced);
       // The prompt still waits for its refresh, and the command left the composer.
       expect(f.requests.length).toBe(first);
       expect(pane).not.toMatch(/^┃ \/trace/m);
