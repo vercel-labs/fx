@@ -1588,8 +1588,8 @@ test "inline open end matches committed text when no open-end rule applies" {
     });
 }
 
-test "every saved input of the inline_open_end fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").inline_open_end);
+test "every saved input of the inline_open_end fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").inline_open_end, max_fuzz_bytes);
 }
 
 fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
@@ -1638,8 +1638,8 @@ test "the decided part of an open line shows as the line does when it ends there
     });
 }
 
-test "every saved input of the decided_open_length fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").decided_open_length);
+test "every saved input of the decided_open_length fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").decided_open_length, max_fuzz_bytes);
 }
 
 fn fuzzDecidedOpenLength(_: void, smith: *std.testing.Smith) !void {

@@ -12755,7 +12755,7 @@ describe("cli: MCP profile", () => {
 
       const listed = await runFx(["mcp", "list"], { cwd: workspace, env });
       expect(listed.code).toBe(0);
-      expect(listed.stdout).toMatch(/fixture +~\/\.fx\/mcp\.json +stdio +not started/);
+      expect(listed.stdout).toMatch(/fixture +~\/\.fx\/mcp\.json +stdio +idle · starts on demand$/m);
       expect(existsSync(pidPath)).toBe(false);
 
       // Doctor checks each server in its own `fx mcp show` child.
@@ -12763,7 +12763,7 @@ describe("cli: MCP profile", () => {
       expect(doctor.code).toBe(1);
       const doctorJson = JSON.parse(doctor.stdout.trim());
       expect(doctorJson.mcp.connection_check).toBe("checked");
-      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready, 1 tool" });
+      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
       expect(existsSync(pidPath)).toBe(true);
 
       const shown = await runFx(
@@ -12772,7 +12772,7 @@ describe("cli: MCP profile", () => {
       );
       expect(shown.code).toBe(0);
       expect(shown.stderr).toBe("");
-      expect(shown.stdout).toContain("ready, 1 tool");
+      expect(shown.stdout).toContain("  status     ready · 1 tool\n");
       expect(existsSync(pidPath)).toBe(true);
     } catch (err) {
       bodyFailed = true;

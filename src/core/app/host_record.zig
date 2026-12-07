@@ -467,15 +467,19 @@ test "a host record file decodes or is refused on fuzzed bytes" {
     });
 }
 
-test "every saved input of the host_record_decode fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").host_record_decode);
+test "every saved input of the host_record_decode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").host_record_decode, host_record_decode_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const host_record_decode_buffer_bytes = 4096;
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [host_record_decode_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const record = decode(arena, "0123456789abcdef", bytes) catch return;
     // What decodes is a record fx would write, and it writes back the same.

@@ -92,6 +92,29 @@ const TitleGenerationLoad = session_persistence.TitleGenerationLoad;
 const JsHostSessionStore = session_persistence.JsHostSessionStore;
 const PendingCancelledCommand = session_persistence.PendingCancelledCommand;
 pub const Persistence = session_persistence.Persistence;
+
+/// Starts an agent's `storage`, with fx-term.wasm's host snapshot store.
+/// Only the terminal app gives the host's store: a `JsHostSessionStore`
+/// made anywhere else reaches none.
+pub fn initPersistence(storage: *Persistence) void {
+    Persistence.initInto(storage);
+    if (comptime host_target.is_wasm) storage.js_host_store = host_js_store;
+}
+
+/// The wasm host's snapshot store, for the terminal app's sessions.
+const host_js_store: JsHostSessionStore = .{ .load_fn = hostLoad, .commit_fn = hostCommit, .list_fn = hostList };
+
+fn hostLoad(_: ?*anyopaque, alloc: Allocator, id: []const u8) anyerror!?js_host_session_store.Loaded {
+    return js_host_session_store.load(alloc, id);
+}
+
+fn hostCommit(_: ?*anyopaque, alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8 {
+    return js_host_session_store.commit(alloc, state, expected_revision);
+}
+
+fn hostList(_: ?*anyopaque, alloc: Allocator) anyerror![]js_host_session_store.Metadata {
+    return js_host_session_store.list(alloc);
+}
 pub const TranscriptArchiveBoundaries = session_persistence.TranscriptArchiveBoundaries;
 const optionalStringEql = session_persistence.optionalStringEql;
 const applySessionPickerCatalogPage = session_persistence.applySessionPickerCatalogPage;
@@ -14055,12 +14078,16 @@ test "session titles keep their rules on fuzzed input" {
     });
 }
 
-test "every saved input of the session_title fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_title);
+test "every saved input of the session_title fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").session_title, session_title_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzSessionTitle` reads. A saved input past it
+/// reads as empty.
+const session_title_buffer_bytes = 512;
+
 fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
-    var bytes: [512]u8 = undefined;
+    var bytes: [session_title_buffer_bytes]u8 = undefined;
     const raw = bytes[0..@intCast(smith.slice(&bytes))];
     const title = Runtime(TestApp).validateSessionTitle(raw) catch |err| switch (err) {
         error.EmptyTitle, error.TitleTooLong, error.InvalidTitle, error.MultilineTitle => return,

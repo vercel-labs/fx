@@ -331,6 +331,9 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// As `authoritative_started.cancelled_summary`, for a call that a
+        /// cancel stops before it starts (`finishTrackedCancelled`).
+        cancelled_summary: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,
@@ -358,6 +361,12 @@ pub const ToolLifecycleEvent = union(enum) {
         /// Where an admitted shell command runs, when admission placed it.
         /// Live memory only; saved sessions never write it (R3.5).
         command_placement: ?CommandPlacement = null,
+        /// The words the call's row reads if a cancel stops it, such as
+        /// `Cancelled ./hold.sh`: the summary its cancelled end carries
+        /// (`finishCancelledToolStatus`). The cancel key shows them at
+        /// once, and nothing writes the row again. Borrowed for this push
+        /// only.
+        cancelled_summary: ?[]const u8 = null,
     },
     progress: struct {
         id: ToolLifecycleId,
