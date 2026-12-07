@@ -45,24 +45,32 @@ pub const State = struct {
     /// The running or finished check, or null. Only the UI thread sets it.
     job: ?*Job = null,
     last_start_ms: i64 = 0,
-    /// What a guard decision on the agent's thread asks the UI thread to derive again (`control_files.Applied`), and
-    /// what of it the person's own "keep" changed. The tick takes both.
-    reapply: std.atomic.Value(u8) = .init(0),
-    person_kept: std.atomic.Value(u8) = .init(0),
-    /// The launch's `--permission-mode` pins the mode for the session: a guard decision does not change it.
-    mode_pinned: bool = false,
+    /// What a guard decision on the agent's thread asks the UI thread to derive again: bits 0-7 are the
+    /// `control_files.Applied` set, bits 8-15 what of it the person's own "keep" changed, and bit 16 says the launch's
+    /// `--permission-mode` pins the mode for the session. One word with no padding, because the app's check reads
+    /// every word of it (main.zig `checkNoPointerIntoInitLocal`).
+    reapply: std.atomic.Value(u64) = .init(0),
+
+    const kept_shift = 8;
+    const pinned_bit: u64 = 1 << 16;
+
+    pub fn pinMode(self: *State) void {
+        _ = self.reapply.fetchOr(pinned_bit, .acq_rel);
+    }
 
     /// From the agent's thread: the tick derives `reapply` again.
     pub fn requestReapply(self: *State, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void {
-        _ = self.person_kept.fetchOr(person_kept.bits.mask, .acq_rel);
-        _ = self.reapply.fetchOr(reapply.bits.mask, .acq_rel);
+        _ = self.reapply.fetchOr(@as(u64, reapply.bits.mask) | (@as(u64, person_kept.bits.mask) << kept_shift), .acq_rel);
     }
 
-    fn takeReapply(self: *State) ?struct { reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet } {
-        const reapply = self.reapply.swap(0, .acq_rel);
-        if (reapply == 0) return null;
-        const person_kept = self.person_kept.swap(0, .acq_rel);
-        return .{ .reapply = appliedSet(reapply), .person_kept = appliedSet(person_kept) };
+    fn takeReapply(self: *State) ?struct { reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet, mode_pinned: bool } {
+        const old = self.reapply.fetchAnd(pinned_bit, .acq_rel);
+        if (old & 0xff == 0) return null;
+        return .{
+            .reapply = appliedSet(@truncate(old)),
+            .person_kept = appliedSet(@truncate(old >> kept_shift)),
+            .mode_pinned = old & pinned_bit != 0,
+        };
     }
 
     /// Exit: awaits a running check, which reads a few small files, then frees it.
@@ -98,7 +106,7 @@ pub const State = struct {
 pub fn tick(app: anytype, state: *State) !bool {
     var shown = try collect(app, state);
     if (state.takeReapply()) |taken| {
-        if (comptime @hasDecl(@TypeOf(app.*), "reapplyControlFiles")) app.reapplyControlFiles(taken.reapply, taken.person_kept, state.mode_pinned);
+        if (comptime @hasDecl(@TypeOf(app.*), "reapplyControlFiles")) app.reapplyControlFiles(taken.reapply, taken.person_kept, taken.mode_pinned);
         shown = true;
     }
     if (state.job != null) return shown;
@@ -153,8 +161,9 @@ const TestApp = struct {
 
 test "what a guard decision on the agent's thread asks for is derived again on the next tick, once" {
     var app: TestApp = .{};
-    var state: State = .{ .mode_pinned = true };
+    var state: State = .{};
     defer state.deinit();
+    state.pinMode();
     state.requestReapply(.initOne(.permission_mode), .initOne(.permission_mode));
     state.requestReapply(.initOne(.mcp_servers), .empty);
     try testing.expect(try tick(&app, &state));

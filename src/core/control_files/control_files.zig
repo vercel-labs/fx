@@ -370,7 +370,8 @@ test "the re-apply list: a settings change derives the mode, the servers and the
     outcome.changed.insert(.hooks_trust);
     const set = reapplyOf(outcome);
     try std.testing.expect(set.contains(.mcp_servers) and set.contains(.hooks) and !set.contains(.permission_mode));
-    const Mode = @import("../shared/types.zig").PermissionMode;
+    // The tags of fx's permission mode, from the strictest to the widest.
+    const Mode = enum { ask, auto, yolo };
     // A narrowing lowers the mode, and leaves a stricter session mode as it is; the person's keep applies it.
     try std.testing.expectEqual(Mode.auto, reappliedMode(Mode, .yolo, .auto, false));
     try std.testing.expectEqual(Mode.ask, reappliedMode(Mode, .ask, .yolo, false));

@@ -1177,9 +1177,9 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
-  test.skipIf(!tmuxAvailable())("a server added or removed by fx mcp outside the session reaches the next prompt and /mcp", async () => {
+  test.skipIf(!tmuxAvailable())("a server added by fx mcp outside the session is asked about, and once kept, and once removed, reaches the next prompt and /mcp", async () => {
     const root = createRoot({ mcpServers: { fixture: fixtureServer() } });
-    gateway = startFakeGateway([fakeGatewayFinalText("first done"), fakeGatewayFinalText("second done")], {
+    gateway = startFakeGateway([fakeGatewayFinalText("first done"), fakeGatewayFinalText("second done"), fakeGatewayFinalText("third done")], {
       models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }],
     });
     tui = await TmuxSession.create({
@@ -1201,31 +1201,35 @@ describe("/mcp in the shell", () => {
       const all = text(body);
       return all.slice(all.indexOf("<toolbox>"), all.indexOf("</toolbox>"));
     };
-    // The toolbox's change note, as its MCP servers line.
-    const notedServers = (body: string) => /The toolbox now holds[\s\S]*?MCP servers: (.*)\n/.exec(text(body))?.[1] ?? "";
+    // The toolbox's latest change note, as its MCP servers line.
+    const notedServers = (body: string) => [...text(body).matchAll(/The toolbox now holds[\s\S]*?MCP servers: (.*)\n/g)].at(-1)?.[1] ?? "";
 
-    // Another fx process writes the profile, as an agent's shell tool would.
+    // Another fx process writes the profile, as an agent's shell tool would. It gives more access, so the guard asks
+    // at the next prompt's start, and the person keeps it.
     expect((await mcp(root, "add", "outside", "--", process.execPath, MODERN_FIXTURE)).code).toBe(0);
-    // The next prompt loads it first, so its own request tells the model.
     await tui.sendText("first prompt");
+    await tui.waitForText("Keep it?", 15_000);
+    await tui.sendLiteralText("1");
     await tui.waitForReplyAndTurnEnd("first done", 15_000);
     expect(gateway.requests).toHaveLength(1);
     const firstMenu = menu(gateway.requests[0]!.body);
     expect(firstMenu).toContain("- fixture");
-    expect(firstMenu).toContain("- outside");
-    // The session runs it, so `/mcp list` reports it.
+    // Kept, the session loads it again and runs it, so `/mcp list` reports it, and the next request names it.
     await tui.sendText("/mcp list");
     await tui.waitForText(/outside +~\/\.fx\/mcp\.json +stdio/, 10_000);
-
-    // Removed the same way, it's gone by the next prompt. The menu stays as
-    // first sent, so nothing earlier requests sent changes, and a note names
-    // the servers toolbox holds now.
-    expect((await mcp(root, "remove", "outside")).code).toBe(0);
     await tui.sendText("second prompt");
-    await tui.waitForText("second done", 15_000);
+    await tui.waitForReplyAndTurnEnd("second done", 15_000);
     expect(gateway.requests).toHaveLength(2);
-    expect(menu(gateway.requests[1]!.body)).toBe(firstMenu);
-    expect(notedServers(gateway.requests[1]!.body)).toBe("fixture");
+    expect(`${menu(gateway.requests[1]!.body)}\n${notedServers(gateway.requests[1]!.body)}`).toContain("outside");
+
+    // Removed the same way, it only takes access away: it's gone by the next prompt, with no question. The menu stays
+    // as first sent, so nothing earlier requests sent changes, and a note names the servers toolbox holds now.
+    expect((await mcp(root, "remove", "outside")).code).toBe(0);
+    await tui.sendText("third prompt");
+    await tui.waitForText("third done", 15_000);
+    expect(gateway.requests).toHaveLength(3);
+    expect(menu(gateway.requests[2]!.body)).toBe(firstMenu);
+    expect(notedServers(gateway.requests[2]!.body)).toBe("fixture");
   }, 90_000);
 
   test.skipIf(!tmuxAvailable())("a change noted in a turn that compaction folds away is noted again, and the menu stays as first sent", async () => {

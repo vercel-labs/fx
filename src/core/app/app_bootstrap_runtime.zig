@@ -597,7 +597,7 @@ pub fn Runtime(comptime App: type) type {
             // and are never saved.
             const permission_mode = launch_overrides.permission_mode orelse startup.permission_mode;
             app_permission_runtime.Runtime(App).initMode(app, agent, permission_mode);
-            if (comptime @hasField(App, "control_files_idle")) app.control_files_idle.mode_pinned = launch_overrides.permission_mode != null;
+            if (comptime @hasField(App, "control_files_idle")) if (launch_overrides.permission_mode != null) app.control_files_idle.pinMode();
             app.permission_engine.replaceRules(app.alloc, startup.takePermissionRules());
             app.agent_step_limit = startup.agent_step_limit;
             if (comptime @hasField(App, "personal_shortcuts")) {

@@ -70,8 +70,12 @@ fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) 
             } else |err| stampError(&h, err);
         }
     }
-    return h.final();
+    // 0 is `no_config_stamp`.
+    return @max(h.final(), 1);
 }
+
+/// No stamp taken: the next refresh loads.
+const no_config_stamp: u64 = 0;
 
 fn readProfileConfig(alloc: Allocator, home: []const u8) anyerror!?[]u8 {
     const path = try profile_paths.mcpConfigPath(alloc, home);
@@ -118,8 +122,10 @@ pub const State = struct {
     host_completion_at_ms: i64 = 0,
     host_reload_requested: std.atomic.Value(bool) = .init(false),
     /// The config files as of the last load (`configStamp`), so a change made
-    /// outside this session is noticed the next time it uses MCP.
-    host_config_stamp: ?u64 = null,
+    /// outside this session is noticed the next time it uses MCP. A plain word,
+    /// not an optional, so no padding byte of it can hold a stale address that
+    /// main.zig `checkNoPointerIntoInitLocal` reads as one.
+    host_config_stamp: u64 = no_config_stamp,
     /// The `/mcp` menu; what it shows of the servers,
     /// rebuilt on the UI thread while it's open; and the open server's tools.
     host_menu: mcp_menu.State = .{},
@@ -190,7 +196,7 @@ pub const State = struct {
     fn forgetStampWhileHeld(self: *State) void {
         if (!mcp_host.configHeld()) return;
         debug_trace.logf("mcp", "MCP config held reason=control_file_changed next_refresh=loads", .{});
-        self.host_config_stamp = null;
+        self.host_config_stamp = no_config_stamp;
     }
 
     pub const RefreshCheck = enum {
@@ -218,7 +224,7 @@ pub const State = struct {
         if (!requested and check == .requested) return false;
         // Read before the load, as in `loadHost`.
         const stamp = configStamp(alloc, home, workspace_root);
-        if (!requested) if (self.host_config_stamp) |last| if (last == stamp) return false;
+        if (!requested and self.host_config_stamp == stamp) return false;
         self.host_config_stamp = stamp;
         debug_trace.logf("mcp", "MCP config loaded again reason={s}", .{if (requested) "mcp_command" else "config_files_changed"});
         self.reloadHost(alloc, workspace_root, registry) catch |err| {
