@@ -976,8 +976,10 @@ class PgsoCorpusTests(unittest.TestCase):
         def cleanup_tmux(_environment, tmux_dir):
             tmux_dir.rmdir()
 
+        stderr = io.StringIO()
         with (
             mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux),
+            contextlib.redirect_stderr(stderr),
             self.assertRaises(CorpusRunError),
         ):
             run_behavior_corpus(
@@ -988,6 +990,10 @@ class PgsoCorpusTests(unittest.TestCase):
             )
 
         self.assertEqual(2, calls)
+        # The deep review of #4790: the behavior corpus path writes the same
+        # one retry line as the profile path, and the test kept it off the
+        # test run's own stderr.
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails\n", stderr.getvalue())
 
     def test_non_tmux_e2e_failure_is_not_retried(self) -> None:
         scenario = dataclasses_replace_test_file(
