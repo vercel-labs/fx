@@ -608,11 +608,10 @@ pub const TurnContext = struct {
                 const child_id = self.turn.child_id orelse return;
                 const context = self.turn.approval_note_context orelse return;
                 if (!note(context, child_id, self.turn.child_name orelse child_id, request.label)) {
-                    // Not `resolve` here: this observer runs under the worker's
-                    // mutex, which resolving takes again, so it would deadlock.
-                    // Withdrawing and failing clears the worker's request before
-                    // it waits, and `requestChildPermission` answers it with the
-                    // refusal the subagent reads.
+                    // Not `resolve` here: withdrawing and failing clears the
+                    // worker's request before it waits, and
+                    // `requestChildPermission` answers it with the refusal the
+                    // subagent reads.
                     self.note_failed = true;
                     if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;
