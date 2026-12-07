@@ -862,8 +862,8 @@ test "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes"
     });
 }
 
-test "every saved input of the checksum_hex fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").checksum_hex);
+test "every saved input of the checksum_hex fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").checksum_hex, checksum_max_bytes);
 }
 
 test "bytesToHex renders lowercase sha256 digest" {

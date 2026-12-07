@@ -6,6 +6,7 @@ const std = @import("std");
 const question_prompt = @import("../core/agent/question_prompt.zig");
 const wait_card = @import("../core/agent/wait_card.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const diagnostics = @import("../core/workspace/diagnostics.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -4681,7 +4682,7 @@ test "resized question cancellation keeps the footer in place through a repaint 
     try expectExactlyOneBlankRowBetween(&h, cancelled_row, footer_row);
     const footer_before_edit = h.shell.committed_frame_layout.footer_area;
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -4827,7 +4828,7 @@ fn checkQuestionCancelKeepsTranscriptInPlace(resize: QuestionCancelResize) !void
     try std.testing.expectEqualStrings(expected_screen, repainted_screen);
     try std.testing.expectEqual(footer_after_cancel, h.shell.committed_frame_layout.footer_area);
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -6939,7 +6940,6 @@ test "slash picker dismissal releases reserved picker rows" {
     try std.testing.expect(input.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -6985,7 +6985,6 @@ test "slash picker dismissal releases reserved picker rows" {
     try std.testing.expect(tall_input.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     tall.frame_redraw = true;
     try renderTestFooter(&tall, &tall_input, &tall_approval, &tall.frame_redraw);
@@ -7068,7 +7067,7 @@ test "a footer surface closed after transcript growth leaves the composer on the
     try h.flush();
 
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7151,7 +7150,7 @@ fn driveFooterCloseReset(h: *Harness, drop_states: bool) !FooterCloseBytes {
     };
     const states_before_close = keptPresentationStates(h);
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     try renderTestFooter(h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7248,7 +7247,7 @@ test "a footer close reset of a long transcript feeds its replay through the che
     try h.flush();
 
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     const fed_before = vt_emulator.test_fed_bytes;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -7304,7 +7303,7 @@ test "a footer close reset of a transcript with background colors leaves the sha
     try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(h.vt));
 
     const close_offset = try h.file.length(io_mod.getIo());
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7387,7 +7386,7 @@ test "a reprint skipped for an opening surface is paid by the first plain compos
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left));
     const opening_offset = try h.file.length(io_mod.getIo());
     h.footer_surface_opening = true;
     h.frame_redraw = true;
@@ -7471,7 +7470,7 @@ test "slash picker dismissal resolves transcript extent before layout convergenc
         try countGridOccurrences(&h, "ATOMIC_RENDER_LINE_081"),
     );
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7596,7 +7595,7 @@ test "footer reservation release and cleanup invalidation keep the held transcri
     try h.flush();
     const released_footer_top = h.shell.committed_frame_layout.footer_area.top;
 
-    try input.insertionState().insertByte(alloc, 'x', .clear);
+    try input.insertionState().insertByte(alloc, 'x');
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -11219,8 +11218,8 @@ test "a resumed history fill keeps its laws for fuzzed histories and steps" {
     });
 }
 
-test "the resumed history fill's saved inputs are slices" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").resumed_history_fill);
+test "every saved input of the resumed_history_fill fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").resumed_history_fill, resumed_history_fill_buffer_bytes);
 }
 
 /// The bytes one fuzzed fill reads in order; reads past the end give zeros.
@@ -11434,6 +11433,10 @@ fn dumpFillScreen(screen: *FillScrollback, live: *const FillLive) !void {
     }
 }
 
+/// The most bytes of an input that `fuzzResumedHistoryFill` reads. A saved input past it
+/// reads as empty.
+const resumed_history_fill_buffer_bytes = 512;
+
 /// One fuzzed resumed history fill over the real transcript runtime, as
 /// `tests/tla/flow_ledger/FlowLedger.tla` models it. The bytes pick the
 /// terminal's size, the byte budget of one history slice, and a history of
@@ -11462,7 +11465,7 @@ fn dumpFillScreen(screen: *FillScrollback, live: *const FillLive) !void {
 var plant_screen_top_flips = false;
 
 fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [resumed_history_fill_buffer_bytes]u8 = undefined;
     var in = FillBytes{ .bytes = buffer[0..smith.slice(&buffer)] };
     const alloc = std.testing.allocator;
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
@@ -11527,7 +11530,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
         }});
         switch (step) {
             3 => if (live.typed.items.len < @min(cols - 8, 24)) {
-                try input.insertionState().insertByte(alloc, 'k', .clear);
+                try input.insertionState().insertByte(alloc, 'k');
                 try live.typed.append(alloc, 'k');
                 typed = true;
             } else {
@@ -12179,7 +12182,7 @@ fn setupPickerClosePastToolFloor(
     try renderTestFooter(h, input, approval, &h.frame_redraw);
     try capturePhysicalFrame(h, probe);
 
-    _ = input.deletionState(null).delete(alloc, .character_left, .clear);
+    _ = input.deletionState(null).delete(alloc, .character_left);
     const group = types.ToolPresentationGroupId{ .turn_id = 99, .anchor_step_id = 1 };
     for (1..item_count + 1) |i| {
         var call_buf: [24]u8 = undefined;
@@ -12517,8 +12520,24 @@ const FillStepAt = struct {
     /// Esc's lines: "Cancelling…" lands as the replaceable last row, and
     /// "Cancelled" replaces it in place.
     cancel: enum { none, cancelling, cancelled } = .none,
+    /// Ctrl+O's full transcript opens (true) or closes (false) before the
+    /// step's cancel.
+    full_transcript: ?bool = null,
+    /// The anchor is invalidated, as a rewrite that cannot keep it does.
+    invalidate: bool = false,
     cut: ?PartialFrameSink = null,
 };
+
+/// Whether `h`'s stable anchor owes rows behind the live view that only the
+/// history replay writes.
+fn fillRowsOwedBehindView(h: *const Harness) bool {
+    return switch (h.shell.transcript_commit_state) {
+        .stable => |anchor| anchor.history_catchup_pending and
+            !anchor.normal_buffer_recovery_pending and
+            anchor.visual_offset > anchor.history_visual_offset,
+        .invalid, .recovering => false,
+    };
+}
 
 /// Runs a resumed fill with `steps`, frame by frame as fx's event loop does,
 /// and checks that it ends `.stable` with every row once, in order, and that
@@ -12567,11 +12586,19 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 try h.vt.resize(cols, 12);
                 try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, 12, 4), true);
             }
+            if (step.full_transcript) |open| h.shell.full_transcript.depth = if (open) .full else .inline_mode;
+            const owed_before = fillRowsOwedBehindView(&h);
             switch (step.cancel) {
                 .none => {},
                 .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics),
                 .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
             }
+            if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
+            // A change while the full transcript is open keeps the rows owed
+            // behind the view owed and takes no recovery, so the live view
+            // shows again once it closes (`tests/tla/flow_ledger/FlowLedger.tla`
+            // LiveShown, LiveReplace).
+            if (h.shell.fullTranscriptActive() and owed_before) try std.testing.expect(fillRowsOwedBehindView(&h));
             cut = step.cut;
         };
         if (!frame_due and !h.shell.render_requests.hasPending()) {
@@ -12792,6 +12819,57 @@ test "Esc's Cancelling row replaced in the middle of a resumed fill keeps every 
         .{ .frame = 2, .cancel = .cancelling },
         .{ .frame = 3, .cancel = .cancelled, .live_rows = 1 },
         .{ .frame = 4, .live_rows = 2 },
+    });
+}
+
+test "the /trace report shows that a rewrite kept the rows owed behind the view" {
+    // From #4724's review: a preserve and a reset each left a breadcrumb in
+    // the report, and the keep left none.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .cancel = .cancelled },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    const count = diagnostics.snapshotRenderEvents(&events);
+    var kept: usize = 0;
+    for (events[0..count]) |*event| {
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept);
+}
+
+test "Esc's Cancelled while the full transcript is open keeps every owed row and the live view" {
+    // From #4724's second review: with Ctrl+O open, the rewrite could not
+    // keep the anchor and deferred an invalidation that took a recovery, so
+    // after Ctrl+O closed, every frame of the fill painted old history over
+    // the live view.
+    // The rewrite keeps the anchor itself, as it does with the full
+    // transcript closed, and defers no invalidation.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .full_transcript = true, .cancel = .cancelled },
+        .{ .frame = 2, .full_transcript = false },
+    });
+    try expectFillSteps(&.{
+        .{ .frame = 2, .cancel = .cancelling },
+        .{ .frame = 3, .full_transcript = true, .cancel = .cancelled },
+        .{ .frame = 3, .full_transcript = false, .live_rows = 1 },
+        .{ .frame = 4, .live_rows = 2 },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    var kept: usize = 0;
+    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
+        if (event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")) kept += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), kept);
+    // An invalidation the full transcript defers keeps them owed the same way.
+    try expectFillSteps(&.{
+        .{ .frame = 2, .full_transcript = true, .invalidate = true },
+        .{ .frame = 2, .full_transcript = false },
     });
 }
 
@@ -13019,7 +13097,7 @@ test "a recovery whose transcript area shrinks after the cut still finishes" {
             errdefer std.debug.print("trigger={t} cut after {d} of {d} bytes\n", .{ trigger, cut.accepted, cut.offered });
             cuts += 1;
             if (draft) {
-                for (0..60) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
+                for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
             } else {
                 _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Read after the cut\n", .tool_status);
             }

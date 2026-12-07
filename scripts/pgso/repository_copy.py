@@ -214,7 +214,13 @@ def repository_copy(
     wanted = {}
     for relative, source in placed.items():
         wanted[placed_parts(relative)] = source
-        if not source.is_file() or source.stat().st_size == 0:
+        try:
+            missing = not source.is_file() or source.stat().st_size == 0
+        except OSError as error:
+            # A file in a folder without search permission, which is_file()
+            # raises for before Python 3.14, is an error that names it.
+            raise PgsoError(f"could not read the file to place at {relative}: {display(str(source))}: {error.strerror or error}") from error
+        if missing:
             raise PgsoError(f"the file to place at {relative} is missing or empty: {source}")
     require_committed(repo_root)
     commit = _head(repo_root)

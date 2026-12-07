@@ -68,7 +68,9 @@ pub fn composeHelpMenuRow(
 }
 
 fn buildLayout(projection: HelpMenuProjection, width: u16, max_rows: u16) Layout {
-    if (max_rows == 0) return .{};
+    // A menu with no columns draws nothing (`composeHelpMenuRow`), so it
+    // needs no rows.
+    if (max_rows == 0 or width == 0) return .{};
     const match_count = projection.filteredItemCount();
     const selected = if (match_count == 0) 0 else projection.selected_index % match_count;
     const show_header = max_rows > 2;
@@ -460,4 +462,13 @@ test "help menu packs more filters while preserving a far active filter in the V
     try std.testing.expect(std.mem.find(u8, text.items, "General") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "…") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "[Product]") != null);
+}
+
+test "a help menu with no columns needs no rows" {
+    // From #4683's review: the menu measured and reserved its rows at 0
+    // columns, though it draws none.
+    const projection: render_input.HelpMenuProjection = .{ .active = true, .registry = help_menu_test_registry, .selected_index = 0 };
+    try std.testing.expect(menuRowCount(projection, 40, 20) > 0);
+    try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, 20));
+    try std.testing.expectEqual(@as(u16, 1), visibleNavigationItemsForBudget(projection, 0, 20));
 }

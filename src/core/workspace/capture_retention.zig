@@ -1461,19 +1461,23 @@ test "capture retention reads back every ref line and usage it accepts on fuzzed
     });
 }
 
-test "every saved input of the capture_retention_parse fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").capture_retention_parse);
+test "every saved input of the capture_retention_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").capture_retention_parse, capture_retention_parse_buffer_bytes);
 }
 
 /// The clock `fuzzParse` reads usage against.
 const fuzz_now_ms: i64 = 1_800_000_000_000;
+
+/// The most bytes of an input that `fuzzParse` reads. A saved input past it
+/// reads as empty.
+const capture_retention_parse_buffer_bytes = 1024;
 
 fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [1024]u8 = undefined;
+    var buffer: [capture_retention_parse_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     // An accepted ref line written back the way git lists it reads the same.
     if (capture_store.parseRefLine(bytes)) |parsed| {

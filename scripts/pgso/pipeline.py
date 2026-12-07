@@ -385,7 +385,14 @@ def parse_llvm_function_name(line: str) -> str:
 
 
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
-    if not path.is_file() or path.stat().st_size == 0:
+    # Before Python 3.14, is_file() raises PermissionError for a file in a
+    # folder without search permission, and stat() can fail too: an error
+    # that names the file, not a traceback.
+    try:
+        missing = not path.is_file() or path.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
+    if missing:
         raise PgsoError(f"{label} is missing or empty: {path}")
 
 
@@ -861,9 +868,19 @@ def rewrite_sparse_constants(
         )
         exclude_path: pathlib.Path | None = None
         if no_merge_functions is not None:
-            if not no_merge_functions.is_file():
-                raise PgsoError(f"no-merge function list is missing: {no_merge_functions}")
-            if no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape").strip():
+            try:
+                if not no_merge_functions.is_file():
+                    raise PgsoError(f"no-merge function list is missing: {display(str(no_merge_functions))}")
+                listed = no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape")
+            except OSError as error:
+                # The same rule as the opt-size list in apply_profile: a list
+                # that cannot be read is an error that names it. is_file() is
+                # inside too: before Python 3.14 it raises PermissionError for
+                # a list in a folder without search permission.
+                raise PgsoError(
+                    f"could not read no-merge function list: {display(str(no_merge_functions))}: {error.strerror or error}"
+                ) from error
+            if listed.strip():
                 exclude_path = no_merge_functions
         run_checked(
             merge_similar_cold_argv(
@@ -1456,9 +1473,9 @@ def apply_profile(
     profile_use_input: pathlib.Path | None = None
     staged_opt_size: pathlib.Path | None = None
     if opt_size_functions is not None:
-        if not opt_size_functions.is_file():
-            raise PgsoError(f"opt-size function list is missing: {display(str(opt_size_functions))}")
         try:
+            if not opt_size_functions.is_file():
+                raise PgsoError(f"opt-size function list is missing: {display(str(opt_size_functions))}")
             listed = opt_size_functions.read_text(encoding="utf-8")
         except UnicodeDecodeError as error:
             # The same rule as ir_size.py's opt-size: a list that is not UTF-8
@@ -1468,8 +1485,9 @@ def apply_profile(
                 f"opt-size function list is not UTF-8: {display(str(opt_size_functions))}: {error}"
             ) from error
         except OSError as error:
-            # A list that exists but cannot be read, such as one without read
-            # permission, is an error that names the file too.
+            # A list that cannot be read, such as one without read permission
+            # or in a folder without search permission (is_file() raises
+            # there before Python 3.14), is an error that names the file too.
             raise PgsoError(
                 f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
             ) from error
