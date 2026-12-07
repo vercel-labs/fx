@@ -551,6 +551,12 @@ class UnreadablePathTests(unittest.TestCase):
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
         self.assertFalse((logs / "control-link.json").exists())
+        # The #4919 gate: a copy that logs/ refuses is a write, not a read.
+        copy = logs / "control-link.json"
+        refused = PermissionError(13, "Permission denied", str(copy))
+        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual(f"could not write seed control link copy: {copy}: Permission denied", str(raised.exception))
 
     def test_a_stray_link_in_the_shard_root_is_skipped(self) -> None:
         # The deep review of #4879: the root walk checked an entry's target
@@ -565,6 +571,16 @@ class UnreadablePathTests(unittest.TestCase):
         os.symlink(self.root / "loop-a", self.root / "loop-b")
         os.symlink(self.root / "gone", self.root / "dangling")
         self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # The #4919 gate: a root manifest.json that is a loop was the same
+        # kind of stray link, but its check raised before any skip.
+        os.symlink(self.root / "manifest.json", self.root / "manifest.json")
+        self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # A root manifest.json that links to a file still counts, as it did.
+        linked = self.root / "linked-root"
+        linked.mkdir()
+        (linked / "real.json").write_text("{}", encoding="utf-8")
+        os.symlink(linked / "real.json", linked / "manifest.json")
+        self.assertEqual((linked / "manifest.json",), distributed._artifact_document_paths(linked))
 
     def test_a_locked_folder_in_the_shard_root_is_named(self) -> None:
         import os

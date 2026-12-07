@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import argparse
+import errno
 import json
 import os
 import pathlib
@@ -439,12 +440,16 @@ def _copy_seed_control_link(seed_logs: pathlib.Path, logs: pathlib.Path) -> None
     """Linux links the candidate by replaying the seed control's link, which
     names the seed's C runtime and libc by path and checks their hashes. A
     seed with no record has none to copy; a record that cannot be checked or
-    copied, such as one without read permission, is an error that names it."""
+    read, such as one without read permission, is an error that names it, and
+    so is a copy that cannot be written to `logs`."""
     control_link = seed_logs / "control-link.json"
+    copy = logs / control_link.name
     try:
         if checked_is_file(control_link):
-            shutil.copy2(control_link, logs / control_link.name)
+            shutil.copy2(control_link, copy)
     except OSError as error:
+        if error.filename is not None and pathlib.Path(os.fsdecode(error.filename)) == copy:
+            raise PgsoError(f"could not write seed control link copy: {path_error(copy, error)}") from error
         raise PgsoError(f"could not read seed control link record: {path_error(control_link, error)}") from error
 
 
@@ -815,6 +820,19 @@ def _documents_in(directory: pathlib.Path, filename: str) -> tuple[pathlib.Path,
     return tuple(found)
 
 
+def _root_document(direct: pathlib.Path) -> bool:
+    """Whether the shard root holds its own document. A link to a file counts,
+    as it did with `is_file()`; a link that loops, like a dangling one, is a
+    stray link and not a document, not an error (`checked_is_file` raises for
+    it). Any other failure, such as a locked folder, raises."""
+    try:
+        return checked_is_file(direct)
+    except OSError as error:
+        if error.errno == errno.ELOOP and direct.is_symlink():
+            return False
+        raise
+
+
 def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
     # Every check here raises for a folder it cannot search (`checked_is_dir`),
     # so a shard is not called missing or dropped for it on Python 3.14.
@@ -840,7 +858,7 @@ def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathli
             selected[name] = attempt, entry
 
     direct = root / filename
-    paths = [direct] if checked_is_file(direct) else []
+    paths = [direct] if _root_document(direct) else []
     for attempt, directory in selected.values():
         if attempt and (directory.is_symlink() or not checked_is_dir(directory)):
             raise PgsoError(f"unsafe artifact directory: {directory}")
