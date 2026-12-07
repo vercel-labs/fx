@@ -344,6 +344,7 @@ test {
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
+    _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/mcp_host/dropped_tools.zig");
     _ = @import("core/mcp_host/host.zig");
     _ = @import("core/mcp_host/idle_control.zig");

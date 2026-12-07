@@ -626,6 +626,16 @@ pub const Server = struct {
         return r.auth.revocationAnswer();
     }
 
+    /// Why the login was lost, in the words an `auth_required` gives: the
+    /// refresh the token endpoint refused, else the 401 that refused the
+    /// token. Nothing for a stdio server, or a login dropped for no refusal,
+    /// as by a sign-out.
+    pub fn lostLogin(r: *const Server) @FieldType(Event, "auth_required") {
+        if (r.stdio) return .{ .step_up = false };
+        const refused = r.auth.lastRefusal();
+        return .{ .step_up = false, .refused = refused, .rejected = if (refused != null) null else r.auth.rejection() };
+    }
+
     /// Writes the sign-in credential for the host to keep securely,
     /// and pass back as `auth.saved`; false when there is none to keep.
     pub fn saveCredential(r: *const Server, w: *std.Io.Writer) std.Io.Writer.Error!bool {
