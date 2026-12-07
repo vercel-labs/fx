@@ -106,6 +106,9 @@ pub const RenderRequestState = struct {
     frame_admission_block_depth: usize = 0,
     resize_dirty: bool = false,
     resize_apply_after_ms: i64 = 0,
+    /// A light frame drew a resize and its settled reflow is owed, until
+    /// the reset that carries it is requested. Whether that reset is still
+    /// queued is `resize_runtime.settledResetQueued`, not this flag.
     pending_settled_width_reflow: bool = false,
     committed_animation_phase: i16 = -8,
     animation_next_deadline_ms: i64 = 0,
@@ -217,6 +220,14 @@ pub const RenderRequestState = struct {
     }
 
     pub fn acknowledgeSettledResizeCommit(self: *RenderRequestState) void {
+        self.pending_settled_width_reflow = false;
+    }
+
+    /// The terminal reset that carries the settled width reflow is
+    /// requested: the reflow is no longer owed, and its reset commits on its
+    /// own (`resize_runtime.acknowledgeFrameCommit`). One resize requests one
+    /// reset, even while the frames that would commit it are cut.
+    pub fn handSettledReflowToReset(self: *RenderRequestState) void {
         self.pending_settled_width_reflow = false;
     }
 

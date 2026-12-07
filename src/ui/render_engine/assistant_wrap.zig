@@ -990,7 +990,7 @@ const OrphanWrap = struct {
     /// The column where the new row goes on.
     col: u16,
     moves_word: bool,
-    /// The new row starts with the space that did not fit.
+    /// The new row keeps the space that did not fit.
     keeps_space: bool,
     /// The source byte the new row starts at when it keeps the space.
     source_end: usize,

@@ -2037,7 +2037,7 @@ fn callTtyRun(
             else => return runtimeFailure(ctx, error.InvalidTerminalResult),
         },
     };
-    if (bridge_registration) |registration| if (ctx.terminal_client) |client| {
+    if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (ctx.terminal_client) |client| {
         end_notice_attached = client.attachEndNotice(started.session.session_id, terminalEndNotice(registration));
     };
     // The terminal stays hidden from the other calls of this process until

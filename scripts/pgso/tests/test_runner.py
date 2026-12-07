@@ -347,6 +347,44 @@ class PgsoRunnerTests(unittest.TestCase):
             )
             self.assertIn("heartbeat.json", output)
 
+    def test_progress_lines_show_the_command_and_its_log_path_escaped(self) -> None:
+        # The gate of #4661: the command and the log path, which can come from
+        # TMPDIR, reached the progress lines raw.
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp) / "logs\x1b]0;t\x07"
+            root.mkdir()
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                run_checked(
+                    [sys.executable, "-c", "pass", "a\x1b[2J\u202e\rb"],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    timeout_s=5,
+                    log_path=root / "run.json",
+                )
+            output = stdout.getvalue()
+            started = next(line for line in output.splitlines() if line.startswith("[pgso] command started"))
+            self.assertIn("a\\x1b[2J\\u202e\\x0db", started)
+            self.assertIn("logs\\x1b]0;t\\x07/run.json", started)
+            for raw in ("\x1b", "\x07", "\r", "\u202e"):
+                self.assertNotIn(raw, output)
+
+    def test_a_progress_message_keeps_its_line_breaks_and_escaped_text(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            runner.emit_progress("error: first\n\tsecond \\x1b already escaped \x1b[2J")
+        self.assertEqual("[pgso] error: first\n       \tsecond \\x1b already escaped \\x1b[2J\n", stdout.getvalue())
+
+    def test_a_line_break_in_a_progress_message_cannot_start_a_progress_entry(self) -> None:
+        # The gate of #4687: a line feed in outside text started a new line
+        # that could read as the pipeline's own "[pgso]" entry.
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            runner.emit_progress("command started: /tmp/a\n[pgso] command passed in 0.001s: fake")
+        lines = stdout.getvalue().splitlines()
+        self.assertEqual(["[pgso] command started: /tmp/a", "       [pgso] command passed in 0.001s: fake"], lines)
+        self.assertEqual(1, sum(line.startswith("[pgso]") for line in lines))
+
     def test_success_streams_command_lifecycle_and_child_output(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
@@ -754,6 +792,40 @@ class PgsoRunnerTests(unittest.TestCase):
             log = json.loads(log_path.read_text())
             self.assertEqual("timed_out", log["status"])
             self.assertIn("started\n", log["stdout"])
+
+
+# An error of several lines that holds outside text, as git's or a tool's
+# stderr can: its line breaks and tab must stay, everything else is escaped.
+HOSTILE = "git status failed: fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\x1b[2J\r\u009b2J \udcff"
+SHOWN = "git status failed: fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\\x1b[2J\\x0d\\x9b2J \\xff"
+
+
+class ErrorTextTests(unittest.TestCase):
+    """How PGSO prints a PgsoError: escaped, with its line breaks and tabs
+    kept (the deep review of #4620)."""
+
+    def test_display_text_keeps_line_breaks_and_tabs_and_escapes_the_rest(self) -> None:
+        self.assertEqual(SHOWN, runner.display_text(HOSTILE))
+        self.assertEqual("plain caf\u00e9 \u6f22\u5b57", runner.display_text("plain caf\u00e9 \u6f22\u5b57"))
+        SHOWN.encode("utf-8")
+
+    def test_the_pgso_command_prints_an_error_escaped_with_its_lines(self) -> None:
+        from scripts.pgso import __main__ as pgso_main
+
+        stderr = io.StringIO()
+        with mock.patch.object(pgso_main, "parse_args", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stderr(stderr):
+            self.assertEqual(1, pgso_main.main([]))
+        self.assertEqual(f"PGSO failed: {SHOWN}\n", stderr.getvalue())
+
+    def test_the_addon_command_prints_an_error_escaped(self) -> None:
+        from scripts.pgso import addon
+
+        stdout = io.StringIO()
+        with mock.patch.object(addon, "_parser") as parser, mock.patch.object(addon, "_run_command", side_effect=PgsoError(HOSTILE)), contextlib.redirect_stdout(stdout):
+            parser.return_value.parse_args.return_value = mock.Mock()
+            self.assertEqual(1, addon.main([]))
+        indented = SHOWN.replace("\n", "\n       ")
+        self.assertEqual(f"[pgso] error: {indented}\n", stdout.getvalue())
 
 
 if __name__ == "__main__":

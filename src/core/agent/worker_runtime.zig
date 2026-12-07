@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -106,8 +107,7 @@ pub const AgentTurnSettings = struct {
 
     /// Frees the lists of a copy from `clone` or `forChild`.
     pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
-        for (self.provider_order) |slug| if (slug.len > 0) alloc.free(slug);
-        if (self.provider_order.len > 0) alloc.free(self.provider_order);
+        provider_order.free(alloc, self.provider_order);
         if (self.review_model.len > 0) alloc.free(self.review_model);
         self.provider_order = &.{};
         self.review_model = "";
@@ -166,6 +166,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "durable_provider_model", .reason = "the model a session keeps with a --provider flag" },
     .{ .field = "seed_provider", .reason = "the provider a new session starts with" },
     .{ .field = "seed_model", .reason = "the model a new session starts with" },
+    .{ .field = "settings_models", .reason = "the settings' model for each provider, which a resume that saved no model chooses from" },
+    .{ .field = "default_model", .reason = "fx's own AI Gateway model, for the same choice" },
     .{ .field = "seed_effort", .reason = "the effort a new session saves, before the run's own values" },
     .{ .field = "seed_fast_mode", .reason = "the Fast a new session saves, before the run's own values" },
     .{ .field = "seed_ultrafast_mode", .reason = "the Ultrafast a new session saves, before the run's own values" },

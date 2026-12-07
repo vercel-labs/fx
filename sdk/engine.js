@@ -6,6 +6,7 @@ import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
 import { googleApiKeySpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
+import { hostFetch as credentialedFetch } from "./oauth.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
 import { toolObservation } from "./tool-observation.js";
 
@@ -633,7 +634,7 @@ export async function listModels(options = {}) {
   const apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, true);
   const fetchModels = options.fetch ?? globalThis.fetch?.bind(globalThis);
   if (typeof fetchModels !== "function") throw new TypeError("fetch is unavailable");
-  const response = await fetchModels("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
+  const response = await credentialedFetch(fetchModels)("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
     method: "GET",
     headers: { authorization: `Bearer ${apiKey}` },
   });
@@ -1492,7 +1493,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       : options.customProvider && options.credentials
         ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
         : null;
-  const transportFetch = async (input, init = {}) => {
+  // The engine's requests carry its credential, such as AI Gateway's key in
+  // Authorization, and a 307 or 308 would send their body on. None follows a
+  // redirect: the core takes the 3xx as a refused request, and a browser's
+  // opaque redirect, status 0, as a failed one.
+  const transportFetch = async (input, sent = {}) => {
+    const init = { ...sent, redirect: "manual" };
     const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
     let endpoint = String(input?.url ?? input);
     let path = null;

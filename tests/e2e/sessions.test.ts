@@ -2916,6 +2916,44 @@ test("a whole session with turn lines and no message lists at its created time (
   }
 }, TIMEOUT * 2);
 
+test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (R3.1)", async () => {
+  const fixture = createFixture("fx-v2-turn-top-");
+  const gateway = replyToLatest([["First ask.", "First answer."], ["Next ask.", "Next answer."]]);
+  try {
+    expect((await ask(fixture, gateway, ["First ask."])).code).toBe(0);
+    const id = onlySessionId(fixture.home);
+    const maxTurn = "18446744073709551614";
+    const kept = logLines(fixture.home, id).filter((line: any) => line.kind !== "snapshot");
+    const last = kept.at(-1)!.seq;
+    const ts = kept.at(-1)!.ts + 1;
+    // A snapshot that says the last turn is the largest number a reader accepts.
+    rebuildLog(fixture.home, id, (line) => line.seq !== last ? line : [
+      line,
+      { v: 1, seq: 0, ts, kind: "snapshot", covers_seq: 0, state: "STATE", compaction_offset: null },
+    ]);
+    const path = join(sessionDir(fixture.home, id), "log.jsonl");
+    // JSON numbers past 2^53 lose precision in JS, so the state is written as text.
+    const lines = readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
+    const snapshotAt = lines.findIndex((line) => line.includes('"kind":"snapshot"'));
+    const head = lines[snapshotAt]!.replace(/,"crc":"[0-9a-f]{8}"}$/, "")
+      .replace('"covers_seq":0', `"covers_seq":${snapshotAt}`)
+      .replace('"state":"STATE"', `"state":{"open_turn":null,"last_turn":${maxTurn},"committed":1,"interrupted":0,"continued":0,"last_interrupted":null,"children":[],"last_compaction_seq":null,"compaction_offset":null}`);
+    lines[snapshotAt] = `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}`;
+    writeFileSync(path, lines.join("\n") + "\n");
+
+    const first = await ask(fixture, gateway, ["--resume", id, "Next ask."]);
+    expect(first.signal).toBeNull();
+    expect(readFileSync(path, "utf8")).not.toContain('"turn":18446744073709551615');
+    // The log still reads: a second resume meets the same full log, not damage.
+    const second = await ask(fixture, gateway, ["--resume", id, "Next ask."]);
+    expect(second.signal).toBeNull();
+    expect(second.stdout).not.toContain("InvalidSessionFormat");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test.skipIf(!tmuxAvailable())("-c stays on the session the app worked in after it opens a newer fx ask session without a turn (D104)", async () => {
   const fixture = createFixture("fx-v2-continue-worked-");
   const gateway = replyToLatest([["Work in the app.", "APP_WORKED"], ["Work in ask.", "ASK_WORKED"]]);

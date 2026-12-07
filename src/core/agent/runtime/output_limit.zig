@@ -79,7 +79,9 @@ pub fn droppedToolCall(output_tokens: ?u64, reasoning_tokens: ?u64, streamed_tex
     const output = output_tokens orelse return false;
     const reasoning = reasoning_tokens orelse return false;
     if (reasoning >= output) return false;
-    return output - reasoning >= @as(u64, streamed_text_bytes) + min_dropped_call_tokens;
+    const unseen = output - reasoning;
+    if (unseen < min_dropped_call_tokens) return false;
+    return unseen - min_dropped_call_tokens >= @as(u64, streamed_text_bytes);
 }
 
 test "a cut reply runs its complete calls, asks for smaller steps or the rest, and ends on the third in a row" {
@@ -128,6 +130,12 @@ test "a cut reply whose output never arrived dropped a tool call" {
         .{ .output = 32_768, .reasoning = null, .text_bytes = 0, .expected = false },
         .{ .output = null, .reasoning = 100, .text_bytes = 0, .expected = false },
         .{ .output = 100, .reasoning = 200, .text_bytes = 0, .expected = false },
+        .{ .output = 2_024, .reasoning = 0, .text_bytes = 1_000, .expected = true },
+        .{ .output = 2_023, .reasoning = 0, .text_bytes = 1_000, .expected = false },
+        .{ .output = 1_024, .reasoning = 0, .text_bytes = 0, .expected = true },
+        .{ .output = 1_023, .reasoning = 0, .text_bytes = 0, .expected = false },
+        .{ .output = std.math.maxInt(usize), .reasoning = 0, .text_bytes = std.math.maxInt(usize), .expected = false },
+        .{ .output = std.math.maxInt(u64), .reasoning = 0, .text_bytes = 0, .expected = true },
     };
     for (cases) |case| try std.testing.expectEqual(case.expected, droppedToolCall(case.output, case.reasoning, case.text_bytes));
 }

@@ -1413,9 +1413,15 @@ fn finishFork(store: *Store, alloc: Allocator, source: []const u8, copy: sm.Sess
 /// The turn a fork at the source's current state keeps: the last turn that
 /// ended. An open turn ends the one before it, so 0 means before the first.
 fn latestForkTurn(state: sm.State) u64 {
-    if (state.committed + state.interrupted == 0) return 0;
+    if (state.committed == 0 and state.interrupted == 0) return 0;
     if (state.open_turn) |open| return if (open > 0) open - 1 else 0;
     return state.last_turn;
+}
+
+test "the latest fork turn reads counts at the top of the range without crashing (R3.1)" {
+    const max = std.math.maxInt(u64);
+    try testing.expectEqual(@as(u64, 5), latestForkTurn(.{ .committed = max, .interrupted = 1, .last_turn = 5 }));
+    try testing.expectEqual(@as(u64, 0), latestForkTurn(.{}));
 }
 
 /// The fork's workspace: the source's own when it saved a non-empty one,
@@ -4501,7 +4507,7 @@ pub const Session = struct {
     /// A turn started on disk for `opener`; it holds that capture token's
     /// starts (`appendHeldStarts`).
     fn startedTurn(self: *Session, opener: u64) void {
-        self.last_turn += 1;
+        self.last_turn +|= 1;
         self.turn_open = true;
         self.turn_closing_marked = false;
         self.turn_cancel_marked = false;
@@ -4898,6 +4904,15 @@ pub const Session = struct {
         var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
         defer state.deinit(self.store.manager.gpa);
         return childrenOf(alloc, &state);
+    }
+
+    /// The preferences this session had at the end of the turn before
+    /// `before_turn`, a `ForkPoint.turn`: the ones `fork` copies. Caller owns.
+    pub fn forkPreferences(self: *Session, alloc: Allocator, before_turn: u64) !session_codec.DurableSessionPreferences {
+        if (before_turn == 0) return error.InvalidForkPoint;
+        var state = try self.store.manager.stateAt(self.id(), .{ .turn = before_turn - 1 });
+        defer state.deinit(self.store.manager.gpa);
+        return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
 
     fn childrenOf(alloc: Allocator, state: *const sm.State) ![]Child {
@@ -9989,6 +10004,19 @@ test "preferences round trip through v1's decoder" {
     var decoded_off = try decodePreferences(testing.allocator, off);
     defer decoded_off.deinit(testing.allocator);
     try testing.expect(!decoded_off.ultrafast_mode);
+}
+
+test "a session with no model saves its provider and the no-model id in the line a released fx reads" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    // The exact `prefs` line: a model id that fx v0.0.18 accepts, so it
+    // opens the session in fx ask, `fx session <id>` and the terminal.
+    const raw = try encodePreferences(arena.allocator(), .{ .provider = .codex, .model = @constCast(session_codec.no_model), .effort = .auto, .fast_mode = false }, null);
+    try testing.expectEqualStrings("{\"provider\":\"codex\",\"model\":\"(no model selected)\",\"effort\":\"auto\",\"fast_mode\":false}", raw);
+    var decoded = try decodePreferences(testing.allocator, raw);
+    defer decoded.deinit(testing.allocator);
+    try testing.expectEqual(model_provider.ProviderId.codex, decoded.provider);
+    try testing.expect(session_codec.isNoModel(decoded.model));
 }
 
 /// A HOME in a temp folder with an adapter store over it.

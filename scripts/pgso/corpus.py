@@ -17,7 +17,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked, show, show_result
+from scripts.pgso.runner import CommandResult, display_text, hermetic_environment, run_checked, show, show_result
+from scripts.zig_imports import display
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -313,7 +314,7 @@ def load_corpus(
         raise PgsoError(f"corpus manifest does not exist: {path}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error
     root = path.parents[2] if repo_root is None else repo_root.resolve()
     document = _mapping(payload, "corpus manifest")
@@ -725,7 +726,7 @@ def _run_scenarios(
                             show(
                                 sys.stderr,
                                 f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {scenario.name}\n",
+                                f"after isolated state reset: {display(scenario.name)}\n",
                             )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
@@ -892,17 +893,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--list", action="store_true")
     arguments = parser.parse_args(argv)
-    corpus = load_corpus(arguments.manifest)
     if not arguments.list:
         parser.error("only --list is supported by this module")
-    lines = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
-    lines += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
-    lines.append("intentional exclusions:")
-    lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
     try:
+        # A manifest that is missing or wrong is an error that names
+        # outside text, such as its path, not a traceback (the gate of #4639).
+        corpus = load_corpus(arguments.manifest)
+        lines = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
+        lines += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+        lines.append("intentional exclusions:")
+        lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))
     except PgsoError as error:
-        show(sys.stderr, f"{error}\n")
+        show(sys.stderr, f"{display_text(str(error))}\n")
         return 1
     return 0
 

@@ -18,7 +18,8 @@ or a byte that is not UTF-8 is matched and shown whole.
 The check reads every Zig file git lists for a rule, tracked or untracked but
 not ignored: for a front door, every one in the repository outside the
 module. It prints each finding with every byte that could drive a terminal
-written as \\xNN, and exits 1 when a rule finds any, or 2 when it cannot read
+written as \\xNN, and each character that changes the layout around it as
+\\uNNNN, and exits 1 when a rule finds any, or 2 when it cannot read
 a file or git, when Zig cannot parse a file or rejects one of its import
 paths, when a folder or a file a rule names is not in the tree, or when an
 import path holds a NUL byte.
@@ -128,7 +129,11 @@ class Scan:
     file that `view` names, as Zig's tokenizer reads it: "code", outside
     comments and strings; "strings", its strings alone; "code_and_strings",
     all but its comments; or "text", every byte. The files and folders
-    `allowed`, each of which must be in the tree, may hold them."""
+    `allowed`, each of which must be in the tree, may hold them, and so may
+    each top-level declaration that `allowed_in` names with its file, which
+    must be in the tree too. With `multiline`, a pattern matches across line
+    breaks, as `\\s` does, so a chain that zig fmt splits over lines is still
+    one match, found on the line it starts on."""
 
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
@@ -138,6 +143,8 @@ class Scan:
     globals: bool = False
     allowed: tuple[str, ...] = ()
     outside_tests: bool = False
+    allowed_in: tuple[tuple[str, str], ...] = ()
+    multiline: bool = False
 
 
 @dataclass(frozen=True)
@@ -295,6 +302,60 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/napi_core_main.zig", "createRuntime"),
     ("src/tools/web/http_fetch.zig", "start"),
     ("src/usage/usage.zig", "maybeStartLocked"),
+)
+
+
+# A store's own file, field, or case that only src/core/session/ may name
+# (`session_sink.zig`): src/acp reaches a session's store through the sink,
+# never past it. A journal's file and its handle: `libfx_journal`,
+# `libfxJournal`, `Journaled`, and the sink's journal case, read, matched, or
+# built: a `.journal` field read after a name, `)`, `]`, `.*` or `.?`,
+# however the sink was named first (`sink.journal`, `store.journal`,
+# `ptr.*.journal`, `maybe.?.journal`, `.journal.log`), a `.journal =>` prong,
+# a `.journal = .{` literal, the case's name as a string, which `@field` takes
+# (`"journal"`), and a switch over the sink itself, whose `inline else` takes
+# any case. No site may keep any of these.
+SESSION_JOURNAL_NAMES = (
+    r"\blibfx_?[jJ]ournal\b",
+    r"\bJournaled\b",
+    r"(?<=[\w)\]*?])\s*\.\s*journal\b(?!\s*\()",
+    r"\.\s*journal\s*\.\s*log\b",
+    r"\.journal\s*=>",
+    r"\.journal\s*=\s*\.\{",
+    r"@field\s*\([^,]*,\s*\"(?:journal|v2)\"",
+    r"(?<!\\)\"journal\"",
+    r"\bswitch\s*\([^()]*\bsink\s*\)",
+)
+
+# The snapshot store's file and its fields on the session:
+# `js_host_session_store`, `.wasm_state`, `.wasm_revision`, and `@field` of
+# them. Until sink PR 3b, the sites on the list below may keep them.
+SESSION_SNAPSHOT_NAMES = (
+    r"\bjs_host_session_store\b",
+    r"\.\s*wasm_(?:state|revision)\b",
+    r"@field\s*\([^,]*,\s*\"(?:wasm_state|wasm_revision)\"",
+)
+
+# The top-level declarations of src/acp that still reach the snapshot store
+# themselves. Sink PR 3b puts that store behind the sink and empties this
+# list; until then it may only shrink (scripts/tests/test_check_boundaries.py
+# SessionStoreTests).
+SESSION_STORE_SITES_BEFORE: tuple[tuple[str, str], ...] = (
+    ("src/acp/prompt.zig", "handlePromptWithInputId"),
+    ("src/acp/prompt.zig", "persistAcpHistoryTurn"),
+    ("src/acp/prompt.zig", "commitContextCompaction"),
+    ("src/acp/server.zig", "ActiveSessionState"),
+    ("src/acp/server.zig", "destroyActiveSession"),
+    ("src/acp/server.zig", "storeSessionUltrafast"),
+    ("src/acp/server.zig", "storeSessionFast"),
+    ("src/acp/sessions.zig", "js_host_session_store"),
+    ("src/acp/sessions.zig", "handleNewWasmSession"),
+    ("src/acp/sessions.zig", "commitWasmSessionLocked"),
+    ("src/acp/sessions.zig", "commitWasmUltrafastPreference"),
+    ("src/acp/sessions.zig", "handleLoadWasmSession"),
+    ("src/acp/sessions.zig", "handleListWasmSessions"),
+    ("src/acp/sessions.zig", "handleRemoveWasmSession"),
+    ("src/acp/sessions.zig", "sendActiveSessionInfoUpdate"),
 )
 
 
@@ -561,6 +622,37 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "Only src/core/tooling/toolbox.zig compares a name with the toolbox tool's; ask toolbox.isCall or toolbox.isAdvertised, which a build without toolbox answers too:",
         ),
     ),
+    "session-store": (
+        NoReach(
+            "src/acp",
+            ("src/core/session/libfx_journal.zig",),
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
+            "here holds a journal, and every fact a session keeps names its barrier once (RULES.md R6.6). Call the sink:",
+            (),
+            "",
+        ),
+        Scan(
+            "src/acp",
+            SESSION_JOURNAL_NAMES,
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no journal's "
+            "file, handle, or case here, so no code holds a journal or appends to one past the sink (RULES.md R6.6). "
+            "Call the sink:",
+            view="code_and_strings",
+            outside_tests=True,
+            multiline=True,
+        ),
+        Scan(
+            "src/acp",
+            SESSION_SNAPSHOT_NAMES,
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no snapshot "
+            "store's file or field here, so no code writes a snapshot past the sink (RULES.md R6.6). Call the sink. "
+            "The snapshot store's sites in the rule's list move behind the sink in sink PR 3b:",
+            view="code_and_strings",
+            outside_tests=True,
+            allowed_in=SESSION_STORE_SITES_BEFORE,
+            multiline=True,
+        ),
+    ),
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
@@ -577,6 +669,27 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             # worker that runs no thread.
             outside_tests=True,
             allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+        Scan(
+            "src",
+            # The same field named by a string: @field(worker, "agent_turn_settings").
+            (r"@field\([^)]*\bagent_turn_settings\b",),
+            "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
+            "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
+            "turnSettingsCopy, or a syncQueuedPrompt setter:",
+            outside_tests=True,
+            view="code_and_strings",
+            allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+    ),
+    "capability-resolver": (
+        Scan(
+            "src",
+            (r"\b\w*resolver\.state\b",),
+            "Only CapabilityResolver reads its own state. Ask it whether the catalog answered with answered(), the one "
+            "rule for every check that depends on the catalog, or for the models it lists with catalogEntries():",
+            until_test=False,
+            allowed=("src/core/gateway/gateway_provider.zig",),
         ),
     ),
 }
@@ -828,6 +941,8 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     sources = tree.sources(rule.sources)
     for place in rule.allowed:
         tree.need(place, folder=not place.endswith(".zig"))
+    for path, _name in rule.allowed_in:
+        tree.need(path)
     sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
     code = rule.view in ("code", "code_and_strings")
     strings = rule.view in ("strings", "code_and_strings")
@@ -840,12 +955,19 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         # Above the tests is every byte before the first top-level test, so
         # code on its line before it counts too.
         end = facts.tests_start if rule.until_test and not rule.outside_tests and facts.tests_start is not None else len(searched)
-        above = zig_text.lines(zig_text.decode(searched[:end]))
-        hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
+        if rule.multiline:
+            joined = zig_text.decode(searched[:end])
+            hits = {joined.count("\n", 0, match.start()) + 1 for pattern in patterns for match in pattern.finditer(joined)}
+        else:
+            above = zig_text.lines(zig_text.decode(searched[:end]))
+            hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.outside_tests:
             hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
         if rule.globals:
             hits |= {line for line, start in facts.globals if start < end}
+        if rule.allowed_in:
+            listed = [(first, last) for first, last, is_test, _reach, name in facts.decls if not is_test and (source, name) in rule.allowed_in]
+            hits = {number for number in hits if not any(first <= number <= last for first, last in listed)}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
 

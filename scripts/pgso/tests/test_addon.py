@@ -431,6 +431,45 @@ class RepositoryCopyTests(unittest.TestCase):
     """A candidate runs from a snapshot of the repository's HEAD; the
     repository's own installed addon is never touched (scripts/pgso/README.md)."""
 
+    def test_a_changed_tracked_name_is_shown_escaped(self) -> None:
+        # The deep review of #4620: a tracked file name is outside text, and
+        # it reached the error raw, a control sequence or a line break too.
+        status = b" M evil\x1b[2J.txt\0R  new\xff.txt\0old\nname.txt\0"
+        done = subprocess.CompletedProcess(["git"], 0, status, b"")
+        with mock.patch.object(repository_copy_module.child_process, "run", return_value=done):
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy_module.require_committed(pathlib.Path("/repo"))
+        self.assertEqual(
+            "tracked files have changes that are not committed: evil\\x1b[2J.txt, new\\xff.txt, old\\x0aname.txt; "
+            "commit or stash them; the pipeline runs on HEAD",
+            str(raised.exception),
+        )
+
+    def test_the_snapshot_folder_and_a_removal_error_are_shown_escaped(self) -> None:
+        # The deep review of #4639: the folder comes from TMPDIR and the error
+        # from the system, and both reached the progress line raw.
+        folder = self.root / "fx-pgso-x\x1b[2J\u202e"
+        folder.mkdir()
+        shown: list[str] = []
+        with (
+            mock.patch.object(repository_copy_module, "require_committed"),
+            mock.patch.object(repository_copy_module, "_head", return_value="abc123"),
+            mock.patch.object(repository_copy_module, "_extract"),
+            mock.patch.object(repository_copy_module.tempfile, "mkdtemp", return_value=str(folder)),
+            mock.patch.object(repository_copy_module.shutil, "rmtree", side_effect=OSError("busy \x1b]0;t\x07")),
+            mock.patch.object(repository_copy_module, "emit_progress", side_effect=shown.append),
+        ):
+            with repository_copy(self.root, "control", {}):
+                pass
+        escaped = str(folder).replace("\x1b", "\\x1b").replace("\u202e", "\\u202e")
+        self.assertEqual(
+            [
+                f"control: running from a snapshot of abc123 at {escaped}",
+                f"could not remove the repository snapshot {escaped}: busy \\x1b]0;t\\x07",
+            ],
+            shown,
+        )
+
     def test_a_git_archive_failure_shows_git_s_message_escaped(self) -> None:
         # The gate of #4618: the message went to the terminal raw.
         folder = self.root / "snapshot"

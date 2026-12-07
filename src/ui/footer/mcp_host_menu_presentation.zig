@@ -201,8 +201,13 @@ const ServerScreen = struct {
 /// Test builds only: how many times `Projection.addressRows` wrapped an address.
 var test_address_builds: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
+/// The indent of each row of the waiting address.
+const address_indent: usize = 4;
+
+/// The columns the waiting address is wrapped to: the row after its indent,
+/// and never fewer than 16.
 fn addressWidth(width: u16) usize {
-    return @max(@as(usize, width) -| 4, 16);
+    return @max(@as(usize, width) -| address_indent, 16);
 }
 
 /// The waiting address as a row draws it (`drawnText`), cut to
@@ -570,7 +575,12 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         const piece = s.address[after - 2];
         var row: Row = .empty;
         errdefer row.deinit(alloc);
-        try row.appendSlice(alloc, "    ");
+        try row.appendNTimes(alloc, ' ', @min(address_indent, width));
+        // Below 20 columns a piece keeps its 16 columns, wider than the row
+        // after its indent, so the row cuts it with "…", as an approval's
+        // line is cut (`drawnRow`).
+        const room = @as(usize, width) -| address_indent;
+        if (room == 0) return row;
         // One link on every row of it, so a click on any opens the whole
         // address; one the screen can't link is shown unlinked.
         const linked = linksAddress(url);
@@ -579,7 +589,11 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
             try row.appendSlice(alloc, url);
             try row.appendSlice(alloc, "\x1b\\\x1b[4m");
         }
-        try row_text.appendTerminalSafeSingleLine(alloc, &row, piece, addressWidth(width));
+        // The piece is drawn text already (`drawnAddress`), wrapped to the
+        // row, so it is drawn as it is: encoding it again as untrusted text
+        // would cut it at that encoder's byte limit, which a piece that fits
+        // its columns can pass with zero-width marks.
+        try row_text.appendSingleLineEllipsized(alloc, &row, piece, @min(room, addressWidth(width)));
         if (linked) try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
         return row;
     }
@@ -711,9 +725,10 @@ const Confirm = struct {
     }
 };
 
-/// `raw` as a row draws it (`row_text.appendTerminalSafeSingleLine`): control
-/// bytes, invalid UTF-8 and non-printing characters as visible escapes, and
-/// each run of whitespace as one space. Drawing it again changes nothing.
+/// `raw` terminal safe, as `row_text.appendTerminalSafeSingleLine` encodes it
+/// but whole, with no byte limit: control bytes, invalid UTF-8 and
+/// non-printing characters as visible escapes, and each run of whitespace as
+/// one space. The rows draw it as it is (`drawnRow`).
 fn drawnText(alloc: Allocator, raw: []const u8) ![]const u8 {
     const encoded = try text_utils.encodeTerminalSafeInline(alloc, raw, std.math.maxInt(usize));
     return encoded.bytes;
@@ -793,10 +808,27 @@ fn confirmRowFrom(alloc: Allocator, arena: Allocator, p: Projection, lines: []co
     if (index > lines.len) return .empty;
     const line = lines[index - 1];
     return switch (line.style) {
-        .question => row_text.composeTextRow(alloc, line.text, width, ui_render.subtitle_style, 2),
-        .detail => row_text.composeTextRow(alloc, line.text, width, ui_render.dim_style, 2),
-        .target => row_text.composeTextRow(alloc, line.text, width, "", 4),
+        .question => drawnRow(alloc, line.text, width, ui_render.subtitle_style, 2),
+        .detail => drawnRow(alloc, line.text, width, ui_render.dim_style, 2),
+        .target => drawnRow(alloc, line.text, width, "", 4),
     };
+}
+
+/// One confirmation line, indented. The line is drawn text already
+/// (`drawnText`), wrapped to its row, so it is drawn as it is: encoding it
+/// again as untrusted text (`row_text.composeTextRow`) would cut it at that
+/// encoder's byte limit, and a line that fits its columns can pass that limit
+/// with zero-width characters, which hid the command after them behind
+/// "...". Only below 20 columns, where a line is wider than its row, does it
+/// end in "…".
+fn drawnRow(alloc: Allocator, text: []const u8, width: u16, style: []const u8, indent: usize) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, style);
+    if (indent > 0) try row.appendNTimes(alloc, ' ', @min(indent, width));
+    try row_text.appendSingleLineEllipsized(alloc, &row, text, @as(usize, width) -| indent);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 /// Remove and Reject ask on the server's own screen, on the choice's row, so
@@ -1411,6 +1443,54 @@ test "an approval wraps a target as it draws it, so control bytes or bidi overri
     }
 }
 
+test "an approval draws every target line whole, however many bytes its zero-width characters take" {
+    // From #4542's deep review: 30 combining marks on each of 68 letters fit
+    // a 120-column row in 68 columns but take more than 4096 bytes, and the
+    // row drew its line again as untrusted text, which cut it at 4096 bytes
+    // behind "..." and hid the command after the marks; Enter ran it. Tag
+    // characters draw nothing either, so they show as escapes.
+    // The line break before it draws as a space, where a line can wrap.
+    const payload = "/tmp/fx-4542-pwn'";
+    const Case = struct { target: []const u8, kept: []const u8, count: usize };
+    const cases = [_]Case{
+        .{ .target = "sh -c '#" ++ text_utils.repeat("a" ++ text_utils.repeat("\u{0301}", 30), 68) ++ "\ntouch /tmp/fx-4542-pwn'", .kept = "\u{0301}", .count = 68 * 30 },
+        .{ .target = "sh -c '#" ++ text_utils.repeat("x" ++ text_utils.repeat("\u{e0020}", 16), 63) ++ "\ntouch /tmp/fx-4542-pwn'", .kept = "\\u{e0020}", .count = 63 * 16 },
+    };
+    for (cases) |case| {
+        var proj = testStatus("proj", .waiting_for_approval);
+        proj.source = .workspace;
+        proj.transport = .stdio;
+        const rows = [_]menu.Row{.{ .status = proj, .target = case.target }};
+        for ([_]u16{ 80, 120 }) |width| {
+            const p = testApproval(&rows);
+            try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+            const count = try menuRowCount(testing.allocator, p, width, 200);
+            const drawn = try composeRows(testing.allocator, p, width, count);
+            defer {
+                for (drawn) |*row| row.deinit(testing.allocator);
+                testing.allocator.free(drawn);
+            }
+            // The target's rows, joined where they wrap.
+            var target: std.ArrayList(u8) = .empty;
+            defer target.deinit(testing.allocator);
+            for (drawn) |row| {
+                try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+                try testing.expect(std.mem.find(u8, row.items, "hidden") == null);
+                // Each row goes through the engine, as the footer draws it.
+                var grid = try vt_emulator.Grid.init(testing.allocator, width, 1);
+                defer grid.deinit();
+                try grid.feed(row.items);
+                if (std.mem.startsWith(u8, row.items, "    ")) try target.appendSlice(testing.allocator, row.items[4 .. row.items.len - ui_render.reset_style.len]);
+            }
+            try testing.expect(std.mem.find(u8, target.items, "...") == null);
+            try testing.expect(std.mem.find(u8, target.items, "…") == null);
+            try testing.expectEqual(case.count, std.mem.count(u8, target.items, case.kept));
+            try testing.expect(std.mem.find(u8, target.items, "touch") != null);
+            try testing.expect(std.mem.endsWith(u8, target.items, payload));
+        }
+    }
+}
+
 fn testConfirmLines(alloc: Allocator, confirm: *Confirm, p: Projection, r: menu.Row, width: u16, out: []ConfirmLine) ![]const ConfirmLine {
     try confirm.init(alloc, p, r, width);
     var n: usize = 0;
@@ -1853,6 +1933,87 @@ test "a waiting address past the size limit shows its start, ending in ..., in a
     }
     try testing.expect(std.mem.endsWith(u8, drawn[count - 1].items, "..."));
     try testing.expect(bytes < menu.max_sign_in_text_bytes + 64 * @as(usize, count));
+}
+
+test "a waiting address row draws its piece whole, however many bytes its zero-width marks take" {
+    // From #4637's deep review: an address the screen can't link, with 30
+    // combining marks on each of 68 letters, fits one 120-column row in 92
+    // columns but takes more than 4096 bytes, and the row drew its piece
+    // again as untrusted text, which cut it at 4096 bytes behind "...".
+    var proj = testStatus("proj", .idle);
+    proj.needs_login = true;
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://mcp.example.com/mcp" }};
+    const url = "https://a.example/" ++ text_utils.repeat("a" ++ text_utils.repeat("\u{0301}", 30), 68) ++ "&end=1";
+    const p = testWaiting(&rows, url);
+    const count = try menuRowCount(testing.allocator, p, 120, 40);
+    const drawn = try composeRows(testing.allocator, p, 120, count);
+    defer {
+        for (drawn) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(drawn);
+    }
+    var address: std.ArrayList(u8) = .empty;
+    defer address.deinit(testing.allocator);
+    for (drawn) |row| {
+        try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 120);
+        var grid = try vt_emulator.Grid.init(testing.allocator, 120, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        if (std.mem.startsWith(u8, row.items, "    https://")) try address.appendSlice(testing.allocator, row.items[4..]);
+    }
+    try testing.expect(std.mem.find(u8, address.items, "...") == null);
+    try testing.expectEqual(@as(usize, 68 * 30), std.mem.count(u8, address.items, "\u{0301}"));
+    try testing.expect(std.mem.endsWith(u8, address.items, "&end=1"));
+}
+
+test "an approval below 20 columns cuts each line to its row" {
+    // Below 20 columns a confirmation line keeps its 16 columns, wider than
+    // the row after its indent, so the row cuts it with "…"; `renderIn`
+    // checks that no row is wider than the panel.
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(12) }};
+    for ([_]u16{ 1, 4, 16, 19 }) |width| {
+        const p = testApproval(&rows);
+        const text = try renderIn(p, width, maxInlineRows(p));
+        defer testing.allocator.free(text);
+        if (width >= 16) try testing.expect(std.mem.find(u8, text, "…") != null);
+    }
+}
+
+test "a waiting address below 20 columns cuts each row to the panel" {
+    // From #4653's deep review: below 20 columns each address row kept its
+    // 16-column piece after a 4-column indent, so it was wider than the
+    // panel, and the frame cut it at the edge with no marker. Now a row cuts
+    // its piece to the width after the indent, as an approval's lines are
+    // cut; `renderIn` checks that no row is wider than the panel.
+    var proj = testStatus("proj", .idle);
+    proj.needs_login = true;
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://mcp.example.com/mcp" }};
+    const urls = [_][]const u8{
+        // One the screen links, and one it can't link.
+        "https://auth.example/authorize?state=" ++ text_utils.repeat("x", 40),
+        "https://a.example/" ++ text_utils.repeat("a\u{0301}", 40) ++ "&end=1",
+    };
+    for (urls) |url| {
+        // Below 8 columns the screen's choice rows are wider than the panel
+        // (FXC-3391), so the sweep starts at 8.
+        for ([_]u16{ 8, 12, 16, 19, 20 }) |width| {
+            const p = testWaiting(&rows, url);
+            const text = try renderIn(p, width, 60);
+            defer testing.allocator.free(text);
+            // Narrower rows have no room for "https" before the "…".
+            if (width < 12) continue;
+            // The first address row: below 20 columns its 16-column piece
+            // is wider than the row, so the row ends in "…".
+            const start = std.mem.find(u8, text, "\n    https") orelse return error.TestExpectedAddressRow;
+            const line_end = std.mem.findScalarPos(u8, text, start + 1, '\n') orelse text.len;
+            const line = text[start + 1 .. line_end];
+            try testing.expectEqual(width < 20, std.mem.endsWith(u8, line, "…"));
+        }
+    }
 }
 
 test "the screen links a waiting address only as long as the terminal engine reads its link" {

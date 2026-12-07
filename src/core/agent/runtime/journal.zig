@@ -112,7 +112,7 @@ const EventType = enum {
     turn_cancelling,
 };
 
-const InputKind = enum { steer, follow_up };
+pub const InputKind = enum { steer, follow_up };
 
 /// A steer or follow-up the host handed in.
 pub const Input = struct {

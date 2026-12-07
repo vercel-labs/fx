@@ -31,7 +31,7 @@ from collections.abc import Iterator, Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.model import PgsoError
-from scripts.pgso.runner import emit_progress
+from scripts.pgso.runner import display_text, emit_progress
 from scripts.zig_imports import display
 
 GIT_TIMEOUT_S = 600
@@ -48,13 +48,10 @@ def placed_parts(relative: str) -> tuple[str, ...]:
 
 def _reason(stderr: bytes) -> str:
     """Git's message, made safe to print: it is outside text, such as a path
-    or a value from the repository's config, so its control bytes and its
-    bytes that are not UTF-8 are written as \\xNN and cannot drive the
-    terminal. Its line breaks and tabs stay, so a message of several lines,
-    such as the safe.directory advice, stays readable; a carriage return is
-    escaped, so no line can write over another."""
-    lines = os.fsdecode(stderr).strip().split("\n")
-    return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in lines)
+    or a value from the repository's config. Its line breaks and tabs stay,
+    so a message of several lines, such as the safe.directory advice, stays
+    readable (`display_text`)."""
+    return display_text(os.fsdecode(stderr).strip())
 
 
 def _head(repo_root: pathlib.Path) -> str:
@@ -85,12 +82,14 @@ def require_committed(repo_root: pathlib.Path) -> None:
     entries = iter(result.stdout.split(b"\0"))
     for entry in entries:
         if len(entry) > 3:
-            changed.append(os.fsdecode(entry[3:]))
+            # A tracked name is outside text: a line break or any other
+            # control byte in it is escaped too (the deep review of #4620).
+            changed.append(display(os.fsdecode(entry[3:])))
             # A rename or a copy is followed by its old name, with no status.
             if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
                 old = next(entries, b"")
                 if old:
-                    changed.append(os.fsdecode(old))
+                    changed.append(display(os.fsdecode(old)))
     if changed:
         shown = ", ".join(changed[:10]) + (f", and {len(changed) - 10} more" if len(changed) > 10 else "")
         raise PgsoError(f"tracked files have changes that are not committed: {shown}; commit or stash them; the pipeline runs on HEAD")
@@ -221,7 +220,7 @@ def repository_copy(
     commit = _head(repo_root)
     folder = pathlib.Path(tempfile.mkdtemp(prefix=f"fx-pgso-{label}-"))
     try:
-        emit_progress(f"{label}: running from a snapshot of {commit} at {folder}")
+        emit_progress(f"{label}: running from a snapshot of {commit} at {display(str(folder))}")
         _extract(repo_root, commit, folder)
         for parts in _outermost(linked):
             name = "/".join(parts)
@@ -237,4 +236,4 @@ def repository_copy(
         except OSError as error:
             # The snapshot is in a temporary folder of its own, so one left
             # behind changes nothing the repository holds; say so and go on.
-            emit_progress(f"could not remove the repository snapshot {folder}: {error}")
+            emit_progress(f"could not remove the repository snapshot {display(str(folder))}: {display(str(error))}")

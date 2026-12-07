@@ -1,0 +1,39 @@
+// Two loopback origins for the redirect tests of requests that carry a
+// credential or a sign-in secret. The issuer answers every request with a 307
+// to the second origin, which keeps the method and body, and the second origin
+// records each request that reaches it. A redirect followed would send the
+// secret there, so `reached` must stay empty.
+import { createServer } from "node:http";
+
+const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
+
+/** `answer` is the JSON the second origin returns, as a real token endpoint would. */
+export async function redirectingIssuer(answer) {
+  const reached = [];
+  const target = createServer((request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => {
+      reached.push({ method: request.method, path: request.url, body });
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify(answer));
+    });
+  });
+  const targetOrigin = `http://127.0.0.1:${await listen(target)}`;
+  const issuer = createServer((request, response) => {
+    request.resume();
+    response.writeHead(307, { location: `${targetOrigin}${request.url}` });
+    response.end();
+  });
+  const issuerOrigin = `http://127.0.0.1:${await listen(issuer)}`;
+  return {
+    reached,
+    /** Sends a request meant for `url` to the issuer, on the same path, with the request's own options. */
+    send: (url, init) => globalThis.fetch(`${issuerOrigin}${new URL(String(url)).pathname}`, init),
+    close: () => Promise.all([issuer, target].map((server) => new Promise((resolve) => {
+      server.closeAllConnections();
+      server.close(resolve);
+    }))),
+  };
+}

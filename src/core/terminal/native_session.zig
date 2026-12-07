@@ -1657,8 +1657,18 @@ const Session = struct {
     ending_with_owner: bool = false,
     /// The process tree recorded when the owner's exit hangs this terminal
     /// up, so processes outside the shell's process group can be killed
-    /// after the shell itself exits. Used only by the exit path.
+    /// after the shell itself exits. Used only by the exit path, under
+    /// `exit_mutex`.
     exit_tree: ?process_tree.Tracker = null,
+    /// Held by each step of ending this terminal with its owner
+    /// (`hangUpForExit`, `exitTreeAlive`, `killForExit`) for the whole step.
+    /// Two closers can end one terminal at once: a start that raced
+    /// `closeAllForExit`, and two exit closes, such as `closeEveryTerminal`
+    /// while `closeOwnedTerminals` runs. So one closer at a time uses
+    /// `exit_tree` and sweeps the launcher's session, and each step is one
+    /// step, as `tests/tla/terminal/TerminalLifecycle.tla` ExitHangup and
+    /// ExitKill take it. Taken before `mutex`, never while `mutex` is held.
+    exit_mutex: std.Io.Mutex = .init,
     /// The launcher, as it was when it started. It leads the terminal's
     /// session, and the exit path ends what is left in that session only
     /// while this identity still matches the process at its pid. The host
@@ -2136,15 +2146,20 @@ const Session = struct {
     /// First step of ending a terminal with its owner: marks it and hangs up
     /// its process group. Job control can run the shell's commands in their
     /// own process groups, so the process tree is recorded first and those
-    /// processes are hung up too. Returns whether it was live.
+    /// processes are hung up too. Returns whether it was live. A second
+    /// closer finds the tree that the first recorded and hung up, and keeps
+    /// it.
     fn hangUpForExit(self: *Session) bool {
         const zio = io_mod.getIo();
         self.timeout_done.set(zio);
+        self.exit_mutex.lockUncancelable(zio);
+        defer self.exit_mutex.unlock(zio);
         self.mutex.lockUncancelable(zio);
         const live = self.lifecycle == .starting or self.lifecycle == .running;
         if (live) self.ending_with_owner = true;
         self.mutex.unlock(zio);
         if (!live) return false;
+        if (self.exit_tree != null) return true;
         self.exit_tree = self.recordProcessTreeForExit();
         if (builtin.is_test) if (test_after_exit_record) |hook| {
             hook(self.id, if (self.launcherTarget()) |launcher| launcher.pid else null);
@@ -2174,6 +2189,9 @@ const Session = struct {
     }
 
     fn exitTreeAlive(self: *Session) bool {
+        const zio = io_mod.getIo();
+        self.exit_mutex.lockUncancelable(zio);
+        defer self.exit_mutex.unlock(zio);
         if (self.exit_tree) |*tree| return tree.anyAlive();
         return false;
     }
@@ -2182,20 +2200,37 @@ const Session = struct {
     /// left, including processes outside the shell's process group after the
     /// shell exited, and records a terminal still running as lost. Closing
     /// the liveness pipe also makes the launcher kill the process group if
-    /// the signal missed it.
+    /// the signal missed it. A second closer waits for the first and then
+    /// finds no tree left to kill.
     fn killForExit(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.exit_mutex.lockUncancelable(zio);
+        defer self.exit_mutex.unlock(zio);
         if (self.isLive()) {
             _ = self.killTerminal();
             self.markLost();
         }
         if (self.exit_tree) |*tree| {
+            // A recorded process in a session of its own ignored the hangup
+            // and can have started another since the record, which neither
+            // the record nor the session's sweep has. Stopped, and listed
+            // again until nothing is new, the kill finds it, as the terminal
+            // kill does (`tests/tla/terminal/TerminalLifecycle.tla`
+            // NoHolderAfterCleanExit).
+            if (tree.root) |root| {
+                var subject_buf: [96]u8 = undefined;
+                _ = tree.stopUntilNoneNew(root.pid, .{
+                    .trace_scope = "terminal_host",
+                    .subject = std.mem.print(&subject_buf, "terminal {s} at exit", .{self.id}) catch "terminal at exit",
+                    .after_stop = if (builtin.is_test) test_after_stop else null,
+                });
+            }
             _ = tree.signalAll(signalValue(.kill));
             tree.deinit();
             self.exit_tree = null;
         }
         if (builtin.is_test) if (test_before_session_end) |hook| hook(self.id);
         self.endLauncherSession();
-        const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         self.exit_swept = true;
         self.mutex.unlock(zio);
@@ -5596,6 +5631,146 @@ test "exit close skips sessions that already ended" {
     try std.testing.expect(!session.ending_with_owner);
     try std.testing.expectEqual(contracts.Lifecycle.exited, session.lifecycle);
     registry.sessions[0] = null;
+}
+
+/// Starts `sleep 30` and records it as the root of `session`'s exit process
+/// tree, as the exit close's record would. The caller kills and collects it.
+fn recordSleepAsExitTreeForTest(session: *Session, io: std.Io) !std.process.Child {
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    errdefer child.kill(io);
+    var tree = try process_tree.Tracker.init(session.alloc);
+    errdefer tree.deinit();
+    try tree.refresh(child.id.?);
+    try std.testing.expect(tree.root != null);
+    session.exit_tree = tree;
+    return child;
+}
+
+test "a second hang-up for exit keeps the process tree the first one recorded" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-exit-second-hangup");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    defer if (session.exit_tree) |*tree| tree.deinit();
+    session.markLive();
+    session.lifecycle = .running;
+    session.liveness_file = try std.Io.Dir.createFileAbsolute(io, "/dev/null", .{ .truncate = false });
+
+    // A closer before this one recorded the tree. The session has no child
+    // left to record, so a second record would find nothing and drop it.
+    var child = try recordSleepAsExitTreeForTest(&session, io);
+    defer child.kill(io);
+    const recorded = session.exit_tree.?.root.?.pid;
+
+    try std.testing.expect(session.hangUpForExit());
+    try std.testing.expect(session.exit_tree != null);
+    try std.testing.expectEqual(recorded, session.exit_tree.?.root.?.pid);
+
+    // The kill uses that tree and frees it.
+    session.killForExit();
+    try std.testing.expect(session.exit_tree == null);
+}
+
+/// The second closer of the two-closer test. The first closer's
+/// `test_after_stop` hook starts it while the first is in the exit tree's
+/// stop rounds, and returns once it waits on the exit lock.
+const SecondCloser = struct {
+    const Step = enum { hang_up, alive, kill };
+    var session: ?*Session = null;
+    var step: Step = .kill;
+    var thread: ?std.Thread = null;
+    var started: std.atomic.Value(bool) = .init(false);
+    var waited = false;
+
+    fn run(target: *Session) void {
+        switch (step) {
+            .hang_up => _ = target.hangUpForExit(),
+            .alive => _ = target.exitTreeAlive(),
+            .kill => target.killForExit(),
+        }
+    }
+
+    fn afterStop(root: std.posix.pid_t) void {
+        _ = root;
+        if (started.swap(true, .acq_rel)) return;
+        const target = session orelse return;
+        thread = std.Thread.spawn(.{}, run, .{target}) catch return;
+        // The lock reads as contended once a second caller waits on it. Only
+        // a closer that does not wait leaves the limit to run out.
+        const deadline = io_mod.milliTimestamp() + 5_000;
+        while (io_mod.milliTimestamp() < deadline) {
+            if (target.exit_mutex.state.load(.acquire) == .contended) {
+                waited = true;
+                return;
+            }
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+test "a second closer waits for the first before it uses the exit process tree" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]SecondCloser.Step{ .hang_up, .alive, .kill }) |second| {
+        var fixture = try TestDurableFixture.init(alloc);
+        defer fixture.deinit();
+        const id = try alloc.dupe(u8, "terminal-exit-two-closers");
+        var session = try Session.init(
+            alloc,
+            .{ .context = null, .update_fn = ignoreWorkUpdate },
+            &fixture.profile,
+            "test-host",
+            id,
+            .{
+                .cwd = "/workspace",
+                .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+            },
+            testPersistence("/workspace"),
+        );
+        defer session.deinitUnlaunched();
+        defer if (session.exit_tree) |*tree| tree.deinit();
+        var child = try recordSleepAsExitTreeForTest(&session, io);
+        defer child.kill(io);
+
+        SecondCloser.session = &session;
+        SecondCloser.step = second;
+        SecondCloser.thread = null;
+        SecondCloser.started.store(false, .release);
+        SecondCloser.waited = false;
+        test_after_stop = &SecondCloser.afterStop;
+        defer test_after_stop = null;
+
+        // A start that raced the exit close, or a second exit close, ends
+        // the same terminal while this kill is in the tree's stop rounds.
+        session.killForExit();
+        if (SecondCloser.thread) |thread| thread.join();
+        std.testing.expect(SecondCloser.started.load(.acquire) and SecondCloser.waited) catch |err| {
+            std.debug.print("second closer {s}: started={any} waited={any}\n", .{ @tagName(second), SecondCloser.started.load(.acquire), SecondCloser.waited });
+            return err;
+        };
+        try std.testing.expect(session.exit_tree == null);
+    }
 }
 
 /// A process provider for the recovered-close tests. The owner's process is

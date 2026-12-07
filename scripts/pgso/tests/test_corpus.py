@@ -1268,5 +1268,46 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
         self.assertFalse(tmux_dir.exists())
 
 
+class PgsoCorpusListErrorTests(unittest.TestCase):
+    def test_a_missing_manifest_is_an_escaped_error_not_a_traceback(self) -> None:
+        # The gate of #4639: load_corpus ran outside the error handling, so
+        # a missing manifest ended in a traceback that printed its path raw.
+        import contextlib
+        import io
+
+        from scripts.pgso import corpus as corpus_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "no\x1b[2Jsuch\u202e.json"
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        shown = stderr.getvalue()
+        self.assertIn("corpus manifest does not exist: ", shown)
+        self.assertIn("no\\x1b[2Jsuch\\u202e.json", shown)
+        self.assertNotIn("\x1b", shown)
+        self.assertNotIn("\u202e", shown)
+
+
+    def test_a_manifest_that_is_not_utf_8_is_an_error_not_a_traceback(self) -> None:
+        # The deep review of #4639: UnicodeDecodeError was not caught.
+        import contextlib
+        import io
+
+        from scripts.pgso import corpus as corpus_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "corpus.json"
+            manifest.write_bytes(b"\xff\xfe{}")
+            with self.assertRaises(PgsoError) as raised:
+                corpus_module.load_corpus(manifest)
+            self.assertIn("could not read corpus manifest: ", str(raised.exception))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(1, corpus_module.main(["--manifest", str(manifest), "--list"]))
+        self.assertIn("could not read corpus manifest: ", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

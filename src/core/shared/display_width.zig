@@ -255,7 +255,20 @@ pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
 /// does not reach the marker. When the whole text fits, it is the prefix.
 pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return "";
+    return cutPrefix(text, max_width, .keep);
+}
 
+/// `text` without the sequences at its end, and the zero-width marks right
+/// after them, for a piece of a longer text that a marker follows: an opener
+/// there is for the text after the piece.
+pub fn withoutTrailingSequences(text: []const u8) []const u8 {
+    return cutPrefix(text, std.math.maxInt(usize), .drop);
+}
+
+/// The prefix of `text` that fits in `max_width` columns, without the
+/// sequences of the first unit that does not fit. When every unit fits,
+/// `tail` says whether the sequences after the last one stay.
+fn cutPrefix(text: []const u8, max_width: usize, tail: enum { keep, drop }) []const u8 {
     var width: usize = 0;
     var cut: usize = 0;
     while (cut < text.len) {
@@ -271,7 +284,7 @@ pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []cons
             if (marks_end == unit_start) break;
             unit_start = marks_end;
         }
-        if (unit_start >= text.len) return text;
+        if (unit_start >= text.len) return if (tail == .keep) text else text[0..cut];
         const unit = displayUnitAt(text, unit_start);
         if (unit.byte_len == 0 or unit.cell_width > max_width - width) break;
         width += unit.cell_width;
@@ -281,8 +294,10 @@ pub noinline fn cutPrefixIgnoringAnsi(text: []const u8, max_width: usize) []cons
 }
 
 /// The end of the zero-width units that start at `start` in `text`, before
-/// the next sequence.
-fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
+/// the next sequence. A cut that leaves out a character leaves out these
+/// marks of it too, so they do not join what the caller draws next to the
+/// kept text.
+pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len and text[end] != 0x1b) {
         const unit = displayUnitAt(text, end);
@@ -551,6 +566,7 @@ fn isCombining(codepoint: u21) bool {
 fn isZeroWidthContinuation(codepoint: u21) bool {
     return isCombining(codepoint) or
         isInRanges(codepoint, &emoji_modifier_ranges) or
+        codepoint == 0x061c or
         codepoint == 0x200c or
         codepoint == 0x200d or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
@@ -788,6 +804,15 @@ test "visibleWidth counts emoji as two cells" {
     try std.testing.expectEqual(@as(usize, 4), visibleWidth("a\xf0\x9f\x98\x80b"));
 }
 
+test "visibleWidth counts the Arabic letter mark as no cell, like the other bidi marks" {
+    // The deep review of #4645: U+061C took a cell, so text after it was
+    // measured one column too wide.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{061c}b"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{200e}b"));
+    // Its neighbours are Arabic punctuation, which takes a cell.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{061b}\u{061d}"));
+}
+
 test "visibleWidthIgnoringAnsi skips CSI sequences" {
     try std.testing.expectEqual(@as(usize, 5), visibleWidthIgnoringAnsi("\x1b[1mhello\x1b[22m"));
     try std.testing.expectEqual(@as(usize, 3), visibleWidthIgnoringAnsi("\x1b[48;5;236mfoo\x1b[49m"));
@@ -843,6 +868,38 @@ test "cutPrefixIgnoringAnsi leaves out the sequences of the unit that does not f
     // A text that fits keeps its end.
     try std.testing.expectEqualStrings("ab\x1b[0m", cutPrefixIgnoringAnsi("ab\x1b[0m", 2));
     try std.testing.expectEqualStrings("", cutPrefixIgnoringAnsi("\x1b[31mhello", 0));
+}
+
+test "cutPrefixIgnoringAnsi reads a bare ESC and an unterminated sequence as the width scan does" {
+    // A bare ESC before a character's lead byte is a sequence of its own, and
+    // the character after it is drawn.
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("a\x1b\xc3\xa9b", 1));
+    try std.testing.expectEqualStrings("a\x1b\xc3\xa9", cutPrefixIgnoringAnsi("a\x1b\xc3\xa9b", 2));
+    // A bare ESC at the end stays with a text that fits, and goes with the
+    // unit a cut leaves out.
+    try std.testing.expectEqualStrings("ab\x1b", cutPrefixIgnoringAnsi("ab\x1b", 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("ab\x1b", 1));
+    // A two-byte escape before the unit that does not fit goes with it.
+    try std.testing.expectEqualStrings("ab", cutPrefixIgnoringAnsi("ab\x1bMcd", 2));
+    // An unterminated CSI or OSC runs to the end, so nothing after it draws.
+    try std.testing.expectEqualStrings("ab\x1b[31", cutPrefixIgnoringAnsi("ab\x1b[31", 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("ab\x1b[31", 1));
+    const open_link = "ab\x1b]8;;file:///x cd";
+    try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(open_link));
+    try std.testing.expectEqualStrings(open_link, cutPrefixIgnoringAnsi(open_link, 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi(open_link, 1));
+}
+
+test "withoutTrailingSequences leaves out the sequences after the last drawn unit" {
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b[1m"));
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b]8;;file:///x\x1b\\"));
+    // A mark right after those sequences goes with them.
+    try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b[1m\u{0301}"));
+    try std.testing.expectEqualStrings("", withoutTrailingSequences("\x1b[1m"));
+    // Sequences before a drawn unit, and a mark right after one, stay.
+    try std.testing.expectEqualStrings("a\x1b[1mb", withoutTrailingSequences("a\x1b[1mb"));
+    try std.testing.expectEqualStrings("a\u{0301}", withoutTrailingSequences("a\u{0301}"));
+    try std.testing.expectEqualStrings("", withoutTrailingSequences(""));
 }
 
 test "prefixByWidthIgnoringAnsi returns empty on zero budget" {
@@ -1160,6 +1217,11 @@ test "fuzz display unit boundaries" {
             "\u{2600}\u{FE0E}\u{2600}\u{FE0F}",
             "\u{1F44D}\u{1F3FD}\u{1F1FA}\u{1F1F8}",
             "#\u{FE0F}\u{20E3}\u{1F469}\u{200D}\u{1F4BB}",
+            "ab\x1b[1m\u{0301}cd\x1b[0m",
+            "\x1b]8;;file:///x\x1b\\ab\x1b]8;;\x1b\\c",
+            "a\x1b\xc3\xa9b\x1bMc",
+            "ab\x1b[31",
+            "a\x1b]8;;file:///unterminated cd",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
@@ -1199,6 +1261,20 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(isDisplayUnitBoundary(text, text.len - suffix.len));
         try std.testing.expect(visibleWidth(prefix) <= budget);
         try std.testing.expect(visibleWidth(suffix) <= budget);
+    }
+
+    // A cut that a marker follows draws the same columns as the plain prefix
+    // and leaves out only sequences and zero-width marks; a text that fits
+    // stays whole.
+    const ansi_width = visibleWidthIgnoringAnsi(text);
+    const cut_budgets = [_]usize{ 0, 1, ansi_width / 2, ansi_width -| 1, ansi_width, ansi_width +| 1 };
+    for (cut_budgets) |budget| {
+        const cut = cutPrefixIgnoringAnsi(text, budget);
+        const prefix = prefixByWidthIgnoringAnsi(text, budget);
+        try std.testing.expect(cut.len <= prefix.len);
+        try std.testing.expect(visibleWidthIgnoringAnsi(cut) <= budget);
+        try std.testing.expectEqual(visibleWidthIgnoringAnsi(prefix), visibleWidthIgnoringAnsi(cut));
+        if (budget > 0 and ansi_width <= budget) try std.testing.expectEqualStrings(text, cut);
     }
 }
 

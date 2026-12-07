@@ -8,7 +8,6 @@ test {
     _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/libfx_hooks.zig");
-    _ = @import("acp/libfx_journal.zig");
     _ = @import("acp/libfx_steering.zig");
     _ = @import("acp/mcp_call_lease.zig");
     _ = @import("acp/mcp_servers.zig");
@@ -454,6 +453,7 @@ test {
     _ = @import("core/session/history_snapshot.zig");
     _ = @import("core/session/js_host_prompt_history.zig");
     _ = @import("core/session/js_host_session_store.zig");
+    _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/session.zig");

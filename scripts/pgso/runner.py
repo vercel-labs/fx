@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TextIO
 
 from scripts import child_process
+from scripts.zig_imports import display
 from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_stderr
 
 
@@ -91,8 +92,29 @@ class _BoundedCapture:
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
 
 
+def display_text(text: str) -> str:
+    """`text` made safe to print, as `display` makes it, but with its line
+    breaks and tabs kept: an error can hold outside text of several lines,
+    such as git's advice or a tool's stderr, and it must stay readable. Each
+    line, and each part between tabs, is escaped on its own, so a carriage
+    return or any other control byte still cannot drive the terminal."""
+    return "\n".join("\t".join(display(part) for part in line.split("\t")) for line in text.split("\n"))
+
+
+PROGRESS_PREFIX = "[pgso] "
+
+
 def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
-    show(sys.stdout, f"[pgso] {message}\n", give_up)
+    """Writes one progress entry. Its message often names outside text, such
+    as a command's arguments, a log path under TMPDIR, or a tool's error, so
+    it goes through display_text here, once for every caller. Text a caller
+    already escaped stays the same, because display() leaves a backslash.
+
+    A message of several lines, such as git's advice, keeps its lines, and
+    each line after the first is indented under the prefix, so a line break
+    in outside text cannot start a line that looks like a progress entry."""
+    shown = display_text(message).replace("\n", "\n" + " " * len(PROGRESS_PREFIX))
+    show(sys.stdout, f"{PROGRESS_PREFIX}{shown}\n", give_up)
 
 
 def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:

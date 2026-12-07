@@ -34,6 +34,7 @@ const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const activity_overlay = render_engine.activity_overlay;
@@ -1085,6 +1086,8 @@ fn composeTranscriptViewerFooterFrame(
     // composer and to prompts. An armed Ctrl+C says so in their place.
     const keys = if (input.ctx.ctrl_c_pending) "press ctrl+c again to exit" else navigation;
     var keys_row: std.ArrayList(u8) = .empty;
+    // The push takes the row or frees it, and leaves it empty either way.
+    defer keys_row.deinit(alloc);
     if (width > 2) {
         try keys_row.appendSlice(alloc, "  ");
         try keys_row.appendSlice(alloc, ui_render.statusline_style);
@@ -1233,6 +1236,8 @@ fn pushQuestionPanelRows(
     while (row_index < row_count) : (row_index += 1) {
         const line = question_ui.nextPanelLine(text, &line_start);
         var row: std.ArrayList(u8) = .empty;
+        // The push takes the row or frees it, and leaves it empty either way.
+        defer row.deinit(alloc);
         try row_text.appendClipped(alloc, &row, line, width);
         try row.appendSlice(alloc, ui_render.reset_style);
         try pushFooterBandRow(alloc, frame, plan, start_row + row_index, &row);
@@ -1432,6 +1437,80 @@ test "transcript viewer footer says when older history could not load or is dama
         defer frame.deinit(alloc);
         try expectFrameRowTextTrimmed(&frame, frame_plan.paint.footer.hint, shell.layout.cols, case.text);
     }
+}
+
+fn composeFooterFrameAndFree(alloc: Allocator, shell: *TranscriptRuntime, planner_input: FooterPlannerInput) !void {
+    const frame_plan = planFooterPaint(shell, planner_input);
+    var frame = try composeFooterFrame(alloc, shell, planner_input, frame_plan.paint);
+    frame.deinit(alloc);
+}
+
+fn pushQuestionPanelRowsAndFree(alloc: Allocator, plan: PaintPlan, projection: question_state.Projection) !void {
+    var frame = footer_viewport.ComposedFooterFrame{};
+    defer frame.deinit(alloc);
+    try pushQuestionPanelRows(alloc, &frame, plan, plan.footer.hint, 3, projection, 200);
+}
+
+test "a footer row that runs out of memory before its push is freed" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 12,
+            .cols = 80,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 8,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(std.testing.allocator);
+    var ctx = testContext(&input);
+    ctx.transcript_depth = .full;
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = false,
+        .composer_top_chrome_rows = 0,
+        .picker_rows = 0,
+        .banner_active = false,
+        .allocated_rows = footer_layout.transcript_viewer_rows,
+    };
+    // The transcript viewer's keys row.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, composeFooterFrameAndFree, .{ &shell, planner_input });
+
+    // A question panel's rows. The writer of the panel's text reports a failed
+    // allocation as WriteFailed, which `checkAllAllocationFailures` does not
+    // take, so each allocation fails in turn here, and the leak check after
+    // the test finds a row that is not freed.
+    var prompt = question_state.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    // Rows long enough to grow their list after the first append.
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes, ship the release now", .description = "the gate passed on every check that the release needs" },
+        .{ .label = "No, wait for the next build", .description = "the macOS check still runs on the release branch" },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Should we ship the release that the team prepared for this week, now that the gate passed on every check and the notes for the changes that people will see are written and read?", .options = &options }};
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    const plan = planFooterPaint(&shell, planner_input).paint;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        pushQuestionPanelRowsAndFree(failing.allocator(), plan, prompt.projection().?) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => {},
+            else => return err,
+        };
+        if (!failing.has_induced_failure) break;
+    }
+    // The rows' own appends come after the panel's text.
+    try std.testing.expect(fail_index > 2);
 }
 
 test "footer paints an inline completion suffix without moving the composer cursor" {

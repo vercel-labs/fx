@@ -2055,7 +2055,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     null,
                 .primary_model = if (intent == .post_oauth and provider_runtime.providerOf(app, agent).eql(target)) provider_runtime.modelOf(app, agent) else null,
-                .preferred_model = if (intent == .post_oauth) settings.models.get(target) else io_mod.getenv("FX_MODEL") orelse settings.models.get(target),
+                .preferred_model = if (intent == .post_oauth) settings.models.get(target) else config_runtime.modelEnvOverride() orelse settings.models.get(target),
             });
         }
 
@@ -2728,7 +2728,7 @@ pub fn Runtime(comptime App: type) type {
                 defer settings.deinit(app.alloc);
                 try beginPreparation(app, .{
                     .intent = .{ .team = .{ .index = index, .activate_gateway = provider_runtime.providerOf(app, agent) != .gateway } },
-                    .preferred_model = io_mod.getenv("FX_MODEL") orelse settings.models.get(.gateway),
+                    .preferred_model = config_runtime.modelEnvOverride() orelse settings.models.get(.gateway),
                     .catalog_provider = catalog_provider,
                     .credits_provider = if (comptime @hasDecl(App, "providerCredits"))
                         app.providerCredits(.gateway)

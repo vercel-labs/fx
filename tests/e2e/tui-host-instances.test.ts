@@ -2968,6 +2968,36 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "/launch <profile> under a launch --effort its model does not list falls back to the profile's effort, not the saved one",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-launch-unlisted-effort-")));
+      try {
+        writeProfile(home, "chooser", { description: "Chooses a model", model: "profile/model", effort: "medium" });
+        const requests: Array<{ body: string; headers: Headers }> = [];
+        await withHost(echoMarker, { args: "--effort xhigh", env: { FX_MODEL: undefined }, models: PREFERENCE_MODELS, requests, reuse: { home, workspace }, settings: { model: "openai/gpt-5", effort: "low" } }, async ({ session }) => {
+          await promptMarker(session, "FIRST_UNLISTED");
+          await session.sendText("/launch chooser");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await promptMarker(session, "CHOOSER_LAUNCH");
+          // The launched instance says the level is not listed; its notice
+          // goes on to the effort it uses instead.
+          await session.waitForText('Reasoning effort "xhigh" is not available for model "profile/model"', 15_000);
+        });
+        // No model lists xhigh: the first instance falls back to the saved
+        // effort, and the launched one to its profile's.
+        expect(preferencesOf(requests, "FIRST_UNLISTED")).toMatchObject({ model: "openai/gpt-5", reasoning: "low" });
+        expect(preferencesOf(requests, "CHOOSER_LAUNCH")).toMatchObject({ model: "profile/model", reasoning: "medium" });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "a group started in profiles resumes in each profile's model and effort, not the run's --effort",
     async () => {
       const home = createIsolatedTestHome();

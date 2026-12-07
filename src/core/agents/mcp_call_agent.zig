@@ -8,6 +8,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const capability_mod = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 
 const Allocator = std.mem.Allocator;
 
@@ -101,15 +102,22 @@ pub const McpCallAgent = struct {
         self.changed.broadcast(io);
     }
 
-    /// At the agent's end, before its commands stop: every build that waits,
-    /// and every later one, fails, so a request's check never waits on an app
-    /// thread that is closing the agent.
+    /// At the agent's end, after its worker was told to stop and before its
+    /// commands stop: every build that waits, and every later one, fails, so
+    /// a request's check never waits on an app thread that is closing the
+    /// agent. Then its commands' requests are let go and their checks stop,
+    /// and this returns once none uses the agent, whose state the caller
+    /// frees next (`mcp_call_bridge.agentEnded`).
     pub fn end(self: *McpCallAgent) void {
         const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.ended = true;
-        self.changed.broadcast(io);
+        const id = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.ended = true;
+            self.changed.broadcast(io);
+            break :blk self.id;
+        };
+        if (comptime mcp_call_bridge.supported) if (id != 0) mcp_call_bridge.agentEnded(id);
     }
 
     fn removeLocked(self: *McpCallAgent, build: *Build) void {
