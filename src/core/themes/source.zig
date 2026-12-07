@@ -103,15 +103,20 @@ pub const Detail = struct {
         for (report.findings.items) |finding| {
             if (!finding.issue.isError() or finding.path.len == 0) continue;
             var w: std.Io.Writer = .fixed(&detail.buf);
-            w.writeAll(finding.path) catch {};
-            if (finding.value) |value| w.print(" \"{s}\"", .{value}) catch {};
-            w.print(" {s}", .{finding.issue.text()}) catch {};
+            // A full buffer only cuts the detail short, which is its limit.
+            writeFinding(&w, finding) catch {};
             detail.len = w.end;
             break;
         }
         return detail;
     }
 };
+
+fn writeFinding(w: *std.Io.Writer, finding: shared_theme.Finding) std.Io.Writer.Error!void {
+    try w.writeAll(finding.path);
+    if (finding.value) |value| try w.print(" \"{s}\"", .{value});
+    try w.print(" {s}", .{finding.issue.text()});
+}
 
 /// Why a theme file fx found does not load, with the parser's first error
 /// when there is one.
