@@ -139,14 +139,24 @@ fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAd
 /// Whether the fx that made the socket at `socket_path` still runs: its bridge
 /// holds the exclusive lock on the live file beside the socket until fx ends
 /// (`wire.live_file`). When that cannot be told, fx counts as running, so the
-/// client waits as for a full queue.
+/// client waits as for a full queue, which ends.
 fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = wire.livePath(&buffer, socket_path) orelse return true;
-    const live = std.Io.Dir.cwd().openFile(io, live_path, .{}) catch |err| return err != error.FileNotFound;
-    defer live.close(io);
-    // A shared lock is free only when no fx holds the exclusive one. Closing the file lets it go.
-    return !(live.tryLock(io, .shared) catch return true);
+    const cwd = std.Io.Dir.cwd();
+    // Only a regular file is opened, and never through a link: the open of a
+    // FIFO or a device that another user put beside the socket can wait
+    // forever, and Linux opens before it locks, with no O_NONBLOCK. A file
+    // swapped in after this check needs write access to the socket's folder,
+    // which a real bridge keeps to its user (0700).
+    const stat = cwd.statFile(io, live_path, .{ .follow_symlinks = false }) catch |err| return err != error.FileNotFound;
+    if (stat.kind != .file) return true;
+    // A shared lock is free only when no fx holds the exclusive one; the open
+    // never waits for it, and macOS takes it in the open itself. Closing the
+    // file lets it go.
+    const live = cwd.openFile(io, live_path, .{ .lock = .shared, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| return err != error.FileNotFound;
+    live.close(io);
+    return false;
 }
 
 /// Reads all of `file` as the arguments text. A read that fails or ends on a
@@ -879,6 +889,43 @@ test "a socket that a killed fx left behind fails at once as unavailable, not bu
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expectError(error.ConnectionRefused, connect(io, paths.socket, 5_000));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+}
+
+test "the live file counts only as a regular file read through no link, so a link or a FIFO in its place counts as running, at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    // No live file: the fx that made the socket stopped cleanly.
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // A live file no one locks: that fx was killed.
+    (try cwd.createFile(io, paths.live, .{})).close(io);
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // Locked: that fx runs.
+    {
+        const held = try cwd.openFile(io, paths.live, .{ .lock = .exclusive });
+        defer held.close(io);
+        try std.testing.expect(bridgeRuns(io, paths.socket));
+    }
+    try cwd.deleteFile(io, paths.live);
+
+    // No fx makes a link there, so it cannot tell, though the file it names has no lock.
+    const target = try std.testing.allocator.print("{s}/target", .{paths.dir});
+    defer std.testing.allocator.free(target);
+    (try cwd.createFile(io, target, .{})).close(io);
+    try cwd.symLink(io, target, paths.live, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // No process writes the FIFO, so an open that reads it would never return.
+    const fifo = try std.testing.allocator.dupeSentinel(u8, paths.live, 0);
+    defer std.testing.allocator.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo, 0o600));
+    try std.testing.expect(bridgeRuns(io, paths.socket));
 }
 
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {

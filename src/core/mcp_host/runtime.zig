@@ -1251,6 +1251,15 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
+        // A call cancelled before it is queued is never sent: the owner would
+        // send it before it reads the cancel. It ends as a call that a cancel
+        // takes from the queue does. Other requests keep their cancel's own
+        // meaning: a logout still signs out and stops waiting for its
+        // revocation, and a tools wait still starts the list.
+        if (req.kind == .call) if (cancel) |flag| if (flag.load(.acquire)) {
+            req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
+            return;
+        };
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
         const io = r.io;
@@ -4417,6 +4426,28 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     try testing.expectEqual(@as(?Error, error.Stopped), got);
 }
 
+test "a call cancelled before it is queued never reaches its server, and ends cancelled with nothing run" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const cancelled = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null);
+    try testing.expectEqual(engine.Outcome.cancelled, cancelled.ended.outcome);
+    try testing.expect(!cancelled.ended.maybe_ran);
+    // The server reads its lines in turn, so once a later call is answered,
+    // a slow call sent before it would have been counted.
+    const after = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"after\"}", null, null);
+    try testing.expect(std.mem.find(u8, after.result.content, "hi") != null);
+    try testing.expectEqual(@as(usize, 0), f.slowCalls());
+}
+
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
     // An earlier test's host may still be ending: wait for it, within a limit.
     try testing.expect(retiredGoneWithin(30_000));
@@ -5309,11 +5340,16 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
     };
     try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
     defer r.engine.deinit();
-    // No owner runs here, so the progress callback ends the wait once the cancel has been tried.
+    // No owner runs here, so the progress callback, which comes after the call
+    // is queued and before its cancel is read, cancels it and ends the wait,
+    // and the cancel is tried once. A call cancelled before it is queued is
+    // never queued, so its cancel is never sent.
     const Finish = struct {
         req: *Request,
+        cancel: *std.atomic.Value(bool),
         fn note(context: *anyopaque, _: mcp_contract.Progress) void {
             const self: *@This() = @ptrCast(@alignCast(context));
+            self.cancel.store(true, .release);
             self.req.done.set(testing.io);
         }
     };
@@ -5324,8 +5360,8 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
         .progress = .{ .context = &finish, .callback = Finish.note },
         .note = .{ .progress = 0 },
     };
-    finish = .{ .req = &req };
-    var cancel: std.atomic.Value(bool) = .init(true);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    finish = .{ .req = &req, .cancel = &cancel };
     try r.submit(&req, &cancel);
     try testing.expectEqual(@as(usize, 1), r.queue.items.len);
 

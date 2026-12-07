@@ -8,10 +8,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type PathsRun } from "./mcp-rules-paths";
@@ -6673,6 +6674,93 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(lateErr).not.toContain("2 minutes");
     expect(toolCalls(root)).toHaveLength(0);
     expect(result.code).toBe(0);
+  }, 60_000);
+
+  // Whether a shared lock on `path` is free now, asked with flock(2) as fx's
+  // client asks: it is free only when no fx holds the exclusive one.
+  const sharedLockFree = (path: string): boolean => {
+    const probe = Bun.spawnSync(["python3", "-c", [
+      "import fcntl, sys",
+      "f = open(sys.argv[1], 'rb')",
+      "try:",
+      "    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)",
+      "except BlockingIOError:",
+      "    sys.exit(3)",
+    ].join("\n"), path]);
+    if (probe.exitCode !== 0 && probe.exitCode !== 3) throw new Error(`the lock probe failed: ${probe.stderr.toString()}`);
+    return probe.exitCode === 0;
+  };
+
+  test("the bridge's live file is locked while fx runs, and a kill -9 of fx frees it with a child of the command alive, so a call exits 3 at once", async () => {
+    const root = bridgeRoot("bridge-live-kill");
+    // The child detaches with setsid, as in the test above, so it outlives fx.
+    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; exec @ARGV' sleep 60 > /dev/null 2>&1 & echo $! > child.pid; while true; do sleep 0.2; done`;
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 0 }),
+      async () => {
+        await held;
+        return fakeGatewayFinalText("BRIDGE_LIVE_DONE");
+      },
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const fx = Bun.spawn([FX_BIN, "ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: fxChildEnv(fixtureEnv(root, gateway)),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const pids: number[] = [];
+    try {
+      const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
+      const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
+      pids.push(Number(await waitForFileValue(join(root.workspace, "command.pid"), 5_000)));
+      const childPid = Number(await waitForFileValue(join(root.workspace, "child.pid"), 5_000));
+      pids.push(childPid);
+      const livePath = join(dirname(socketPath), "live");
+      expect(statSync(livePath).mode & 0o777).toBe(0o600);
+      expect(sharedLockFree(livePath)).toBe(false);
+
+      fx.kill("SIGKILL");
+      await fx.exited;
+      expect(isProcessAlive(childPid)).toBe(true);
+      // No process of the command holds the file open, so its lock went with fx.
+      expect(sharedLockFree(livePath)).toBe(true);
+      const startedAt = Date.now();
+      const late = Bun.spawn([FX_BIN, "mcp", "call", TOOL_NAME, '{"text":"late"}'], {
+        env: fxChildEnv({ FX_MCP_CALL_SOCKET: socketPath, FX_MCP_CALL_TOKEN: token }),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([new Response(late.stdout).text(), new Response(late.stderr).text(), late.exited]);
+      expect({ code, stdout }).toEqual({ code: 3, stdout: "" });
+      expect(stderr).toContain("has ended");
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+    } finally {
+      release();
+      if (fx.exitCode === null) fx.kill("SIGKILL");
+      await fx.exited;
+      for (const pid of pids) if (pid > 0 && isProcessAlive(pid)) process.kill(pid, "SIGKILL");
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 60_000);
+
+  test("a clean end of fx removes the bridge's live file with its socket", async () => {
+    const root = bridgeRoot("bridge-live-clean");
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command: `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt` }),
+      fakeGatewayFinalText("BRIDGE_LIVE_CLEAN"),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const socketPath = fileText(join(root.workspace, "socket.txt"));
+    expect(socketPath).not.toBe("");
+    expect(existsSync(join(dirname(socketPath), "live"))).toBe(false);
+    expect(existsSync(socketPath)).toBe(false);
   }, 60_000);
 
   test("fx exits while a command's calls run and one waits for room, and the waiting one never runs", async () => {
