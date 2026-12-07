@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type PathsRun } from "./mcp-rules-paths";
@@ -6899,6 +6899,56 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
     return seen;
   };
+
+  test("a new fx removes the socket folder a killed fx left, and keeps a running fx's", async () => {
+    const root = bridgeRoot("bridge-sweep");
+    // A short folder of the test's own as the temp folder, so a socket path fits and the sweep sees only this test's.
+    const base = mkdtempSync("/tmp/fxsw-");
+    const models = { models: [{ id: MODEL, type: "language" as const, tags: ["tool-use"] }] };
+    const firstGateway = startFakeGateway([
+      fakeGatewayToolCall("call_0", "shell", {
+        action: "run",
+        command: `printf %s "$FX_MCP_CALL_SOCKET" > first-socket.txt; sleep 60`,
+        yield_time_ms: 60_000,
+      }),
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], models);
+    const first = bunSpawnFx(["ask", "--json", "--full-access", "Run the command."], {
+      cwd: root.workspace, env: fxChildEnv({ ...fixtureEnv(root, firstGateway), TMPDIR: base }), stdout: "ignore", stderr: "ignore",
+    });
+    // One fx run whose command starts that fx's bridge, and with it a sweep.
+    const runOnce = async (label: string) => {
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("call_0", "shell", { action: "run", command: "true" }),
+        fakeGatewayFinalText(label),
+      ], models);
+      const result = await runFx(["ask", "--json", "--full-access", "Run the command."], {
+        cwd: root.workspace, env: { ...fixtureEnv(root, gateway), TMPDIR: base }, timeoutMs: 60_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(JSON.parse(result.stdout).output).toContain(label);
+    };
+    const socketFile = join(root.workspace, "first-socket.txt");
+    try {
+      expect(await waitUntil(() => fileText(socketFile).length > 0, 20_000)).toBe(true);
+      const folder = dirname(fileText(socketFile));
+      expect(folder.startsWith(`${base}/fx-mcp-`)).toBe(true);
+      // A running fx's folder stays when another fx starts its bridge.
+      await runOnce("SECOND_DONE");
+      expect(existsSync(join(folder, "s"))).toBe(true);
+      first.kill("SIGKILL");
+      await first.exited;
+      // A killed fx leaves its folder behind, and the next fx's bridge start removes it.
+      expect(existsSync(join(folder, "s"))).toBe(true);
+      await runOnce("THIRD_DONE");
+      expect(existsSync(folder)).toBe(false);
+    } finally {
+      if (first.exitCode === null) first.kill("SIGKILL");
+      await first.exited;
+      firstGateway.stop();
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 120_000);
 
   test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
     const root = bridgeRoot("bridge-tty");
