@@ -31,8 +31,8 @@
   },
   {
     "description": "A refresh whose save failed still takes the new version as its own",
-    "old": "               /\\ UNCHANGED <<store, tried, resurrected>>",
-    "new": "               /\\ tried' = [tried EXCEPT ![p] = next]\n               /\\ UNCHANGED <<store, resurrected>>",
+    "old": "               /\\ UNCHANGED <<store, tried, resurrected, dropped>>",
+    "new": "               /\\ tried' = [tried EXCEPT ![p] = next]\n               /\\ UNCHANGED <<store, resurrected, dropped>>",
     "invariant": "NoStaleLoginLeft"
   },
   {
@@ -53,5 +53,17 @@
     "old": "       ELSE IF EndedElsewhere(p) THEN SignOutToo(p)\n",
     "new": "",
     "invariant": "LogoutStays"
+  },
+  {
+    "description": "A new login leaves the record of the dropped one in place",
+    "old": "    /\\ dropped' = FALSE   \\* put clears the record of the login before",
+    "new": "    /\\ UNCHANGED dropped",
+    "invariant": "DroppedOnlyWhileNoLogin"
+  },
+  {
+    "description": "A drop records why even when another process saved a newer login",
+    "old": "    /\\ dropped' = (dropped \\/ store' = 0)",
+    "new": "    /\\ dropped' = TRUE",
+    "invariant": "DroppedOnlyWhileNoLogin"
   }
 ]

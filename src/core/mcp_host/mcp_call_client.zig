@@ -1,6 +1,6 @@
 //! `fx mcp call TOOL [JSON | -]`: runs one of the session's MCP tools from
 //! a command that fx's shell tool runs, through the session's bridge
-//! (`mcp_call_bridge.zig`). It prints just the tool's data on stdout, so
+//! (`src/core/tool_bridge/bridge.zig`). It prints just the tool's data on stdout, so
 //! the command can write it to a file or pipe it into `jq`, and only what
 //! the command prints reaches the model. When stdout is not a terminal, one
 //! stderr line describes the data (`shapeSummary`), so the agent can filter
@@ -24,9 +24,9 @@ const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const capability_mod = @import("../tooling/mcp_call_capability.zig");
-const mcp_call = @import("mcp_call.zig");
-const wire = @import("mcp_call_wire.zig");
+const capability_mod = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
+const wire = @import("../tool_bridge/tool_bridge.zig").wire;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -709,16 +709,20 @@ test "a reply's text reaches stderr terminal-safe whatever bytes the server send
     });
 }
 
-test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_call_error_text);
+test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_call_error_text, mcp_call_error_text_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzReplyText` reads. A saved input past it
+/// reads as empty.
+const mcp_call_error_text_buffer_bytes = 4096;
 
 /// Whatever the bytes, the reply's text on stderr holds no control but line
 /// breaks and tabs, is valid UTF-8 with no C1 control, ends with one line
 /// break, and costs at most four bytes for each byte of the text. Text that
 /// is already safe prints as it is. The text's length picks the reply.
 fn fuzzReplyText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [mcp_call_error_text_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

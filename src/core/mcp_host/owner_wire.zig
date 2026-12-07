@@ -1042,15 +1042,19 @@ test "an owner wire frame decodes or is refused on fuzzed bytes, and what decode
     });
 }
 
-test "every saved input of the mcp_owner_wire fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_owner_wire);
+test "every saved input of the mcp_owner_wire fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_owner_wire, mcp_owner_wire_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const mcp_owner_wire_buffer_bytes = 64 * 1024;
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [64 * 1024]u8 = undefined;
+    var buffer: [mcp_owner_wire_buffer_bytes]u8 = undefined;
     const frame_bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const message = decode(arena, frame_bytes) catch return;
     // A frame that decodes is one this build writes: it encodes again and

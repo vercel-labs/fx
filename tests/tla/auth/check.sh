@@ -43,6 +43,26 @@
 # model; tests/tla/drivers/auth/driver.ts runs it.
 #
 #
+# Model-check the count of kept sign-outs fx dropped before it could revoke
+# them (KeptDropped.tla, src/core/auth/pending_revocation.zig), across fx
+# processes that retry one record and die at any step, as a closed window's
+# SIGHUP ends one. KeptDropped.cfg and KeptDropped.stress.cfg are the design,
+# where the count stays in the record under a retry's hold until its caller
+# says the person was told, and must pass. Each other config must be caught
+# by the rule it names:
+#
+#   today           the retry moved the count out of the record first,
+#                   so an fx that died before it told lost it        NeverLost
+#   subtract        no hold: a told end subtracts what it read, so two
+#                   retries at once take out a drop neither told     NeverLost
+#   mutant-clear-all  a told end clears the whole count, also drops
+#                   that came after the hold                         NeverLost
+#   mutant-any-hold   a told end takes out a hold another retry took
+#                   after this one's lease ended                     NeverLost
+#   witness-retaken   the model reaches a retry that takes the hold of
+#                   an fx that died                                  NoRetake
+#
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -71,4 +91,11 @@ SubscriptionRefresh refresh-today-plain-skew NoAbort
 SubscriptionRefresh refresh-mutation-keep-login BadReplySignsOut
 SubscriptionRefresh refresh-mutation-old-token RotatedTokenSaved
 SubscriptionRefresh refresh-mutation-wrap-skew SendReadsExpiry
+KeptDropped KeptDropped -
+KeptDropped KeptDropped.stress -
+KeptDropped KeptDropped-today NeverLost
+KeptDropped KeptDropped-subtract NeverLost
+KeptDropped KeptDropped-mutant-clear-all NeverLost
+KeptDropped KeptDropped-mutant-any-hold NeverLost
+KeptDropped KeptDropped-witness-retaken NoRetake
 VERDICTS

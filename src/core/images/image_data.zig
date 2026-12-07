@@ -562,8 +562,8 @@ test "image dimension parsing stays bounded on arbitrary bytes" {
     });
 }
 
-test "every saved input of the image_dimensions fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").image_dimensions);
+test "every saved input of the image_dimensions fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").image_dimensions, image_dimensions_buffer_bytes);
 }
 
 fn readTestBytesAt(context: *const anyopaque, offset: u64, buffer: []u8) []const u8 {
@@ -609,8 +609,12 @@ test "image dimension parsing stays bounded on mutated headers" {
     }
 }
 
+/// The most bytes of an input that `fuzzImageDimensions` reads. A saved input past it
+/// reads as empty.
+const image_dimensions_buffer_bytes = 1024;
+
 fn fuzzImageDimensions(_: void, smith: *std.testing.Smith) !void {
-    var bytes: [1024]u8 = undefined;
+    var bytes: [image_dimensions_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&bytes));
     try expectEncodedAgreesWithRaw(bytes[0..len]);
 }

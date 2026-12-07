@@ -109,6 +109,30 @@ fn leadingSequencesLen(text: []const u8) usize {
     return index;
 }
 
+/// The columns of the widest character in `text`, outside its sequences.
+fn widestUnitWidth(text: []const u8) usize {
+    var widest: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        widest = @max(widest, unit.cell_width);
+        index += @max(unit.byte_len, 1);
+    }
+    return widest;
+}
+
+/// The columns of the first character of `text`, after the sequences at its
+/// start, or 0 when it has none.
+fn firstUnitWidth(text: []const u8) usize {
+    const start = leadingSequencesLen(text);
+    if (start >= text.len) return 0;
+    return display_width.displayUnitAt(text, start).cell_width;
+}
+
 /// Appends `text`, which starts at `row[start..]`, with the styles and the
 /// link that `row` has at its first character. The sequences at its start
 /// count toward that state and are not written again, so a link that they
@@ -181,17 +205,24 @@ fn wrappedStaticActivityLabel(
     errdefer out.deinit(alloc);
 
     const safe_cols = @max(@as(usize, cols), 1);
-    const prefix_end = display_width.statusPrefixEnd(row);
+    // The marker and the indent under it hang only while they leave room for
+    // the label's widest character; at narrower widths the label wraps as
+    // plain text, with no indent once even one column would leave no room.
+    const room = @max(widestUnitWidth(row), 1);
+    var prefix_end = display_width.statusPrefixEnd(row);
+    if (display_width.visibleWidthIgnoringAnsi(row[0..prefix_end]) + room > safe_cols) prefix_end = 0;
     const prefix = row[0..prefix_end];
     const prefix_width = display_width.visibleWidthIgnoringAnsi(prefix);
-    const continuation_indent_width = @max(prefix_width, 1);
+    const continuation_indent_width: usize = if (@max(prefix_width, 1) + room <= safe_cols) @max(prefix_width, 1) else 0;
     var remaining = row[prefix_end..];
     var row_count: u16 = 0;
     var first = true;
     while (remaining.len > 0 and row_count < max_rows) {
         const indent_width = if (first) prefix_width else continuation_indent_width;
-        const available = if (safe_cols > indent_width) safe_cols - indent_width else 1;
-        const last_row = row_count + 1 == max_rows;
+        const available = safe_cols - indent_width;
+        // A character wider than the whole row cannot draw, so the row
+        // draws the marker, as a one-row cut does.
+        const last_row = row_count + 1 == max_rows or firstUnitWidth(remaining) > available;
         if (last_row and display_width.visibleWidthIgnoringAnsi(remaining) > available) {
             const marker = omissionMarker(@intCast(@min(available, std.math.maxInt(u16))));
             const content_width = available -| marker.len;
@@ -810,6 +841,44 @@ test "a cut activity label draws no character wider than the room before its mar
     const narrow = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa bcdefghij", 6, 2, false);
     defer narrow.deinit(alloc);
     try std.testing.expectEqualStrings("\u{2713} aaaa\n  b...", narrow.bytes);
+}
+
+test "a wrapped activity label that starts with a wide character fits every row in 1 to 8 columns" {
+    // From FXC-3368: at 4 columns, a label that starts with a wide character
+    // drew rows one column too wide.
+    const alloc = std.testing.allocator;
+    const labels = [_][]const u8{
+        "\u{6f22} aaaa bbbb cccc",
+        "\u{6f22} \u{5b57}\u{6f22}\u{5b57}\u{6f22} dd",
+        "\u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57}",
+        "\u{1F44D} done \u{6f22}\u{5b57} more",
+        "\u{2713} \u{6f22}\u{5b57}\u{6f22}\u{5b57} ee",
+    };
+    for (labels) |label| for ([_]u16{ 2, 3 }) |max_rows| for ([_]bool{ false, true }) |keep_end| {
+        var cols: u16 = 1;
+        while (cols <= 8) : (cols += 1) {
+            const wrapped = try wrappedStaticActivityLabel(alloc, label, cols, max_rows, keep_end);
+            defer wrapped.deinit(alloc);
+            errdefer std.debug.print("label {s} at {d} columns, {d} rows, keep_end={}: {s}\n", .{ label, cols, max_rows, keep_end, wrapped.bytes });
+            var rows = std.mem.splitScalar(u8, wrapped.bytes, '\n');
+            var count: usize = 0;
+            while (rows.next()) |row| {
+                count += 1;
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= cols);
+            }
+            try std.testing.expect(count <= max_rows);
+        }
+    };
+    // An indent that would leave a wide character no room goes, so each row
+    // still draws one, and the marker ends the last.
+    const narrow = try wrappedStaticActivityLabel(alloc, "\u{6f22}\u{5b57}\u{6f22}\u{5b57}\u{6f22}\u{5b57}", 2, 3, false);
+    defer narrow.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{6f22}\n\u{5b57}\n..", narrow.bytes);
+    // At 4 columns the marker of `漢 ` and its indent leave no room for a
+    // wide character, so the label wraps as plain text.
+    const four = try wrappedStaticActivityLabel(alloc, "\u{6f22} \u{5b57}\u{6f22} dd", 4, 3, false);
+    defer four.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{6f22}\n \u{5b57}\n ...", four.bytes);
 }
 
 test "a last activity row that draws only its marker keeps the row above's style and link out of it" {

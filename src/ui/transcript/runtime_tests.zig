@@ -14278,60 +14278,194 @@ test "active tool cancellation is presented immediately without closing lifecycl
     try std.testing.expectEqual(@as(usize, 1), runtime.activeToolActivityCount());
 }
 
-test "late successful settlement preserves its result and one turn cancellation" {
+test "a row the cancel key showed cancelled names its call and never changes" {
     const alloc = std.testing.allocator;
-    for ([_]bool{ false, true }) |finish_before_terminal| {
-        var runtime = lifecycleTestRuntime();
-        defer runtime.deinit(alloc);
+    const Late = enum { cancelled, completed, failed, none };
+    for ([_]Late{ .cancelled, .completed, .failed, .none }) |late| {
+        for ([_]bool{ false, true }) |finish_before_terminal| {
+            var runtime = lifecycleTestRuntime();
+            defer runtime.deinit(alloc);
 
-        const id = lifecycleId(1, "late-success");
-        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
-            .id = id,
-            .reconciles_provisional_call_id = null,
-            .tool_name = "read_file",
-            .activity_kind = .read,
-        } });
-
-        try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
-        if (finish_before_terminal) {
-            _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
-                .turn_id = id.turn_id,
-                .outcome = .interrupted,
+            const id = lifecycleId(1, "hold");
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"./hold.sh\"}}",
+                .cancelled_summary = "Cancelled ./hold.sh",
             } });
-        }
-        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
-            .id = id,
-            .outcome = .{ .kind = .completed, .summary = "Read the file" },
-            .result = "late result",
-        } });
-        if (!finish_before_terminal) {
-            _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
-                .turn_id = id.turn_id,
-                .outcome = .interrupted,
-            } });
-        }
+            try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+            const entry_id = runtime.toolActivityRecord(id).?.entry_id;
+            const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+            defer alloc.free(shown);
+            try std.testing.expect(std.mem.find(u8, shown, "Cancelled ./hold.sh") != null);
+            const entry_count = runtime.notebook.entries.items.len;
 
-        var rendered = try runtime.prepareTranscriptSource(alloc, null);
-        defer rendered.deinit(alloc);
-        try std.testing.expectEqual(
-            @as(usize, 1),
-            std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
-        );
-        try std.testing.expectEqual(
-            @as(usize, 1),
-            std.mem.count(u8, rendered.bytes, "Read the file"),
-        );
-        try std.testing.expectEqual(
-            RawEntryClass.turn_cancellation,
-            runtime.notebook.entries.last().?.raw_bytes.class,
-        );
-        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?;
-        try std.testing.expectEqualStrings("late result", detail.result.?);
-        try std.testing.expectEqual(types.ToolOutcomeKind.completed, detail.outcome.?);
+            if (finish_before_terminal) {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = id.turn_id, .outcome = .interrupted } });
+            }
+            switch (late) {
+                .cancelled => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .cancelled, .summary = "Cancelled ./hold.sh" },
+                    .result_memory = .{
+                        .command_process_presentation = .{ .exit_code = 143 },
+                        .output_handle = "hold-output",
+                        .notice = "LATE_NOTICE",
+                        .subagent_started = true,
+                        .opened_record = .{ .kind = .run, .target = "./other.sh" },
+                    },
+                    .check_found_command_ended = true,
+                } }),
+                .completed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .completed, .summary = "Ran ./hold.sh" },
+                    .result = "exit_code=0\n",
+                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 }, .notice = "LATE_NOTICE" },
+                    .check_found_command_ended = true,
+                } }),
+                .failed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .failed, .summary = "./hold.sh failed" },
+                } }),
+                .none => {},
+            }
+            if (!finish_before_terminal) {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = id.turn_id, .outcome = .interrupted } });
+            }
+
+            errdefer std.debug.print("late={s} finish_first={}\n", .{ @tagName(late), finish_before_terminal });
+            try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+            try std.testing.expectEqual(entry_count, runtime.notebook.entries.items.len);
+            const detail = runtime.toolDetailForEntry(entry_id).?;
+            try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+            try std.testing.expectEqual(@as(usize, 0), runtime.activeToolActivityCount());
+            // Ctrl+O still opens the output the call's own end stored.
+            if (late == .cancelled) try std.testing.expectEqualStrings("hold-output", detail.result_handle.?);
+            if (late == .completed) try std.testing.expect(detail.result == null);
+            // Nothing else of the late end reaches what the row shows.
+            try std.testing.expect(detail.notice == null);
+            try std.testing.expect(!detail.subagent_started);
+            try std.testing.expect(detail.opened_record == null);
+            try std.testing.expect(!detail.check_found_command_ended);
+            var rendered = try runtime.prepareTranscriptSource(alloc, null);
+            defer rendered.deinit(alloc);
+            try std.testing.expect(std.mem.find(u8, rendered.bytes, "LATE_NOTICE") == null);
+        }
     }
 }
 
-test "post-cancel sibling settlement preserves one turn cancellation" {
+test "an interrupted turn's end names a running call with its own cancelled words" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    const named = lifecycleId(1, "named");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = named,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .cancelled_summary = "Cancelled ./hold.sh",
+    } });
+    const unnamed_entry_id = try startLifecycle(&runtime, alloc, 1, "unnamed");
+    // A saved session's cancel shows "Cancelling…" first, and the turn can
+    // end before the cancel key's final row replaces it.
+    try std.testing.expect(try runtime.presentActiveToolCancelling(alloc));
+    _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .interrupted } });
+
+    const named_row = rawEntryBytesForTest(&runtime, runtime.toolActivityRecord(named).?.entry_id);
+    try std.testing.expect(std.mem.find(u8, named_row, "Cancelled ./hold.sh") != null);
+    try std.testing.expect(std.mem.find(u8, rawEntryBytesForTest(&runtime, unnamed_entry_id), "Tool cancelled") != null);
+}
+
+test "late starts and progress leave a row the cancel key showed cancelled as it is" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |streaming_at_cancel| {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+
+        const streamed = lifecycleId(1, "streamed");
+        const started = lifecycleId(1, "call");
+        if (streaming_at_cancel) {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = streamed,
+                .tool_name = "read_file",
+                .activity_kind = .read,
+                .cancelled_summary = "Cancelled notes.md",
+            } });
+        } else {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = started,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "read_file",
+                .activity_kind = .read,
+                .arguments_json = "{\"path\":\"notes.md\"}",
+                .cancelled_summary = "Cancelled notes.md",
+            } });
+        }
+        try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+        const entry_id = runtime.toolActivityRecord(if (streaming_at_cancel) streamed else started).?.entry_id;
+        const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "Cancelled notes.md") != null);
+        const shown_tool = try alloc.dupe(u8, runtime.toolDetailForEntry(entry_id).?.tool_name);
+        defer alloc.free(shown_tool);
+        const entry_count = runtime.notebook.entries.items.len;
+
+        if (streaming_at_cancel) {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = streamed,
+                .tool_name = "grep_files",
+                .activity_kind = .list,
+                .arguments_json = "{\"pattern\":\"LATE\"}",
+                .cancelled_summary = "Cancelled LATE",
+            } });
+            try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+        }
+        // The real start, renamed from the streamed one when there was one.
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = started,
+            .reconciles_provisional_call_id = if (streaming_at_cancel) streamed.call_id else null,
+            .tool_name = "grep_files",
+            .activity_kind = .list,
+            .arguments_json = "{\"pattern\":\"LATE\"}",
+            .mcp_tool = .{ .server = "late_server", .tool = "late_tool" },
+            .cancelled_summary = "Cancelled LATE",
+        } });
+        try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+        _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = started, .text = "● Searching LATE" } });
+        try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+
+        // The call's own end still finds the row, and keeps it too.
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = started,
+            .outcome = .{ .kind = .completed, .summary = "Searched LATE" },
+        } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .interrupted } });
+
+        errdefer std.debug.print("streaming_at_cancel={}\n", .{streaming_at_cancel});
+        try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+        try std.testing.expectEqual(entry_count, runtime.notebook.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 0), runtime.activeToolActivityCount());
+        const detail = runtime.toolDetailForEntry(entry_id).?;
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+        try std.testing.expectEqualStrings(shown_tool, detail.tool_name);
+        try std.testing.expectEqual(types.ToolActivityKind.read, detail.activity_kind.?);
+        try std.testing.expect(detail.mcp_server == null);
+        try std.testing.expectEqualStrings("Cancelled notes.md", detail.cancelled_summary.?);
+    }
+}
+
+fn rawEntryBytesForTest(runtime: *const TranscriptRuntime, entry_id: u32) []const u8 {
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return entry.raw_bytes.bytes;
+    }
+    unreachable;
+}
+
+test "post-cancel sibling settlement keeps the cancelled row and closes the sibling once" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |sibling_reports_terminal| {
         var runtime = lifecycleTestRuntime();
@@ -14368,20 +14502,23 @@ test "post-cancel sibling settlement preserves one turn cancellation" {
             .outcome = .interrupted,
         } });
 
+        // The first row keeps the cancelled end it showed; the sibling,
+        // started after the cancel, shows its own cancelled end.
         var rendered = try runtime.prepareTranscriptSource(alloc, null);
         defer rendered.deinit(alloc);
         try std.testing.expectEqual(
-            @as(usize, 1),
+            @as(usize, 2),
             std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
         );
         try std.testing.expectEqual(
-            @as(usize, 1),
+            @as(usize, 0),
             std.mem.count(u8, rendered.bytes, "Read first"),
         );
+        try std.testing.expect(runtime.notebook.entries.last().?.raw_bytes.class != RawEntryClass.turn_cancellation);
     }
 }
 
-test "late zero-output command settlement reserves distinct presentation entries" {
+test "late zero-output command settlement adds no entry under its cancelled row" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |finish_before_terminal| {
         var runtime = lifecycleTestRuntime();
@@ -14424,19 +14561,13 @@ test "late zero-output command settlement reserves distinct presentation entries
             std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
         );
         try std.testing.expectEqual(
-            @as(usize, 1),
-            std.mem.count(u8, rendered.bytes, "Ran \x1b[38;5;245m\x1b[38;5;252mtrue\x1b[39m"),
+            @as(usize, 0),
+            std.mem.count(u8, rendered.bytes, "Ran "),
         );
         const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?;
-        try std.testing.expectEqual(types.ToolOutcomeKind.completed, detail.outcome.?);
-        try std.testing.expectEqual(
-            types.CommandProcessPresentation{ .exit_code = 0 },
-            detail.command_process_presentation.?,
-        );
-        try std.testing.expectEqual(
-            RawEntryClass.command_output,
-            runtime.rawEntryClass(detail.command_output_entry_id.?).?,
-        );
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+        try std.testing.expect(detail.command_process_presentation == null);
+        try std.testing.expect(detail.command_output_entry_id == null);
         for (runtime.notebook.entries.items, 0..) |entry, entry_index| {
             for (runtime.notebook.entries.items[entry_index + 1 ..]) |other| {
                 try std.testing.expect(entry.id() != other.id());
@@ -14472,11 +14603,8 @@ fn checkLateZeroOutputCommandCancellationAllocationFailuresImpl(alloc: Allocator
     } });
 
     const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?;
-    try std.testing.expectEqual(types.ToolOutcomeKind.completed, detail.outcome.?);
-    try std.testing.expectEqual(
-        RawEntryClass.command_output,
-        runtime.rawEntryClass(detail.command_output_entry_id.?).?,
-    );
+    try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+    try std.testing.expect(detail.command_output_entry_id == null);
     var rendered = try runtime.prepareTranscriptSource(alloc, null);
     defer rendered.deinit(alloc);
     try std.testing.expectEqual(

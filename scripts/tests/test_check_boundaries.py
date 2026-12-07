@@ -32,6 +32,7 @@ FRONT_DOORS = {
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
+    "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
@@ -451,6 +452,27 @@ class FrontDoorTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'\nbuild.zig:2:@import("{folder}/inner.zig")\n'.encode(), result.stderr)
                 self.assertNotIn(b"build.zig:1:", result.stderr)
+
+    def test_the_test_roots_may_import_an_inner_file(self) -> None:
+        # src/fuzz_targets.zig imports the very file that holds each fuzz
+        # target (scripts/tests/test_fuzz_nightly.py), and
+        # src/unit_test_files.zig imports every file with tests; neither is a
+        # dependency, but any other file is still held to the front door.
+        for name, (folder, _) in FRONT_DOORS.items():
+            with self.subTest(name):
+                repo = Repo(self)
+                root = f'test {{\n    _ = @import("{folder.removeprefix("src/")}/inner.zig");\n}}\n'
+                repo.write({
+                    f"{folder}/inner.zig": "",
+                    "src/fuzz_targets.zig": root,
+                    "src/unit_test_files.zig": root,
+                    "src/tools/bad.zig": f'const inner = @import("{inner_import(folder, "inner.zig")}");\n',
+                })
+                result = repo.check(name)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f'src/tools/bad.zig:1:@import("{inner_import(folder, "inner.zig")}")'.encode(), result.stderr)
+                self.assertNotIn(b"fuzz_targets.zig", result.stderr)
+                self.assertNotIn(b"unit_test_files.zig", result.stderr)
 
     def test_a_folder_name_that_holds_an_import_of_an_inner_file_is_no_crossing(self) -> None:
         for name, (folder, _) in FRONT_DOORS.items():
@@ -967,97 +989,59 @@ class SessionStoreTests(unittest.TestCase):
         for check in check_boundaries.RULES["session-store"]:
             self.assertEqual((), getattr(check, "allowed_in", ()))
 
-    def test_a_store_field_or_a_journal_reach_in_src_acp_is_found(self) -> None:
+    def test_a_store_import_or_a_reach_into_the_session_log_in_src_acp_is_found(self) -> None:
         repo = Repo(self)
         repo.write(
             {
                 "src/acp/new.zig": (
                     'const libfx_journal = @import("../core/session/libfx_journal.zig");\n'
-                    "fn read(session: anytype) bool {\n"
-                    "    return session.wasm_state != null;\n"
-                    "}\n"
-                    "fn reach(session: anytype) void {\n"
-                    "    _ = session.sink.journal;\n"
-                    "    const log = session.sink\n"
-                    "        .journal.log;\n"
-                    "    _ = log;\n"
-                    "}\n"
-                    "fn match(session: anytype) void {\n"
-                    "    switch (session.sink) {\n"
-                    "        .journal => |journaled| _ = journaled,\n"
-                    "        else => {},\n"
-                    "    }\n"
-                    '    _ = @field(session.sink, "journal");\n'
-                    "    session.sink = .{ .journal = .{ .log = undefined } };\n"
-                    "}\n"
-                    "// session.wasm_state and session.sink.journal in a comment\n"
-                    'const message = "libfx journal is already open";\n'
-                    "fn flush(state: anytype) void {\n"
-                    "    _ = beginOutboundRequest(state, .journal);\n"
-                    "}\n"
-                    'test "t" {\n'
-                    "    _ = session.wasm_revision;\n"
-                    "}\n"
-                    "fn alias(session: anytype) void {\n"
-                    "    const store = session.sink;\n"
-                    "    const held = store.journal;\n"
-                    "    held.log.dropOutsideWindow(undefined, undefined, undefined);\n"
-                    "}\n"
                     "fn any(session: anytype) void {\n"
                     "    switch (session.sink) {\n"
                     "        inline else => |payload| _ = payload,\n"
                     "    }\n"
+                    '    _ = @field(session.sink, "v2");\n'
                     "}\n"
-                    "fn indirect(session: anytype) void {\n"
-                    "    const ptr = &session.sink;\n"
-                    "    _ = ptr.*.journal;\n"
-                    "    const maybe: ?@TypeOf(session.sink) = session.sink;\n"
-                    "    _ = maybe.?.journal;\n"
-                    '    const field_name = "journal";\n'
-                    "    _ = @field(session.sink, field_name);\n"
+                    "// switch (session.sink) in a comment\n"
+                    "fn flush(state: anytype, session: anytype) void {\n"
+                    "    _ = beginOutboundRequest(state, .journal);\n"
+                    "    _ = session.sink.journal;\n"
                     "}\n"
+                    'test "t" {\n'
+                    "    switch (session.sink) {}\n"
+                    "}\n"
+                    'extern "fx" fn fx_session_load(id_ptr: [*]const u8, id_len: usize) i32;\n'
+                    'const load = @extern(*const fn () callconv(.c) i32, .{ .name = "fx_session_load" });\n'
+                    'extern "\\x66x" fn fx_session_list(response_ptr: [*]u8, response_cap: usize) i32;\n'
+                    'extern "\\u{66}\\u{78}" fn fx_session_remove(id_ptr: [*]const u8, id_len: usize) i32;\n'
+                    'const note = "an external store";\n'
+                    "const store_pick = server.has_v2_session_store;\n"
+                    "const log_pick = runtime_profile.host.durable_sessions;\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
-                    "fn saved(session: anytype) void {\n"
-                    "    _ = session.sink.snapshot_store.state;\n"
-                    "    switch (session.sink) {\n"
-                    "        .snapshot_store => |stored| _ = stored,\n"
-                    "        else => {},\n"
-                    "    }\n"
-                    '    _ = @field(session.sink, "snapshot_store");\n'
-                    "    var stored: session_sink.SnapshotStored = undefined;\n"
-                    "    _ = &stored;\n"
-                    "    _ = js_host_session_store.commit;\n"
-                    "}\n"
                     "fn kept(session: anytype) bool {\n"
                     "    return session.sink.keeps(.whole_session);\n"
                     "}\n"
-                    'const case_name = "snapshot_store";\n'
+                    'const persistence = @import("../core/session/session_persistence.zig");\n'
+                    'const journal_wait = @import("../core/hosts/js_host_journal.zig");\n'
                 ),
-                # A site the rule listed until sink PR 3b.
-                "src/acp/server.zig": (
-                    "fn destroyActiveSession(active: anytype) void {\n"
-                    "    _ = active.wasm_state;\n"
-                    "    active.sink.journal.log.startYieldClock(null);\n"
-                    "}\n"
-                ),
-                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    _ = sink.journal.log;\n    _ = sink.snapshot_store;\n}\n",
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
             }
         )
         result = repo.check("session-store")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/acp/new.zig:1:@import("../core/session/libfx_journal.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
-        for line in (1, 3, 6, 7, 8, 12, 13, 16, 17, 29, 33, 39, 41, 42):
+        self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
+        self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
+        for line in (3, 6, 16, 17, 18, 19, 21, 22):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
-        for line in (1, 3, 4, 5, 8, 9, 11, 16):
-            self.assertIn(f"src/acp/snapshot.zig:{line}: ".encode(), result.stderr)
-        for line in (2, 3):
-            self.assertIn(f"src/acp/server.zig:{line}: ".encode(), result.stderr)
-        # A comment, a string that only reads like a name, another .journal,
-        # a test, the fact a snapshot keeps, and the sink itself are not.
-        for line in (b"new.zig:19:", b"new.zig:20:", b"new.zig:22:", b"new.zig:25:", b"snapshot.zig:14:", b"session_sink.zig:"):
+        self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
+        # A comment, an outbound request's kind, a test, the fact a snapshot
+        # keeps, and the sink itself are not. Nor is a reach into the
+        # journal's or the snapshot store's case: those cases are opaque, so
+        # the build refuses it.
+        for line in (b"new.zig:8:", b"new.zig:10:", b"new.zig:11:", b"new.zig:14:", b"snapshot.zig:3:", b"session_sink.zig:"):
             self.assertNotIn(line, result.stderr)
 
 

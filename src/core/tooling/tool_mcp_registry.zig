@@ -204,15 +204,19 @@ test "an unsupported tool's name stays one run of visible text whatever bytes th
     });
 }
 
-test "every saved input of the unsupported_tool_name fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").unsupported_tool_name);
+test "every saved input of the unsupported_tool_name fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").unsupported_tool_name, unsupported_tool_name_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzUnsupportedName` reads. A saved input past it
+/// reads as empty.
+const unsupported_tool_name_buffer_bytes = 1024;
 
 /// Whatever the bytes, the name in the result holds no ASCII control and no
 /// delimiter, decodes back to the name, and reads as it was when it needs no
 /// encoding.
 fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [unsupported_tool_name_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const name = buffer[0..len];
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

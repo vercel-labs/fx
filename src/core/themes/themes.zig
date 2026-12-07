@@ -7,18 +7,32 @@ const shared_theme = @import("../shared/theme.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const source = @import("source.zig");
 const catalog = @import("catalog.zig");
 
 pub const LoadError = source.LoadError;
 pub const Problem = source.Problem;
 pub const Broken = source.Broken;
+pub const Detail = source.Detail;
 pub const Resolved = source.Resolved;
 pub const Source = source.PinnedSource;
 pub const resolveNamed = source.resolveNamed;
 pub const Check = source.Check;
 pub const check = source.check;
 pub const validThemeName = source.validThemeName;
+pub const siblingName = source.siblingName;
+pub const FileCheck = source.FileCheck;
+pub const NameCheck = source.NameCheck;
+pub const checkName = source.checkName;
+pub const checkPath = source.checkPath;
+pub const Report = shared_theme.Report;
+pub const Finding = shared_theme.Finding;
+pub const Issue = shared_theme.Issue;
+pub const top_level_keys = shared_theme.top_level_keys;
+pub const color_slot_names = shared_theme.color_slot_names;
+pub const syntax_slot_names = shared_theme.syntax_slot_names;
+pub const hasProfileFile = source.hasProfileFile;
 pub const Catalog = catalog.Snapshot;
 pub const Entry = catalog.Entry;
 pub const EntryKind = catalog.Kind;
@@ -26,6 +40,9 @@ pub const Clash = catalog.Clash;
 pub const Dirs = catalog.Dirs;
 pub const Live = catalog.Live;
 pub const describe = catalog.describe;
+pub const menuOrder = catalog.menuOrder;
+pub const isCurrent = catalog.isCurrent;
+pub const max_files_per_folder = catalog.max_files_per_folder;
 
 /// Lists the themes in `dirs` now, as `scanProfile` does for other folders.
 pub fn scanIn(gpa: std.mem.Allocator, dirs: Dirs) !Catalog {
@@ -170,6 +187,65 @@ pub fn shownValue(gpa: std.mem.Allocator, terminal_light: bool) error{OutOfMemor
 /// Where a configured theme name came from.
 pub const Origin = enum { settings, env };
 
+/// The theme value a run uses, and where it came from.
+pub const Configured = struct {
+    value: Value,
+    /// Null when neither `FX_THEME` nor the setting names one, so the value
+    /// is the default, `fx`.
+    origin: ?Origin,
+};
+
+/// The theme value a run uses: `FX_THEME` (`envOverride`), then the `theme`
+/// setting, then `fx`.
+pub fn configured(setting: ?[]const u8) Configured {
+    if (envOverride()) |text| return .{ .value = parseValue(text).?, .origin = .env };
+    if (setting) |text| {
+        if (parseValue(text)) |value| return .{ .value = value, .origin = .settings };
+    }
+    return .{ .value = .fx, .origin = null };
+}
+
+/// How fx knows whether the terminal is light or dark.
+pub const ModeFrom = enum {
+    /// The theme value is `light` or `dark`, which fixes the mode.
+    pin,
+    /// `COLORFGBG` names the terminal's background.
+    colorfgbg,
+};
+
+/// Whether the terminal is light or dark, and how fx knows.
+pub const Mode = struct {
+    light: bool,
+    from: ModeFrom,
+};
+
+pub fn modeText(light: bool) []const u8 {
+    return if (light) "light" else "dark";
+}
+
+/// The mode fx takes the terminal to be in for `value`: the one `light` or
+/// `dark` fixes, or else `detected`. Null when nothing says; fx then shows
+/// dark colors, as it does at startup when the terminal does not answer.
+pub fn terminalMode(value: Value, detected: ?Mode) ?Mode {
+    return switch (value) {
+        .light => .{ .light = true, .from = .pin },
+        .dark => .{ .light = false, .from = .pin },
+        .off, .fx, .named => detected,
+    };
+}
+
+/// The terminal's mode as this process's environment gives it, or null.
+pub fn terminalModeFromEnv() ?Mode {
+    const light = terminal_env.colorFgBgLightFromEnv() orelse return null;
+    return .{ .light = light, .from = .colorfgbg };
+}
+
+/// Writes why fx shows its own colors for `name` on a terminal in `mode`,
+/// when the theme has no file for that mode.
+pub fn writeOtherModeNotice(writer: *std.Io.Writer, name: []const u8, light: bool) std.Io.Writer.Error!void {
+    try writer.print("{f} has no {s} theme, so fx uses its own colors", .{ text_utils.terminalSafe(name), modeText(light) });
+}
+
 /// Writes why fx does not show the theme `origin` names, with how to fix
 /// it: at startup fx shows its own colors, and a running fx keeps the theme
 /// `kept` names. Writes nothing and returns false when `resolved` is a theme
@@ -223,12 +299,25 @@ pub fn writeBroken(writer: *std.Io.Writer, broken: *const Broken) std.Io.Writer.
         try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
     }
     try fmt_rt.print(writer, " {s}", .{broken.problem.text()});
+    if (broken.detail.text()) |detail| {
+        // Escapes can make a detail four times its length; a notice keeps
+        // it short.
+        var buf: [max_detail_columns]u8 = undefined;
+        // Room for one more escape, the longest `terminalSafe` writes.
+        var wider: [max_detail_columns + 12]u8 = undefined;
+        const shown = text_utils.writeTerminalSafePrefix(&buf, detail);
+        const cut = text_utils.writeTerminalSafePrefix(&wider, detail).len > shown.len;
+        try writer.print(" ({s}{s})", .{ shown, if (cut) "\u{2026}" else "" });
+    }
 }
+
+/// Most bytes of a parser detail a notice shows, after escapes.
+const max_detail_columns = 160;
 
 /// The broken file a catalog entry lists, or null for a theme that loads.
 pub fn brokenOf(entry: *const Entry) ?Broken {
     const problem = entry.problem orelse return null;
-    return Broken.init(problem, entry.name, entry.mod);
+    return Broken.init(problem, entry.name, entry.mod).withDetail(.fromText(entry.detail));
 }
 
 /// `writeFallbackNotice` into memory the caller owns, or null when there is

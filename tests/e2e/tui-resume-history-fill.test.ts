@@ -7,7 +7,7 @@
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
-import { BUSY_REDRAW_MESSAGE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, resumeWithLiveTurn } from "./resume-fill-harness";
+import { BUSY_REDRAW_MESSAGE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -23,6 +23,48 @@ function expectFacts(result: Awaited<ReturnType<typeof resumeWithLiveTurn>>, lin
   expect({ shown: result.frames.shown, hidden: result.frames.hidden, first_hidden: result.frames.first_hidden })
     .toEqual({ shown: true, hidden: 0, first_hidden: "" });
 }
+
+describe("the harness reads only what fx traces after the stop", () => {
+  // A cut and its recovering commit from before the stop must not satisfy the
+  // wait for a write the stopped terminal refused, nor move where the frames
+  // planned while it is stopped are counted from.
+  const cut = (at: string) =>
+    `${at} [frame_commit] wire_frame bytes=136721 accepted_bytes=22721 applied_scroll_rows=197 cleanup=none err=WouldBlock\n` +
+    `${at} [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=197 remaining_semantic_rows=1212\n`;
+  const beforeStop = "1 [scroll] document_append_plan raw_bytes=131045\n" + cut("2") + "3 [scroll] transcript_transition_commit state=stable start=11980\n";
+
+  test("a cut from before the stop is not a refusal after it", () => {
+    expect(refusalAfterStop(beforeStop + "4 [terminal] progress owed bytes=71\n", beforeStop.length)).toBeNull();
+  });
+
+  test("a recovering commit after the stop needs a refused write after the stop", () => {
+    const trace = beforeStop + "4 [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=0\n";
+    expect(refusalAfterStop(trace, beforeStop.length)).toBeNull();
+  });
+
+  test("a cut after the stop is found at its recovering commit", () => {
+    const trace = beforeStop + cut("4") + "5 [terminal] progress owed bytes=71\n";
+    const commit = trace.lastIndexOf("transcript_transition_commit state=recovering");
+    expect(commit).toBeGreaterThan(beforeStop.length);
+    expect(refusalAfterStop(trace, beforeStop.length)).toBe(commit);
+  });
+
+  test("a recovering commit after the stop that comes before its refused write is not a refusal", () => {
+    // The refused write's own frame has not committed yet.
+    const trace = beforeStop +
+      "4 [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=0\n" +
+      "5 [frame_commit] wire_frame bytes=4078 accepted_bytes=3585 applied_scroll_rows=0 cleanup=none err=WouldBlock\n";
+    expect(refusalAfterStop(trace, beforeStop.length)).toBeNull();
+  });
+
+  test("two cuts after the stop are found at the second one's recovering commit", () => {
+    const trace = beforeStop + cut("4") + cut("5") + "6 [terminal] progress owed bytes=71\n";
+    const first = trace.indexOf("transcript_transition_commit state=recovering", beforeStop.length);
+    const last = trace.lastIndexOf("transcript_transition_commit state=recovering");
+    expect(last).toBeGreaterThan(first);
+    expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+});
 
 describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while the live turn stays on screen", () => {
   test("fx --resume with a prompt: the turn shows after every frame, and every row lands once, in order", async () => {

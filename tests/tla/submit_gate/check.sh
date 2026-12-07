@@ -1,0 +1,52 @@
+#!/bin/sh
+# Model-check SubmitGate, what Enter does while a prompt waits to start, and
+# require each config's expected verdict.
+#
+# design.cfg must pass. The current-*.cfg configs show fx before the changes:
+# current-local.cfg a local command held back by a waiting prompt,
+# current-pending.cfg a second pending prompt from a command that sends one,
+# current-drop.cfg a session change that drops a prompt the worker does not
+# have yet with no notice, and current-prompt-kept.cfg an Enter on a prompt
+# that does nothing while another waits. Each mutant-*.cfg plants one bug in
+# the design that its rule must catch: the held prompts sent after the
+# turn-start hold is let go, or before the pending prompt, are out of order;
+# held prompts dropped on Ctrl+C are lost; a list with no cap passes it; a
+# close that frees the waiting prompts with no notice drops them silently;
+# a held prompt that takes the place of one whose sign-in the person
+# cancelled asks for that sign-in again; and a session switch whose notice
+# counts the agent's dropped prompts but not its hidden subagent's drops
+# those silently.
+#
+# The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
+# pin locks hold back", "/new while a prompt waits for a skill refresh says
+# the prompt was not sent", "a prompt sent while another waits for a skill
+# refresh shows as queued and reaches the model after it", "Ctrl+C on a
+# prompt that waits for a skill refresh lets the prompt held behind it go", and
+# "/close on an instance whose prompts wait for a skill refresh says on the
+# instance left that they were not sent" in tests/e2e/mods.test.ts run the
+# real binary through the adopted phase.
+#
+# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
+set -eu
+
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source=../lib/tlc.sh
+. ../lib/tlc.sh
+
+tlc_verdicts "$@" <<CHECKS
+SubmitGate design -
+SubmitGate current-local LocalCommandRuns
+SubmitGate current-pending OnePending
+SubmitGate mutant-gate-skips-queued LocalCommandRuns
+SubmitGate mutant-install-asserts OnePending
+SubmitGate current-drop NoSilentDrop
+SubmitGate mutant-drop-silently NoSilentDrop
+SubmitGate current-prompt-kept PromptKept
+SubmitGate mutant-flush-after-release InOrder
+SubmitGate mutant-flush-before-finalize InOrder
+SubmitGate mutant-drop-held-on-cancel PromptKept
+SubmitGate mutant-no-cap HeldCapped
+SubmitGate mutant-close-silently NoSilentDrop
+SubmitGate mutant-promote-on-sign-in-cancel NoWaitOnCancelledSignIn
+SubmitGate mutant-switch-misses-child-prompts NoSilentDrop
+CHECKS

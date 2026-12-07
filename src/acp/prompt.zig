@@ -19,10 +19,6 @@ const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
 else
     struct {};
-const js_host_journal = if (host_target.is_wasm)
-    @import("../core/hosts/js_host_journal.zig")
-else
-    struct {};
 const js_host_steering = if (host_target.is_wasm)
     @import("../core/hosts/js_host_steering.zig")
 else
@@ -55,8 +51,8 @@ const auto_classifier_context = @import("../core/permissions/auto_classifier_con
 const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
 const permission_prompter = @import("../core/permissions/permission_prompter.zig");
-const mcp_call_capability = @import("../core/tooling/mcp_call_capability.zig");
-const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_capability = @import("../core/tool_bridge/tool_bridge.zig").capability;
+const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
@@ -1176,8 +1172,7 @@ const AcpContext = struct {
             .max_read_file_lines = self.state.cfg.max_read_file_lines,
             .max_read_file_line_len = self.state.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.state.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = route.turn_settings.max_tool_result_bytes,
-            .auto_compact_percent = route.turn_settings.auto_compact_percent,
+            .agent_settings = route.turn_settings,
             .api_key = sign_in.api_key,
             .agent_stream_provider = server.streamProviderFor(self.state, route.provider),
             .credential_source = sign_in.credential_source,
@@ -1188,17 +1183,10 @@ const AcpContext = struct {
             .secret_store = self.state.cfg.secret_store,
             .gateway_team = sign_in.gateway_team,
             .model = route.model,
-            .reviewer_model = route.turn_settings.review_model,
             .gateway_retry_count = self.state.cfg.gateway_retry_count,
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
             .agent_step_limit = session.agent_step_limit,
-            .fast_mode = route.turn_settings.fast_mode,
-            .ultrafast_mode = route.turn_settings.ultrafast_mode,
-            .effort = route.turn_settings.effort,
-            .provider_order = route.turn_settings.provider_order,
-            .provider_strict = route.turn_settings.provider_strict,
-            .first_call_tool_choice = route.turn_settings.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
@@ -1883,7 +1871,6 @@ pub fn handlePrompt(
 }
 
 fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
-    if (comptime !server.has_v2_session_store) return;
     const id = maybe_id orelse return;
     if (!session.sink.keeps(.inputs)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -2053,10 +2040,14 @@ fn handleManualCompact(
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
-    // The summary request takes the session's settings from the builder its
-    // prompts use, so it sends their routing too.
+    // The summary request takes the session's turn settings, as its prompts
+    // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
-    const provider_options = turn_config.requestProviderOptions(model_capabilities.resolveProviderOptionsForCapabilities(capabilities, turn_config.effort, turn_config.fast_mode));
+    const settings = &session.turn_settings;
+    const provider_options = turn_config.requestProviderOptions(
+        model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode),
+        settings.gatewayRouting(session.provider),
+    );
 
     var compact_usage: types.Usage = .{};
     defer {
@@ -2206,10 +2197,8 @@ const PromptExitScope = struct {
         if (self.skill_catalog) |cat| cat.deinit();
         if (self.owned_prompt) |s| self.alloc.free(s);
         if (self.tool_projection) |proj| proj.deinit(self.alloc);
-        if (comptime server.has_v2_session_store) {
-            if (self.native_taken) |taken_ptr| {
-                if (taken_ptr.*) |taken| returnStoppedTurn(self.state.alloc, self.session, taken);
-            }
+        if (self.native_taken) |taken_ptr| {
+            if (taken_ptr.*) |taken| returnStoppedTurn(self.state.alloc, self.session, taken);
         }
         if (self.recovery_checkpoint) |cp_ptr| {
             if (cp_ptr.*) |*cp| cp.deinit(self.alloc);
@@ -2465,7 +2454,7 @@ pub fn handlePromptWithInputId(
                 .call_ids = prompt_input.rerun_call_ids,
             }, ctx.observer);
         };
-    } else if (server.has_v2_session_store and prompt_input.continue_recovery and session.sink.keeps(.request_records)) {
+    } else if (prompt_input.continue_recovery and session.sink.keeps(.request_records)) {
         // A native session continues the turn its log left open, as the same turn.
         const found = (try session.sink.interruptedRequest()) orelse return noInterruptedTurn();
         if (prompt_input.rerun_call_ids.len > 0) {
@@ -2666,14 +2655,12 @@ fn endPrompt(
     native_taken: *?session_runtime.SessionRuntime.TakenTurn,
     first_turn: anyerror!void,
 ) !TerminalOutcome {
-    if (comptime server.has_v2_session_store) {
-        if (native_taken.*) |taken| {
-            const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
-            if (ctx.history_committed or yielded) {
-                types.freeHistoryTurn(state.alloc, taken.turn);
-            } else returnStoppedTurn(state.alloc, session, taken);
-            native_taken.* = null;
-        }
+    if (native_taken.*) |taken| {
+        const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
+        if (ctx.history_committed or yielded) {
+            types.freeHistoryTurn(state.alloc, taken.turn);
+        } else returnStoppedTurn(state.alloc, session, taken);
+        native_taken.* = null;
     }
     first_turn catch |err| {
         if (yieldedTurnStop(err)) |stop| {
@@ -3016,14 +3003,7 @@ fn buildAgentConfig(
         .provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities,
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
-        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
-        .auto_compact_percent = session.turn_settings.auto_compact_percent,
         .cancel_flag = &session.cancel_flag,
-        .fast_mode = session.turn_settings.fast_mode,
-        .ultrafast_mode = session.turn_settings.ultrafast_mode,
-        .effort = session.turn_settings.effort,
-        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
-        .first_call_tool_choice = session.turn_settings.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .enforce_response_language = !state.cfg.minimalKernel(),
@@ -3694,10 +3674,7 @@ fn takeSteeringBoundary(
     // An ACP client's steering is the user's own.
     const messages = try arena.alloc(worker_runtime.SteeringMessage, drained.texts.len);
     for (drained.texts, messages, 0..) |text, *message, index| {
-        const v2_input_id: ?u64 = if (comptime server.has_v2_session_store)
-            (if (index < drained.v2_input_ids.len) drained.v2_input_ids[index] else null)
-        else
-            null;
+        const v2_input_id: ?u64 = if (index < drained.v2_input_ids.len) drained.v2_input_ids[index] else null;
         message.* = .{ .text = text, .input_id = v2_input_id };
     }
     return .{ .continue_turn = messages };
@@ -4494,7 +4471,7 @@ fn executeToolCall(
     );
     tool_ctx.session_grants = execution_request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-    tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
         tool_runtime.executeHostToolCallAuthorized(tool_ctx, execution_request)
     else
@@ -4790,9 +4767,7 @@ fn childCaptureTarget(state: *server.ServerState) ?turn_capture.Target {
 /// capture early; a steer that cuts the reply short does not
 /// (`ActiveSessionState.turn_cancel`).
 fn workspaceCaptureContext(session: *server.ActiveSessionState) ?turn_capture.Context {
-    const log = session.sink.captureLog() orelse return null;
-    const home = session.capture_home orelse return null;
-    return .{ .session = log, .home = home, .path = session.workspace_root, .alloc = std.heap.c_allocator, .cancel = &session.turn_cancel };
+    return turn_capture.contextFor(session.sink, session.capture_home, session.workspace_root, std.heap.c_allocator, &session.turn_cancel);
 }
 
 test "an ACP session's workspace captures watch its turn cancel, not the flag a steer sets" {
@@ -4853,9 +4828,11 @@ fn flushJournalWire(context: *anyopaque, alloc: Allocator, session_id: []const u
     try flushJournal(@ptrCast(@alignCast(context)), alloc, session_id);
 }
 
-/// Waits until the host holds every journal event sent so far.
+/// Waits until the host holds every journal event sent so far: through the
+/// host's own flush where it gives one (`acp_runner.Config.journal_flush`),
+/// else with a `libfx/journal_flush` request.
 fn flushJournal(state: *server.ServerState, alloc: Allocator, session_id: []const u8) !void {
-    if (comptime host_target.is_wasm) return js_host_journal.flush();
+    if (state.cfg.journal_flush) |flush| return flush();
     if (server.outboundClosedOrCancelled(state)) return error.Cancelled;
     const outbound_id = (server.beginOutboundRequest(state, .journal) catch
         return error.JournalFlushFailed) orelse
@@ -5202,7 +5179,7 @@ fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_s
 var test_commit_failures = std.atomic.Value(u32).init(0);
 
 fn testCommitFails() bool {
-    if (comptime !server.has_v2_session_store or @import("build_options").libfx) return false;
+    if (comptime host_target.is_wasm or @import("build_options").libfx) return false;
     const raw = io_mod.getenv("FX_TEST_ACP_COMMIT_FAIL") orelse return false;
     const limit = std.fmt.parseInt(u32, raw, 10) catch return false;
     return test_commit_failures.fetchAdd(1, .seq_cst) < limit;
@@ -5237,7 +5214,7 @@ fn persistAcpHistoryTurn(
     if (session.sink.keeps(.turns)) {
         if (testCommitFails()) return error.NoSpaceLeft;
         try session.sink.prepareTurn(&prepared);
-        if (comptime !host_target.is_wasm) capture_token = session.turn_capture.token();
+        capture_token = session.turn_capture.token();
         const committed = if (capture_token) |token|
             session.sink.commitTurnWithCaptures(prepared, session.session_rt.languageSnapshot(), token)
         else
@@ -5248,20 +5225,15 @@ fn persistAcpHistoryTurn(
             return err;
         };
     }
-    if (comptime host_target.is_wasm) {
-        session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
-        prepared_owned = false;
-        if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
-        try keepImageWindow(alloc, session);
-        if (session.sink.keeps(.whole_session)) try sessions.commitWasmSessionLocked(session);
-        return;
-    }
     session.turn_capture.committed(capture_token);
     session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
     prepared_owned = false;
     if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
-    // A turn that only memory or a journal keeps stays within its image window.
+    // A turn that only memory, a journal, or a snapshot store keeps stays
+    // within its image window.
     try keepImageWindow(alloc, session);
+    // A wasm host's snapshot store saves the whole session again, with the turn.
+    if (session.sink.keeps(.whole_session)) try sessions.commitWasmSessionLocked(session);
 }
 
 /// Keeps a libfx session within its image window once a turn enters its
@@ -5300,12 +5272,10 @@ fn commitContextCompaction(
     }
     // A wasm host's snapshot store saves the whole session again, with the
     // history the compaction leaves.
-    if (comptime host_target.is_wasm) {
-        if (session.sink.keeps(.whole_session)) {
-            try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session));
-            if (active_prefix != null) {
-                if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
-            }
+    if (session.sink.keeps(.whole_session)) {
+        try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session));
+        if (active_prefix != null) {
+            if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
         }
     }
     session.session_rt.commitCompactedHistory(ctx.alloc, prepared);
@@ -6497,7 +6467,7 @@ test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be an
         .session_grants = &.{},
         .live_authority = null,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     }));
 }
 
@@ -7946,28 +7916,30 @@ test "a gateway turn's request and tool context carry the session's provider rou
     const sign_in = ToolSignIn{ .api_key = "route-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null };
     const session = &state.active_session.?;
 
-    const gateway_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.gateway_routing.order);
-    try std.testing.expect(gateway_config.gateway_routing.strict);
+    // A turn's requests take the routing from the job's settings, which are
+    // the session's (`AgentTurnSettings.gatewayRouting`).
+    const gateway_routing = session.turn_settings.gatewayRouting(session.provider);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_routing.order);
+    try std.testing.expect(gateway_routing.strict);
     const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.gatewayRouting().order);
     try std.testing.expect(gateway_tools.gatewayRouting().strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.reviewer_model);
+    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.agent_settings.review_model);
 
     // Another provider's requests send no gateway routing, as in the
     // terminal and `fx ask`.
     session.provider = .codex;
-    const codex_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqual(@as(usize, 0), codex_config.gateway_routing.order.len);
-    try std.testing.expect(!codex_config.gateway_routing.strict);
+    const codex_routing = session.turn_settings.gatewayRouting(session.provider);
+    try std.testing.expectEqual(@as(usize, 0), codex_routing.order.len);
+    try std.testing.expect(!codex_routing.strict);
     const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqual(@as(usize, 0), codex_tools.gatewayRouting().order.len);
     try std.testing.expect(!codex_tools.gatewayRouting().strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.reviewer_model);
+    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.agent_settings.review_model);
     // The context keeps the session's settings, so a subagent on AI Gateway
     // that this turn messages still sends them.
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), codex_tools.provider_order);
-    try std.testing.expect(codex_tools.provider_strict);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), codex_tools.agent_settings.provider_order);
+    try std.testing.expect(codex_tools.agent_settings.provider_strict);
 }
 
 test "a refresh and a tool call share the server's sign-in" {
@@ -9236,7 +9208,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes },
     });
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,
@@ -9739,6 +9711,7 @@ test "ACP prompt agent config carries request options from active session" {
         .value = .{ .bytes = 17 },
         .source = .command_line,
     };
+    // The tool context takes them from the session's turn settings.
     state.active_session.?.turn_settings.fast_mode = true;
     state.active_session.?.turn_settings.ultrafast_mode = true;
     state.active_session.?.turn_settings.effort = types.ReasoningEffort.literal("high");
@@ -9750,9 +9723,6 @@ test "ACP prompt agent config carries request options from active session" {
         .custom_tool_guidance = "acp custom tool guidance",
     });
 
-    try std.testing.expect(config.fast_mode);
-    try std.testing.expect(config.ultrafast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), config.effort);
     try std.testing.expectEqual(@as(usize, 17), config.context_limits.project_instruction_file_bytes.effectiveBytes());
     try std.testing.expectEqual(config_runtime.context_limits.Source.command_line, config.context_limits.project_instruction_file_bytes.source);
     try std.testing.expect(tool_projection_mod.containsName(config.advertised_tool_names, "read_file"));
@@ -9778,7 +9748,7 @@ test "ACP prompt agent config carries request options from active session" {
         try std.testing.expectEqualStrings(state.cfg.gateway_chat_url, live.gateway_chat_url);
     }
     try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
-    try std.testing.expect(tool_ctx.ultrafast_mode);
+    try std.testing.expect(tool_ctx.agent_settings.ultrafast_mode);
 }
 
 test "ACP returns a tool-call write the session refuses to the runtime" {
@@ -9901,7 +9871,7 @@ test "a report turn that yields stops as yielded and leaves its turn open" {
 }
 
 test "a continued turn that fx leaves out gives its stopped turn back before a report turn or the session info reads the history" {
-    if (comptime host_target.is_wasm or !server.has_v2_session_store) return error.SkipZigTest;
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
     const Case = enum { report_turn, session_info };
     for ([_]Case{ .report_turn, .session_info }) |case| {
         const alloc = std.testing.allocator;
@@ -10875,7 +10845,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .session_grants = &.{},
         .live_authority = live_auth,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     });
     try std.testing.expectEqual(@as(@TypeOf(read_res.status), .success), read_res.status);
     try std.testing.expectError(error.LiveToolAuthorityUnavailable, executeToolCall(&ctx, .{
@@ -10887,7 +10857,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .session_grants = &.{},
         .live_authority = live_auth,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
 }

@@ -241,10 +241,14 @@ test "provider framing cancellation during a read prevents publication" {
     try std.testing.expectError(error.Cancelled, reader.next(std.testing.allocator, &source.reader, &source.cancelled));
 }
 
+/// The most bytes of an input that the `sse_framing` fuzz function reads. A
+/// saved input past it reads as empty.
+const sse_framing_buffer_bytes = 128;
+
 test "provider framing fuzzes chunk-invariant event data" {
     const Probe = struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
-            var text: [128]u8 = undefined;
+            var text: [sse_framing_buffer_bytes]u8 = undefined;
             const len = smith.slice(&text);
             const bytes = text[0..len];
             for (bytes) |*byte| byte.* = 'a' + byte.* % 26;
@@ -266,8 +270,8 @@ test "provider framing fuzzes chunk-invariant event data" {
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "one", "split every field" }) ++ @import("fuzz_corpus").sse_framing.*) });
 }
 
-test "every saved input of the sse_framing fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").sse_framing);
+test "every saved input of the sse_framing fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").sse_framing, sse_framing_buffer_bytes);
 }
 
 fn check_allocations(alloc: std.mem.Allocator) !void {
