@@ -308,8 +308,9 @@ class Child:
 
     def feed(self, data: str | bytes) -> None:
         """Writes `data` to the child's stdin while the block waits in the
-        Child, then closes it. A child that ends without reading it all loses
-        the rest."""
+        Child, then closes it. A buffer that is not bytes, such as an
+        `array.array`, goes as all its bytes. A child that ends without
+        reading it all loses the rest."""
         # A child with no stdin pipe of its own is told so first, whatever
         # `data` is, and a refused `data` leaves the pipe to a later feed.
         pipe = self._pipe_to_give("stdin")
@@ -317,9 +318,11 @@ class Child:
             if not isinstance(pipe, io.TextIOBase):
                 raise TypeError("a child's stdin takes bytes unless the child runs in text mode")
             data = data.encode(pipe.encoding, self._text_errors)
-        # Refuses what is not bytes, such as a number or a list, before the
-        # pipe is taken.
-        view = memoryview(data)
+        # Refuses what is not a buffer, such as a number or a list, and a
+        # buffer whose bytes are not in one piece, before the pipe is taken.
+        # The view counts bytes, as `_write_some` slices it by the bytes
+        # each write took, not by the buffer's own items.
+        view = memoryview(data).cast("B")
         self._take_pipe("stdin")
         self._input = view
         if not self._input:

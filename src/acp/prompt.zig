@@ -352,8 +352,12 @@ test "noticeTitle trims a notice and drops whitespace alone" {
     try std.testing.expect(noticeTitle("") == null);
 }
 
+/// The most bytes of an input that `fuzzNoticeTitle` reads. A saved input past it
+/// reads as empty.
+const acp_notice_title_buffer_bytes = 1024;
+
 fn fuzzNoticeTitle(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [acp_notice_title_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     const title = noticeTitle(text) orelse {
@@ -388,8 +392,8 @@ test "a notice title is trimmed text or none on fuzzed text" {
     });
 }
 
-test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_notice_title);
+test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_notice_title, acp_notice_title_buffer_bytes);
 }
 
 const AgentMessageKind = enum {
@@ -2295,7 +2299,7 @@ pub fn handlePromptWithInputId(
     };
     scope.prompt_input = &prompt_input;
     if (prompt_input.pending_images.len > 0) {
-        if (session.wasm_state == null and !session.sink.keeps(.prompt_images)) {
+        if (!session.sink.keeps(.whole_session) and !session.sink.keeps(.prompt_images)) {
             // libfx kernel session: images stay in memory and ride the kernel
             // checkpoint, so no filesystem snapshot backend is needed.
             if (!fitsLibfxPrompt(prompt_input.pending_images)) {
@@ -5249,7 +5253,7 @@ fn persistAcpHistoryTurn(
         prepared_owned = false;
         if (current_prompt_input) |prompt_input| prompt_input.retainImageSnapshots();
         try keepImageWindow(alloc, session);
-        if (session.wasm_state != null) try sessions.commitWasmSessionLocked(alloc, session);
+        if (session.sink.keeps(.whole_session)) try sessions.commitWasmSessionLocked(session);
         return;
     }
     session.turn_capture.committed(capture_token);
@@ -5294,33 +5298,11 @@ fn commitContextCompaction(
             if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
         }
     }
+    // A wasm host's snapshot store saves the whole session again, with the
+    // history the compaction leaves.
     if (comptime host_target.is_wasm) {
-        if (session.wasm_state) |*base| {
-            var next = try base.dupe(ctx.alloc);
-            var next_owned = true;
-            defer if (next_owned) next.deinit(ctx.alloc);
-            const history = try session_runtime.snapshotOwnedContextHistory(ctx.alloc, prepared, 0, 0);
-            types.freeHistoryTurnSlice(ctx.alloc, next.history);
-            next.history = history;
-            const permission_state = try session.session_rt.snapshotPermissionState(ctx.alloc);
-            next.permission_state.deinit(ctx.alloc);
-            next.permission_state = permission_state;
-            next.context_history_start = 0;
-            next.conversation_language = session.session_rt.languageSnapshot();
-            next.updated_at_ms = io_mod.milliTimestamp();
-            const model = try ctx.alloc.dupe(u8, session.model);
-            ctx.alloc.free(next.preferences.model);
-            next.preferences.model = model;
-            next.preferences.provider = session.provider;
-            next.preferences.effort = session.turn_settings.effort;
-            next.preferences.fast_mode = session.turn_settings.fast_mode;
-            next.preferences.ultrafast_mode = session.turn_settings.ultrafast_mode;
-            const revision = try @import("../core/session/js_host_session_store.zig").commit(ctx.alloc, next, session.wasm_revision);
-            if (session.wasm_revision) |old| ctx.alloc.free(old);
-            base.deinit(ctx.alloc);
-            session.wasm_state = next;
-            session.wasm_revision = revision;
-            next_owned = false;
+        if (session.sink.keeps(.whole_session)) {
+            try session.sink.wholeSessionCompacted(&session.session_rt, prepared, sessions.liveSession(session));
             if (active_prefix != null) {
                 if (ctx.current_prompt_input) |input| input.retainImageSnapshots();
             }

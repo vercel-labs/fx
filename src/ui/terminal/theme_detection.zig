@@ -14,7 +14,7 @@ pub const Detection = struct {
 pub const TerminalBackground = theme_protocol.Background;
 
 pub fn explicitThemeOverride() ?bool {
-    const value = themes.parseValue(io_mod.getenv("FX_THEME") orelse return null) orelse return null;
+    const value = themes.parseValue(themes.envOverride() orelse return null) orelse return null;
     return switch (value) {
         .light => true,
         .dark => false,

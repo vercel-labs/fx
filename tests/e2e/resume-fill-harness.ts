@@ -31,6 +31,8 @@ export const DONE = "RESUME_FILL_DONE_7d1";
 export const FRAME_BYTES = 160 * 1024;
 const LINE_FILL = "alpha beta gamma delta ".repeat(15).trimEnd();
 const HISTORY_ROW = /^ {2}history line (\d{5}) /;
+/// A row of the reply `replyWhileStopped` streams (`replyRows`).
+const REPLY_ROW = /^\s*reply row (\d{5})(?: |$)/;
 const SYNC_END = "\x1b[?2026l";
 /// How a cut frame's cleanup starts: CAN, then the hyperlink and style reset.
 const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
@@ -43,6 +45,10 @@ export type Scenario = {
   /// `launch` passes the prompt to `fx --resume`; `typed` sends it once the
   /// composer shows; `picker` opens the session from `fx -r` and types it.
   send: "launch" | "typed" | "picker";
+  /// The prompt; by default `PROMPT`. A reply in another script needs a
+  /// prompt in its language, or fx's response-language check drops the reply
+  /// and asks again (`language_retries`).
+  prompt?: string;
   /// The turn's first step: read a file, or run a shell command that prints
   /// a line every few milliseconds, so its row replaces itself many times.
   tool?: "read" | "storm";
@@ -77,6 +83,19 @@ export type Scenario = {
   /// terminal is still stopped, and the reader resumes once fx's trace shows
   /// them in its transcript (`assistant tail applied`).
   textWhileStopped?: string;
+  /// With `stopReader: "after_turn_starts"`: the turn's reply streams this
+  /// many rows right after the reader stops, so the first write the stopped
+  /// terminal refuses is the live append of the reply's rows. The run
+  /// reports whether each reply row landed once, in order (`reply`).
+  replyWhileStopped?: number;
+  /// What each row `replyWhileStopped` streams shows after its number; by
+  /// default plain words. The run reports the rows whose text did not reach
+  /// tmux's grid whole (`reply_damaged`).
+  replyRowText?: string;
+  /// With `replyWhileStopped`: the reply ends before the run waits for every
+  /// row to reach scrollback. Rows of one paragraph can still rewrap while
+  /// it grows, so fx holds them back until the reply ends.
+  replyEndsBeforeFill?: boolean;
   /// With `stopReader`: once the stopped terminal refused a write, its size
   /// changes (`stty` on fx's tty, which needs no tmux), so fx redraws the
   /// whole flow after the reader resumes.
@@ -143,7 +162,6 @@ export async function waitFor(predicate: () => boolean, what: string, timeout = 
   throw new Error(`Timed out waiting for ${what}.`);
 }
 
-/// The last commit owes no history row: the viewport and history offsets meet.
 /// How many reset frames (a resize's one-frame replay) the trace planned, and
 /// whether the newest one committed.
 export function resetFrames(trace: string) {
@@ -151,16 +169,58 @@ export function resetFrames(trace: string) {
   return { planned: parts.length - 1, committed: parts.at(-1)!.includes("transcript_transition_commit") };
 }
 
+/// Every history row is on the terminal: the last commit, of any state, is
+/// stable with the view at the history's end, and the terminal is owed no
+/// byte. While fx recovers from a cut its commits are `state=recovering`, and
+/// the stable commit before the cut says nothing about the rows it still
+/// owes; a cut's cleanup or a report the terminal has not taken yet
+/// (`cleanup=owed`, `owed bytes=`) is owed until the queue drains, which the
+/// `terminal` trace scope logs, so a busy terminal's run traces it.
 export function historyWritten(trace: string): boolean {
-  const commits = [...trace.matchAll(/transcript_transition_commit state=stable start=\d+ visual_offset=(\d+) history_visual_offset=(\d+)/g)];
+  const commits = [...trace.matchAll(/transcript_transition_commit state=(\w+)(?: start=\d+ visual_offset=(\d+) history_visual_offset=(\d+))?/g)];
   const last = commits.at(-1);
-  return last !== undefined && last[1] === last[2];
+  if (last === undefined || last[1] !== "stable" || last[2] === undefined || last[2] !== last[3]) return false;
+  const lastOwed = Math.max(trace.lastIndexOf("cleanup=owed"), trace.lastIndexOf(" owed bytes="));
+  return lastOwed === -1 || lastOwed < trace.lastIndexOf("owed bytes drained");
 }
 
-export function scrollbackFacts(scrollback: string, lines: number) {
+const REPLY_TEXT = LINE_FILL.slice(0, 60);
+
+/// The rows `replyWhileStopped` streams, numbered from 1.
+function replyRows(count: number, text = REPLY_TEXT): string {
+  return Array.from({ length: count }, (_, i) => `reply row ${String(i + 1).padStart(5, "0")} ${text}`).join("\n") + "\n";
+}
+
+/// The reply rows whose text tmux's grid does not hold whole: each row is
+/// read with the rows it wraps onto, while it is shorter than its text, and
+/// compared without spaces, which wrapping and indenting add.
+export function damagedReplyRows(scrollback: string, count: number, text = REPLY_TEXT) {
+  const want = text.replace(/\s/g, "");
+  const joined = new Map<number, string>();
+  let current: number | undefined;
+  for (const row of scrollback.split("\n")) {
+    const match = REPLY_ROW.exec(row);
+    if (match) {
+      current = Number(match[1]);
+      joined.set(current, row.slice(match[0].length));
+    } else if (current !== undefined && row.trim() !== "" && joined.get(current)!.replace(/\s/g, "").length < want.length) {
+      joined.set(current, joined.get(current)! + row);
+    } else {
+      current = undefined;
+    }
+  }
+  const damaged: number[] = [];
+  for (let n = 1; n <= count; n++) {
+    const got = joined.get(n);
+    if (got !== undefined && got.replace(/\s/g, "") !== want) damaged.push(n);
+  }
+  return { damaged: damaged.length, first_damaged: damaged.slice(0, 5) };
+}
+
+export function scrollbackFacts(scrollback: string, lines: number, pattern = HISTORY_ROW) {
   const numbers: number[] = [];
   for (const row of scrollback.split("\n")) {
-    const match = HISTORY_ROW.exec(row);
+    const match = pattern.exec(row);
     if (match) numbers.push(Number(match[1]));
   }
   const seen = new Set(numbers);
@@ -173,7 +233,7 @@ export function scrollbackFacts(scrollback: string, lines: number) {
 
 /// What each complete frame showed, from the first frame that showed the
 /// prompt row until the reply: the frames without it, and the largest write.
-export function frameFacts(tapePath: string, framesRoot: string) {
+export function frameFacts(tapePath: string, framesRoot: string, promptRow = PROMPT_ROW) {
   const writes = readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1);
   const largestWrite = writes.reduce((most, write) => Math.max(most, write.payload.length), 0);
   let grids: Map<number, string[]>;
@@ -200,7 +260,7 @@ export function frameFacts(tapePath: string, framesRoot: string) {
     if (grid.some((row) => row.includes(DONE))) ended = true;
     // Ctrl+O's transcript view covers the live view on purpose.
     if (grid.some((row) => row.includes(TRANSCRIPT_VIEW_HINT))) continue;
-    const hasPrompt = grid.some((row) => row.trimEnd() === PROMPT_ROW);
+    const hasPrompt = grid.some((row) => row.trimEnd() === promptRow);
     if (hasPrompt) shown = true;
     else if (shown && !ended) {
       hidden++;
@@ -226,6 +286,7 @@ function progressSent(tapePath: string, from: number, to: number): number {
 }
 
 export async function resumeWithLiveTurn(scenario: Scenario) {
+  const prompt = scenario.prompt ?? PROMPT;
   const root = mkdtempSync(join(tmpdir(), "fx-resume-fill-"));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -290,7 +351,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     const terminalEnv = {
       ...env,
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped ? ",terminal" : ""}`,
+      FX_TRACE_SCOPES: process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit,terminal" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped && !scenario.busyTerminal ? ",terminal" : ""}${scenario.replyWhileStopped !== undefined ? ",agent" : ""}`,
       // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
       ...(scenario.progressWhileStopped ? { WT_SESSION: "fx-resume-fill" } : {}),
       FX_RECORD: tapePath,
@@ -298,7 +359,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     };
     const args = scenario.send === "picker"
       ? " -r"
-      : ` --resume ${shellQuote(sessionId)}${scenario.send === "launch" ? ` ${shellQuote(PROMPT)}` : ""}`;
+      : ` --resume ${shellQuote(sessionId)}${scenario.send === "launch" ? ` ${shellQuote(prompt)}` : ""}`;
     const launcher = scenario.busyTerminal ? `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} ` : "";
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${launcher}${shellQuote(bin)}${args}`;
     const socketName = `fx-resume-fill-${process.pid}-${++socketCounter}-${Date.now()}`;
@@ -317,7 +378,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       await terminal.waitForComposer(TIMEOUT);
       // The prompt must land while the history is still owed.
       if (historyWritten(trace())) throw new Error("The history was written before the prompt could land in it.");
-      await terminal.sendText(PROMPT);
+      await terminal.sendText(prompt);
     }
     const session = terminal;
     let light = false;
@@ -345,15 +406,24 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       if (scenario.stopReader === "after_turn_starts") {
         await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the turn to start", TIMEOUT);
       }
+      if (scenario.replyWhileStopped !== undefined) {
+        // The reply's rows must be the live rows of the frame the stop cuts.
+        await waitFor(() => held && historyWritten(trace()), "the turn's reply request after every history row", TIMEOUT);
+      }
       const owedAtStop = !historyWritten(trace());
       const before = cpuSeconds(fxPid);
+      // Only what fx traces after the stop counts: a refused write or a
+      // reply row from before it must not satisfy a wait below.
+      const stoppedAt = trace().length;
+      const sinceStop = () => trace().slice(stoppedAt);
       process.kill(serverPid, "SIGSTOP");
       try {
+        if (scenario.replyWhileStopped !== undefined) hold.send(replyRows(scenario.replyWhileStopped, scenario.replyRowText));
         // The refused write, and the commit of the frame it cut.
         const cutCommitted = /err=WouldBlock[\s\S]*transcript_transition_commit state=recovering/;
-        await waitFor(() => cutCommitted.test(trace()), "a write the stopped terminal refused", TIMEOUT);
+        await waitFor(() => cutCommitted.test(sinceStop()), "a write the stopped terminal refused", TIMEOUT);
         // Frames fx plans from here on, while nothing reads the terminal.
-        const refusedAt = trace().lastIndexOf("transcript_transition_commit state=recovering");
+        const refusedAt = stoppedAt + sinceStop().lastIndexOf("transcript_transition_commit state=recovering");
         terminalRefused();
         if (scenario.toolWhileStopped) await waitFor(() => held, "the turn's tool rows while the terminal is stopped", TIMEOUT);
         if (scenario.resizeWhileStopped) {
@@ -362,7 +432,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         }
         if (scenario.textWhileStopped !== undefined) {
           hold.send(scenario.textWhileStopped);
-          await waitFor(() => trace().includes("assistant tail applied"), "the reply's rows in fx's transcript while the terminal is stopped", TIMEOUT);
+          await waitFor(() => sinceStop().includes("assistant tail applied"), "the reply's rows in fx's transcript while the terminal is stopped", TIMEOUT);
         }
         if (scenario.progressWhileStopped) {
           const owedReports = () => trace().slice(refusedAt).split("progress owed bytes=").length - 1;
@@ -423,6 +493,10 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       await terminal.waitForComposer(TIMEOUT);
       await terminal.sendText(SECOND);
     }
+    if (scenario.replyEndsBeforeFill) {
+      hold.release(DONE);
+      await terminal.waitForReplyAndTurnEnd(DONE, TIMEOUT * 2);
+    }
     await waitFor(() => historyWritten(trace()), "every history row in scrollback");
     let keyShown = false;
     if (scenario.busyTerminal) {
@@ -437,8 +511,10 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       await terminal.waitForComposer(TIMEOUT);
     }
     await scenario.afterFill?.(terminal);
-    hold.release(DONE);
-    await terminal.waitForReplyAndTurnEnd(DONE, TIMEOUT * 2);
+    if (!scenario.replyEndsBeforeFill) {
+      hold.release(DONE);
+      await terminal.waitForReplyAndTurnEnd(DONE, TIMEOUT * 2);
+    }
     let nativeClear: { cuts_before_clear: number; recovering_at_clear: boolean; checks_after_clear: string[]; recovery_requested: boolean; key_shown: boolean } | undefined;
     if (scenario.clearAfterRecovery) {
       // Once the turn has ended no frame moves the cursor, so the next key's
@@ -462,7 +538,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
-    const frames = frameFacts(tapePath, join(root, "frames"));
+    const frames = frameFacts(tapePath, join(root, "frames"), `┃ ${prompt}`);
     const progress = progressWhileStopped && {
       ...progressWhileStopped,
       // The progress reports the terminal got from the moment it read again
@@ -474,7 +550,12 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     passed = true;
     return {
       scrollback: scrollbackFacts(scrollback, scenario.lines),
-      prompt_rows: scrollback.split("\n").filter((row) => row.trimEnd() === PROMPT_ROW).length,
+      reply: scenario.replyWhileStopped === undefined ? undefined : scrollbackFacts(scrollback, scenario.replyWhileStopped, REPLY_ROW),
+      reply_damaged: scenario.replyWhileStopped === undefined ? undefined : damagedReplyRows(scrollback, scenario.replyWhileStopped, scenario.replyRowText),
+      prompt_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${prompt}`).length,
+      // Each time fx's response-language check dropped the reply and asked
+      // again; the gateway answers a second request with its final text only.
+      language_retries: (trace().match(/response_language_mismatch/g) ?? []).length,
       second_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${SECOND}`).length,
       frames,
       partial_frames: partialFrames(trace()),

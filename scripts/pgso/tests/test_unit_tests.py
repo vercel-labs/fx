@@ -247,7 +247,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
         # path, and this branch had no test.
         from unittest import mock
 
-        runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath"), {"passed": 2, "skipped": 0, "failed": 0}]
+        runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
 
         def run_once(*_args: object) -> dict[str, int]:
             outcome = runs.pop(0)
@@ -262,7 +262,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertTrue(summary["retried"])
         self.assertEqual([], summary["first_attempt"]["failed_tests"])
         warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
-        self.assertEqual(["::warning title=Unit tests passed only on retry::fx-test\\x1b[2J ended\\x0aearly \\u202epath"], warnings)
+        self.assertEqual(["::warning title=Unit tests passed only on retry::fx-test\\x1b[2J ended\\x0aearly \\u202epath ##\\x5badd-mask]x"], warnings)
         for raw in ("\x1b", "\u202e"):
             self.assertNotIn(raw, stdout.getvalue())
 

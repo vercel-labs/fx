@@ -352,7 +352,7 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login grok with stdin hung up and stdout captured prints no address and makes no request").
     try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer {
@@ -1166,9 +1166,13 @@ test "reading the Team from a Grok access token gives back no block that still h
     }
 }
 
+/// The most bytes of an input that `fuzzTeamPrincipal` reads. A saved input past it
+/// reads as empty.
+const grok_access_token_buffer_bytes = 256;
+
 fn fuzzTeamPrincipal(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var raw: [256]u8 = undefined;
+    var raw: [grok_access_token_buffer_bytes]u8 = undefined;
     const bytes = raw[0..smith.slice(&raw)];
     var token: std.Io.Writer.Allocating = .init(alloc);
     defer token.deinit();
@@ -1226,8 +1230,8 @@ test "a Grok access token gives its Team, none, or a refusal on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzTeamPrincipal, .{ .corpus = &(seeds ++ @import("fuzz_corpus").grok_access_token.*) });
 }
 
-test "every saved input of the grok_access_token fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").grok_access_token);
+test "every saved input of the grok_access_token fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").grok_access_token, grok_access_token_buffer_bytes);
 }
 
 test "Grok refresh uses form encoding and accepts omitted token rotation" {

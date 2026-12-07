@@ -426,6 +426,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
+    debug_trace.logf("shutdown", "stage_begin name=exit_records_clear", .{});
     // A quit the user chose removes the terminal's resume record. An upgrade
     // relaunch keeps it, since the process and its pid continue. A hang-up or a
     // signal never reaches this line.
@@ -503,8 +504,10 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             App.formatResumeHandoff(&message_buffer, handoff.session_id)
         else
             formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
+        debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
         deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
+    debug_trace.logf("shutdown", "exit_ready", .{});
     return .returned;
 }
 
@@ -699,6 +702,9 @@ fn terminalWriteMessage(err: anyerror) ?[]const u8 {
         // `terminal_diff.recoverPartialFrame`: a busy terminal took only part
         // of a full redraw, such as a resize's or a theme change's.
         error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
+        // `terminal_diff.recoverPartialFrame`: fx could not follow what a
+        // busy terminal took of a frame.
+        error.TerminalCutShadowLost => "a busy terminal took part of a frame that fx could not follow, so fx stopped",
         else => null,
     };
 }
@@ -2038,6 +2044,16 @@ test "app entry says a busy terminal could not take a full redraw" {
 
     try std.testing.expectError(error.TerminalRedrawCut, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: the terminal was too busy to take a full redraw, so fx stopped\n", capture.stderr.written());
+}
+
+test "app entry says fx could not follow what a busy terminal took" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TerminalCutShadowLost;
+
+    try std.testing.expectError(error.TerminalCutShadowLost, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: a busy terminal took part of a frame that fx could not follow, so fx stopped\n", capture.stderr.written());
 }
 
 test "app entry preserves run errors when fatal formatting fails" {
