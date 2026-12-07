@@ -11,6 +11,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const host_target = @import("../core/hosts/target.zig");
 const types = @import("../core/shared/types.zig");
+const mcp_tool_words = @import("../core/mcp/tool_words.zig");
 const catalog_state = @import("../core/mcp/catalog_state.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -58,6 +59,8 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
+    // An MCP tool the session's catalog does not know still never shows its alias.
+    if (types.isMcpToolName(call.name)) return try mcp_tool_words.words(arena, call.name, null, "") orelse mcp_tool_words.unnamed;
     return arena.print("{s}", .{call.name});
 }
 
@@ -203,6 +206,9 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }, null);
     try std.testing.expect(open.meta.internal);
     try std.testing.expectEqualStrings("Opening demo-review", open.title);
+    // An MCP tool the catalog does not know reads in words, never its alias.
+    const unknown = try describeToolCall(registry, arena, .{ .id = "f", .name = "mcp_fixture_nosuch", .arguments_json = "{}" }, null);
+    try std.testing.expectEqualStrings("Fixture to nosuch", unknown.title);
     const read = try describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" }, null);
     try std.testing.expect(!read.meta.internal);
     try std.testing.expect(read.meta.mcp == null);
