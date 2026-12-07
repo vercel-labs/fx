@@ -549,8 +549,24 @@ pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const 
 /// left. A line of only spaces, even after an escape, keeps them, so it still
 /// takes its columns. A space before an escape at the end stays.
 fn withoutBreakSpacesAtEnd(line: []const u8) []const u8 {
-    const kept = std.mem.trimEnd(u8, line, " \t");
+    const kept = withoutSpacesAtEnd(line);
     return if (visibleWidthIgnoringAnsi(kept) > 0) kept else line;
+}
+
+/// `text` without the spaces and tabs at its end. A space or a tab that is
+/// part of a sequence, such as the last byte of `ESC` and a tab or a space
+/// in an OSC 8 URL, is not at the end of the text: the sequence stays whole.
+pub fn withoutSpacesAtEnd(text: []const u8) []const u8 {
+    var kept: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        const sequence = text[index] == 0x1b;
+        const next = if (sequence) ansiSequenceEnd(text, index) else index + @max(displayUnitAt(text, index).byte_len, 1);
+        const space = !sequence and next - index == 1 and (text[index] == ' ' or text[index] == '\t');
+        if (!space) kept = next;
+        index = next;
+    }
+    return text[0..kept];
 }
 
 pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
@@ -1085,6 +1101,25 @@ test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
     );
 }
 
+test "wrapCutIgnoringAnsi keeps whole a sequence that ends in a space or a tab" {
+    // From #4741's review: the trim of the spaces before a break took the
+    // tab off `ESC` and a tab, and the space and the tab off `ESC`, a
+    // space, and a tab, which left the line inside the sequence.
+    for ([_][]const u8{ "ab\x1b\t cd", "ab\x1b \t cd", "ab \x1b\t cd" }) |text| {
+        errdefer std.debug.print("text: {s}\n", .{text[1..]});
+        const wrapped = wrapCutIgnoringAnsi(text, 2);
+        try std.testing.expect(isAnsiScanBoundary(text, wrapped.len));
+        try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(wrapped));
+    }
+    try std.testing.expectEqualStrings("ab\x1b\t", wrapCutIgnoringAnsi("ab\x1b\t cd", 2));
+    // Spaces and tabs of their own still go, and a space before a sequence
+    // at the end stays.
+    try std.testing.expectEqualStrings("ab", withoutSpacesAtEnd("ab \t "));
+    try std.testing.expectEqualStrings("ab\x1b[0m", withoutSpacesAtEnd("ab\x1b[0m  "));
+    try std.testing.expectEqualStrings("ab \x1b[0m", withoutSpacesAtEnd("ab \x1b[0m"));
+    try std.testing.expectEqualStrings("", withoutSpacesAtEnd(" \t"));
+}
+
 test "wrapCutIgnoringAnsi keeps the whole word when a space or tab comes right after the width" {
     try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb cccc", 9));
     try std.testing.expectEqualStrings("aaaa bbbb", wrapCutIgnoringAnsi("aaaa bbbb\tcccc", 9));
@@ -1252,6 +1287,9 @@ test "fuzz display unit boundaries" {
             "a\x1b]8;;file:///unterminated cd",
             "one two\x1b[1m three \u{6f22}\u{5b57} four",
             "a \x1b]8;;file:///x y\x1b\\b c\x1b]8;;\x1b\\ d\t\u{1F44D}\u{1F3FD}",
+            "ab\x1b\t cd",
+            "ab\x1b \t cd",
+            "ab\x1b[1m\u{0301}",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
@@ -1312,6 +1350,7 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         // A cut ends at its last drawn unit: what the plain prefix keeps
         // after it draws nothing, and none of it stays at the cut's end.
         if (cut.len < text.len) {
+            try std.testing.expect(!sequenceAfterLastDrawnUnit(cut));
             try std.testing.expectEqual(cut.len, withoutTrailingSequences(cut).len);
             try std.testing.expectEqual(@as(usize, 0), visibleWidthIgnoringAnsi(prefix[cut.len..]));
         }
@@ -1319,6 +1358,7 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         // A wrapped line is the plain prefix, or the part of it before its
         // last break.
         const wrapped = wrapCutIgnoringAnsi(text, budget);
+        try std.testing.expect(isAnsiScanBoundary(text, wrapped.len));
         try std.testing.expect(wrapped.len <= prefix.len);
         try std.testing.expect(visibleWidthIgnoringAnsi(wrapped) <= budget);
         if (prefix.len == text.len) try std.testing.expectEqualStrings(text, wrapped);
@@ -1336,19 +1376,27 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
     // every column, and the rest has none left to leave out.
     const trimmed = withoutTrailingSequences(text);
     try std.testing.expect(isAnsiScanBoundary(text, trimmed.len));
-    try std.testing.expect(!endsWithSequence(trimmed));
+    try std.testing.expect(!sequenceAfterLastDrawnUnit(trimmed));
     try std.testing.expectEqual(@as(usize, 0), visibleWidthIgnoringAnsi(text[trimmed.len..]));
     try std.testing.expectEqual(ansi_width, visibleWidthIgnoringAnsi(trimmed));
     try std.testing.expectEqual(trimmed.len, withoutTrailingSequences(trimmed).len);
 }
 
-/// Whether the last step of the width scan of `text` is a sequence.
-fn endsWithSequence(text: []const u8) bool {
+/// Whether a sequence comes after the last unit of `text` that draws a
+/// column, as one at the end does, or one with only zero-width marks after
+/// it. Marks right after a drawn unit are that unit's, and stay.
+fn sequenceAfterLastDrawnUnit(text: []const u8) bool {
     var index: usize = 0;
     var sequence = false;
     while (index < text.len) {
-        sequence = text[index] == 0x1b;
-        index = if (sequence) ansiSequenceEnd(text, index) else index + displayUnitAt(text, index).byte_len;
+        if (text[index] == 0x1b) {
+            sequence = true;
+            index = ansiSequenceEnd(text, index);
+            continue;
+        }
+        const unit = displayUnitAt(text, index);
+        if (unit.cell_width > 0) sequence = false;
+        index += unit.byte_len;
     }
     return sequence;
 }
