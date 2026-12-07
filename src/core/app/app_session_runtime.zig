@@ -632,6 +632,48 @@ test "a resumed file change shows its diff for the call fx ran, also through too
 /// The notice for a prompt that a session switch dropped before it started.
 const dropped_unstarted_prompt_notice = "Your last prompt had not started, so it was not sent.";
 
+/// The prompts a close or a switch dropped before they started, for its one notice: the ones an agent waited to
+/// send, which its worker never had, and the ones its worker had queued behind its turn.
+pub const DroppedPrompts = struct {
+    unsent: usize = 0,
+    queued: usize = 0,
+
+    pub fn add(self: *DroppedPrompts, other: DroppedPrompts) void {
+        self.unsent += other.unsent;
+        self.queued += other.queued;
+    }
+};
+
+/// The one notice for `dropped`, written into `buf`, or empty when nothing was dropped. Fails only when `buf` is
+/// too small for it.
+fn droppedPromptsNotice(buf: []u8, dropped: DroppedPrompts) std.Io.Writer.Error![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    if (dropped.unsent == 1) {
+        try w.writeAll(dropped_unstarted_prompt_notice);
+    } else if (dropped.unsent > 1) {
+        try w.print("Your last {d} prompts had not started, so they were not sent.", .{dropped.unsent});
+    }
+    if (dropped.queued > 0 and w.end > 0) try w.writeAll(" ");
+    if (dropped.queued == 1) {
+        try w.writeAll("1 queued prompt was not sent.");
+    } else if (dropped.queued > 1) {
+        try w.print("{d} queued prompts were not sent.", .{dropped.queued});
+    }
+    return w.buffered();
+}
+
+test "the dropped prompts notice names the unsent and the queued prompts in one line" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("", try droppedPromptsNotice(&buf, .{}));
+    try std.testing.expectEqualStrings(dropped_unstarted_prompt_notice, try droppedPromptsNotice(&buf, .{ .unsent = 1 }));
+    try std.testing.expectEqualStrings("Your last 3 prompts had not started, so they were not sent.", try droppedPromptsNotice(&buf, .{ .unsent = 3 }));
+    try std.testing.expectEqualStrings("1 queued prompt was not sent.", try droppedPromptsNotice(&buf, .{ .queued = 1 }));
+    try std.testing.expectEqualStrings(
+        "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.",
+        try droppedPromptsNotice(&buf, .{ .unsent = 1, .queued = 2 }),
+    );
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -1440,25 +1482,27 @@ pub fn Runtime(comptime App: type) type {
             {
                 return;
             }
-            const dropped = agent.session_persistence.switch_dropped_unstarted_prompts;
+            var dropped: DroppedPrompts = .{ .unsent = agent.session_persistence.switch_dropped_unstarted_prompts };
             agent.session_persistence.switch_dropped_unstarted_prompts = 0;
-            noteUnsentPrompts(app, dropped);
+            if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_queued_prompts")) {
+                dropped.queued = agent.session_persistence.switch_dropped_queued_prompts;
+                agent.session_persistence.switch_dropped_queued_prompts = 0;
+            }
+            noteDroppedPrompts(app, dropped);
         }
 
-        /// Says on the screen that `dropped` prompts had not started and were not sent: the worker never had
-        /// them, so no session keeps them (R3.8).
-        pub fn noteUnsentPrompts(app: *App, dropped: usize) void {
-            if (dropped == 0) return;
+        /// Says on the screen, in one notice, how many prompts had not started and were not sent: the ones the
+        /// worker never had, which no session keeps, and the ones a stopped worker had queued (R3.8).
+        pub fn noteDroppedPrompts(app: *App, dropped: DroppedPrompts) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            var body_buf: [128]u8 = undefined;
-            const body = if (dropped == 1)
-                dropped_unstarted_prompt_notice
-            else
-                std.mem.print(&body_buf, "Your last {d} prompts had not started, so they were not sent.", .{dropped}) catch
-                    "Your last prompts had not started, so they were not sent.";
-            app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true) catch |err| {
-                debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} err={s}", .{ dropped, @errorName(err) });
-            };
+            var body_buf: [256]u8 = undefined;
+            const written = droppedPromptsNotice(&body_buf, dropped) catch |err| return traceDroppedPromptsNoticeLost(dropped, err);
+            if (written.len == 0) return;
+            app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = written }, true) catch |err| traceDroppedPromptsNoticeLost(dropped, err);
+        }
+
+        fn traceDroppedPromptsNoticeLost(dropped: DroppedPrompts, err: anyerror) void {
+            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} queued={d} err={s}", .{ dropped.unsent, dropped.queued, @errorName(err) });
         }
 
         fn noteKeptQueuedPrompts(app: *App, agent: *AppAgent) !void {
@@ -1655,7 +1699,10 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.switch_stopped_tasks = stopped.working;
             // Said in the new session with the agent's own, after the transcript below is cleared (R3.8).
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts")) {
-                agent.session_persistence.switch_dropped_unstarted_prompts += stopped.unsent_prompts;
+                agent.session_persistence.switch_dropped_unstarted_prompts += stopped.dropped.unsent;
+            }
+            if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_queued_prompts")) {
+                agent.session_persistence.switch_dropped_queued_prompts += stopped.dropped.queued;
             }
             closeWritableSession(app, agent);
             app.stopStream(agent);

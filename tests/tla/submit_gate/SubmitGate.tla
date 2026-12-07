@@ -75,7 +75,8 @@ CONSTANTS
 Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "flush_after_release", "flush_before_finalize",
             "drop_held_on_cancel", "no_cap", "close_silently",
-            "promote_on_sign_in_cancel", "switch_misses_child_prompts"}
+            "promote_on_sign_in_cancel", "switch_misses_child_prompts",
+            "misses_queued_prompts"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -106,11 +107,12 @@ VARIABLES
   accounted,      \* prompts that left with a notice or by the person's Ctrl+C
   cancelledSignIn, \* prompts that waited when the person cancelled their sign-in
   childHeld,      \* prompts a hidden subagent waits to send, before its worker
-  childSent       \* prompts that subagent's worker got
+  childQueued,    \* prompts that subagent's worker has and has not started
+  childSent       \* prompts that subagent's worker started
 
-childVars == <<childHeld, childSent>>
+childVars == <<childHeld, childQueued, childSent>>
 vars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-          arrived, accounted, cancelledSignIn, childHeld, childSent>>
+          arrived, accounted, cancelledSignIn, childHeld, childQueued, childSent>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -126,6 +128,7 @@ Init ==
   /\ accounted = {}
   /\ cancelledSignIn = {}
   /\ childHeld = {}
+  /\ childQueued = {}
   /\ childSent = {}
 
 (* ------------------------------ The prompt ------------------------------ *)
@@ -289,25 +292,36 @@ SaysDrop == Design = "design" /\ Mutant # "drop_silently"
 
 (* The waiting prompt and the ones held behind it leave, with a notice     *)
 (* when `says`, and so do the hidden subagent's, counted in it when        *)
-(* `saysChild`.                                                            *)
-DropWaiting(says, saysChild) ==
+(* `saysChild`. The subagent's worker stops, and the prompts it had not    *)
+(* started leave with it, counted in the same notice when `saysQueued`:    *)
+(* a subagent's session does not come back.                                *)
+DropWaiting(says, saysChild, saysQueued) ==
   /\ phase' = "idle"
   /\ pendingCount' = 0
   /\ pendingId' = 0
   /\ heldPrompts' = <<>>
-  /\ silentDrop' = (silentDrop \/ (phase \in BeforeWorker /\ ~says) \/ (childHeld # {} /\ ~saysChild))
+  /\ silentDrop' = \/ silentDrop
+                   \/ phase \in BeforeWorker /\ ~says
+                   \/ childHeld # {} /\ ~saysChild
+                   \/ childQueued # {} /\ ~saysQueued
   /\ accounted' = accounted
                     \cup (IF phase \in BeforeWorker /\ says THEN {pendingId} \cup Range(heldPrompts) ELSE {})
                     \cup (IF saysChild THEN childHeld ELSE {})
+                    \cup (IF saysQueued THEN childQueued ELSE {})
   /\ childHeld' = {}
+  /\ childQueued' = {}
   /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, childSent>>
+
+(* The planted bug counts the prompts a stopped subagent waited to send,   *)
+(* but not the ones its worker had queued, as fx did before.               *)
+SaysQueuedDrop(base) == base /\ Mutant # "misses_queued_prompts"
 
 (* The switch counts its subagents' prompts with the agent's in the new    *)
 (* session's notice. The planted bug writes their notice where the switch  *)
 (* then clears the transcript, so the new session counts only the agent's. *)
 SaysSwitchChildDrop == SaysDrop /\ Mutant # "switch_misses_child_prompts"
 
-EnterSessionChange == Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop)
+EnterSessionChange == Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop, SaysQueuedDrop(SaysSwitchChildDrop))
 
 (* /close, or the close of the first instance while another runs, takes    *)
 (* the agent's waiting prompt and the ones held behind it, and the agent   *)
@@ -315,23 +329,31 @@ EnterSessionChange == Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop
 (* Enter. Before this, the close freed them with only a trace line.        *)
 SaysCloseDrop == Design = "design" /\ Mutant # "close_silently"
 
-EnterClose == Routes(phase) /\ DropWaiting(SaysCloseDrop, SaysCloseDrop)
+EnterClose == Routes(phase) /\ DropWaiting(SaysCloseDrop, SaysCloseDrop, SaysQueuedDrop(SaysCloseDrop))
 
 (* The person sends a prompt on the hidden subagent's screen, and it waits *)
-(* before that subagent's worker, or the worker gets it.                   *)
+(* before that subagent's worker, then the worker gets it and queues it    *)
+(* behind its turn, and then starts it.                                    *)
 EnterChildPrompt ==
   /\ sent < MaxSent
   /\ sent' = sent + 1
   /\ childHeld' = childHeld \cup {sent + 1}
   /\ UNCHANGED <<phase, pendingCount, held, silentDrop, pendingId, heldPrompts, arrived,
+                 accounted, cancelledSignIn, childQueued, childSent>>
+
+ChildPromptQueued ==
+  /\ \E id \in childHeld :
+       /\ childHeld' = childHeld \ {id}
+       /\ childQueued' = childQueued \cup {id}
+  /\ UNCHANGED <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts, arrived,
                  accounted, cancelledSignIn, childSent>>
 
 ChildPromptStarts ==
-  /\ \E id \in childHeld :
-       /\ childHeld' = childHeld \ {id}
+  /\ \E id \in childQueued :
+       /\ childQueued' = childQueued \ {id}
        /\ childSent' = childSent \cup {id}
   /\ UNCHANGED <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts, arrived,
-                 accounted, cancelledSignIn>>
+                 accounted, cancelledSignIn, childHeld>>
 
 Next ==
   \/ Advance
@@ -342,6 +364,7 @@ Next ==
   \/ PendingLeaves
   \/ SignInCancelled
   \/ EnterChildPrompt
+  \/ ChildPromptQueued
   \/ ChildPromptStarts
   \/ EnterPrompt
   \/ EnterLocalCommand
@@ -364,6 +387,7 @@ PromptKept ==
     \/ id \in Range(arrived)
     \/ id \in accounted
     \/ id \in childHeld
+    \/ id \in childQueued
     \/ id \in childSent
 
 InOrder ==
@@ -389,5 +413,6 @@ TypeOK ==
   /\ accounted \subseteq 1..MaxSent
   /\ cancelledSignIn \subseteq 1..MaxSent
   /\ childHeld \subseteq 1..MaxSent
+  /\ childQueued \subseteq 1..MaxSent
   /\ childSent \subseteq 1..MaxSent
 =============================================================================

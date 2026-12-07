@@ -49,4 +49,5 @@ SubmitGate mutant-no-cap HeldCapped
 SubmitGate mutant-close-silently NoSilentDrop
 SubmitGate mutant-promote-on-sign-in-cancel NoWaitOnCancelledSignIn
 SubmitGate mutant-switch-misses-child-prompts NoSilentDrop
+SubmitGate mutant-misses-queued-prompts NoSilentDrop
 CHECKS

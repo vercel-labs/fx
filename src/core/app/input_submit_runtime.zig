@@ -107,7 +107,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             admit_context_compaction(app, agent) catch |err| {
                 settle_pending_compaction(agent, if (err == error.WorkerBusy) .{ .outcome = .busy } else compaction_activity.failure(err, .preparation, false));
                 clear_context_compaction(app, agent, "admission_failed");
-                agent.submission.retry_after_auth = false;
                 debug_trace.logf("input", "manual compaction admission failed err={s}", .{@errorName(err)});
                 app.shell.render_requests.request(.footer);
             };
@@ -119,7 +118,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .rejected => {
                     settle_pending_compaction(agent, compaction_activity.failure(error.CompactionAuthenticationRejected, .preparation, false));
                     clear_context_compaction(app, agent, "auth_rejected");
-                    agent.submission.retry_after_auth = false;
                     return;
                 },
                 .current => {},
@@ -162,7 +160,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const pending = agent.submission.pending orelse return;
             if (pending.phase != .awaiting_auth) return;
             const dropped = discardSubmissions(app, agent, "auth_retry_cancelled");
-            app_session_runtime.Runtime(App).noteUnsentPrompts(app, dropped);
+            app_session_runtime.Runtime(App).noteDroppedPrompts(app, .{ .unsent = dropped });
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
         }

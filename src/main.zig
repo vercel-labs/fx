@@ -7660,6 +7660,135 @@ test "/new counts a subagent's unsent prompts with the agent's own in one notice
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last 3 prompts had not started, so they were not sent.") != null);
 }
 
+/// `text` with each run of spaces and line breaks made one space, so a notice the transcript wrapped reads as one
+/// line. The caller owns the result.
+fn joinedLines(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var in_space = false;
+    for (text) |byte| {
+        const space = byte == ' ' or byte == '\n';
+        if (space and in_space) continue;
+        try out.append(alloc, if (space) ' ' else byte);
+        in_space = space;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Gives `agent`'s worker `count` prompts the person sent that wait behind its turn, each kept in the session log.
+fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize) !void {
+    const alloc = std.heap.c_allocator;
+    for (0..count) |index| {
+        try agent.worker.admitInteractivePrompt(alloc, .{
+            .turn_id = 10 + index,
+            .input_id = 10 + index,
+            .author = .user,
+            .prompt = try alloc.dupe(u8, "queued"),
+            .images = &.{},
+            .model = try alloc.dupe(u8, "test-model"),
+            .api_key = try alloc.dupe(u8, "test-key"),
+            .permission_mode = .auto,
+            .history = try alloc.alloc(types.HistoryTurn, 0),
+            .grants = try alloc.alloc(types.PermissionGrant, 0),
+        });
+    }
+}
+
+test "closing an instance says in one notice how many of its prompts had not started and how many its worker had queued" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestUnsentPrompts(alloc, &second.agent, 0);
+    try giveTestQueuedPrompts(&second.agent, 2);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "queued prompt"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
+    // A closed instance's session does not promise them back.
+    try std.testing.expect(std.mem.find(u8, transcript, "comes back") == null and std.mem.find(u8, transcript, "come back") == null);
+}
+
+test "closing the first instance says how many prompts its worker had queued" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    try giveTestQueuedPrompts(&app.main_agent, 1);
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    const transcript = app.shell.notebook.transcript.items;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "1 queued prompt was not sent."));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
+}
+
+test "a batch close of subagents says once how many prompts the whole batch dropped" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const beta = try addTestChildAgent(&app, "beta");
+    try giveTestUnsentPrompts(alloc, &alpha.agent, 0);
+    try giveTestUnsentPrompts(alloc, &beta.agent, 1);
+    try giveTestQueuedPrompts(&alpha.agent, 1);
+
+    // The parent's `close` of both, in one call, leaves both ids with its host. Only the fields that path reads
+    // are set.
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, alpha.id));
+    try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, beta.id));
+    parent_host.closed_waiting.store(true, .release);
+    app.main_agent.session_persistence.subagent_host = &parent_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+
+    try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
+    try std.testing.expect(std.mem.find(u8, transcript, "Your last 3 prompts had not started, so they were not sent. 1 queued prompt was not sent.") != null);
+}
+
+test "/new says in the new session how many prompts its subagents' workers had queued" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestQueuedPrompts(&subagent.agent, 2);
+
+    try app.newSession(app.screenAgent());
+
+    const transcript = app.shell.notebook.transcript.items;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "2 queued prompts were not sent."));
+    // A subagent's session does not come back.
+    try std.testing.expect(std.mem.find(u8, transcript, "come back") == null);
+}
+
 test "closing an instance whose subagent also holds prompts says once how many the close dropped" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
