@@ -152,6 +152,7 @@
     {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
     {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 3000000},
     {"name": "snapshot_alias_lines", "module": "fx", "test": "alias line reading stays bounded on fuzzed bytes", "iterations": 3000000},
+    {"name": "snapshot_name_words", "module": "fx", "test": "the startup name check flags a defined name however its letters are quoted, on fuzzed commands", "iterations": 300000},
     {"name": "mcp_error_data", "module": "fx", "test": "a failed call's error data is kept whole or cut at a character, within the cap, on fuzzed bytes", "iterations": 8000},
     {"name": "mcp_json_depth", "module": "fx", "test": "a server's JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes", "iterations": 100000},
     {"name": "mcp_call_wire_lines", "module": "fx", "test": "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws", "iterations": 100000},

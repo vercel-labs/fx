@@ -1436,6 +1436,64 @@ fn fuzzAliasLines(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
+test "the startup name check flags a defined name however its letters are quoted, on fuzzed commands" {
+    try testing.fuzz({}, fuzzNameWords, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "git status && l\"\"l -a",
+            "echo $(g'i't) \\fx; 'l'l",
+            "\x00\xff\"\\'\\\"",
+        }) ++ @import("fuzz_corpus").snapshot_name_words.*),
+    });
+}
+
+test "every saved input of the snapshot_name_words fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").snapshot_name_words, snapshot_name_words_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzNameWords` reads. A saved input past
+/// it reads as empty.
+const snapshot_name_words_buffer_bytes = 512;
+
+/// Names the fuzzed snapshot defines, as startup files define a function or
+/// an alias.
+const fuzzed_snapshot_names = [_][]const u8{ "ll", "git", "fx" };
+
+/// Any command reads without failing, and a defined name planted in it as
+/// one word, with quotes and backslashes put between its letters, is always
+/// found, since the shell runs the name and quoting never stops a function.
+fn fuzzNameWords(_: void, smith: *std.testing.Smith) !void {
+    const generation = try Generation.create();
+    defer generation.destroy();
+    for (fuzzed_snapshot_names) |name| try generation.names.put(generation.arena.allocator(), name, {});
+
+    var buffer: [snapshot_name_words_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    _ = definesAnyWord(generation, buffer[0..len]);
+
+    // The same bytes with a quoted defined name added as its own word.
+    var command: [snapshot_name_words_buffer_bytes * 2]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&command);
+    out.writeAll(buffer[0..@min(len, snapshot_name_words_buffer_bytes / 2)]) catch return;
+    out.writeAll(" ; ") catch return;
+    const name = fuzzed_snapshot_names[smith.index(fuzzed_snapshot_names.len)];
+    for (name, 0..) |letter, index| {
+        if (index > 0) {
+            for (0..smith.valueRangeAtMost(u8, 0, 3)) |_| {
+                const quote: []const u8 = switch (smith.valueRangeAtMost(u8, 0, 2)) {
+                    0 => "\"\"",
+                    1 => "''",
+                    else => "\\",
+                };
+                out.writeAll(quote) catch return;
+            }
+        }
+        out.writeByte(letter) catch return;
+    }
+    out.writeAll(" ;") catch return;
+    try testing.expect(definesAnyWord(generation, out.buffered()));
+}
+
 test "snapshot owner falls back with one notice and recovers after reload" {
     FakeCapture.reset(0, true);
     var owner: Owner = .{ .capture_fn = FakeCapture.capture };

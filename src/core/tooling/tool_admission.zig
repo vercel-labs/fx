@@ -8392,6 +8392,33 @@ test "routine commands go to review while the snapshot has fallen back" {
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
 }
 
+// A command the snapshot cannot carry runs the startup files in full, so fx
+// cannot tell which names they define (the #4550 deep review). Admission
+// reaches this check only for a routine command, and no routine command holds
+// a NUL today, so the check is called directly.
+test "a routine user command that cannot run from the snapshot goes to review" {
+    if (comptime !command_runner.runs_from_snapshot) return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    // A NUL cannot travel through the snapshot's stdin script.
+    const ineligible: command_admission.CommandContext = .{
+        .command = "which s\x00h",
+        .resolved_cwd = "/tmp",
+        .target_os = builtin.target.os.tag,
+        .environment = .{ .user = "/bin/zsh" },
+    };
+    try std.testing.expect(!command_runner.snapshotEligible("/bin/zsh", ineligible.command));
+    try std.testing.expect(startupNamesForAuto(input, ineligible) == .review);
+    // The same command without the NUL is checked on the snapshot's names.
+    var eligible = ineligible;
+    eligible.command = "which sh";
+    try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, eligible));
+}
+
 test "known reversible auto commands bypass the reviewer" {
     // An earlier test's snapshot could redefine a routine name.
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);

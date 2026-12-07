@@ -1003,21 +1003,35 @@ pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
         std.mem.findScalar(u8, command, 0) == null;
 }
 
+/// What a command whose approval predates a shell refresh prints instead of
+/// running.
+const approval_reset_text = "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.\n";
+
 /// The result for a command whose remembered approval predates a shell
-/// refresh. Nothing ran; requesting the command again asks for approval.
+/// refresh. Nothing ran; requesting the command again asks for approval. The
+/// refusal is the command's only output, so it reaches the live output and
+/// the accepted output, which a running command's result shows as its
+/// `output_delta`, as a command's own stderr would.
 fn approvalResetResult(
     arena: Allocator,
+    cfg: Config,
     command: []const u8,
     cwd: []const u8,
 ) !command_contract.RunCommandResult {
     debug_trace.logf("core", "command runner rejected stale shell approval", .{});
+    try emitAcceptedOutputChunk(cfg, .stderr, approval_reset_text);
+    if (cfg.output_chunk_ctx) |ctx| if (cfg.on_output_chunk) |callback| {
+        emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, .stderr, approval_reset_text, cfg.callback_projection) catch |err| {
+            debug_trace.logf("core", "command runner dropped the live stale approval notice err={s}", .{@errorName(err)});
+        };
+    };
     return formatOutputWithStatus(
         arena,
         command,
         cwd,
         .{ .exit_code = 126 },
         "",
-        "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.\n",
+        approval_reset_text,
         null,
         false,
     );
@@ -1046,7 +1060,7 @@ fn executeWithSnapshot(
         .snapshot => |value| value,
         .full_startup => {
             if (cfg.shell_grant_epoch) |epoch| {
-                if (epoch != owner.approvalEpoch()) return try approvalResetResult(arena, command, cwd);
+                if (epoch != owner.approvalEpoch()) return try approvalResetResult(arena, cfg, command, cwd);
             }
             return null;
         },
@@ -1054,7 +1068,7 @@ fn executeWithSnapshot(
     defer lease.release();
     const generation = lease.generation;
     if (cfg.shell_grant_epoch) |epoch| {
-        if (epoch != generation.epoch) return try approvalResetResult(arena, command, cwd);
+        if (epoch != generation.epoch) return try approvalResetResult(arena, cfg, command, cwd);
     }
 
     var nonce_raw: [foreground_session_failure_nonce_bytes]u8 = undefined;
@@ -2783,8 +2797,19 @@ test "user profile command with an approval from an earlier shell epoch does not
 
     // The grant was checked under epoch 0; a refresh moved the shell to 1.
     shell_snapshot.processOwner().markDirty(.user_reload);
+    var live: StreamCapture = .{ .alloc = std.testing.allocator };
+    defer live.deinit();
+    var accepted: StreamCapture = .{ .alloc = std.testing.allocator };
+    defer accepted.deinit();
     const stale = try executeCommandInEnvironment(
-        .{ .max_command_output_bytes = 16 * 1024, .shell_grant_epoch = 0 },
+        .{
+            .max_command_output_bytes = 16 * 1024,
+            .shell_grant_epoch = 0,
+            .output_chunk_ctx = &live,
+            .on_output_chunk = StreamCapture.onChunk,
+            .accepted_output_chunk_ctx = &accepted,
+            .on_accepted_output_chunk = StreamCapture.onChunk,
+        },
         arena,
         command,
         paths.workspace,
@@ -2792,6 +2817,10 @@ test "user profile command with an approval from an earlier shell epoch does not
     );
     try std.testing.expectEqual(@as(?i64, 126), stale.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, stale.output, "changed after it was approved") != null);
+    // The agent and the person see why nothing ran, as they see a command's
+    // own stderr (the #4550 deep review).
+    try std.testing.expect(live.contains(.stderr, approval_reset_text));
+    try std.testing.expect(accepted.contains(.stderr, approval_reset_text));
     std.Io.Dir.accessAbsolute(io_mod.getIo(), marker_path, .{}) catch |err| {
         try std.testing.expectEqual(error.FileNotFound, err);
     };
