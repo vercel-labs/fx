@@ -132,6 +132,14 @@ fn isRefusedCodepoint(codepoint: u21) bool {
     return codepoint < 0x20 or
         codepoint == 0x7f or
         (codepoint >= 0x80 and codepoint <= 0x9f) or
+        // Every bidirectional control: the marks, the embeddings and
+        // overrides, and the isolates, and the line and paragraph
+        // separators, which break a line in some terminals.
+        codepoint == 0x061c or
+        codepoint == 0x200e or
+        codepoint == 0x200f or
+        codepoint == 0x2028 or
+        codepoint == 0x2029 or
         (codepoint >= 0x202a and codepoint <= 0x202e) or
         (codepoint >= 0x2066 and codepoint <= 0x2069);
 }
@@ -326,11 +334,35 @@ test "the description rule refuses controls, bidi formatting and invalid UTF-8" 
     try std.testing.expect(!validDescription("a\u{202e}b"));
     try std.testing.expect(!validDescription("a\u{2066}b"));
     try std.testing.expect(!validDescription("\xff"));
+    // The deep review of #4629: the marks and the separators passed.
+    // The deep review of #4645: all 14 of them, not 9.
+    for ([_][]const u8{
+        "a\u{061c}b", "a\u{200e}b", "a\u{200f}b", "a\u{2028}b", "a\u{2029}b",
+        "a\u{202a}b", "a\u{202b}b", "a\u{202c}b", "a\u{202d}b", "a\u{202e}b",
+        "a\u{2066}b", "a\u{2067}b", "a\u{2068}b", "a\u{2069}b",
+    }) |text| {
+        try std.testing.expect(!validDescription(text));
+    }
+    // Text next to each refused range stays: Arabic punctuation, a joiner
+    // in an emoji, the hyphen after the marks, the character before the
+    // separators, the no-break space after the embeddings, and the code
+    // points on each side of the isolates.
+    try std.testing.expect(validDescription("\u{061b}\u{061d} \u{1f469}\u{200d}\u{1f4bb} a\u{202f}b"));
+    for ([_][]const u8{ "a\u{2010}b", "a\u{2027}b", "a\u{2065}b", "a\u{206a}b" }) |text| {
+        try std.testing.expect(validDescription(text));
+    }
 }
 
 test "a description with a terminal control or a bidi character is refused" {
     try expectRefused(error.BadDescription, "{\"name\":\"glm\",\"version\":\"1\",\"description\":\"\\u001b[31mred\"}");
     try expectRefused(error.BadDescription, "{\"name\":\"glm\",\"version\":\"1\",\"description\":\"a\u{202e}b\"}");
+    // The deep review of #4645: the code points #4645 added are refused
+    // when the file holds them raw and when JSON escapes them.
+    inline for (.{ "061c", "200e", "200f", "2028", "2029" }) |hex| {
+        const raw = comptime std.unicode.utf8EncodeComptime(std.fmt.parseInt(u21, hex, 16) catch unreachable);
+        try expectRefused(error.BadDescription, "{\"name\":\"glm\",\"version\":\"1\",\"description\":\"a" ++ raw ++ "b\"}");
+        try expectRefused(error.BadDescription, "{\"name\":\"glm\",\"version\":\"1\",\"description\":\"a\\u" ++ hex ++ "b\"}");
+    }
 }
 
 test "a non-string description is refused" {

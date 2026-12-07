@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const model_provider = @import("../config/model_provider.zig");
+const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const types = @import("../shared/types.zig");
 
@@ -32,6 +33,18 @@ pub const Flag = enum {
 /// that command has. Command flag enums use the same field names.
 pub fn fromId(id: anytype) ?Flag {
     return std.meta.stringToEnum(Flag, @tagName(id));
+}
+
+/// What a flag's value must be, in the words every refusal of it says, the
+/// global launch flag's and each command's alike, or null for a flag whose
+/// refusal names only the value.
+pub fn valueRule(flag: Flag) ?[]const u8 {
+    return switch (flag) {
+        .permission_mode => "--permission-mode accepts " ++ types.PermissionMode.names,
+        .provider => "--provider accepts " ++ provider_catalog.provider_name_list ++ ", or a configured provider name",
+        .provider_order => "--provider-order accepts " ++ provider_order.text_rule,
+        else => null,
+    };
 }
 
 pub const Overrides = struct {
@@ -125,6 +138,21 @@ test "agent-run flags keep the last value and keep Fast and Ultra apart" {
         .{ .flag = .provider_order, .value = "" },
         .{ .flag = .provider_order, .value = " , " },
     }) |case| try std.testing.expectError(error.InvalidAgentRunValue, overrides.apply(alloc, case.flag, case.value));
+}
+
+test "a flag's value rule starts with the flag it is for" {
+    var rules: usize = 0;
+    for (std.enums.values(Flag)) |flag| {
+        const rule = valueRule(flag) orelse continue;
+        rules += 1;
+        var name: [32]u8 = undefined;
+        const tag = @tagName(flag);
+        for (tag, name[0..tag.len]) |byte, *out| out.* = if (byte == '_') '-' else byte;
+        try std.testing.expect(std.mem.startsWith(u8, rule, "--"));
+        try std.testing.expect(std.mem.startsWith(u8, rule[2..], name[0..tag.len]));
+        try std.testing.expect(std.mem.startsWith(u8, rule[2 + tag.len ..], " accepts "));
+    }
+    try std.testing.expectEqual(@as(usize, 3), rules);
 }
 
 test "command flag ids map onto the shared flags by name" {

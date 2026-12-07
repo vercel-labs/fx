@@ -421,9 +421,9 @@ pub const Session = struct {
         /// The batch starts a turn in a published session.
         turn_started: bool,
         /// The batch ended a turn in a published session, so the list's turn
-        /// count and time are final for it. Read from the state's own counts,
-        /// not from the batch's kinds, so a counted interruption and a commit
-        /// read the same (D104).
+        /// count and time are final for it: it holds a turn's end, or it
+        /// moved a count, so a counted interruption and a commit read the
+        /// same (D104), and counts at the top of the range still do.
         turn_ended: bool,
         /// The batch holds the open turn's first message, after a start
         /// that held none, as a prompt too large to inline is written. The
@@ -442,7 +442,8 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
-            const turns_before = session.state.committed + session.state.interrupted;
+            const committed_before = session.state.committed;
+            const interrupted_before = session.state.interrupted;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
@@ -468,7 +469,9 @@ pub const Session = struct {
                 // Only a published session is in the index.
                 .listing_changed = live and changesListing(events),
                 .turn_started = live and starts,
-                .turn_ended = live and session.state.committed + session.state.interrupted != turns_before,
+                // A turn's end in the batch, or a count the batch moved, even
+                // when the counts sit at the top of the range (R3.1).
+                .turn_ended = live and (endsTurn(events) or session.state.committed != committed_before or session.state.interrupted != interrupted_before),
                 .first_message = first_message,
             };
         };
@@ -1322,6 +1325,14 @@ fn hasActivity(bodies: []const schema.Body) bool {
     for (bodies) |body| {
         if (isActivity(body)) return true;
     }
+    return false;
+}
+
+fn endsTurn(events: []const fold.Event) bool {
+    for (events) |event| switch (event) {
+        .turn_committed, .turn_interrupted => return true,
+        else => {},
+    };
     return false;
 }
 
@@ -3464,6 +3475,89 @@ const session_tests = struct {
         const verified = try session_mod.verifySession(&t.env, id, .{});
         try testing.expectEqual(@as(?u64, null), verified.damaged_at);
         try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+    }
+
+    test "fx doctor still finds a snapshot whose continued count is wrong or impossible (D111)" {
+        for ([_][]const u8{ ",\"continued\":0", ",\"continued\":9" }) |wrong| {
+            var t: TestEnv = undefined;
+            // A snapshot after every batch.
+            t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+            defer t.deinit();
+            const s = try newRoot(&t);
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "turn_continued", .data = "{}" } }, item, .turn_committed });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            crash(&t, s);
+
+            // The newest snapshot says 1; write it again with a wrong count.
+            var path_buffer: [300]u8 = undefined;
+            const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+            const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+            defer gpa.free(bytes);
+            const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+            const payload = try log_mod.checkFrame(bytes[last_start..]);
+            try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+            const edited = try std.mem.replaceOwned(u8, gpa, payload, ",\"continued\":1", wrong);
+            defer gpa.free(edited);
+            try testing.expect(!std.mem.eql(u8, edited, payload));
+            var rewritten: std.ArrayList(u8) = .empty;
+            defer rewritten.deinit(gpa);
+            try rewritten.appendSlice(gpa, bytes[0..last_start]);
+            try log_mod.appendFramed(gpa, &rewritten, edited);
+            try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+            const verified = try session_mod.verifySession(&t.env, id, .{});
+            try testing.expectEqual(@as(u64, 1), verified.bad_snapshots);
+        }
+    }
+
+    test "a resume of a snapshot whose last turn has no next number is damage, not a crash (R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch, so the last line is one.
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const payload = try log_mod.checkFrame(bytes[last_start..]);
+        try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+        const edited = try std.mem.replaceOwned(u8, gpa, payload, "\"last_turn\":1,", "\"last_turn\":18446744073709551615,");
+        defer gpa.free(edited);
+        try testing.expect(!std.mem.eql(u8, edited, payload));
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        try rewritten.appendSlice(gpa, bytes[0..last_start]);
+        try log_mod.appendFramed(gpa, &rewritten, edited);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+        try testing.expectError(error.Corrupt, resumeRoot(&t, id));
+    }
+
+    test "a batch that ends a turn says so even when the counts sit at the top of the range (D104, R3.1)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        defer closeAndDestroy(s) catch {};
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        s.state.committed = std.math.maxInt(u64);
+        s.state.interrupted = std.math.maxInt(u64);
+        _ = try s.append(&.{ .turn_started, item });
+        const ended = try s.appendReport(&.{.turn_committed}, null);
+        try testing.expect(ended.turn_ended);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64)), s.state.committed);
+        _ = try s.append(&.{.turn_started});
+        const interrupted = try s.appendReport(&.{.{ .turn_interrupted = .cancel }}, null);
+        try testing.expect(interrupted.turn_ended);
     }
 
     test "a second writer gets Busy while the first holds the session" {
@@ -5666,7 +5760,7 @@ const session_model_tests = struct {
                     .turn_started => .{ .k = "start", .v = "none", .st = empty },
                     .turn_committed => .{ .k = "commit", .v = "none", .st = empty },
                     .snapshot => |snap| blk: {
-                        var state = fold.decodeState(gpa, arena, snap.state) catch return;
+                        var state = (fold.decodeSnapshotState(gpa, arena, snap.state) catch return).state;
                         defer state.deinit(gpa);
                         const pref = if (state.prefs) |p| arena.dupe(u8, unquote(p)) catch return else "none";
                         break :blk .{ .k = "snap", .v = "none", .st = .{ .pref = pref, .turns = state.committed, .open = state.open_turn != null } };

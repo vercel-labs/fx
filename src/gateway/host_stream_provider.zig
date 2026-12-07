@@ -389,6 +389,35 @@ test "a refusal's detail masks the credential its body quotes, and the raw body 
     }
 }
 
+test "a 429 refusal that names a quota wipes every copy its parse decoded from the body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    // The marker is not the token, so no mask removes it: only wipes keep it
+    // out of the blocks given back. The escape makes the parse decode a copy.
+    const request = fake.request(.{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .chatgpt_subscription } });
+    const raw = "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"\\u0053ECRET_MARK is out of credit\"}}";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result = try refusedFailure(alloc, .{ .handle = 1, .status = .too_many_requests }, request, try alloc.dupe(u8, raw));
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, result.failed.kind);
+    // The detail keeps the body's own text; every other block went back wiped.
+    try scan.expectWiped();
+}
+
+test "a refusal keeps the response's Retry-After" {
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    const alloc = std.testing.allocator;
+    const opened: OpenedPost = .{ .handle = 1, .status = .too_many_requests, .retry_after_seconds = 30 };
+    var result = try refusedFailure(alloc, opened, fake.request(.host_managed), try alloc.dupe(u8, "{\"error\":{\"message\":\"slow down\"}}"));
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
+    try std.testing.expectEqual(@as(?u64, 30), result.failed.retry_after_seconds);
+    try std.testing.expectEqual(@as(?std.http.Status, .too_many_requests), result.failed.http_status);
+}
+
 pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 
 /// Names why a `HostStreamReader` stopped with `error.ReadFailed`.

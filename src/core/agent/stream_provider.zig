@@ -11,6 +11,7 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const request_deadlines = @import("../../gateway/request_deadlines.zig");
+const secret = @import("../auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -734,7 +735,8 @@ pub const Result = union(enum) {
             .failed => |failure| if (failure.ownership == .owned) {
                 if (failure.detail) |detail| alloc.free(detail);
                 if (failure.interactive_detail) |detail| alloc.free(detail);
-                if (failure.diagnostics.schema) |schema| alloc.free(schema);
+                // A schema copies names from the provider's error body.
+                if (failure.diagnostics.schema) |schema| secret.zeroAndFree(alloc, schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
             },
         }
@@ -808,6 +810,18 @@ test "owned failure copies preserve diagnostics after source teardown and alloca
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Copy.check, .{});
+}
+
+test "an owned failure wipes its schema diagnostic before it frees it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result: Result = .{ .failed = .{
+        .kind = .invalid_request,
+        .diagnostics = .{ .schema = try alloc.dupe(u8, "path=SECRET_MARK received=SECRET_MARK") },
+        .ownership = .owned,
+    } };
+    result.deinit(alloc);
+    try scan.expectWiped();
 }
 
 pub inline fn failResult(err: anytype) @TypeOf(err)!Result {

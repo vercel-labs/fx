@@ -20,7 +20,27 @@ export async function pkceChallenge(verifier) {
   return base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(verifier))));
 }
 
-export const hostFetch = (fetch) => fetch ?? globalThis.fetch?.bind(globalThis);
+/**
+ * The host's `fetch`, or the global one, for a request that carries a
+ * credential or a sign-in secret: an access token, a refresh token, a code or
+ * its verifier, or an API key. Such a request never follows a redirect, since
+ * a 307 or 308 sends its body on to the new address. A redirect fails it
+ * instead, and its target hears nothing from a `fetch` that keeps
+ * `redirect: "manual"`. A browser answers with an opaque redirect, status 0.
+ */
+export const hostFetch = (fetch) => {
+  const send = fetch ?? globalThis.fetch?.bind(globalThis);
+  return async (input, init = {}) => {
+    const response = await send(input, { ...init, redirect: "manual" });
+    if (response.type !== "opaqueredirect" && (response.status < 300 || response.status > 399)) return response;
+    await response.body?.cancel().catch(() => {});
+    throw signInError(
+      "LIBFX_REDIRECT_REFUSED",
+      `The server redirected a request that carries a credential or a sign-in secret (HTTP ${response.status}). libfx does not follow such redirects.`,
+      { status: response.status },
+    );
+  };
+};
 
 /**
  * Reads the sign-in result from a pasted address: the whole address, its query,

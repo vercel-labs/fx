@@ -447,13 +447,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -1047,6 +1047,21 @@ describe("configured providers", () => {
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 25000);
+
+  test("a settings connection whose bearer variable is unset names settings.json in fx ask and fx doctor", async () => {
+    const f = fixture();
+    try {
+      const env = { ...f.env, FX_TEST_PROVIDER_TOKEN: undefined, FX_PROVIDER: "remote", FX_MODEL: "remote-model" };
+      const help = "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.";
+      const ask = await runFx(["ask", "--no-save", "--provider", "remote", "--model", "remote-model", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(ask.code).toBe(1);
+      expect(ask.stderr).toBe(`fx ask: ${help}\n`);
+      expect(f.requests).toHaveLength(0);
+      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      expect(doctor.stdout + doctor.stderr).toContain(help);
+      expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in ~/.fx/settings.json");
+    } finally { f.close(); }
+  }, 60000);
 });
 
 /// The model metadata of a fixture connection, to add fields to.

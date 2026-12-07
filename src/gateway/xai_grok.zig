@@ -208,7 +208,7 @@ fn requestDeadlineExpired(request: stream_provider.ModelRequest) bool {
 
 /// True for the credentials a Grok request may use: a Grok subscription, or a
 /// host that authorizes the request itself.
-pub fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
+fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
     const source = lease.credentialSource() orelse return false;
     return source == .grok_subscription or source == .host_managed;
 }

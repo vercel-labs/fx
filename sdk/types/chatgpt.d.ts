@@ -3,7 +3,7 @@ import type { FxProviderCredentials, FxFetch } from "./libfx.cjs";
 
 /** Options every network step accepts. */
 export interface ChatgptRequestOptions {
-  /** Replaces the global `fetch` for OpenAI's sign-in endpoints. */
+  /** Replaces the global `fetch` for OpenAI's sign-in endpoints. It must keep each request's `redirect: "manual"`. */
   fetch?: FxFetch;
   signal?: AbortSignal;
 }
@@ -37,7 +37,8 @@ export type ChatgptSignInErrorCode =
   | "LIBFX_CHATGPT_SIGN_IN_FAILED"
   | "LIBFX_CHATGPT_DEVICE_CODE_UNAVAILABLE"
   | "LIBFX_CHATGPT_DEVICE_CODE_EXPIRED"
-  | "LIBFX_CHATGPT_REFRESH_FAILED";
+  | "LIBFX_CHATGPT_REFRESH_FAILED"
+  | "LIBFX_REDIRECT_REFUSED";
 
 /** Starts a sign-in where the user pastes back the address OpenAI opens. */
 export declare function startSignIn(): Promise<ChatgptSignIn>;

@@ -18,7 +18,8 @@ or a byte that is not UTF-8 is matched and shown whole.
 The check reads every Zig file git lists for a rule, tracked or untracked but
 not ignored: for a front door, every one in the repository outside the
 module. It prints each finding with every byte that could drive a terminal
-written as \\xNN, and exits 1 when a rule finds any, or 2 when it cannot read
+written as \\xNN, and each character that changes the layout around it as
+\\uNNNN, and exits 1 when a rule finds any, or 2 when it cannot read
 a file or git, when Zig cannot parse a file or rejects one of its import
 paths, when a folder or a file a rule names is not in the tree, or when an
 import path holds a NUL byte.
@@ -51,12 +52,32 @@ GIT_SECONDS = 60
 # text names one whole. The tmux-door rule reads tmux as a program before one
 # of them. The rule cannot read a name built at comptime, such as
 # "tm" ++ "ux", or written with an escape; a review still checks those.
-TMUX_COMMANDS = tuple(
-    sorted(
-        set(json.loads((Path(__file__).resolve().parent / "tmux_commands.json").read_text(encoding="utf-8"))["commands"]),
-        key=lambda name: (-len(name), name),
-    )
-)
+TMUX = json.loads((Path(__file__).resolve().parent / "tmux_commands.json").read_text(encoding="utf-8"))
+
+
+def _tmux_command() -> str:
+    # Each name and alias, and each prefix tmux takes of a name with a dash
+    # that keeps its first word and the dash, such as kill-ser.
+    names = set(TMUX["commands"])
+    for name in TMUX["commands"]:
+        if "-" in name:
+            names.update(name[:end] for end in range(name.index("-") + 1, len(name)))
+    return TMUX["shell_text"]["command"].replace("{commands}", "|".join(sorted(names, key=lambda name: (-len(name), name))))
+
+
+def tmux_shell_text() -> str:
+    """tmux in a shell command's text, as tests/e2e/tmux-call-scan.ts builds
+    it from the same parts (scripts/tmux_commands.json shell_text), so the two
+    scans catch the same text (scripts/tmux_scan_cases.json)."""
+    shell = TMUX["shell_text"]
+    return shell["tmux"] + shell["after"].replace("{command}", _tmux_command())
+
+
+def tmux_argv_next() -> str:
+    """What follows a quoted tmux in an argv that runs it, after any wrapper,
+    as tests/e2e/tmux-call-scan.ts builds it (scripts/tmux_commands.json)."""
+    return TMUX["shell_text"]["argv_next"].replace("{command}", _tmux_command()).replace("{quote}", '"')
+
 
 
 @dataclass(frozen=True)
@@ -525,6 +546,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 # program, or a call argument before its arguments.
                 r'(?:^|\{)\s*"tmux"\s*[,}]',
                 r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
+                # tmux as any word of an argv before one of its options or
+                # commands, whatever wrapper comes before it.
+                r'"(?:[^"\s]*/)*tmux"' + tmux_argv_next(),
                 r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
                 r'^\s*\w+\s*=\s*"tmux"\s*;',
                 r'\]\s*=\s*"tmux"\s*;',
@@ -547,12 +571,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             (
                 # tmux in a shell command's text, in a string or a multiline
                 # string, with a flag, one of its commands, or a shell
-                # variable: "tmux -L x ls", "cd /tmp && tmux kill-server;
-                # true", "tmux clearhist", "tmux $cmd". A command ends at any
-                # character but a letter, a digit, "_", or "-", so "tmux
-                # ls-files" is not "tmux ls". A message that names tmux, such
-                # as "tmux allow-passthrough is off", is not one.
-                r'(?:"|\\\\)[^"\n]*\btmux\s+(?:-[A-Za-z0-9]\b|(?:' + "|".join(TMUX_COMMANDS) + r')(?=[^\w-]|$)|\\?"?\$)',
+                # variable: "tmux -L x ls", "tmux -Ldefault ls", "cd /tmp &&
+                # tmux kill-server; true", "tmux clearhist", "tmux $cmd". A
+                # command ends at any character but a letter, a digit, "_",
+                # or "-", so "tmux ls-files" is not "tmux ls". A message that
+                # names tmux, such as "tmux allow-passthrough is off", is not
+                # one.
+                r'(?:"|\\\\)[^"\n]*' + tmux_shell_text(),
             ),
             TMUX_DOOR_MESSAGE,
             until_test=False,
@@ -607,6 +632,27 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             # worker that runs no thread.
             outside_tests=True,
             allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+        Scan(
+            "src",
+            # The same field named by a string: @field(worker, "agent_turn_settings").
+            (r"@field\([^)]*\bagent_turn_settings\b",),
+            "Only WorkerRuntime reads or writes its agent_turn_settings, and only under worker_mutex, because its worker "
+            "thread reads and changes them while a turn runs. Use its locked methods, such as fastMode, ultrafastMode, "
+            "turnSettingsCopy, or a syncQueuedPrompt setter:",
+            outside_tests=True,
+            view="code_and_strings",
+            allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+    ),
+    "capability-resolver": (
+        Scan(
+            "src",
+            (r"\b\w*resolver\.state\b",),
+            "Only CapabilityResolver reads its own state. Ask it whether the catalog answered with answered(), the one "
+            "rule for every check that depends on the catalog, or for the models it lists with catalogEntries():",
+            until_test=False,
+            allowed=("src/core/gateway/gateway_provider.zig",),
         ),
     ),
 }

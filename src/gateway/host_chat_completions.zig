@@ -172,6 +172,23 @@ test "host chat completions returns the error status and body of a rejected requ
     try std.testing.expectEqual(fake.calls, fake.closed);
 }
 
+test "host chat completions wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    for (FakeTransport.quoting_refusals) |refusal| {
+        var fake = FakeTransport{ .model = "local-model", .responses = &.{refusal} };
+        defer fake.deinit();
+        var context = try Context.init(std.testing.allocator, fake.transport(), test_provider);
+        defer context.deinit(std.testing.allocator);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try bundle(&context, context.definition()).agent_stream.?.stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+        // The detail keeps the body's own text; every other block went back wiped.
+        try scan.expectWiped();
+    }
+}
+
 test "host chat completions refuses a credential held by the engine without sending" {
     const alloc = std.testing.allocator;
     var fake = FakeTransport{ .model = "local-model", .responses = &.{.{ .status = 200, .body = reply_sse }} };

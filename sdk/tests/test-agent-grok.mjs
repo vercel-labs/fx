@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory, supportsJspi } from "../node.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const backend = process.argv[2] || "native";
 if (!new Set(["native", "wasm"]).has(backend)) throw new Error("usage: test-agent-grok.mjs [native|wasm]");
@@ -46,8 +47,8 @@ const replySse =
   'data: {"type":"response.output_text.delta","output_index":0,"delta":"libfx on grok"}\n\n' +
   'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":23,"output_tokens":7}}}\n\n';
 
-/** A host fetch that plays the subscription proxy and xAI's OAuth endpoints. */
-function grokWorld({ rejectFirstReply = false, rejectToken, refreshedToken = "unused", refreshedAccount = accountId }) {
+/** A host fetch that plays the subscription proxy and xAI's OAuth endpoints. `refuse(headers)` answers every reply request. */
+function grokWorld({ rejectFirstReply = false, rejectToken, refreshedToken = "unused", refreshedAccount = accountId, refuse }) {
   const log = [];
   let replies = 0;
   const fetch = async (input, init = {}) => {
@@ -67,6 +68,7 @@ function grokWorld({ rejectFirstReply = false, rejectToken, refreshedToken = "un
     }
     if (url === responsesUrl && method === "POST") {
       replies += 1;
+      if (refuse) return refuse(headers);
       if (rejectFirstReply && replies === 1) return Response.json({ error: "token expired" }, { status: 401 });
       if (rejectToken && headers.get("authorization") === `Bearer ${rejectToken}`) return Response.json({ error: "token expired" }, { status: 401 });
       return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -408,6 +410,64 @@ await assert.rejects(createFxEngine({ ...backendOptions, apiKey: "key", refreshL
     assert.equal(replyRequests(world.log).length, 1, "nothing is sent for the session without a model");
   } finally {
     await agent.close();
+  }
+}
+
+// 10. The engine takes every status but 200 as a refusal and shows its body,
+// so a redirect that quotes the token, plain and escaped, shows it masked.
+for (const status of [302, 307]) {
+  const access = `at-redirect-${status}`;
+  const escaped = [...access].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const world = grokWorld({
+    refuse: (headers) => new Response(
+      `{"error":"moved for ${headers.get("authorization")}","escaped":"${escaped}"}`,
+      { status, headers: { "content-type": "application/json", location: "https://cli-chat-proxy.grok.com/elsewhere" } },
+    ),
+  });
+  const shown = [];
+  const engine = await createFxEngine({
+    ...backendOptions,
+    provider: "grok",
+    model: "grok-4.5",
+    fetch: world.fetch,
+    onEvent: (event) => shown.push(event),
+    credentials: () => credentialsFor(access),
+  });
+  try {
+    const turn = engine.prompt("say ok");
+    for await (const event of turn) shown.push(event);
+    const result = await turn.result;
+    assert.notEqual(result.stopReason, "end_turn");
+    shown.push(result);
+  } finally {
+    await engine.close();
+  }
+  assert.equal(replyRequests(world.log)[0].headers.get("authorization"), `Bearer ${access}`, "the token reached the server");
+  const text = JSON.stringify(shown);
+  assert.match(text, new RegExp(`moved for Bearer \\*{${access.length}}`), `the ${status} reaches the host with the token masked`);
+  const decoded = text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  assert.equal(decoded.includes(access), false, `the ${status} must not repeat the token`);
+}
+
+// 11. A refresh carries the refresh token in its body, and a 307 keeps the
+// body, so the refresh never follows a redirect: it fails, the redirect's
+// target hears nothing, and no reply is sent on the expiring token.
+{
+  const issuer = await redirectingIssuer({ access_token: "at-redirected", refresh_token: "rt-redirected", expires_in: 21600, token_type: "Bearer" });
+  const world = grokWorld({ refreshedToken: "at-redirected" });
+  const shown = [];
+  try {
+    const outcome = await runTurn({
+      fetch: (input, init) => String(input?.url ?? input) === tokenUrl ? issuer.send(input, init) : world.fetch(input, init),
+      onEvent: (event) => shown.push(event),
+      credentials: () => credentialsFor("at-expiring", { expiresAt: Date.now() + 60_000 }),
+    }).catch((error) => ({ error }));
+    assert.deepEqual(issuer.reached, [], "the refresh token must not reach the redirect's target");
+    assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", "the turn fails without a refresh");
+    assert.equal(replyRequests(world.log).length, 0, "nothing is sent on the expiring credentials");
+    assert.ok(shown.some((event) => event.type === "transport.error"), "the refresh fails the request");
+  } finally {
+    await issuer.close();
   }
 }
 
