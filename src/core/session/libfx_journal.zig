@@ -534,6 +534,72 @@ pub const Journal = struct {
         if (self.last_progress) |*last| last.stale = true;
     }
 
+    /// Why a session past a snapshot's bounds gets none.
+    pub const SnapshotSkip = enum { too_large, too_many_turns, invalid };
+
+    /// A snapshot of the session for its host to store (`snapshot`).
+    pub const Snapshot = union(enum) {
+        /// The session is not at a point a snapshot can stand for.
+        none,
+        /// The session is past a snapshot's bounds until compaction brings
+        /// it back within them.
+        skipped: SnapshotSkip,
+        /// The snapshot's bytes, owned by the caller's allocator, which
+        /// cover every event through `at_seq`, and whether they carry the
+        /// open turn that yielded.
+        taken: struct { bytes: []u8, at_seq: u64, yielded: bool },
+    };
+
+    /// A snapshot of the session whose history `runtime` holds, when it is
+    /// quiet (`quiet`) or at a turn that yielded with nothing waiting for it
+    /// (`yieldedQuiet`), which the snapshot then carries. Images the host
+    /// stored are named, not held. Once the host has a snapshot that carries
+    /// the open turn, call `noteOpenTurnSnapshot`.
+    pub fn snapshot(self: *Journal, alloc: Allocator, runtime: *const session_runtime.SessionRuntime, meta: checkpoint_codec.Meta) !Snapshot {
+        const yielded = self.yieldedQuiet();
+        if (!self.quiet() and !yielded) return .none;
+        const stored = self.storedImages();
+        const encoded = if (stored) |names|
+            runtime.agent.checkpointNamingImages(alloc, meta, names)
+        else
+            runtime.agent.checkpoint(alloc, meta);
+        const checkpoint = encoded catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CheckpointTooLarge => return .{ .skipped = if (runtime.agent.history.items.len > journal.max_history_turns) .too_many_turns else .too_large },
+            else => return .{ .skipped = .invalid },
+        };
+        defer alloc.free(checkpoint);
+        const at_seq = self.cursor.next_seq - 1;
+        var open_turn: std.Io.Writer.Allocating = .init(alloc);
+        defer open_turn.deinit();
+        var open_turn_names_images = false;
+        if (yielded) {
+            if (stored) |names| {
+                open_turn_names_images = try journal.writeOpenTurnNamingImages(&open_turn.writer, self.open_turn_id.slice(), self.pending_resume.?, names, self.open_crashes);
+            } else {
+                try journal.writeOpenTurn(&open_turn.writer, self.open_turn_id.slice(), self.pending_resume.?, self.open_crashes);
+                // An image the session dropped is written by name even here.
+                open_turn_names_images = session_codec.checkpointNamesImages(self.pending_resume.?, null, null);
+            }
+        }
+        const snapshot_bytes = if (yielded and session_codec.executionUsesNotesSchema(self.pending_resume.?.execution))
+            journal.encodeSnapshotWithNotes(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)
+        else if (open_turn_names_images)
+            journal.encodeSnapshotNamingImages(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), open_turn.written(), checkpoint)
+        else
+            journal.encodeSnapshot(alloc, at_seq, self.cursor.turn, self.last_turn_id.slice(), if (yielded) open_turn.written() else null, checkpoint);
+        const bytes = snapshot_bytes catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SnapshotTooLarge => return .{ .skipped = .too_large },
+        };
+        // A snapshot travels back as one host attachment.
+        if (bytes.len > journal.max_snapshot_bytes) {
+            alloc.free(bytes);
+            return .{ .skipped = .too_large };
+        }
+        return .{ .taken = .{ .bytes = bytes, .at_seq = at_seq, .yielded = yielded } };
+    }
+
     /// Records that the open turn ended without a history entry. A turn
     /// with no progress on record needs no event.
     pub fn clearProgress(self: *Journal, alloc: Allocator, session_id: []const u8) !void {

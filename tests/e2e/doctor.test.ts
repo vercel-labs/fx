@@ -9,6 +9,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "fake/doctor-model";
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
@@ -100,7 +101,7 @@ function problemsWithoutFix(stdout: string): string[] {
 
 async function doctor(r: Root, environment: Record<string, string>, args: string[] = [], cwd = r.workspace) {
   const started = performance.now();
-  const proc = Bun.spawn([FX_BIN, "doctor", ...args], { env: environment, cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = bunSpawnFx(["doctor", ...args], { env: environment, cwd, stdout: "pipe", stderr: "pipe" });
   const killer = setTimeout(() => proc.kill("SIGKILL"), 30_000);
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -367,7 +368,7 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
-  test("a malformed settings file fails with its path, a refused env value fails, and a bad step limit says what fx uses", async () => {
+  test("a malformed settings file fails with its path, and a refused env value fails with its rule", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), "{not json");
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_PERMISSION_MODE: "garbage", FX_MAX_AGENT_STEPS: "abc" }));
@@ -375,7 +376,8 @@ describe("fx doctor local checks", () => {
     expect(result.stdout).not.toMatch(/no config files found/);
     expect(result.stdout).toMatch(/^  ✗ env +FX_PERMISSION_MODE accepts ask, auto, or full-access/m);
     expect(result.stdout).not.toContain("FX_PERMISSION_MODE=garbage");
-    expect(result.stdout).toMatch(/^  ! env +FX_MAX_AGENT_STEPS=abc /m);
+    expect(result.stdout).toMatch(/^  ✗ env +FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit/m);
+    expect(result.stdout).not.toContain("FX_MAX_AGENT_STEPS=abc");
     expect(result.code).toBe(1);
   }, TIMEOUT);
 
@@ -482,7 +484,7 @@ describe("fx doctor local checks", () => {
       gitRepo(r);
       const marker = markers[signal];
       writeScript(join(r.bin, "gh"), `/bin/${marker}\nexit 0`);
-      const proc = Bun.spawn([FX_BIN, "doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "20000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
+      const proc = bunSpawnFx(["doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "20000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
       const started = performance.now();
       while (running(marker) === "" && performance.now() - started < 10_000) await Bun.sleep(50);
       expect(running(marker)).not.toBe("");
@@ -587,7 +589,7 @@ describe("fx doctor MCP", () => {
     expect(result.stdout).toContain('  ✗ mcp        -h needs NOPE_TOKEN_1677\n               fix: rename the server in ~/.fx/mcp.json so its name does not start with "-"\n');
     expect(result.stdout).toContain('  ! mcp        -w is waiting for approval\n               fix: rename the server in .mcp.json so its name does not start with "-"\n');
     expect(result.stdout).not.toMatch(/fix: fx mcp \w+ -/);
-    expect(result.stdout).toMatch(/^  ✓ mcp +normal ready, 1 tool$/m);
+    expect(result.stdout).toMatch(/^  ✓ mcp +normal ready · 1 tool$/m);
     expect(result.code).toBe(1);
   }, TIMEOUT);
 
@@ -641,7 +643,7 @@ describe("fx doctor MCP", () => {
     });
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       for (const delay of [0, 10, 40]) {
-        const proc = Bun.spawn([FX_BIN, "doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
+        const proc = bunSpawnFx(["doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
         const started = performance.now();
         while (running(check) === "" && performance.now() - started < 10_000) await Bun.sleep(1);
         if (delay > 0) await Bun.sleep(delay);
@@ -733,7 +735,7 @@ describe("fx doctor MCP", () => {
     for (let i = 0; i < 24; i++) mcp[`queued${i}`] = { command: [process.execPath, MODERN_FIXTURE] };
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
     const result = await doctor(r, env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key", FX_TEST_DOCTOR_DEADLINE_MS: "30000" }));
-    expect((result.stdout.match(/^  ✓ mcp +queued\d+ ready, 1 tool$/gm) ?? []).length).toBe(24);
+    expect((result.stdout.match(/^  ✓ mcp +queued\d+ ready · 1 tool$/gm) ?? []).length).toBe(24);
     expect(result.code).toBe(0);
   }, TIMEOUT);
 
@@ -752,11 +754,11 @@ describe("fx doctor MCP", () => {
     ].join("\n"));
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { many: { command: [process.execPath, server] } } }));
     const e = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
-    const shown = spawnSync(FX_BIN, ["mcp", "show", "many", "--json"], { env: e, cwd: r.workspace });
+    const shown = spawnFxSync(["mcp", "show", "many", "--json"], { env: e, cwd: r.workspace });
     expect(shown.status).toBe(0);
     expect(shown.stdout.length).toBeGreaterThan(64 * 1024);
     const result = await doctor(r, e);
-    expect(result.stdout).toMatch(/^  ✓ mcp +many ready, 3000 tools$/m);
+    expect(result.stdout).toMatch(/^  ✓ mcp +many ready · 3000 tools$/m);
   }, TIMEOUT);
 
   test("no MCP servers configured adds no MCP line", async () => {

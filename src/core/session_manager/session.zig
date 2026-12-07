@@ -1661,8 +1661,12 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         // With no continuation types named, no turn continues another.
         if (!decoded.counts_continued and env.options.continuation_types.len > 0) {
             const counted = try countContinued(env, file, line1_end, snap.end);
-            state.continued = counted.continued;
-            state.open_turn_continues = counted.open_turn_continues;
+            // The snapshot's own counts are what fx writes back, so a count
+            // from lines that disagree with it stays within them: past them,
+            // the next snapshot would be one `decodeSnapshotState` refuses
+            // (R3.1).
+            state.continued = @min(counted.continued, state.committed +| state.interrupted);
+            state.open_turn_continues = state.open_turn != null and counted.open_turn_continues;
         }
         // A snapshot copied from a fork's source carries the source's children.
         if (snap.seq <= fork_seq) state.clearChildren(gpa);
@@ -3628,6 +3632,135 @@ const session_tests = struct {
         var listed = try session_mod.readSummary(&t.env, id);
         defer listed.deinit(gpa);
         try testing.expectEqualStrings("\"last\"", listed.state.title.?);
+    }
+
+    test "a session whose ended turns sum to the top takes a turn and its next snapshot still reads (R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        var buffer: [400]u8 = undefined;
+        const snapshot = try std.mem.print(&buffer, "{{\"v\":1,\"seq\":2,\"ts\":5,\"kind\":\"snapshot\",\"covers_seq\":1,\"state\":{{\"open_turn\":null,\"last_turn\":1,\"committed\":{d},\"interrupted\":1,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}},\"compaction_offset\":null", .{std.math.maxInt(u64) - 1});
+        try rewriteLog(&t, id, &.{ snapshot, "{\"v\":1,\"seq\":3,\"ts\":6,\"kind\":\"closed\"" });
+
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        // The snapshot that turn left reads, so the session opens again.
+        const again = try resumeRoot(&t, id);
+        try closeAndDestroy(again);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), listed.state.committed);
+        try testing.expectEqual(@as(u64, 1), listed.state.interrupted);
+    }
+
+    test "an older snapshot that disagrees with its lines on the continued count still writes snapshots that read (D111, R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const continued: fold.Event = .{ .item = .{ .type = "turn_continued", .data = "{}" } };
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, continued, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, continued, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        // The newest snapshot, written again as an older fx with no continued
+        // count, and with ended counts that disagree with the lines before it.
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const payload = try log_mod.checkFrame(bytes[last_start..]);
+        try testing.expect(std.mem.find(u8, payload, "\"kind\":\"snapshot\"") != null);
+        const without = try std.mem.replaceOwned(u8, gpa, payload, ",\"continued\":2", "");
+        defer gpa.free(without);
+        const older = try std.mem.replaceOwned(u8, gpa, without, "\"committed\":2,", "\"committed\":0,");
+        defer gpa.free(older);
+        try testing.expect(older.len + ",\"continued\":2".len == payload.len);
+        var rewritten: std.ArrayList(u8) = .empty;
+        defer rewritten.deinit(gpa);
+        try rewritten.appendSlice(gpa, bytes[0..last_start]);
+        try log_mod.appendFramed(gpa, &rewritten, older);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+
+        // A turn writes the next snapshot from what the open read.
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(r);
+        // That snapshot reads, so the session opens again.
+        const again = try resumeRoot(&t, id);
+        try closeAndDestroy(again);
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expect(listed.state.continued <= listed.state.committed + listed.state.interrupted);
+    }
+
+    test "an older snapshot with no open turn reads no open continued turn, whatever the lines before it say (D111, R3.1)" {
+        var t: TestEnv = undefined;
+        // A snapshot after every batch.
+        t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        // A continued turn starts, and fx dies in it.
+        _ = try s.append(&.{ .turn_started, .{ .item = .{ .type = "turn_continued", .data = "{}" } } });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        crash(&t, s);
+
+        // The newest snapshot, written again as an older fx with no counts,
+        // and saying no turn is open, against the lines before it.
+        var path_buffer: [300]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+        {
+            const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+            defer gpa.free(bytes);
+            const last_start = (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+            var older = try gpa.dupe(u8, try log_mod.checkFrame(bytes[last_start..]));
+            defer gpa.free(older);
+            try testing.expect(std.mem.find(u8, older, "\"kind\":\"snapshot\"") != null);
+            for ([_][2][]const u8{
+                .{ "\"open_turn\":2,", "\"open_turn\":null," },
+                .{ ",\"continued\":0", "" },
+                .{ ",\"open_turn_continues\":true", "" },
+            }) |edit| {
+                const next = try std.mem.replaceOwned(u8, gpa, older, edit[0], edit[1]);
+                try testing.expect(!std.mem.eql(u8, next, older));
+                gpa.free(older);
+                older = next;
+            }
+            var rewritten: std.ArrayList(u8) = .empty;
+            defer rewritten.deinit(gpa);
+            try rewritten.appendSlice(gpa, bytes[0..last_start]);
+            try log_mod.appendFramed(gpa, &rewritten, older);
+            try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
+        }
+
+        var listed = try session_mod.readSummary(&t.env, id);
+        defer listed.deinit(gpa);
+        try testing.expectEqual(@as(?u64, null), listed.state.open_turn);
+        try testing.expect(!listed.state.open_turn_continues);
+
+        // And the next snapshot fx writes says no open turn continues.
+        const r = try resumeRoot(&t, id);
+        _ = try r.append(&.{.{ .set = .{ .key = .title, .value = "\"after\"" } }});
+        crash(&t, r);
+        const after = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        const newest_start = (std.mem.findScalarLast(u8, after[0 .. after.len - 1], '\n') orelse return error.TestUnexpectedResult) + 1;
+        const newest = after[newest_start..];
+        try testing.expect(std.mem.find(u8, newest, "\"kind\":\"snapshot\"") != null);
+        try testing.expect(std.mem.find(u8, newest, "open_turn_continues") == null);
     }
 
     test "a second writer gets Busy while the first holds the session" {

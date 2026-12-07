@@ -20,6 +20,7 @@ import {
   normalizeAgentOptions,
   supportsJspi,
 } from "./engine.js";
+import { redirectStatus } from "./oauth.js";
 import { encodeXtermKeyEvent, xtermAdapter } from "./xterm.js";
 
 export { createMemoryPersistence, encodeXtermKeyEvent, FxFencedError, FxJournalVersionError, fxSdkApiVersion, listModels, memory, supportsJspi, wakeHandler, xtermAdapter };
@@ -471,14 +472,22 @@ function createNativeCoreRuntime(addon, options) {
       });
       const response = await wait(responseTask);
       if (settled && !state.consumed) throw new DOMException("Aborted", "AbortError");
+      // As on WebAssembly: a redirect the host's fetch hid, an opaque one or
+      // one it followed (`redirectStatus` 0), reaches the core as status 0
+      // with no body, a failed request, so the core never reads the redirect
+      // target's answer. A 3xx keeps its status and body, which the core
+      // refuses.
+      const hidden = redirectStatus(response) === 0;
+      if (hidden) void response.body?.cancel().catch(() => {});
+      const status = hidden ? 0 : response.status;
       const started = settled
         ? fetchOperationStale
         : typeof addon.startCoreFetchResponseWithRetryAfter === "function"
-          ? addon.startCoreFetchResponseWithRetryAfter(core, state.handle, response.status, retryAfterSeconds(response.headers))
-          : addon.startCoreFetchResponse(core, state.handle, response.status);
+          ? addon.startCoreFetchResponseWithRetryAfter(core, state.handle, status, retryAfterSeconds(response.headers))
+          : addon.startCoreFetchResponse(core, state.handle, status);
       if (started !== fetchOperationApplied && started !== fetchOperationStale) throw new Error(`invalid native fetch start result ${started}`);
       state.active = started === fetchOperationApplied;
-      reader = response.body?.getReader();
+      reader = hidden ? undefined : response.body?.getReader();
       while (reader) {
         refreshFetch(state);
         const action = cleanupAction(state);

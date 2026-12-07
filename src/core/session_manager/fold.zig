@@ -190,9 +190,17 @@ pub const State = struct {
         return (state.committed +| state.interrupted) -| state.continued;
     }
 
-    fn endContinuation(state: *State) void {
+    /// Counts a turn's end in `committed` or `interrupted`, and in
+    /// `continued` when the turn continued an earlier one. A snapshot is
+    /// outside data and its counts may sit at the top of the range, so the
+    /// end is counted only while the ended turns still sum below the largest
+    /// `u64`: past it, the next snapshot would be one `decodeSnapshotState`
+    /// refuses (R3.1). `continued` moves with them, so it never passes them.
+    fn endTurn(state: *State, comptime counter: enum { committed, interrupted }) void {
+        defer state.open_turn_continues = false;
+        if (state.committed +| state.interrupted == std.math.maxInt(u64)) return;
+        @field(state, @tagName(counter)) += 1;
         if (state.open_turn_continues) state.continued +|= 1;
-        state.open_turn_continues = false;
     }
 
     /// Field-by-field equality of the folded fields (not the two times),
@@ -265,16 +273,12 @@ pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) e
         .turn_committed => {
             state.open_turn = null;
             state.open_turn_cancelling = false;
-            // Saturating: a snapshot is outside data, and its counts may sit
-            // at the top of the range (R3.1).
-            state.committed +|= 1;
-            state.endContinuation();
+            state.endTurn(.committed);
         },
         .turn_interrupted => |i| {
             state.open_turn = null;
             state.open_turn_cancelling = false;
-            state.interrupted +|= 1;
-            state.endContinuation();
+            state.endTurn(.interrupted);
             state.last_interrupted = .{ .turn = i.turn, .reason = i.reason };
         },
         .set => |s| {
@@ -1024,6 +1028,14 @@ fn fuzzSnapshotState(_: void, smith: *testing.Smith) anyerror!void {
     try testing.expectEqual(turns, reread.listedTurns());
     // The whole state, not only its counts, survives the round trip.
     try testing.expect(state.eql(&reread));
+    // And whatever turns end after it, what fx writes next still reads (R3.1).
+    reread.open_turn_continues = true;
+    try apply(testing.allocator, &reread, 0, .{ .seq = 2, .offset = 0, .body = .{ .turn_committed = .{ .turn = 1 } } });
+    try apply(testing.allocator, &reread, 0, .{ .seq = 3, .offset = 0, .body = .{ .turn_interrupted = .{ .turn = 2, .reason = .cancel } } });
+    out.clearRetainingCapacity();
+    try encodeState(testing.allocator, &out, &reread);
+    var after = (try decodeSnapshotState(testing.allocator, arena.allocator(), out.items)).state;
+    defer after.deinit(testing.allocator);
 }
 
 test "a snapshot state decodes or is refused on fuzzed bytes" {
@@ -1052,4 +1064,32 @@ test "plan starts a turn at the largest number a reader accepts, and none after 
     try testing.expectEqual(schema.max_turn, out[0].turn_started.turn);
     const top: State = .{ .last_turn = schema.max_turn };
     try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
+}
+
+test "a turn's end at the top of the ended count changes nothing, so the next snapshot still reads (R3.1)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const max = std.math.maxInt(u64);
+    for ([_]struct { committed: u64, want_committed: u64, want_continued: u64 }{
+        // At the top: nothing moves.
+        .{ .committed = max - 1, .want_committed = max - 1, .want_continued = 0 },
+        // One below it: the end and its continuation count.
+        .{ .committed = max - 2, .want_committed = max - 1, .want_continued = 1 },
+    }) |case| {
+        var state: State = .{ .open_turn = 2, .open_turn_continues = true, .last_turn = 2, .committed = case.committed, .interrupted = 1 };
+        defer state.deinit(testing.allocator);
+        try apply(testing.allocator, &state, 0, .{ .seq = 9, .offset = 0, .body = .{ .turn_committed = .{ .turn = 2 } } });
+        try testing.expectEqual(case.want_committed, state.committed);
+        try testing.expectEqual(case.want_continued, state.continued);
+        try testing.expect(!state.open_turn_continues);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try encodeState(testing.allocator, &out, &state);
+        var reread = (try decodeSnapshotState(testing.allocator, arena.allocator(), out.items)).state;
+        defer reread.deinit(testing.allocator);
+        // The line's own position gives these, not the snapshot (`encodeState`).
+        reread.last_seq = state.last_seq;
+        reread.clean_exit = state.clean_exit;
+        try testing.expect(state.eql(&reread));
+    }
 }

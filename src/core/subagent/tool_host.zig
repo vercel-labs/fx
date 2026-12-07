@@ -2243,6 +2243,18 @@ pub const Runtime = struct {
     /// exit, left them untaken. First it tells the user of each child the
     /// log lists that this fx can't read (`tellUnread`). Once per open of
     /// the session. Call it after the report sink is in place.
+    /// `resumeReports` for the session whose children `children` keeps,
+    /// with the store's notices going to `notice` meanwhile, unless the
+    /// store already has its own. An ACP host holds them until its open
+    /// sends them after the history it replays.
+    pub fn resumeReportsWithNotice(self: *Runtime, children: *child_state.V2Children, notice: session_adapter.Store.Notice) void {
+        const parent = children.parent;
+        const kept = parent.store.notice;
+        if (kept == null) parent.store.notice = notice;
+        defer parent.store.notice = kept;
+        self.resumeReports(parent);
+    }
+
     pub fn resumeReports(self: *Runtime, parent: *session_adapter.Session) void {
         self.tellUnread(parent);
         var arena = std.heap.ArenaAllocator.init(self.alloc);

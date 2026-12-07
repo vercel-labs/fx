@@ -7,6 +7,7 @@ const permission_request = @import("../../core/permissions/permission_request.zi
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
 const ui_render = @import("../render.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 const approval_readiness = @import("approval_readiness.zig");
@@ -1377,6 +1378,8 @@ fn appendApprovalPlaceholder(
     placeholder: []const u8,
 ) !void {
     var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
+    // The writer holds the row's bytes, so a write that fails gives them back.
+    errdefer out.* = writer.toArrayList();
     try writeApprovalPlaceholder(&writer.writer, placeholder);
     out.* = writer.toArrayList();
 }
@@ -2980,6 +2983,51 @@ test "an approval draft cut at its start leaves out the marks of the character i
     const kept_draft = "ae\u{0301}x";
     const kept = approvalDraftWindow(kept_draft, kept_draft.len, 3);
     try std.testing.expectEqualStrings("e\u{0301}x", kept.before);
+    // From #4684's deep review: a window that cuts nothing keeps a mark at
+    // the draft's start, which belongs to no character it leaves out.
+    const leading = approvalDraftWindow("\u{0301}x", "\u{0301}x".len, 3);
+    try std.testing.expectEqualStrings("\u{0301}x", leading.before);
+    // The marks are skipped only in the text before the cursor: a cursor
+    // right before a mark keeps the window's start at the cursor.
+    const before_mark = approvalDraftWindow("\u{6f22}\u{0301}x", "\u{6f22}".len, 1);
+    try std.testing.expectEqualStrings("", before_mark.before);
+    try std.testing.expect(before_mark.cursor_visible);
+    // A cut that leaves only stacked marks before the cursor leaves them out.
+    const stacked = "\u{6f22}\u{0301}\u{0302}";
+    const marks_only = approvalDraftWindow(stacked, stacked.len, 2);
+    try std.testing.expectEqualStrings("", marks_only.before);
+}
+
+test "approval panel row draws no mark of a cut character on the choice before the draft" {
+    // From #4684's deep review: the cut draft's accent landed on the last
+    // cell of the choice drawn before the draft. Every width that cuts the
+    // wide character must leave its mark out of the row.
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .label = "shell.run printf done" }));
+    _ = try prompt.decision.apply(alloc, .tab, prompt.request.?.amendment_allowed, null);
+    _ = try prompt.decision.insertAmendmentSlice(alloc, "\u{6f22}\u{0301}QZW", 4096);
+    var cut_widths: usize = 0;
+    for (12..60) |width| {
+        var row = try composeApprovalPanelRow(alloc, prompt.projection().?, @intCast(width), 6, interaction_state.approval_panel_rows_spacious);
+        defer row.deinit(alloc);
+        var grid = try vt_emulator.Grid.init(alloc, @intCast(width), 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        var wide_drawn = false;
+        var q_drawn = false;
+        for (1..width + 1) |col| {
+            const cell = grid.cellAt(1, @intCast(col)).?;
+            if (cell.codepoint == 0x6f22) wide_drawn = true;
+            if (cell.codepoint == 'Q') q_drawn = true;
+            // Only the wide character carries the mark.
+            if (cell.combining_suffix_id != 0) try std.testing.expectEqual(@as(u21, 0x6f22), cell.codepoint);
+        }
+        // The draft is cut right after the wide character and its mark.
+        if (q_drawn and !wide_drawn) cut_widths += 1;
+    }
+    try std.testing.expect(cut_widths > 0);
 }
 
 test "an approval draft window with its cursor inside one character never cuts past the cursor" {
@@ -3518,32 +3566,61 @@ test "file approval preview rows fill the row when the diff style has a backgrou
     try std.testing.expectEqual(@as(usize, 20), display_width.visibleWidthIgnoringAnsi(plain.items));
 }
 
-fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjection, row_count: u16) !void {
+fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjection, width: u16, row_count: u16) !void {
     var row_index: u16 = 0;
     while (row_index < row_count) : (row_index += 1) {
-        var row = try composeInlineApprovalPanelRow(alloc, approval, 160, 24, row_index);
+        var row = try composeInlineApprovalPanelRow(alloc, approval, width, 24, row_index);
         row.deinit(alloc);
     }
+}
+
+test "an approval placeholder that runs out of memory while it grows gives the row back" {
+    // From #4679's deep review: the placeholder hands the row to a writer,
+    // and a write that failed left the writer holding the row's bytes.
+    const placeholder = "and tell fx what to do " ++ text_utils.repeat("x", 300);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        out.appendSlice(alloc, "> ") catch continue;
+        appendApprovalPlaceholder(alloc, &out, placeholder) catch |err| {
+            const any: anyerror = err;
+            if (any != error.OutOfMemory and any != error.WriteFailed) return err;
+            continue;
+        };
+        if (!failing.has_induced_failure) break;
+    }
+    // The row's own allocation, and at least one that the writer makes after
+    // it holds the row.
+    try std.testing.expect(fail_index > 1);
 }
 
 test "inline approval rows that run out of memory while they grow are freed" {
     const alloc = std.testing.allocator;
     // Rows long enough to grow more than once, so a later growth can fail
     // after an earlier one. The action row draws an MCP tool's arguments
-    // with its own cut.
-    const requests = [_]permission_request.PermissionRequest{
-        .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" },
-        .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" },
+    // with its own cut. From #4679's deep review: a request with no preview
+    // grows the action row, and a long explanation grows the row below it,
+    // more than once each at 200 columns.
+    const Case = struct { request: permission_request.PermissionRequest, width: u16 };
+    const cases = [_]Case{
+        .{ .request = .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" }, .width = 160 },
+        .{ .request = .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" }, .width = 160 },
+        .{ .request = .{ .label = "web.fetch https://example.com/" ++ text_utils.repeat("x", 220) }, .width = 200 },
+        .{ .request = .{ .label = "web.fetch https://example.com/", .explanation = text_utils.repeat("detailed permission explanation ", 7) }, .width = 200 },
     };
-    for (requests) |request| {
+    for (cases) |case| {
+        const request = case.request;
         var prompt = ApprovalPrompt{};
         defer prompt.deinit(alloc);
         try std.testing.expect(try prompt.syncRequest(alloc, request));
-        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, 160, 24);
+        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, case.width, 24);
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
             var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
-            composeInlineApprovalRowsAndFree(failing.allocator(), prompt.projection().?, row_count) catch |err| {
+            composeInlineApprovalRowsAndFree(failing.allocator(), prompt.projection().?, case.width, row_count) catch |err| {
                 const any: anyerror = err;
                 if (any != error.OutOfMemory and any != error.WriteFailed) return err;
             };

@@ -415,6 +415,32 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  // A host that holds a `;`, a credential `;` parameter in a nested path, and nested user info that holds a `&`
+  // never show their secret (FXC-3429).
+  test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
+    const cases = [
+      { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/x;token=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
+      { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
+    ];
+    for (const { value, shown } of cases) {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+        { cwd: root.workspace, env: envWithBaseUrl(root.home, gateway, value), timeoutMs: TIMEOUT },
+      );
+      expect(result.code, value).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings, value).toHaveLength(1);
+      expect(warnings[0], value).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
+      expect(result.stderr, value).not.toContain("tok_test_");
+    }
+  }, TIMEOUT * 2);
+
   // A `://` later in a password or a query is no scheme, so no URL reader finds one host and none of the value shows.
   test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
     const root = createRoot();
@@ -2185,6 +2211,83 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  // From #4644's deep review: a reply with a letter that carries more marks
+  // than the terminal engine keeps for one cell ended a TTY `fx ask` with
+  // "combining pool capacity exceeded", and the TUI after it on a resize. The
+  // grids that read the transcript's own bytes drop such marks now, as a
+  // terminal does.
+  test.skipIf(!tmuxAvailable())(
+    "a TTY reply with more marks on a letter than the engine keeps answers",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood scroll it off the 14-row screen, which reads it
+      // again (the failure needed that scroll).
+      const tail = Array.from({ length: 30 }, (_, i) => `ask line ${i + 1}`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n${tail}\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Answer with the mark flood."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 14,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("MARKS_START");
+      expect(scrollback).toContain("MARKS_END");
+      expect(scrollback).toContain("ask line 30");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "the TUI keeps a reply with more marks on a letter than the engine keeps through resizes",
+    async () => {
+      const root = createRoot();
+      const flood = `e${"\u0301".repeat(40)}`;
+      // Lines after the flood push it into the terminal's scrollback.
+      const tail = Array.from({ length: 40 }, (_, i) => `line ${i + 1} after the flood`).join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(`MARKS_START ${flood} MARKS_END\n\n${tail}\nFLOOD_REPLY_DONE\n`)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const session = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 100,
+        height: 24,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Answer with the mark flood.");
+      await session.waitForText("FLOOD_REPLY_DONE", TIMEOUT);
+      await session.resizeWindow(60, 20);
+      await session.resizeWindow(100, 24);
+      await session.waitForComposer(TIMEOUT);
+      // The pane stays after fx exits (remainOnExit), so its state says whether fx runs.
+      expect(session.paneStatus().dead).toBe(false);
+      expect(await session.captureFullScrollback()).toContain("MARKS_END");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      await session.waitForPane(() => session.paneStatus().dead, 15_000);
+      expect(session.paneStatus().status).toBe(0);
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "a gateway error in terminal mode prints on its own row",
     async () => {
@@ -3021,6 +3124,17 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
     { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/p#http://[redacted]@other.com/x" },
     { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
+    // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
+    // `&` never show their secret (FXC-3429).
+    { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
+    { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
+    { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+    { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
+    { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+    { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
   ];
 
   function fetchGateway() {

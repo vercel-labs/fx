@@ -377,8 +377,9 @@ pub fn fetchUsageGet(
 /// The same GET as `fetchUsageGet`, through a host transport instead of
 /// fx's own HTTP client: the JS host in WebAssembly, which cannot open
 /// sockets. Pulses `cooperative_pulse` while the host has nothing ready.
-/// Redirects are the host's: `fetch` follows them and drops `authorization`
-/// when one leaves the origin.
+/// Redirects are refused here too: the JS host sends the GET with
+/// `redirect: "manual"` and reports a redirect as its 3xx or as status 0,
+/// never as the answer (`sdk/wasm-runtime.js` `streamOpen`).
 pub fn fetchUsageGetThroughHost(
     alloc: std.mem.Allocator,
     transport: host_stream_provider.Transport,
@@ -855,9 +856,13 @@ test "gateway JSON reader returns the gzip decoder's error for a body marked gzi
     ));
 }
 
+/// The most bytes of an input that `fuzzGatewayJsonDecode` reads. A saved input past it
+/// reads as empty.
+const gateway_json_decode_buffer_bytes = 4096;
+
 fn fuzzGatewayJsonDecode(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var buf: [4096]u8 = undefined;
+    var buf: [gateway_json_decode_buffer_bytes]u8 = undefined;
     const raw = buf[0..smith.slice(&buf)];
     const max_bytes: usize = 4096;
 
@@ -908,8 +913,8 @@ test "gateway JSON body decode stays bounded and round-trips gzip on fuzzed byte
     });
 }
 
-test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_json_decode);
+test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_json_decode, gateway_json_decode_buffer_bytes);
 }
 
 fn failedGatewayJsonStatus(status: std.http.Status) ?std.http.Status {

@@ -224,10 +224,14 @@ test "refusesEffortUpdates reads only the fallback's refusal of effort updates" 
     try std.testing.expect(!refusesEffortUpdates(alloc, ""));
 }
 
+/// The most bytes of an input that `fuzzRefusesEffortUpdates` reads, one less than its buffer.
+/// A saved input past it reads as empty.
+const effort_update_refusal_buffer_bytes = 4095;
+
 fn fuzzRefusesEffortUpdates(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
-    const detail = buffer[0..@intCast(smith.slice(buffer[0 .. buffer.len - 1]))];
+    var buffer: [effort_update_refusal_buffer_bytes + 1]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0..effort_update_refusal_buffer_bytes]))];
     if (!refusesEffortUpdates(alloc, detail)) return;
     // Only a whole JSON body is a refusal: the same body with bytes after
     // it, or without its last one, is none.
@@ -259,8 +263,8 @@ test "an effort update refusal is read or refused on fuzzed Gateway error bodies
     });
 }
 
-test "every saved input of the effort_update_refusal fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").effort_update_refusal);
+test "every saved input of the effort_update_refusal fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").effort_update_refusal, effort_update_refusal_buffer_bytes);
 }
 
 /// The bytes `appendSafeToken` writes, and the `name=` and space around them.
@@ -271,9 +275,13 @@ fn isSchemaDiagnosticByte(byte: u8) bool {
     };
 }
 
+/// The most bytes of an input that `fuzzFormatSchemaDiagnostic` reads. A saved input past it
+/// reads as empty.
+const schema_diagnostic_buffer_bytes = 4096;
+
 fn fuzzFormatSchemaDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [schema_diagnostic_buffer_bytes]u8 = undefined;
     const detail = buffer[0..@intCast(smith.slice(&buffer))];
     const diagnostic = (try formatSchemaDiagnostic(alloc, detail)) orelse return;
     defer alloc.free(diagnostic);
@@ -305,8 +313,8 @@ test "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodi
     });
 }
 
-test "every saved input of the schema_diagnostic fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").schema_diagnostic);
+test "every saved input of the schema_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").schema_diagnostic, schema_diagnostic_buffer_bytes);
 }
 
 /// The statuses the HTTP error seeds run at, besides the 403 every input runs as: 401, the other status
@@ -327,9 +335,13 @@ fn httpErrorSeeds(comptime bodies: anytype, comptime statuses: []const u10) [bod
     };
 }
 
+/// The most bytes of an input that `fuzzFormatHttpErrorNotice` reads. A saved input past it
+/// reads as empty.
+const http_error_notice_buffer_bytes = 4096;
+
 fn fuzzFormatHttpErrorNotice(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [http_error_notice_buffer_bytes]u8 = undefined;
     const detail = buffer[0..@intCast(smith.slice(&buffer))];
     const status: std.http.Status = @fromBackingInt(smith.valueRangeAtMost(u10, 100, 599));
     // Every input also runs as a 403, the only status that adds Token Pass rows.
@@ -368,14 +380,18 @@ test "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodie
     });
 }
 
-test "every saved input of the http_error_notice fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").http_error_notice);
+test "every saved input of the http_error_notice fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").http_error_notice, http_error_notice_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzNamesOutOfCredits` reads, one less than its buffer.
+/// A saved input past it reads as empty.
+const out_of_credits_buffer_bytes = 4095;
 
 fn fuzzNamesOutOfCredits(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
-    const detail = buffer[0..@intCast(smith.slice(buffer[0 .. buffer.len - 1]))];
+    var buffer: [out_of_credits_buffer_bytes + 1]u8 = undefined;
+    const detail = buffer[0..@intCast(smith.slice(buffer[0..out_of_credits_buffer_bytes]))];
     if (!namesOutOfCredits(alloc, detail)) return;
     // Only a whole JSON body names the code: the same body with bytes after
     // it, or without its last one, is none.
@@ -407,13 +423,17 @@ test "an out-of-credits code is read or refused on fuzzed Gateway error bodies" 
     });
 }
 
-test "every saved input of the out_of_credits fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").out_of_credits);
+test "every saved input of the out_of_credits fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").out_of_credits, out_of_credits_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzFormatHttpDiagnostic` reads. A saved input past it
+/// reads as empty.
+const http_diagnostic_buffer_bytes = 4096;
 
 fn fuzzFormatHttpDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [http_diagnostic_buffer_bytes]u8 = undefined;
     const detail = buffer[0..@intCast(smith.slice(&buffer))];
     const status: std.http.Status = @fromBackingInt(smith.valueRangeAtMost(u10, 100, 599));
     for ([_]std.http.Status{ status, .forbidden }) |each| {
@@ -452,8 +472,8 @@ test "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies"
     });
 }
 
-test "every saved input of the http_diagnostic fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").http_diagnostic);
+test "every saved input of the http_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").http_diagnostic, http_diagnostic_buffer_bytes);
 }
 
 fn formatHttpDiagnostic(

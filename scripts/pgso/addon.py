@@ -772,8 +772,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with cancellation_guard():
             return _run_command(arguments)
-    except PgsoError as error:
-        # emit_progress escapes the message, as it does for every caller.
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
+        # emit_progress makes the message safe to show, as for every caller.
         emit_progress(f"error: {error}")
         return 1
 

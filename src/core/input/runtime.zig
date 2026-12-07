@@ -411,7 +411,7 @@ test "runtime owns product input state without terminal mechanics" {
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
 
-    try runtime.insertionState().insertSlice(alloc, "draft", .clear);
+    try runtime.insertionState().insertSlice(alloc, "draft");
     try std.testing.expectEqualStrings("draft", runtime.edit_state.input.items);
     try std.testing.expect(!@hasField(Runtime, "terminal_action_decoder"));
     try std.testing.expect(!@hasField(Runtime, "terminal_cursor_probe"));
