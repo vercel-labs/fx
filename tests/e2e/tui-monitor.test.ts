@@ -103,6 +103,23 @@ function monitorRequests(profile: Profile): string[] {
   return profile.gateway.requests.map((request) => request.body).filter((body) => body.includes('\\"source\\":\\"monitor\\"'));
 }
 
+/// The words of each monitor event the model got, oldest first, from the last
+/// request that carries one: each event's frame holds them in the `message` of
+/// its JSON line.
+function monitorEvents(profile: Profile): string[] {
+  const body = monitorRequests(profile).at(-1);
+  if (body === undefined) return [];
+  const strings = (value: unknown): string[] =>
+    typeof value === "string" ? [value]
+      : Array.isArray(value) ? value.flatMap(strings)
+      : value !== null && typeof value === "object" ? Object.values(value).flatMap(strings)
+      : [];
+  return strings(JSON.parse(body).prompt)
+    .flatMap((text) => text.split("\n"))
+    .filter((line) => line.startsWith("{") && line.includes('"source":"monitor"'))
+    .map((line) => JSON.parse(line).message as string);
+}
+
 for (const enabled of [false, true]) {
   test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "offered with" : "absent without"} experimental.monitor`, async () => {
     const profile = new Profile(`flag-${enabled ? "on" : "off"}`, FX_BIN);
@@ -239,8 +256,14 @@ for (const [when, last] of [["", "sleep 1; "], [", when its last repeat and its 
     await shell.session.waitForText("SAW_FINISHED", 60_000);
     // The second and third "alive" were the same as the first: two events in all.
     expect(monitorTrace(profile, "event=event")).toHaveLength(2);
-    expect(monitorTrace(profile, "reason=repeat")).toHaveLength(2);
-    expect(monitorRequests(profile).at(-1)).toContain("finished");
+    const events = monitorEvents(profile);
+    expect(events).toHaveLength(2);
+    expect(events[0]).toBe("alive");
+    expect(events[1]).toContain("finished");
+    // Each repeat woke no one: a read of it alone was dropped, and one in the
+    // end's read went with the end. So its lines count, not the reads.
+    const repeats = monitorTrace(profile, "reason=repeat").length + events[1]!.split("\n").filter((line) => line === "alive").length;
+    expect(repeats).toBe(2);
   });
 }
 
