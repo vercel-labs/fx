@@ -1367,7 +1367,7 @@ pub fn Handlers(comptime App: type) type {
                     .ambiguous_name => {
                         closeFooterMenus(app);
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
-                        app.skills.openMenuWithQuery(.command, null, name);
+                        app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
                         app.shell.render_requests.request(.footer);
                         return;
                     },
@@ -1434,12 +1434,12 @@ pub fn Handlers(comptime App: type) type {
             switch (result.*) {
                 .open_menu => {
                     closeFooterMenus(app);
-                    app.skills.openMenu();
+                    app.skills.openMenu(app.input_runtime.edit_state.input.items);
                     app.shell.render_requests.request(.footer);
                 },
                 .focus_menu => |name| {
                     closeFooterMenus(app);
-                    if (app.skills.openMenuFocusedByName(name)) {
+                    if (app.skills.openMenuFocusedByName(name, app.input_runtime.edit_state.input.items)) {
                         app.shell.render_requests.request(.footer);
                     }
                 },
@@ -3417,7 +3417,7 @@ test "help command opens the catalog without writing transcript output" {
     const alloc = std.testing.allocator;
     var app = SkillsInstallReplayApp{ .alloc = alloc };
     defer app.deinit();
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
 
     try Handlers(SkillsInstallReplayApp).commandShowHelp(@ptrCast(&app));
 
@@ -3517,7 +3517,7 @@ test "skills show focuses matching menu row without transcript body" {
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, app.skills.menu.source_filter);
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.selected_index);
-    try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill(app.input_runtime.edit_state.input.items).?.name);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
@@ -3545,11 +3545,11 @@ test "skills show exposes duplicate rows without focusing a precedence winner" {
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
     try std.testing.expectEqual(@as(usize, 0), app.write_count);
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expectEqualStrings("review", app.skills.menu.query());
+    try std.testing.expectEqualStrings("review", app.skills.menu.query(app.input_runtime.edit_state.input.items));
     try std.testing.expectEqualStrings("review", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(
         @as(usize, 2),
-        app.skills.menu.filteredItemCount(app.skills.items),
+        app.skills.menu.filteredItemCount(app.skills.items, app.input_runtime.edit_state.input.items),
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }

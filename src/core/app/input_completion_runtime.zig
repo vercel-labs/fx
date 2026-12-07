@@ -465,15 +465,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             const menu = &app.input_runtime.settings_menu;
             if (!menu.active) return false;
             const snapshot = app_commands.settingsCatalogSnapshot(app);
-            var projection = render_input.settingsMenuProjection(
-                menu,
-                snapshot,
-                app.input_runtime.edit_state.input.items,
-            );
+            const projection = if (comptime @hasField(App, "model_cache"))
+                render_input.settingsMenuWithModels(menu, snapshot, &app.model_cache, app.input_runtime.edit_state.input.items)
+            else
+                render_input.settingsMenuProjection(menu, snapshot, app.input_runtime.edit_state.input.items);
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) {
-                    projection.models = render_input.modelMenuProjection(&app.model_cache);
                     _ = app.model_cache.menu.moveVisibleItems(
+                        app.input_runtime.edit_state.input.items,
                         delta,
                         @max(
                             settings_menu_presentation.visibleModelItemsForBudget(
@@ -518,10 +517,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn routeModelMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (!app.model_cache.menu.active) return false;
+            const query = app.input_runtime.edit_state.input.items;
             _ = app.model_cache.menu.moveVisibleItems(
+                query,
                 delta,
                 model_menu_presentation.visibleNavigationItemsForBudget(
-                    render_input.modelMenuProjection(&app.model_cache),
+                    render_input.modelMenuProjection(&app.model_cache, query),
                     try inlineMenuRowBudget(app, agent, model_menu_presentation.max_inline_rows),
                 ),
             );
@@ -598,12 +599,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Each arrow key passes here, so a menu not drawn reads no
             // footer, and its keys go to the composer: a `$` mention can
             // keep the menu open with nothing drawn.
-            if (!app.skills.menuVisible()) return false;
-            return app.skills.moveMenuSelectionVisibleRows(delta, try skillsMenuVisibleRows(app, agent));
+            if (!app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return false;
+            return app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
         }
 
         fn skillsMenuVisibleRows(app: *App, agent: *AppAgent) !u16 {
-            const projection = render_input.skillsMenuProjection(&app.skills);
+            const projection = render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items);
             return skills_menu_presentation.inlineVisibleNavigationRowsForBudget(
                 projection,
                 try inlineMenuRowBudget(app, agent, input_presentation.max_model_picker_rows + 2),
@@ -663,12 +664,13 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn syncSessionPickerWindowStart(app: *App, agent: *AppAgent) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const picker = &agent.session_persistence.session_picker;
-            const item_count = picker.navigationItemCount();
+            const query = app.input_runtime.edit_state.input.items;
+            const item_count = picker.navigationItemCount(query);
             if (!picker.active or item_count == 0) {
                 picker.window_start = 0;
                 return;
             }
-            picker.syncWindowStart(try sessionPickerVisibleItems(app, agent));
+            picker.syncWindowStart(query, try sessionPickerVisibleItems(app, agent));
         }
 
         fn sessionPickerVisibleItems(app: *App, agent: *AppAgent) !u16 {
@@ -682,7 +684,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .scope = picker.scope,
                 .selected_index = picker.selected,
                 .window_start = picker.window_start,
-                .query = picker.query(),
+                .query = app.input_runtime.edit_state.input.items,
                 .selection_failure = picker.selection_failure,
             };
             return resume_menu_presentation.visibleNavigationItemsForBudget(
@@ -970,7 +972,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             if (comptime @hasField(App, "skills")) {
                 if (comptime @hasField(@TypeOf(app.skills), "menu")) {
-                    if (app.skills.menuVisible()) return true;
+                    if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return true;
                 }
             }
             if (comptime @hasField(App, "model_cache")) {
@@ -2884,7 +2886,7 @@ test "an arrow key reads no footer for the skills menu while it is closed" {
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
 
     // Open, the move reads the footer's rows once and moves the selection.
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
     try std.testing.expect(try rt.routeSkillsMenuMove(&app, &app.main_agent, 1));
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
@@ -2901,14 +2903,15 @@ test "an arrow key leaves a hidden $ mention menu alone and reads no footer" {
     var app = SkillsMoveTestApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
     defer app.input_runtime.deinit(alloc);
 
-    for ([_][]const u8{ "missing", "alpha." }) |query| {
-        app.skills.openMenuWithQuery(.dollar, null, query);
+    for ([_][]const u8{ "$missing", "$alpha." }) |mention| {
+        try app.input_runtime.edit_state.setText(alloc, mention);
+        app.skills.openMenuAt(.dollar, .{ .start = 0, .end = mention.len }, mention);
         try std.testing.expect(app.skills.menu.active);
-        try std.testing.expect(!app.skills.menuVisible());
+        try std.testing.expect(!app.skills.menuVisible(mention));
         try std.testing.expect(!try rt.routeSkillsMenuMove(&app, &app.main_agent, -1));
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
     }
-    try std.testing.expect(app.skills.menuItemCount() > 0);
+    try std.testing.expect(app.skills.menuItemCount(app.input_runtime.edit_state.input.items) > 0);
 }
 
 test "model picker ownership suppresses inline skill completion" {

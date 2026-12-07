@@ -1005,7 +1005,7 @@ const TestApp = struct {
     model_cache: struct { menu: struct { active: bool = false } = .{} } = .{},
     skills: struct {
         active: bool = false,
-        pub fn menuVisible(self: *const @This()) bool {
+        pub fn menuVisible(self: *const @This(), _: []const u8) bool {
             return self.active;
         }
     } = .{},

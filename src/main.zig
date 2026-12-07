@@ -2931,6 +2931,7 @@ const App = struct {
                 "interactive_refresh",
                 self.skills.diagnostics,
             );
+            self.skills.menuTextChanged(self.input_runtime.edit_state.input.items);
         }
         return completion;
     }
@@ -4123,7 +4124,7 @@ const App = struct {
         );
         InstancesAppRuntime.syncRecord(self);
 
-        if (try self.model_cache.pollLoadTransition()) {
+        if (try self.model_cache.pollLoadTransition(self.input_runtime.edit_state.input.items)) {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
+const model_menu_presentation = @import("model_menu_presentation.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
@@ -185,6 +186,7 @@ fn browseBodyRowAt(projection: SettingsMenuProjection, layout: Layout, target: u
 }
 
 fn composeBrowseHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16) !std.ArrayList(u8) {
+    if (projection.models.active) return composeModelListHeader(alloc, projection, width);
     var wide: std.ArrayList(u8) = .empty;
     defer wide.deinit(alloc);
     try appendHeaderTitle(alloc, &wide, projection.filteredItemCount());
@@ -209,6 +211,23 @@ fn composeBrowseHeader(alloc: Allocator, projection: SettingsMenuProjection, wid
     compact.clearRetainingCapacity();
     try appendCategoryTab(alloc, &compact, projection.category, true);
     return cloneClipped(alloc, compact.items, width);
+}
+
+/// While the model list is open, Tab changes its provider tab, so the
+/// header names that tab where the categories were.
+fn composeModelListHeader(alloc: Allocator, projection: SettingsMenuProjection, width: u16) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    try appendHeaderTitle(alloc, &row, projection.filteredItemCount());
+    try row.appendSlice(alloc, "  ");
+    try appendCategoryTab(alloc, &row, projection.category, true);
+    try row.appendSlice(alloc, "  ");
+    try row.appendSlice(alloc, ui_render.selected_completion_style);
+    try row.appendSlice(alloc, "< ");
+    try row.appendSlice(alloc, model_menu_presentation.activeProviderLabel(projection.models));
+    try row.appendSlice(alloc, " >");
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return cloneClipped(alloc, row.items, width);
 }
 
 fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize) !void {

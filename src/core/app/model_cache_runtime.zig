@@ -279,6 +279,8 @@ pub const ModelMenuItem = struct {
     }
 };
 
+/// The `/model` catalog menu. Its search is the composer text, which every
+/// reader passes in as `query`; the menu keeps no copy of it.
 pub const ModelMenu = struct {
     active: bool = false,
     load_state: ModelMenuLoadState = .loading,
@@ -288,22 +290,14 @@ pub const ModelMenu = struct {
     provider_index: usize = 0,
     selected_index: usize = 0,
     window_start: usize = 0,
-    query_buf: [256]u8 = undefined,
-    query_len: usize = 0,
 
     pub fn deinit(self: *ModelMenu, alloc: Allocator) void {
         self.clearSnapshot(alloc);
         self.* = .{};
     }
 
-    pub fn query(self: *const ModelMenu) []const u8 {
-        return self.query_buf[0..self.query_len];
-    }
-
-    pub fn setQuery(self: *ModelMenu, query_text: []const u8) void {
-        const len = @min(query_text.len, self.query_buf.len);
-        if (len > 0) @memmove(self.query_buf[0..len], query_text[0..len]);
-        self.query_len = len;
+    /// The search changed, so the highlight goes back to the first match.
+    pub fn resetForQuery(self: *ModelMenu) void {
         self.selected_index = 0;
         self.window_start = 0;
     }
@@ -312,16 +306,16 @@ pub const ModelMenu = struct {
         return @fromBackingInt(@intCast(@min(self.provider_index, model_provider_filter_count - 1)));
     }
 
-    pub fn filteredItemCount(self: *const ModelMenu) usize {
-        return modelMenuFilteredItemCount(self.items.items, self.providerFilter(), self.query(), self.shows_display_names);
+    pub fn filteredItemCount(self: *const ModelMenu, query: []const u8) usize {
+        return modelMenuFilteredItemCount(self.items.items, self.providerFilter(), query, self.shows_display_names);
     }
 
-    pub fn itemAt(self: *const ModelMenu, display_index: usize) ?*const ModelMenuItem {
-        return modelMenuItemAt(self.items.items, self.providerFilter(), self.query(), self.shows_display_names, display_index);
+    pub fn itemAt(self: *const ModelMenu, query: []const u8, display_index: usize) ?*const ModelMenuItem {
+        return modelMenuItemAt(self.items.items, self.providerFilter(), query, self.shows_display_names, display_index);
     }
 
-    pub fn moveVisibleItems(self: *ModelMenu, delta: i32, visible_items: u16) bool {
-        const item_count = self.filteredItemCount();
+    pub fn moveVisibleItems(self: *ModelMenu, query: []const u8, delta: i32, visible_items: u16) bool {
+        const item_count = self.filteredItemCount(query);
         if (!self.active or self.load_state != .ready or item_count == 0) return false;
         list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
@@ -350,9 +344,9 @@ pub const ModelMenu = struct {
         return false;
     }
 
-    pub fn selectedModelAlloc(self: *const ModelMenu, alloc: Allocator) !?[]u8 {
+    pub fn selectedModelAlloc(self: *const ModelMenu, alloc: Allocator, query: []const u8) !?[]u8 {
         if (!self.active or self.load_state != .ready) return null;
-        const item = self.itemAt(self.selected_index) orelse return null;
+        const item = self.itemAt(query, self.selected_index) orelse return null;
         return try alloc.dupe(u8, item.id);
     }
 
@@ -875,7 +869,7 @@ pub const Runtime = struct {
 
         var next: ModelMenu = .{ .active = true };
         errdefer next.deinit(self.alloc);
-        try self.refreshMenuLocked(&next);
+        try self.refreshMenuLocked(&next, "");
         self.menu.deinit(self.alloc);
         self.menu = next;
     }
@@ -884,13 +878,11 @@ pub const Runtime = struct {
         self.menu.deinit(self.alloc);
     }
 
-    pub fn setMenuQuery(self: *Self, query: []const u8) void {
-        self.menu.setQuery(query);
-    }
-
     /// The owner's publication boundary: adopts a staged revalidation and
-    /// refreshes an open menu. Call it where no borrowed catalog id is held.
-    pub fn pollLoadTransition(self: *Self) !bool {
+    /// refreshes an open menu, whose highlight stays on its model among the
+    /// models `menu_query`, the composer text, lists. Call it where no
+    /// borrowed catalog id is held.
+    pub fn pollLoadTransition(self: *Self, menu_query: []const u8) !bool {
         self.finishThreadIfDone();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -900,7 +892,7 @@ pub const Runtime = struct {
         }
         if (!self.completion_pending) return false;
 
-        if (self.menu.active) try self.refreshMenuLocked(&self.menu);
+        if (self.menu.active) try self.refreshMenuLocked(&self.menu, menu_query);
         self.completion_pending = false;
         return true;
     }
@@ -1308,7 +1300,7 @@ pub const Runtime = struct {
         }
     }
 
-    fn refreshMenuLocked(self: *Self, menu: *ModelMenu) !void {
+    fn refreshMenuLocked(self: *Self, menu: *ModelMenu, query: []const u8) !void {
         if (!menu.active) return;
         switch (self.state) {
             .idle, .loading => {
@@ -1320,7 +1312,7 @@ pub const Runtime = struct {
                 // A retry runs behind the failed state; the picker shows it.
                 menu.load_state = if (self.fetch_in_flight) .loading else .failed;
             },
-            .ready => try hydrateMenuSnapshot(self.alloc, menu, self.catalog.items, self.token_pass.hasPass(), self.shows_display_names, self.catalog_provider),
+            .ready => try hydrateMenuSnapshot(self.alloc, menu, query, self.catalog.items, self.token_pass.hasPass(), self.shows_display_names, self.catalog_provider),
         }
         menu.catalog_state = modelMenuCatalogState(self.outcome, self.from_profile_settings);
     }
@@ -1390,6 +1382,7 @@ fn appendMenuItem(alloc: Allocator, items: *std.ArrayList(ModelMenuItem), entry:
 fn hydrateMenuSnapshot(
     alloc: Allocator,
     menu: *ModelMenu,
+    query: []const u8,
     catalog: []const model_catalog.ModelCatalogEntry,
     token_pass_first: bool,
     shows_display_names: bool,
@@ -1422,9 +1415,9 @@ fn hydrateMenuSnapshot(
     else
         .all;
     const selected_index = if (!previous_ready) 0 else selected: {
-        const previous = menu.itemAt(menu.selected_index) orelse break :selected 0;
-        if (modelMenuDisplayIndex(items.items, filter, menu.query(), shows_display_names, previous.id)) |index| break :selected index;
-        const match_count = modelMenuFilteredItemCount(items.items, filter, menu.query(), shows_display_names);
+        const previous = menu.itemAt(query, menu.selected_index) orelse break :selected 0;
+        if (modelMenuDisplayIndex(items.items, filter, query, shows_display_names, previous.id)) |index| break :selected index;
+        const match_count = modelMenuFilteredItemCount(items.items, filter, query, shows_display_names);
         break :selected @min(menu.selected_index, match_count -| 1);
     };
     // Shift the window with the selection so its row stays put on screen.
@@ -1492,7 +1485,7 @@ fn waitForFetchToSettle(runtime: *Runtime) !void {
 /// tick crosses, so a staged revalidation lands too.
 fn waitForWarmup(runtime: *Runtime) !void {
     try waitForFetchToSettle(runtime);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expect(!runtime.isFailed());
 }
@@ -1632,7 +1625,7 @@ test "model cache expires successful catalogs only when the provider requests re
         try std.testing.expectEqual(@as(usize, if (expires) 2 else 1), source.calls);
         // The refreshed catalog lands at the owner's publication boundary.
         try std.testing.expectEqualStrings("first", runtime.catalog.items[0].id);
-        _ = try runtime.pollLoadTransition();
+        _ = try runtime.pollLoadTransition("");
         try std.testing.expectEqualStrings(if (expires) "new-release" else "first", runtime.catalog.items[0].id);
     }
 }
@@ -1681,7 +1674,7 @@ test "cooperative model cache retries a ready catalog after a retryable fallback
 
     var provider = AuthChangeCatalog{ .model_id = "public/refreshed" };
     runtime.loadCooperative(provider.provider(), .{ .public_only = .no_credential });
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
 
     try std.testing.expectEqual(@as(usize, 1), provider.calls);
     try std.testing.expect(runtime.outcome.last_failure == null);
@@ -1764,7 +1757,7 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     // Ids borrowed before the fetch finished stay valid until the owner polls.
     try std.testing.expectEqualStrings("first", completions[0]);
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
     try std.testing.expect(runtime.catalogModelCompletion("first") == null);
 }
@@ -1821,7 +1814,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     var source = GatedCatalog{ .fail = true };
     runtime.startWarmup(source.provider(), public, .activity);
     try waitForFetchToSettle(&runtime);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expect(runtime.isFailed());
 
     source.fail = false;
@@ -1848,7 +1841,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
 
     source.open.store(true, .seq_cst);
     try waitForFetchToSettle(&runtime);
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
@@ -1881,7 +1874,7 @@ test "a slow first catalog load holds a request only for the bound, then the cat
 
     source.open.store(true, .seq_cst);
     try waitForFetchToSettle(&runtime);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
     const resolved = try runtime.resolveForRequest("first", &live);
     try std.testing.expect(resolved.catalog_listed);
@@ -1901,7 +1894,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     try std.testing.expect(!runtime.isFailed());
     source.open.store(true, .seq_cst);
     try waitForFetchToSettle(&runtime);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expect(runtime.isFailed());
@@ -1917,7 +1910,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     try std.testing.expect(runtime.isFailed());
     source.open.store(true, .seq_cst);
     try waitForFetchToSettle(&runtime);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expect(runtime.isFailed());
@@ -1931,7 +1924,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     try std.testing.expect(runtime.isLoading());
     source.open.store(true, .seq_cst);
     try waitForFetchToSettle(&runtime);
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expect(!runtime.isFailed());
@@ -1949,7 +1942,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
     source.open.store(true, .seq_cst);
     try waitForFetchToSettle(&runtime);
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
 }
 
@@ -2033,17 +2026,17 @@ test "open model menu keeps its provider tab and selection when a revalidated ca
     try runtime.openMenu();
     runtime.menu.provider_index = @backingInt(ModelProviderFilter.openai);
     runtime.menu.selected_index = 1;
-    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt(runtime.menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt("", runtime.menu.selected_index).?.id);
 
     runtime.staged = .{ .loaded = .{
         .catalog = try testCatalogIds(alloc, &.{ "xai/new", "openai/new", "openai/a", "openai/b", "anthropic/c" }),
         .provenance = .{ .access = access },
     } };
     runtime.completion_pending = true;
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelProviderFilter.openai, runtime.menu.providerFilter());
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt(runtime.menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt("", runtime.menu.selected_index).?.id);
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.window_start);
 
     // A removed selection and provider fall back to the same position in All.
@@ -2052,9 +2045,9 @@ test "open model menu keeps its provider tab and selection when a revalidated ca
         .provenance = .{ .access = access },
     } };
     runtime.completion_pending = true;
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelProviderFilter.all, runtime.menu.providerFilter());
-    try std.testing.expectEqualStrings("anthropic/c", runtime.menu.itemAt(runtime.menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("anthropic/c", runtime.menu.itemAt("", runtime.menu.selected_index).?.id);
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.window_start);
 }
 
@@ -2521,17 +2514,17 @@ test "model menu shows Ultrafast only on an openai/ Gateway model" {
 
     var gateway_menu: ModelMenu = .{};
     defer gateway_menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &gateway_menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &gateway_menu, "", &entries, false, false, .gateway);
     gateway_menu.active = true;
-    try std.testing.expect(gateway_menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
-    try std.testing.expect(!gateway_menu.itemAt(1).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expect(gateway_menu.itemAt("", 0).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expect(!gateway_menu.itemAt("", 1).?.capabilities.supports_ultrafast_mode);
 
     // Under another provider no model on the list has the Gateway route.
     var codex_menu: ModelMenu = .{};
     defer codex_menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &codex_menu, &entries, false, false, .codex);
+    try hydrateMenuSnapshot(alloc, &codex_menu, "", &entries, false, false, .codex);
     codex_menu.active = true;
-    try std.testing.expect(!codex_menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expect(!codex_menu.itemAt("", 0).?.capabilities.supports_ultrafast_mode);
 }
 
 test "model menu owns resolved catalog state and filters without changing catalog order" {
@@ -2568,43 +2561,43 @@ test "model menu owns resolved catalog state and filters without changing catalo
         },
     };
     runtime.state = .ready;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", &entries, false, false, .gateway);
     runtime.menu.active = true;
 
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
-    try std.testing.expectEqual(@as(usize, 4), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt(2).?.id);
-    try std.testing.expect(runtime.menu.itemAt(0).?.capabilities.supports_reasoning);
-    try std.testing.expect(runtime.menu.itemAt(0).?.capabilities.supports_vision);
-    try std.testing.expectEqual(@as(?u32, 256_000), runtime.menu.itemAt(0).?.capabilities.context_window);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_fast_mode);
+    try std.testing.expectEqual(@as(usize, 4), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("openai/gpt-5", runtime.menu.itemAt("", 0).?.id);
+    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt("", 2).?.id);
+    try std.testing.expect(runtime.menu.itemAt("", 0).?.capabilities.supports_reasoning);
+    try std.testing.expect(runtime.menu.itemAt("", 0).?.capabilities.supports_vision);
+    try std.testing.expectEqual(@as(?u32, 256_000), runtime.menu.itemAt("", 0).?.capabilities.context_window);
+    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_fast_mode);
     // The catalog claims the tier, but the model is off the openai/ route, so the menu shows no Ultrafast badge.
-    try std.testing.expect(!runtime.menu.itemAt(1).?.capabilities.supports_ultrafast_mode);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_file_input);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_web_search);
+    try std.testing.expect(!runtime.menu.itemAt("", 1).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_file_input);
+    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_web_search);
 
-    runtime.menu.setQuery("BLUE");
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt(0).?.id);
+    runtime.menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("BLUE"));
+    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt("BLUE", 0).?.id);
 
-    runtime.menu.setQuery("");
+    runtime.menu.resetForQuery();
     try std.testing.expect(runtime.menu.moveProvider(1));
     try std.testing.expectEqual(ModelProviderFilter.anthropic, runtime.menu.providerFilter());
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount(""));
     try std.testing.expect(runtime.menu.moveProvider(-1));
     try std.testing.expectEqual(ModelProviderFilter.all, runtime.menu.providerFilter());
 
     runtime.menu.provider_index = @backingInt(ModelProviderFilter.others);
-    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("standalone", runtime.menu.itemAt(1).?.id);
+    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt("", 0).?.id);
+    try std.testing.expectEqualStrings("standalone", runtime.menu.itemAt("", 1).?.id);
     runtime.menu.provider_index = @backingInt(ModelProviderFilter.all);
 
-    try std.testing.expect(runtime.menu.moveVisibleItems(-1, 2));
+    try std.testing.expect(runtime.menu.moveVisibleItems("", -1, 2));
     try std.testing.expectEqual(@as(usize, 3), runtime.menu.selected_index);
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.window_start);
-    const selected = (try runtime.menu.selectedModelAlloc(alloc)).?;
+    const selected = (try runtime.menu.selectedModelAlloc(alloc, "")).?;
     defer alloc.free(selected);
     try std.testing.expectEqualStrings("standalone", selected);
 }
@@ -2629,14 +2622,14 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
         },
     };
     runtime.state = .ready;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", &entries, false, false, .gateway);
     runtime.menu.active = true;
 
     // `provider/plain` has no Fast mode, so its variant is the only way to run fast.
-    try std.testing.expectEqual(@as(usize, 3), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("anthropic/claude-opus-5", runtime.menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("provider/plain", runtime.menu.itemAt(1).?.id);
-    try std.testing.expectEqualStrings("provider/plain-fast", runtime.menu.itemAt(2).?.id);
+    try std.testing.expectEqual(@as(usize, 3), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5", runtime.menu.itemAt("", 0).?.id);
+    try std.testing.expectEqualStrings("provider/plain", runtime.menu.itemAt("", 1).?.id);
+    try std.testing.expectEqualStrings("provider/plain-fast", runtime.menu.itemAt("", 2).?.id);
 
     // A session that names the left-out model still finds it in the catalog.
     try std.testing.expect(findCatalogModel(&entries, "anthropic/claude-opus-5-fast") != null);
@@ -2645,8 +2638,8 @@ test "model menu leaves out a fast variant that Fast mode on a listed model runs
     // stays out too, while its base keeps the Fast mode row.
     var marked = entries;
     marked[1].token_pass = true;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, &marked, true, false, .gateway);
-    try std.testing.expectEqual(@as(usize, 3), runtime.menu.filteredItemCount());
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", &marked, true, false, .gateway);
+    try std.testing.expectEqual(@as(usize, 3), runtime.menu.filteredItemCount(""));
     for (runtime.menu.items.items) |item| {
         try std.testing.expect(!std.mem.eql(u8, item.id, "anthropic/claude-opus-5-fast"));
     }
@@ -2664,7 +2657,7 @@ test "model menu leads with the models the catalog marks as Token Pass, for a te
     defer menu.deinit(alloc);
 
     // The marks, not a list in fx, pick the models, in catalog order.
-    try hydrateMenuSnapshot(alloc, &menu, &entries, true, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, true, false, .gateway);
     const led = [_][]const u8{ "acme/new-pass-model", "zai/glm-5.3", "openai/gpt-6-sol", "deepseek/deepseek-v4.1-flash" };
     for (led, menu.items.items) |id, item| {
         try std.testing.expectEqualStrings(id, item.id);
@@ -2672,7 +2665,7 @@ test "model menu leads with the models the catalog marks as Token Pass, for a te
     }
 
     // Without Token Pass the catalog order stands.
-    try hydrateMenuSnapshot(alloc, &menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
     for (entries, menu.items.items) |entry, item| try std.testing.expectEqualStrings(entry.id, item.id);
 }
 
@@ -2686,33 +2679,33 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     };
     var menu: ModelMenu = .{};
     defer menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
     menu.active = true;
 
-    menu.setQuery("gpt5");
-    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
-    try std.testing.expectEqualStrings("acme/gpt5-lite", menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(1).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt(2).?.id);
-    try std.testing.expect(menu.itemAt(3) == null);
+    menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount("gpt5"));
+    try std.testing.expectEqualStrings("acme/gpt5-lite", menu.itemAt("gpt5", 0).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", 1).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt("gpt5", 2).?.id);
+    try std.testing.expect(menu.itemAt("gpt5", 3) == null);
 
     menu.provider_index = @backingInt(ModelProviderFilter.openai);
-    try std.testing.expectEqual(@as(usize, 2), menu.filteredItemCount());
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt(1).?.id);
+    try std.testing.expectEqual(@as(usize, 2), menu.filteredItemCount("gpt5"));
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", 0).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt("gpt5", 1).?.id);
     menu.provider_index = @backingInt(ModelProviderFilter.all);
 
-    try std.testing.expect(menu.moveVisibleItems(1, 3));
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
+    try std.testing.expect(menu.moveVisibleItems("gpt5", 1, 3));
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", menu.selected_index).?.id);
 
     // A revalidated catalog that adds a better match keeps the cursor on the
     // same model even though its row moves down.
     const revalidated = [_]model_catalog.ModelCatalogEntry{
         .{ .id = @constCast("acme/gpt5-pro"), .model_type = @constCast("language") },
     } ++ entries;
-    try hydrateMenuSnapshot(alloc, &menu, &revalidated, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &menu, "gpt5", &revalidated, false, false, .gateway);
     try std.testing.expectEqual(@as(usize, 2), menu.selected_index);
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", menu.selected_index).?.id);
 }
 
 test "a model menu move starts from the rows a short terminal draws" {
@@ -2722,15 +2715,15 @@ test "a model menu move starts from the rows a short terminal draws" {
     for (&entries, ids) |*entry, id| entry.* = .{ .id = @constCast(id), .model_type = @constCast("language") };
     var menu: ModelMenu = .{};
     defer menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
     menu.active = true;
-    try std.testing.expectEqual(@as(usize, ids.len), menu.filteredItemCount());
+    try std.testing.expectEqual(@as(usize, ids.len), menu.filteredItemCount(""));
 
     // Opened on the fifth model with six rows, the window starts at 0; three
     // rows draw it from the third. Up stays inside the drawn rows.
     menu.selected_index = 4;
     menu.window_start = 0;
-    try std.testing.expect(menu.moveVisibleItems(-1, 3));
+    try std.testing.expect(menu.moveVisibleItems("", -1, 3));
     try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
     try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
@@ -2745,17 +2738,17 @@ test "a model's own name ranks it above longer ids that contain it" {
     };
     var menu: ModelMenu = .{};
     defer menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
     menu.active = true;
 
-    menu.setQuery("GPT-4o");
-    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
-    try std.testing.expectEqualStrings("openai/gpt-4o", menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-4o-mini", menu.itemAt(1).?.id);
-    try std.testing.expectEqualStrings("azure/gpt-4o-mini-tts", menu.itemAt(2).?.id);
+    menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount("GPT-4o"));
+    try std.testing.expectEqualStrings("openai/gpt-4o", menu.itemAt("GPT-4o", 0).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-4o-mini", menu.itemAt("GPT-4o", 1).?.id);
+    try std.testing.expectEqualStrings("azure/gpt-4o-mini-tts", menu.itemAt("GPT-4o", 2).?.id);
 
-    menu.setQuery("stand");
-    try std.testing.expectEqualStrings("standalone", menu.itemAt(0).?.id);
+    menu.resetForQuery();
+    try std.testing.expectEqualStrings("standalone", menu.itemAt("stand", 0).?.id);
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .prefix, .field = 0 }), modelIdMatch("stand", "standalone"));
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .exact, .field = 1 }), modelIdMatch("gpt-4o", "openai/gpt-4o"));
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .substring, .field = 0 }), modelIdMatch("ai/gpt", "openai/gpt-4o"));
@@ -2802,7 +2795,7 @@ test "model menu provider navigation skips absent and redundant filters" {
     };
     var mixed: ModelMenu = .{};
     defer mixed.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &mixed, &mixed_entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &mixed, "", &mixed_entries, false, false, .gateway);
     mixed.active = true;
 
     try std.testing.expect(mixed.moveProvider(1));
@@ -2818,7 +2811,7 @@ test "model menu provider navigation skips absent and redundant filters" {
     };
     var codex: ModelMenu = .{};
     defer codex.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &codex, &codex_entries, false, false, .gateway);
+    try hydrateMenuSnapshot(alloc, &codex, "", &codex_entries, false, false, .gateway);
     codex.active = true;
 
     try std.testing.expect(!codex.moveProvider(1));
@@ -2834,14 +2827,14 @@ test "model menu snapshot construction cleans every allocation failure" {
 
     var probe = std.testing.FailingAllocator.init(backing, .{});
     var menu: ModelMenu = .{};
-    try hydrateMenuSnapshot(probe.allocator(), &menu, &entries, false, false, .gateway);
+    try hydrateMenuSnapshot(probe.allocator(), &menu, "", &entries, false, false, .gateway);
     menu.deinit(probe.allocator());
     try std.testing.expectEqual(probe.allocated_bytes, probe.freed_bytes);
 
     for (0..probe.alloc_index) |fail_index| {
         var failing = std.testing.FailingAllocator.init(backing, .{ .fail_index = fail_index });
         var failed_menu: ModelMenu = .{};
-        if (hydrateMenuSnapshot(failing.allocator(), &failed_menu, &entries, false, false, .gateway)) {
+        if (hydrateMenuSnapshot(failing.allocator(), &failed_menu, "", &entries, false, false, .gateway)) {
             failed_menu.deinit(failing.allocator());
         } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
         try std.testing.expect(failing.has_induced_failure);
@@ -2872,7 +2865,7 @@ test "model cache completion hydrates an open menu and reports once" {
     var changed = false;
     var remaining_ms: u64 = 5000;
     while (!changed and remaining_ms > 0) : (remaining_ms -= 1) {
-        changed = try runtime.pollLoadTransition();
+        changed = try runtime.pollLoadTransition("");
         if (!changed) io_mod.sleep(std.time.ns_per_ms);
     }
     try std.testing.expect(changed);
@@ -2882,7 +2875,7 @@ test "model cache completion hydrates an open menu and reports once" {
     try std.testing.expect(!runtime.menu.catalog_state.private_models_hidden);
     try std.testing.expect(runtime.menu.catalog_state.failure == null);
     try std.testing.expectEqual(@as(usize, 4), runtime.menu.items.items.len);
-    try std.testing.expect(!(try runtime.pollLoadTransition()));
+    try std.testing.expect(!(try runtime.pollLoadTransition("")));
 
     runtime.reset();
     try std.testing.expect(!runtime.menu.active);
@@ -3113,13 +3106,13 @@ test "model menu keeps sanitized display name while selecting raw model id" {
     try runtime.openMenu();
 
     try std.testing.expect(runtime.menu.shows_display_names);
-    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("Gemini 4 Hydrogen", runtime.menu.itemAt(0).?.displayName(true));
-    try std.testing.expect(std.mem.findScalar(u8, runtime.menu.itemAt(1).?.displayName(true), '\x1b') == null);
+    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("Gemini 4 Hydrogen", runtime.menu.itemAt("", 0).?.displayName(true));
+    try std.testing.expect(std.mem.findScalar(u8, runtime.menu.itemAt("", 1).?.displayName(true), '\x1b') == null);
 
-    runtime.menu.setQuery("Hydrogen");
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
-    const selected = (try runtime.menu.selectedModelAlloc(alloc)).?;
+    runtime.menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("Hydrogen"));
+    const selected = (try runtime.menu.selectedModelAlloc(alloc, "Hydrogen")).?;
     defer alloc.free(selected);
     try std.testing.expectEqualStrings("gemini-4-hydrogen", selected);
 }
@@ -3139,8 +3132,8 @@ test "model menu shows no Ultrafast badge for a catalog entry adopted under a no
     runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
     try runtime.openMenu();
 
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
-    try std.testing.expect(!runtime.menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount(""));
+    try std.testing.expect(!runtime.menu.itemAt("", 0).?.capabilities.supports_ultrafast_mode);
 }
 
 test "model menu hides catalog display names and searches only ids when shows_display_names is false" {
@@ -3159,13 +3152,13 @@ test "model menu hides catalog display names and searches only ids when shows_di
     try runtime.openMenu();
 
     try std.testing.expect(!runtime.menu.shows_display_names);
-    try std.testing.expectEqualStrings("openai/gpt-6-astra", runtime.menu.itemAt(0).?.displayName(false));
+    try std.testing.expectEqualStrings("openai/gpt-6-astra", runtime.menu.itemAt("", 0).?.displayName(false));
 
-    runtime.menu.setQuery("Flagship");
-    try std.testing.expectEqual(@as(usize, 0), runtime.menu.filteredItemCount());
+    runtime.menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 0), runtime.menu.filteredItemCount("Flagship"));
 
-    runtime.menu.setQuery("gpt-6");
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    runtime.menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("gpt-6"));
 }
 
 test "model cache defers helper-backed warmup until first frame and runs non-helper warmups immediately" {
