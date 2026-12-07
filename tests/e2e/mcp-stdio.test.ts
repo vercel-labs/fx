@@ -5842,7 +5842,7 @@ describe("MCP stdio servers", () => {
 
 // `fx mcp call` lets a command fx's shell tool runs call the session's MCP
 // tools, so a big result can go to a file and only what the command prints
-// reaches the model (`src/core/mcp_host/mcp_call_bridge.zig`).
+// reaches the model (`src/core/tool_bridge/bridge.zig`).
 describe("fx mcp call", () => {
   const bridgeRoot = (label: string, settings: Record<string, unknown> = {}, options: RootOptions = {}) => {
     const root = createRoot(label, MODERN_FIXTURE, options);
@@ -6207,7 +6207,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   // `hold`, only after the file `release` exists. Then it writes one line to
   // `started` for each call it gets, so a test sees how many run at once.
   // The bridge's trace lines for a request that waits for room, and for one
-  // it lets go because its client left (`mcp_call_bridge.zig` `serve`).
+  // it lets go because its client left (`src/core/tool_bridge/bridge.zig` `serve`).
   const WAITS_FOR_ROOM_TRACE = "waits for room";
   const CLIENT_LEFT_TRACE = "its client left while it waited; nothing ran";
   const queueRoot = (label: string, hold: boolean) => {
@@ -6809,7 +6809,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
 
   // A reply line 4 bytes under the 16 MiB stdout line limit (`src/mcp/io/limits.zig`). fx's envelope
   // around that result is about 13 bytes longer, over the bridge's 16 MiB result cap
-  // (`src/core/tooling/mcp_call_capability.zig`), but the structured data alone fits, so it comes whole.
+  // (`src/core/tool_bridge/capability.zig`), but the structured data alone fits, so it comes whole.
   const structuredCopyLineBytes = 16 * 1024 * 1024 - 4;
 
   test("a structured result whose text copy brings the answer near fx's line limit saves its structured data whole, as a small one does", async () => {
