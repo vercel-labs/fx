@@ -2888,12 +2888,13 @@ describe("acp: model-independent", () => {
             expect((await readResponse(client, 4, 8_000)).result.stopReason).toBe("end_turn");
             expect(late.gateway.requests.length).toBe(1);
           }
-          // EOF still ends fx, and a hung catalog does not hold it: fx exits
-          // while the catalog has not answered.
-          const answeredBeforeEof = late.answered;
+          // EOF still ends fx, and a hung catalog does not hold it: fx's
+          // request for it is still open, and fx would wait for that request
+          // until its 30 s fetch deadline, so an exit within the 8 s guard
+          // did not wait for it.
+          if (catalog === "hung") expect([catalog, late.open]).toEqual([catalog, 1]);
           client.endStdin();
           expect([catalog, await client.waitForExit(8_000)]).toEqual([catalog, 0]);
-          expect([catalog, late.answered]).toEqual([catalog, answeredBeforeEof]);
           expect([catalog, client.stderr]).toEqual([catalog, ""]);
         } finally {
           await client?.close();
@@ -2928,6 +2929,8 @@ describe("acp: model-independent", () => {
           const requestId = id++;
           client.send({ jsonrpc: "2.0", id: requestId, method: "session/set_config_option", params: { configId, value } });
           await waitForCondition(`${configId}: the change to wait for the catalog`, () => waits() > waitsBefore);
+          // The wait can start before its request reaches the gateway.
+          await waitForCondition(`${configId}: the catalog request`, () => late.open === 1);
           client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
           const answered = await readResponse(client, requestId, 8_000);
           // The answer did not wait for the catalog, which is still out.
