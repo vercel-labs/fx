@@ -1445,16 +1445,9 @@ fn serve(
         .lifecycle_view = lifecycle_view,
     };
     defer state.deinit();
-    // The wasm host keeps its sessions in the JS host's store (D63).
-    if (comptime !host_target.is_wasm) {
-        state.sessions_v2 = (if (cfg.home_override) |home|
-            session_adapter.Store.open(alloc, home)
-        else
-            session_adapter.Store.openFromEnv(alloc)) catch |err| blk: {
-            debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
-            break :blk null;
-        };
-    }
+    // The wasm host keeps its sessions in the JS host's store (D63), and
+    // has no session log store.
+    state.sessions_v2 = session_sink.openLogStore(alloc, cfg.home_override);
 
     var reader = reader_value;
     // Frees a buffer a read ahead grew when the input ends before its lines

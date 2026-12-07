@@ -33,6 +33,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const js_host_session_store = @import("js_host_session_store.zig");
 const model_provider = @import("../config/model_provider.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
@@ -212,6 +213,20 @@ pub fn snapshotDoorForTest(commit: TestCommit) *const SnapshotDoor {
     };
     test_snapshot_wire = .{ .load_fn = Unavailable.load, .commit_fn = commit, .list_fn = Unavailable.list, .remove_fn = Unavailable.remove };
     return snapshotDoor(&test_snapshot_wire);
+}
+
+/// The native session log store, in `home` or the environment's fx home, or
+/// null when it does not open. A host with no session logs has none: the
+/// build target is chosen here, as in the sink's case types.
+pub fn openLogStore(alloc: Allocator, home: ?[]const u8) ?session_adapter.Store {
+    if (comptime !runtime_profile.host.durable_sessions) return null;
+    return (if (home) |path|
+        session_adapter.Store.open(alloc, path)
+    else
+        session_adapter.Store.openFromEnv(alloc)) catch |err| {
+        debug_trace.logf("acp", "event=sessions_v2_store_unavailable err={s}", .{@errorName(err)});
+        return null;
+    };
 }
 
 /// The sink's snapshot store case, opaque as `JournalHandle` is.
@@ -1475,6 +1490,49 @@ test "a session log keeps each preference the client chose, and never the enviro
     try Kept.expect(sink, .codex, "gpt-chosen", .literal("high"));
 }
 
+test "a session log keeps Fast and Ultrafast as their own field, and never the environment's model beside them" {
+    if (comptime !runtime_profile.host.durable_sessions) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var settings_model = "openai/settings-model".*;
+    const sink = try SessionSink.createLog(alloc, &store, "/w", .acp, .{
+        .preferences = .{ .model = &settings_model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer sink.close();
+    var runtime = session_runtime.SessionRuntime.init(4);
+    defer runtime.deinit(alloc);
+    // The session runs on FX_MODEL, with an effort the log does not keep.
+    const live: LiveSession = .{
+        .provider = .{ .value = .gateway, .source = .session },
+        .model = .{ .value = "openai/env-model", .source = .env },
+        .effort = .{ .value = .literal("high"), .source = .session },
+        .fast_mode = .{ .value = false, .source = .session },
+        .ultrafast_mode = .{ .value = false, .source = .session },
+        .now_ms = 1,
+    };
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .fast_mode = true });
+    {
+        var kept = try sink.currentPreferences(alloc);
+        defer kept.deinit(alloc);
+        try std.testing.expectEqualStrings("openai/settings-model", kept.model);
+        try std.testing.expect(kept.effort.eql(.auto));
+        try std.testing.expect(kept.fast_mode);
+    }
+    try sink.preferenceChosen(alloc, &runtime, live, .{ .ultrafast_mode = true });
+    var kept = try sink.currentPreferences(alloc);
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings("openai/settings-model", kept.model);
+    try std.testing.expect(kept.effort.eql(.auto));
+    try std.testing.expect(kept.ultrafast_mode);
+}
+
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {
     const alloc = std.testing.allocator;
     var wire: TestWire = .{};
@@ -1643,50 +1701,119 @@ fn isOneOf(name: []const u8, names: []const []const u8) bool {
     return false;
 }
 
-/// The sink's calls and the `session/*` handlers whose store depends on the
-/// build target: a whole session's save, a store's constructor, a preference
-/// the store keeps, and fx-core.wasm's own session handlers.
+/// The sink's calls, the stores' constructors and doors, and the `session/*`
+/// handlers whose store depends on the build target: a whole session's
+/// save, a store's open, a preference the store keeps, a journal's wait for
+/// its host, and fx-core.wasm's own session handlers. `Store.open`, the
+/// session log store's constructor, is matched as the pair of names.
 const target_store_calls = [_][]const u8{
-    "wholeSessionChanged",   "wholeSessionCompacted",  "commitWasmSession",       "commitWasmSessionLocked",
-    "createSnapshot",        "loadSnapshot",           "listSnapshots",           "removeSnapshot",
-    "createLog",             "openLog",                "preferenceChosen",        "handleNewWasmSession",
+    "wholeSessionChanged",   "wholeSessionCompacted",  "commitWasmSessionLocked", "createSnapshot",
+    "loadSnapshot",          "listSnapshots",          "removeSnapshot",          "createLog",
+    "openLog",               "openLogStore",           "openFromEnv",             "preferenceChosen",
+    "snapshot_door",         "journal_flush",          "js_host_journal",         "handleNewWasmSession",
     "handleLoadWasmSession", "handleListWasmSessions", "handleRemoveWasmSession",
 };
 
-/// The lines of the functions above `source`'s top-level tests that name
-/// `is_wasm` beside one of `target_store_calls`, but `allowed_function`'s:
-/// each picks the build target beside store work, which the sink's case
-/// types pick once instead. Zig's own parser reads the file, so a comment or
-/// a string is never counted.
+/// The names that pick the build target: `host_target.is_wasm`, a wasm
+/// architecture check, such as `builtin.target.cpu.arch.isWasm()` or
+/// `.wasm32`, and the session log's host capability.
+const target_pick_names = [_][]const u8{ "is_wasm", "isWasm", "wasm32", "wasm64", "durable_sessions" };
+
+/// Whether `token` names a store call: one of `target_store_calls`, or the
+/// `open` of `Store.open`.
+fn namesStoreCall(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) bool {
+    const name = tree.tokenSlice(token);
+    if (isOneOf(name, &target_store_calls)) return true;
+    return std.mem.eql(u8, name, "open") and token >= 2 and
+        tree.tokenTag(token - 1) == .period and std.mem.eql(u8, tree.tokenSlice(token - 2), "Store");
+}
+
+/// Whether `node` lies in one of `source`'s tests.
+fn inTest(tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, node: std.zig.Ast.Node.Index) bool {
+    const first = tree.firstToken(node);
+    for (tests) |range| if (first >= range[0] and first <= range[1]) return true;
+    return false;
+}
+
+/// Adds to `picks` each name a declaration outside the tests gives a pick
+/// of the build target, such as `const on_wasm = host_target.is_wasm;` or
+/// `const logs = !on_wasm;`, until no new name comes. A declaration whose
+/// value only depends on the pick, such as an import that `if` chooses, is
+/// no alias.
+fn addPickAliases(alloc: Allocator, tree: *const std.zig.Ast, tests: []const [2]std.zig.Ast.TokenIndex, picks: *std.ArrayList([]const u8)) !void {
+    var added = true;
+    while (added) {
+        added = false;
+        for (0..tree.nodes.len) |index| {
+            const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+            const decl = tree.fullVarDecl(node) orelse continue;
+            if (inTest(tree, tests, node)) continue;
+            const value = decl.ast.init_node.unwrap() orelse continue;
+            switch (tree.nodeTag(value)) {
+                .identifier, .field_access, .bool_not, .bool_and, .bool_or, .equal_equal, .bang_equal, .grouped_expression, .@"comptime", .call_one, .call_one_comma, .call, .call_comma => {},
+                else => continue,
+            }
+            const name = tree.tokenSlice(decl.ast.mut_token + 1);
+            if (isOneOf(name, picks.items)) continue;
+            var token = tree.firstToken(value);
+            while (token <= tree.lastToken(value)) : (token += 1) {
+                if (tree.tokenTag(token) == .identifier and isOneOf(tree.tokenSlice(token), picks.items)) {
+                    try picks.append(alloc, name);
+                    added = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The lines of the functions outside `source`'s tests, a container's
+/// members too, that pick the build target beside one of
+/// `target_store_calls`, but `allowed_function`'s: each picks the build
+/// target beside store work, which the sink picks once instead. A pick is
+/// one of `target_pick_names` or a name a declaration gives one
+/// (`addPickAliases`). Zig's own parser reads the file, so a comment or a
+/// string is never counted.
 fn targetPicksBesideStore(alloc: Allocator, source: [:0]const u8, allowed_function: ?[]const u8, found: *std.ArrayList(usize)) !void {
     var tree = try std.zig.Ast.parse(alloc, source, .{ .mode = .zig });
     defer tree.deinit(alloc);
-    for (tree.rootDecls()) |decl| {
-        if (tree.nodeTag(decl) != .fn_decl) continue;
+    var tests: std.ArrayList([2]std.zig.Ast.TokenIndex) = .empty;
+    defer tests.deinit(alloc);
+    for (0..tree.nodes.len) |index| {
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        if (tree.nodeTag(node) == .test_decl) try tests.append(alloc, .{ tree.firstToken(node), tree.lastToken(node) });
+    }
+    var picks: std.ArrayList([]const u8) = .empty;
+    defer picks.deinit(alloc);
+    try picks.appendSlice(alloc, &target_pick_names);
+    try addPickAliases(alloc, &tree, tests.items, &picks);
+    for (0..tree.nodes.len) |index| {
+        const decl: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(index))));
+        if (tree.nodeTag(decl) != .fn_decl or inTest(&tree, tests.items, decl)) continue;
         var buffer: [1]std.zig.Ast.Node.Index = undefined;
         const proto = tree.fullFnProto(&buffer, decl) orelse continue;
         const name_token = proto.name_token orelse continue;
         if (allowed_function) |allowed| if (std.mem.eql(u8, tree.tokenSlice(name_token), allowed)) continue;
-        var picks = false;
+        var picked = false;
         var stores = false;
         var token = tree.firstToken(decl);
         while (token <= tree.lastToken(decl)) : (token += 1) {
             if (tree.tokenTag(token) != .identifier) continue;
-            const name = tree.tokenSlice(token);
-            if (std.mem.eql(u8, name, "is_wasm")) picks = true;
-            if (isOneOf(name, &target_store_calls)) stores = true;
+            if (isOneOf(tree.tokenSlice(token), picks.items)) picked = true;
+            if (namesStoreCall(&tree, token)) stores = true;
         }
-        if (picks and stores) try found.append(alloc, tree.tokenLocation(0, name_token).line + 1);
+        if (picked and stores) try found.append(alloc, tree.tokenLocation(0, name_token).line + 1);
     }
+    sort_utils.sort(usize, found.items, {}, std.sort.asc(usize));
 }
 
-test "a build target pick beside store work is found in a function, but not in the allowed one, a test, a comment, or a string" {
+test "a build target pick beside store work is found in a function, a member, by an alias or an architecture check, but not in the allowed one, a test, a comment, or a string" {
     const alloc = std.testing.allocator;
     var found: std.ArrayList(usize) = .empty;
     defer found.deinit(alloc);
     try targetPicksBesideStore(alloc,
         \\fn save(session: anytype) !void {
-        \\    if (comptime host_target.is_wasm) try sessions.commitWasmSession(session);
+        \\    if (comptime host_target.is_wasm) try sessions.commitWasmSessionLocked(session);
         \\}
         \\fn dispatch(method: anytype) void {
         \\    if (comptime host_target.is_wasm) return handleNewWasmSession(method);
@@ -1702,8 +1829,29 @@ test "a build target pick beside store work is found in a function, but not in t
         \\test "x" {
         \\    if (host_target.is_wasm) try sink.createSnapshot(undefined, undefined, undefined);
         \\}
+        \\const Nested = struct {
+        \\    fn openStore(alloc: anytype) void {
+        \\        if (comptime !host_target.is_wasm) _ = session_adapter.Store.open(alloc, "/h");
+        \\    }
+        \\};
+        \\const gate_on_wasm = host_target.is_wasm;
+        \\const no_logs = !gate_on_wasm;
+        \\fn flush(state: anytype) !void {
+        \\    if (comptime no_logs) return state.cfg.journal_flush.?();
+        \\}
+        \\fn arch(state: anytype) void {
+        \\    if (comptime @import("builtin").target.cpu.arch.isWasm()) state.store = openLogStore(state.alloc, null);
+        \\}
+        \\const tools = if (host_target.is_wasm) @import("tools.zig") else struct {};
+        \\fn useTools(sink: anytype) !void {
+        \\    tools.run();
+        \\    try sink.preferenceChosen(undefined, undefined, undefined, undefined);
+        \\}
+        \\fn open(file: anytype) void {
+        \\    if (host_target.is_wasm) file.open();
+        \\}
     , "dispatch", &found);
-    try std.testing.expectEqualSlices(usize, &.{1}, found.items);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 19, 25, 28 }, found.items);
 }
 
 const TargetPickCheck = struct {
@@ -1717,7 +1865,7 @@ const TargetPickCheck = struct {
         // MCP, the client's system prompt, catalogs): host kind.
         const allowed: ?[]const u8 = if (std.mem.eql(u8, path, "server.zig")) "dispatch" else null;
         try targetPicksBesideStore(self.alloc, source, allowed, self.found);
-        for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} picks the build target beside store work; the sink's case types pick it once\n", .{ path, line });
+        for (self.found.items) |line| std.debug.print("src/acp/{s}:{d} picks the build target beside store work; the sink picks it once\n", .{ path, line });
         if (self.found.items.len != 0) return error.BoundaryViolation;
     }
 };

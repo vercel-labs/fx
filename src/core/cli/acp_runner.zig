@@ -85,6 +85,11 @@ pub const Config = struct {
     /// The door to a wasm host's snapshot store, which fx-core.wasm's
     /// `session/*` keep each session in. Null for every other host.
     snapshot_door: ?*const session_sink.SnapshotDoor = null,
+    /// How a libfx journal waits for its host's store on a host that cannot
+    /// await an ACP response: fx-core.wasm asks its host's import. Null for
+    /// every other host, whose journal waits on a `libfx/journal_flush`
+    /// request.
+    journal_flush: ?*const fn () error{JournalFlushFailed}!void = null,
 
     /// libfx's kernel: fx-core.wasm and the Node addon. `fx acp` runs the full one.
     pub inline fn minimalKernel(self: *const Config) bool {
