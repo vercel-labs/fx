@@ -228,6 +228,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         request.deadline,
         request.cooperative_pulse,
     );
+    defer reader.deinit();
     var events = request.events;
     const completion = gateway_client.consumeGatewaySseStream(
         alloc,
@@ -656,6 +657,7 @@ fn readBoundedBody(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(wiped);
     var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         if (deadlineExpired(deadline)) return error.Timeout;
@@ -708,6 +710,12 @@ pub const HostStreamReader = struct {
                 null,
         };
         self.interface = .{ .vtable = &.{ .stream = streamReader, .readVec = readVec }, .buffer = &self.buffer, .seek = 0, .end = 0 };
+    }
+
+    /// Wipes the bytes it read: the stream, an error event's too, can quote
+    /// the key the request sent.
+    pub fn deinit(self: *@This()) void {
+        std.crypto.secureZero(u8, &self.buffer);
     }
 
     fn readVec(reader: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {

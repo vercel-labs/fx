@@ -1081,17 +1081,13 @@ pub fn consume_stream(
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     var reducer = try Reducer.init(alloc, request, limits);
     defer reducer.deinit();
-    // An error event can quote the key, and its lines grow in the framing's
-    // buffers before any parse, so every block they give back is wiped.
-    var framing_wiping: secret.Wiping = .init(alloc);
-    const framing_alloc = framing_wiping.allocator();
     var framing = sse.Reader{ .max_event_bytes = limits.event_bytes, .progress = progress };
-    defer framing.deinit(framing_alloc);
+    defer framing.deinit(alloc);
     while (true) {
         const remaining = limits.total_wire_bytes - framing.total_bytes;
         const event_limited = limits.event_bytes < remaining;
         framing.max_total_bytes = framing.total_bytes + @min(limits.event_bytes, remaining);
-        const data = framing.next(framing_alloc, source, cancel_flag) catch |err| switch (err) {
+        const data = framing.next(alloc, source, cancel_flag) catch |err| switch (err) {
             error.StreamTooLarge => return if (event_limited) error.EventTooLarge else error.StreamTooLarge,
             else => return err,
         };
