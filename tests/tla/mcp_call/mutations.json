@@ -291,6 +291,22 @@
       "replace": "LET reason == FirstRefusal(t, 1) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
       "expect": "ContextAnswersOnlyValid",
       "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S42",
+      "breaks": "An answered hello also sets its owner's status.",
+      "find": "IF op = \"status\" THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "replace": "IF op \\in {\"status\", \"hello\"} THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S43",
+      "breaks": "An answered status sets no status.",
+      "find": "statuses' = IF op = \"status\" THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "replace": "statuses' = statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
     }
   ],
   "code": [
