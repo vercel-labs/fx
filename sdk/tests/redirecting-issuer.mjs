@@ -23,10 +23,11 @@ const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1"
 
 /**
  * `answer` is the JSON the second origin returns, as a real token endpoint
- * would. `redirectBody`, when set, is JSON the 307 itself carries, such as an
- * OAuth error that must not be read as the issuer's answer.
+ * would, or with another `contentType`, the text it returns, with `status`.
+ * `redirectBody`, when set, is JSON the 307 itself carries, such as an OAuth
+ * error that must not be read as the issuer's answer.
  */
-export async function redirectingIssuer(answer, { redirectBody } = {}) {
+export async function redirectingIssuer(answer, contentType = "application/json", status = 200, { redirectBody } = {}) {
   const reached = [];
   const redirected = [];
   const target = createServer((request, response) => {
@@ -35,8 +36,8 @@ export async function redirectingIssuer(answer, { redirectBody } = {}) {
     request.on("data", (chunk) => { body += chunk; });
     request.on("end", () => {
       reached.push({ method: request.method, path: request.url, body });
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify(answer));
+      response.writeHead(status, { "content-type": contentType });
+      response.end(contentType === "application/json" ? JSON.stringify(answer) : answer);
     });
   });
   const targetOrigin = `http://127.0.0.1:${await listen(target)}`;

@@ -302,7 +302,7 @@ const redirectedToken = "term-login-redirected-token-sentinel";
 const loginStream = "https://ai-gateway.vercel.sh/v4/ai/language-model";
 const redirectProblems = [];
 async function redirectedTerminal(label, redirectedUrl, send, act, redirectBody) {
-  const issuer = await redirectingIssuer({ access_token: redirectedToken, refresh_token: redirectedToken, expires_in: 3600, token_type: "Bearer" }, { redirectBody });
+  const issuer = await redirectingIssuer({ access_token: redirectedToken, refresh_token: redirectedToken, expires_in: 3600, token_type: "Bearer" }, "application/json", 200, { redirectBody });
   const redirecting = (input, init = {}) => String(input) === redirectedUrl ? issuer[send](input, init) : stubFetch(input, init);
   try {
     const terminal = await start({ AI_GATEWAY_API_KEY: placeholder }, redirecting);

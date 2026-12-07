@@ -412,14 +412,18 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       }
       const owedAtStop = !historyWritten(trace());
       const before = cpuSeconds(fxPid);
+      // Only what fx traces after the stop counts: a refused write or a
+      // reply row from before it must not satisfy a wait below.
+      const stoppedAt = trace().length;
+      const sinceStop = () => trace().slice(stoppedAt);
       process.kill(serverPid, "SIGSTOP");
       try {
         if (scenario.replyWhileStopped !== undefined) hold.send(replyRows(scenario.replyWhileStopped, scenario.replyRowText));
         // The refused write, and the commit of the frame it cut.
         const cutCommitted = /err=WouldBlock[\s\S]*transcript_transition_commit state=recovering/;
-        await waitFor(() => cutCommitted.test(trace()), "a write the stopped terminal refused", TIMEOUT);
+        await waitFor(() => cutCommitted.test(sinceStop()), "a write the stopped terminal refused", TIMEOUT);
         // Frames fx plans from here on, while nothing reads the terminal.
-        const refusedAt = trace().lastIndexOf("transcript_transition_commit state=recovering");
+        const refusedAt = stoppedAt + sinceStop().lastIndexOf("transcript_transition_commit state=recovering");
         terminalRefused();
         if (scenario.toolWhileStopped) await waitFor(() => held, "the turn's tool rows while the terminal is stopped", TIMEOUT);
         if (scenario.resizeWhileStopped) {
@@ -428,7 +432,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         }
         if (scenario.textWhileStopped !== undefined) {
           hold.send(scenario.textWhileStopped);
-          await waitFor(() => trace().includes("assistant tail applied"), "the reply's rows in fx's transcript while the terminal is stopped", TIMEOUT);
+          await waitFor(() => sinceStop().includes("assistant tail applied"), "the reply's rows in fx's transcript while the terminal is stopped", TIMEOUT);
         }
         if (scenario.progressWhileStopped) {
           const owedReports = () => trace().slice(refusedAt).split("progress owed bytes=").length - 1;

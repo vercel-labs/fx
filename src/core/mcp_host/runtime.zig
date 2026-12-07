@@ -1212,8 +1212,10 @@ pub const Runtime = struct {
     /// `failed_lease` says what a revocation the server refuses does with
     /// its kept sign-out's lease. Once `cancel` is set, the logout stops
     /// waiting for its revocation: the sign-out stays done here, and its
-    /// revocation stays kept to send again. A logout still queued then ends
-    /// with `error.Cancelled` and changes nothing.
+    /// revocation stays kept to send again. The owner runs requests in order
+    /// and never holds a logout, so a logout starts before a cancel reaches
+    /// it; the owner's cancel step still ends one that is queued with
+    /// `error.Cancelled` and changes nothing, which a test below pins.
     pub fn logout(r: *Runtime, server: []const u8, failed_lease: kept_sign_outs.FailedLease, cancel: ?*const std.atomic.Value(bool)) Error!Logout {
         var req: Request = .{ .kind = .{ .logout = server }, .alloc = r.gpa, .logout_failed_lease = failed_lease };
         try r.submit(&req, cancel);
@@ -5576,6 +5578,128 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
+}
+
+/// The record of the sign-outs kept under `home` by a file store, or null
+/// when none was kept. `alloc` owns the text.
+fn keptSignOutsRecord(alloc: Allocator, home: []const u8) !?[]u8 {
+    const path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp-revocations.json" });
+    defer alloc.free(path);
+    var file = std.Io.Dir.openFileAbsolute(testing.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(testing.io);
+    return try io_mod.readFileToEnd(alloc, &file, 1 << 20);
+}
+
+fn queuedRequests(r: *Runtime) usize {
+    r.mutex.lockUncancelable(r.io);
+    defer r.mutex.unlock(r.io);
+    return r.queue.items.len;
+}
+
+test "a logout cancelled while it is still queued ends with Cancelled and changes nothing" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const url = "https://web.example.invalid/mcp";
+    const key: credentials.Key = .{ .name = "web", .url = url };
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, key, "{\"access\":\"w1\"}");
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = url }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+
+    // fx's owner takes requests in the order they came, and never holds a
+    // logout, so this owner plays its part: it leaves the logout queued and
+    // handles only the cancel its caller sends, the branch a cancel takes for
+    // a logout that has not run.
+    const QueueOwner = struct {
+        fn run(runtime: *Runtime, failed: *?anyerror) void {
+            // Each `post` wakes the engine's wait.
+            while (queuedRequests(runtime) < 2) _ = runtime.engine.next(idle_wait_ms) catch |err| {
+                failed.* = err;
+            };
+            runtime.mutex.lockUncancelable(runtime.io);
+            const cancel = runtime.queue.orderedRemove(1);
+            runtime.mutex.unlock(runtime.io);
+            runtime.handle(cancel) catch |err| {
+                failed.* = err;
+            };
+            runtime.flush();
+        }
+    };
+    var failed: ?anyerror = null;
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const queue_owner = try std.Thread.spawn(.{}, QueueOwner.run, .{ &r, &failed });
+    const got = r.logout("web", .hold, &cancel);
+    queue_owner.join();
+    try testing.expectEqual(@as(?anyerror, null), failed);
+    try testing.expectError(error.Cancelled, got);
+    try testing.expectEqual(@as(usize, 0), queuedRequests(&r));
+
+    // Nothing changed: the saved login stays as it was, and no sign-out was kept.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("{\"access\":\"w1\"}", (try store.lookup(a, key)).?);
+    try testing.expectEqual(@as(?[]u8, null), try keptSignOutsRecord(a, f.home));
+}
+
+test "a logout whose revocation wait is cancelled stays signed out, and its revocation stays kept to send again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // An authorization server that takes the revocation's connection and never answers.
+    const any_port = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var silent = try any_port.listen(testing.io, .{});
+    var silent_open = true;
+    defer if (silent_open) silent.deinit(testing.io);
+    const port = silent.socket.address.getPort();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try a.print("http://127.0.0.1:{d}/mcp", .{port});
+    const credential = try a.print(
+        "{{\"access\":\"at-held\",\"refresh\":\"rt-held\",\"expires_at_ms\":null,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:{d}/token\",\"revocation_endpoint\":\"http://127.0.0.1:{d}/revoke\",\"resource\":\"{s}\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}",
+        .{ port, port, url },
+    );
+    const key: credentials.Key = .{ .name = "web", .url = url };
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, key, credential);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = url }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    try testing.expect((try r.statuses(a))[0].signed_in);
+
+    // Set before the logout starts: its caller sends the cancel at its first
+    // look, after the owner, which takes requests in order, has signed out
+    // and sent the revocation.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const started_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+    const done = try r.logout("web", .hold, &cancel);
+    const waited_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds() - started_ms;
+    // The cancel ended the wait, not the revocation's deadline.
+    try testing.expect(waited_ms < revoke_wait_ms);
+    try testing.expectEqual(Logout.Revocation.unconfirmed, done.revocation);
+    try testing.expect(done.retry_later);
+    try testing.expectEqual(@as(?anyerror, null), done.kept);
+
+    // Signed out here and in the store.
+    try testing.expect(!(try r.statuses(a))[0].signed_in);
+    try testing.expectEqual(@as(?[]u8, null), try store.lookup(a, key));
+    // The revocation stays kept, with the refresh token it sent.
+    const kept = (try keptSignOutsRecord(a, f.home)) orelse return error.TestExpectedKeptSignOut;
+    try testing.expect(std.mem.find(u8, kept, "\"rt-held\"") != null);
+
+    // Closing resets the connection the revocation still holds, so the
+    // runtime's end does not wait for it.
+    silent.deinit(testing.io);
+    silent_open = false;
 }
 
 test "a logout's revocation is confirmed by a 2xx, refused once nothing sends it, and unanswered while it is on its way" {
