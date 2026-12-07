@@ -1345,6 +1345,7 @@ const App = struct {
         defer app_lifecycle.uninstallAbnormalExitHandlers();
         shutdown_trace.mark("terminal_released");
 
+        shutdown_trace.begin("background_stops");
         // Exit never waits, not even for a sign-in refresh, which is never cut
         // off: a preparation or prompt refresh still running ends with the
         // process.
@@ -1366,17 +1367,21 @@ const App = struct {
         // Kills an osascript still exporting the clipboard and joins its worker.
         self.clipboard_read.deinit(self.alloc);
         shutdown_trace.mark("background_stops_requested");
+        shutdown_trace.begin("terminals_end");
         // Terminals belong to this process and end with it, with no prompt.
         // Subagents share this client, so theirs end here too. Ending them
         // also releases a worker waiting on one.
         self.terminal_client.closeOwnedTerminals();
         shutdown_trace.mark("terminals_ended");
+        shutdown_trace.begin("children_stop");
         // Main's worker can be waiting on a subagent call.
         AgentsAppRuntime.stopChildren(self, .force);
 
+        shutdown_trace.begin("worker_join");
         // The worker mutates session state, so it stops before persistence.
         if (main_agent.worker_thread) |thread| thread.join();
         shutdown_trace.mark("worker_thread_joined");
+        shutdown_trace.begin("finished_prompts_settle");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
             SessionAppRuntime.recordShutdownFailure(main_agent, err);
         };
@@ -1393,8 +1398,10 @@ const App = struct {
         self.model_cache.dropHeldModelQuery("shutdown");
         // Quitting from a subagent's screen resumes its instance.
         AgentsAppRuntime.liftResumeIntent(self);
+        shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
+        shutdown_trace.begin("session_close");
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
@@ -1403,17 +1410,21 @@ const App = struct {
         // These delete image snapshots and log discarded drafts.
         main_agent.worker.deinit(std.heap.c_allocator);
         self.clearPendingImages(main_agent);
+        shutdown_trace.begin("transcript_loads_stop");
         // Full-detail loads read saved results through the session store,
         // so their threads end before it closes.
         self.shell.stopBackgroundLoads();
         shutdown_trace.mark("transcript_loads_stopped");
+        shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistenceForProcessExit(self, main_agent);
         main_agent.question_prompt.deinit(self.alloc);
         shutdown_trace.mark("persistence_finalized");
 
+        shutdown_trace.begin("credentials_save");
         // Waits for an in-flight API key or credential save to land.
         self.auth.deinit(self.alloc);
         shutdown_trace.mark("credentials_saved");
+        shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinitForProcessExit();
         if (comptime !build_options.libfx) {
             self.mods.deinit();
@@ -1421,6 +1432,7 @@ const App = struct {
         }
         RenderAppRuntime.releaseAppliedThemes(self);
         shutdown_trace.mark("mcp_children_terminated");
+        shutdown_trace.begin("hook_job_join");
         self.hook_gate.deinit();
         if (comptime !host_target.is_wasm) {
             // The check above holds the hook runtime, so the runtime ends after it. Its deinit stops the
@@ -1430,10 +1442,15 @@ const App = struct {
         }
         self.hook_job.deinit();
         shutdown_trace.mark("hook_job_joined");
+        shutdown_trace.begin("trust_and_command_auth_stop");
         self.folder_trust.deinit();
         if (comptime !build_options.libfx) command_auth.shutdown();
         shutdown_trace.mark("complete");
-        if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
+        if (was_interactive) {
+            shutdown_trace.begin("shutdown_report_write");
+            app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
+            shutdown_trace.mark("shutdown_report_written");
+        }
         return .{ .handoff = resume_handoff, .failure = shutdown_failure };
     }
 
