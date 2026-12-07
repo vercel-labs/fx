@@ -219,6 +219,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
+    .{ .field = "theme_setting_source", .reason = "where the theme preference is set, for fx theme show" },
     .{ .field = "theme_notice", .reason = "a terminal notice" },
 };
 
