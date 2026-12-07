@@ -4048,16 +4048,16 @@ pub const DoctorSnapshot = struct {
             try writeDoctorField(w, alloc, "MCP", value.written(), style.columns);
         }
 
-        for (std.enums.values(DoctorGroup)) |group| {
+        for (std.enums.values(doctor_runtime.Area)) |area| {
             var shown = false;
             for (self.checks) |entry| {
-                if (DoctorGroup.of(entry.name) != group) continue;
+                if (entry.name.area() != area) continue;
                 // The header already names the workspace.
-                if (std.mem.eql(u8, entry.name, "workspace") and entry.status == .ok) continue;
+                if (entry.name == .workspace and entry.status == .ok) continue;
                 if (!shown) {
                     try w.writeByte('\n');
                     try paint.begin(w, .bold);
-                    try w.writeAll(group.title());
+                    try w.writeAll(area.heading());
                     try paint.end(w);
                     try w.writeByte('\n');
                     shown = true;
@@ -4072,9 +4072,10 @@ pub const DoctorSnapshot = struct {
                 try paint.end(w);
                 try w.writeByte(' ');
                 try paint.begin(w, .dim);
-                try writeTerminalSafe(w, alloc, entry.name);
+                const name = @tagName(entry.name);
+                try w.writeAll(name);
                 try paint.end(w);
-                try w.splatByteAll(' ', @max(1, doctor_name_width -| entry.name.len));
+                try w.splatByteAll(' ', @max(1, doctor_name_width -| name.len));
                 try writeDoctorWrapped(w, alloc, entry.detail, doctor_detail_column, style.columns);
                 try w.writeByte('\n');
                 if (entry.fix) |fix| {
@@ -4145,7 +4146,9 @@ pub const DoctorSnapshot = struct {
         for (self.checks, 0..) |entry, i| {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
-            try text_utils.writeJsonCompact(entry.name, writer);
+            try text_utils.writeJsonCompact(@tagName(entry.name), writer);
+            try writer.writeAll(",\"area\":");
+            try text_utils.writeJsonCompact(@tagName(entry.name.area()), writer);
             try writer.writeAll(",\"status\":");
             try text_utils.writeJsonCompact(checkStatusLabel(entry.status), writer);
             try writer.writeAll(",\"detail\":");
@@ -4513,54 +4516,6 @@ fn countDoctorChecks(checks: []const doctor_runtime.Check) DoctorCheckCounts {
     }
     return counts;
 }
-
-/// The groups `fx doctor` shows its checks under, in this order.
-const DoctorGroup = enum {
-    install,
-    config,
-    auth,
-    sessions,
-    mcp,
-    tools,
-    other,
-
-    fn of(check_name: []const u8) DoctorGroup {
-        const names = [_]struct { []const u8, DoctorGroup }{
-            .{ "workspace", .install },
-            .{ "install", .install },
-            .{ "config", .config },
-            .{ "env", .config },
-            .{ "hooks", .config },
-            .{ "startup", .config },
-            .{ "mcp_config", .mcp },
-            .{ "auth", .auth },
-            .{ "login", .auth },
-            .{ "provider", .auth },
-            .{ "model", .auth },
-            .{ "state", .sessions },
-            .{ "session", .sessions },
-            .{ "sessions", .sessions },
-            .{ "mcp", .mcp },
-            .{ "git", .tools },
-            .{ "gh", .tools },
-            .{ "skills", .tools },
-        };
-        for (names) |entry| if (std.mem.eql(u8, entry[0], check_name)) return entry[1];
-        return .other;
-    }
-
-    fn title(group: DoctorGroup) []const u8 {
-        return switch (group) {
-            .install => "Install",
-            .config => "Config",
-            .auth => "Auth and model",
-            .sessions => "Sessions",
-            .mcp => "MCP servers",
-            .tools => "Tools",
-            .other => "Other",
-        };
-    }
-};
 
 fn doctorStatusMark(status: doctor_runtime.CheckStatus) []const u8 {
     return switch (status) {
@@ -6354,8 +6309,8 @@ test "session recovery and fork text draw escapes in session ids as text" {
 
 test "core doctor snapshot text and json stay stable" {
     const checks = [_]doctor_runtime.Check{
-        .{ .name = @constCast("auth"), .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
-        .{ .name = @constCast("gh"), .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
+        .{ .name = .auth, .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
+        .{ .name = .gh, .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
     };
     const snapshot = DoctorSnapshot{
         .version = "0.0.16",
@@ -6381,7 +6336,7 @@ test "core doctor snapshot text and json stay stable" {
             "Auth and model\n" ++
             "  \u{2713} auth       AI_GATEWAY_API_KEY is configured\n" ++
             "\n" ++
-            "Tools\n" ++
+            "Git\n" ++
             "  ! gh         GitHub CLI not found in PATH\n" ++
             "               fix: install gh from https://cli.github.com\n" ++
             "\n" ++
@@ -6398,14 +6353,43 @@ test "core doctor snapshot text and json stay stable" {
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"checks\":[{\"name\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
+        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"checks\":[{\"name\":\"auth\",\"area\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"area\":\"git\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
         json,
+    );
+}
+
+test "doctor shows each check under its area's heading, in the areas' order" {
+    const checks = [_]doctor_runtime.Check{
+        .{ .name = .themes, .status = .warn, .detail = "theme t", .fix = "f" },
+        .{ .name = .skills, .status = .warn, .detail = "skill s", .fix = "f" },
+        .{ .name = .gh, .status = .ok, .detail = "gh g" },
+        .{ .name = .git, .status = .ok, .detail = "git g" },
+        .{ .name = .session, .status = .warn, .detail = "session s", .fix = "f" },
+        .{ .name = .mcp, .status = .ok, .detail = "mcp m" },
+        .{ .name = .model, .status = .ok, .detail = "model m" },
+        .{ .name = .profiles, .status = .warn, .detail = "profile p", .fix = "f" },
+        .{ .name = .install, .status = .ok, .detail = "install i" },
+    };
+    const snapshot = DoctorSnapshot{ .workspace_root = "/tmp/fx", .model = "alpha", .permission_mode = .ask, .agent_step_limit = 0, .checks = &checks };
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    const body = text[std.mem.find(u8, text, "\nInstall\n").?..std.mem.find(u8, text, "\n5 ok").?];
+    try std.testing.expectEqualStrings(
+        "\nInstall\n  \u{2713} install    install i\n" ++
+            "\nConfig\n  ! profiles   profile p\n               fix: f\n" ++
+            "\nAuth and model\n  \u{2713} model      model m\n" ++
+            "\nMCP servers\n  \u{2713} mcp        mcp m\n" ++
+            "\nSessions\n  ! session    session s\n               fix: f\n" ++
+            "\nGit\n  \u{2713} gh         gh g\n  \u{2713} git        git g\n" ++
+            "\nSkills\n  ! skills     skill s\n               fix: f\n" ++
+            "\nThemes\n  ! themes     theme t\n               fix: f\n",
+        body,
     );
 }
 
 test "doctor text wraps long values, details, and fixes under their own columns on a narrow terminal" {
     const checks = [_]doctor_runtime.Check{.{
-        .name = "install",
+        .name = .install,
         .status = .warn,
         .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead",
         .fix = "remove the copy you do not use, so one fx is on PATH",
@@ -6449,7 +6433,7 @@ test "doctor text wraps every header value, and breaks a long word between whole
     // 18 two-column emoji in one word: 36 columns, more than the 35 left
     // after the 15-column indent at a width of 50.
     const emoji_word = text_utils.repeat(smile, 18);
-    const checks = [_]doctor_runtime.Check{.{ .name = "skills", .status = .warn, .detail = emoji_word, .fix = "rename it" }};
+    const checks = [_]doctor_runtime.Check{.{ .name = .skills, .status = .warn, .detail = emoji_word, .fix = "rename it" }};
     const snapshot = DoctorSnapshot{
         .workspace_root = "/tmp/fx",
         .model = "example/a-model-with-a-long-name and-more-words-after-it",
@@ -6472,7 +6456,7 @@ test "doctor text wraps every header value, and breaks a long word between whole
 
 test "doctor text escapes hostile check details while json preserves data" {
     const checks = [_]doctor_runtime.Check{.{
-        .name = "mcp_config",
+        .name = .mcp_config,
         .status = .warn,
         .detail = "warning key=bad\n\x1b]0;pwn\x07",
     }};
