@@ -251,7 +251,7 @@ describe("fx theme check", () => {
     expect(shown.problems[0].why).toContain('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
     const listed = JSON.parse(fx(r, ["theme", "list", "--json"]).stdout);
     expect(listed.themes.find((t: { name: string }) => t.name === "xmas").problem).toStartWith('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
-    const doctor = fx(r, ["doctor"]);
+    const doctor = fx(r, ["doctor", "themes"]);
     expect(doctor.stdout).toContain('~/.fx/themes/xmas.json is not a theme fx can read (colors.divider "red" is not a color');
   });
 
@@ -304,7 +304,7 @@ describe("fx theme check", () => {
     expect(set.stdout).toBe("theme set to xmas in ~/.fx/settings.json.\n");
     expect(set.stderr).toBe("fx config: xmas loads, but fx ignores 2 of its keys · fx theme check xmas names them\n");
 
-    const doctor = fx(r, ["doctor"]);
+    const doctor = fx(r, ["doctor", "themes"]);
     expect(doctor.stdout).toMatch(/^  ! themes +~\/\.fx\/themes\/xmas\.json has 2 keys fx ignores$/m);
     expect(doctor.stdout).toContain("fix: fx theme check xmas names them");
   });

@@ -24,7 +24,7 @@ REQUIRED_DIRECT_COMMANDS = (
     ("help",),
     ("--version",),
     ("status", "--json"),
-    ("doctor", "--json"),
+    ("doctor", "--all", "--json"),
     ("sessions", "--json"),
 )
 MAX_PROFILE_RUNS = 100
