@@ -423,9 +423,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
-            if (pending.draft.prompt.len > 0 and pending.draft.images.len == 0) {
-                recordAcceptedInput(app, pending.draft.prompt);
-            }
             if (comptime !@hasDecl(App, "finalizePendingSubmission")) {
                 finishPendingSubmissionFailure(app, agent, error.PendingFinalizationUnsupported);
                 return;
@@ -434,6 +431,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                 finishPendingSubmissionFailure(app, agent, err);
                 return;
             };
+            // Only a prompt the worker took is in the history, as for the held prompts (`admitHeldPrompts`).
+            if (pending.draft.prompt.len > 0 and pending.draft.images.len == 0) {
+                recordAcceptedInput(app, pending.draft.prompt);
+            }
             if (!pending.markQueued()) {
                 debug_trace.eventf(
                     "input",
@@ -904,7 +905,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
 
             if (enteredCommand(app, agents.screenAgentOf(app), expanded.text)) |entered| {
-                if (entered.image_prefix == null and try refuseSessionCommandOnSubagentScreen(app, entered.command)) return;
+                if (try refuseSessionCommandOnSubagentScreen(app, agents.screenAgentOf(app), entered.command, entered.image_prefix)) return;
                 if (requiresPromptCredential(entered.command, entered.submission) and !try preflightQueuedPrompt(app, agents.screenAgentOf(app))) return;
                 try submitSlashCommand(app, agents.screenAgentOf(app), entered.text, entered.image_prefix, max_prompt_history);
                 return;
@@ -1115,8 +1116,15 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// `/resume`, `/new`, `/fork`, `/clear`, and `/reset` replace main's
         /// session, so they don't run on a subagent's screen. On a
         /// subagent they would swap its saved conversation for a fresh one
-        /// that is never saved. Returns true when it refused.
-        fn refuseSessionCommandOnSubagentScreen(app: *App, command: *const command_specs.PackedSlashSpec) !bool {
+        /// that is never saved. The command leaves the composer, and the
+        /// images typed before it stay, as when a command after images
+        /// runs. Returns true when it refused.
+        fn refuseSessionCommandOnSubagentScreen(
+            app: *App,
+            agent: *AppAgent,
+            command: *const command_specs.PackedSlashSpec,
+            image_prefix: ?[]const u8,
+        ) !bool {
             if (comptime !@hasDecl(App, "subagentOnScreen")) return false;
             if (!app.subagentOnScreen()) return false;
             switch (command.kind) {
@@ -1129,7 +1137,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const body = std.mem.print(&body_buf, "{s} works on {s}'s screen. Press {s} and pick {s} to go back.", .{ app.slashRegistry().commandText(command.*), home.name, home.key, home.name }) catch
                 "This command works on an fx instance's screen, not a subagent's.";
             try app.writeDomainNotice(.{ .topic = "subagent", .tone = .neutral, .body = body }, true);
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            try clearComposerKeepingImagePrefix(app, agent, image_prefix);
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -1355,31 +1363,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const command_text = resolvedSlashSubmission(app, agent, text);
             const command_copy = try app.alloc.dupe(u8, command_text);
             defer app.alloc.free(command_copy);
-            const prefix_copy: ?[]u8 = if (retained_prefix) |prefix|
-                try app.alloc.dupe(u8, prefix)
-            else
-                null;
-            defer if (prefix_copy) |prefix| app.alloc.free(prefix);
-            var retained_image_tokens = if (prefix_copy) |prefix|
-                try projectRetainedImageTokens(app, agent, prefix.len)
-            else
-                std.ArrayList(entity_spans.ImageTokenSpan).empty;
-            defer retained_image_tokens.deinit(app.alloc);
-            if (prefix_copy) |prefix| {
-                try app.input_runtime.edit_state.input.ensureTotalCapacity(app.alloc, prefix.len);
-                try app.input_runtime.entities.image_tokens.ensureTotalCapacity(
-                    app.alloc,
-                    retained_image_tokens.items.len,
-                );
-            }
-
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            if (prefix_copy) |prefix| {
-                app.input_runtime.edit_state.insertSliceAssumeCapacity(prefix);
-                app.input_runtime.entities.image_tokens.appendSliceAssumeCapacity(
-                    retained_image_tokens.items,
-                );
-            }
+            try clearComposerKeepingImagePrefix(app, agent, retained_prefix);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
             if (retained_prefix == null and agent.pending_images.items.len > 0) {
                 debug_trace.logf(
@@ -1402,6 +1386,27 @@ pub fn SubmitRuntime(comptime App: type) type {
                 command_copy,
             );
             try App.handleCommand(app, command_copy);
+        }
+
+        /// Clears the composer, then puts back `image_prefix`, the image
+        /// placeholders typed before a command, with their image tokens, so
+        /// those images stay for the next prompt. `image_prefix` may point
+        /// into the composer's own text. Nothing changes when it fails.
+        fn clearComposerKeepingImagePrefix(app: *App, agent: *AppAgent, image_prefix: ?[]const u8) !void {
+            const prefix = image_prefix orelse {
+                app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                return;
+            };
+            const prefix_copy = try app.alloc.dupe(u8, prefix);
+            defer app.alloc.free(prefix_copy);
+            var retained_image_tokens = try projectRetainedImageTokens(app, agent, prefix_copy.len);
+            defer retained_image_tokens.deinit(app.alloc);
+            try app.input_runtime.edit_state.input.ensureTotalCapacity(app.alloc, prefix_copy.len);
+            try app.input_runtime.entities.image_tokens.ensureTotalCapacity(app.alloc, retained_image_tokens.items.len);
+
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            app.input_runtime.edit_state.insertSliceAssumeCapacity(prefix_copy);
+            app.input_runtime.entities.image_tokens.appendSliceAssumeCapacity(retained_image_tokens.items);
         }
 
         fn projectRetainedImageTokens(
@@ -3220,6 +3225,19 @@ test "the prompt history keeps only the held prompts the worker took" {
     try std.testing.expectEqual(@as(usize, 2), accepted.len);
     try std.testing.expectEqualStrings("visible prompt", accepted[0]);
     try std.testing.expectEqualStrings("second", accepted[1]);
+}
+
+test "a waiting prompt the worker refuses stays out of the prompt history" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 604);
+    defer app.deinit();
+    app.finalization_error = true;
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+
+    try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
+    try std.testing.expectEqual(@as(usize, 0), app.prompt_history.accepted.items.len);
 }
 
 test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its place, with the turn-start hold" {
