@@ -561,6 +561,7 @@ test {
     _ = @import("core/shell_command/command_classification.zig");
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
+    _ = @import("core/shell_command/permission_segments.zig");
     _ = @import("core/shell_command/safe_git.zig");
     _ = @import("core/shortcuts/check.zig");
     _ = @import("core/shortcuts/chord.zig");
