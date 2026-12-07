@@ -1857,8 +1857,12 @@ test "keeping and forgetting a sign-out gives back no block that still holds its
     }
 }
 
+/// The most bytes of an input that `fuzzRecord` reads. A saved input past it
+/// reads as empty.
+const kept_sign_outs_buffer_bytes = 4096;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [kept_sign_outs_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const alloc = testing.allocator;
     var list = parse(alloc, buffer[0..len]) catch |err| switch (err) {
@@ -1904,6 +1908,6 @@ test "a kept sign-out record parses or is refused on fuzzed bytes, and what pars
     });
 }
 
-test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_sign_outs);
+test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").kept_sign_outs, kept_sign_outs_buffer_bytes);
 }
