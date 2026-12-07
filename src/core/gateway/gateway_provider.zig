@@ -461,9 +461,11 @@ pub const CapabilityResolver = struct {
         self.freeEndedAbandonedLoads(alloc);
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
         if (self.pending_load) |load| {
-            // A refresh in flight answers a request that finds its list loaded
-            // at once. Only a cold load is joined: its list does not exist yet.
-            if (self.state != .idle) return null;
+            // A refresh in flight answers at once a request that finds its own
+            // key's list loaded. A load for a key whose list the catalog does not
+            // hold, even while it holds another key's, is joined: that key's list
+            // does not exist yet (`tests/tla/acp/AcpCatalogLoad.tla` NoEarlyCold).
+            if (self.holdsCatalogFor(provider, input.access)) return null;
             load.waiters += 1;
             return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation };
         }
