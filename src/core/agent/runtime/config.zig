@@ -93,15 +93,27 @@ pub const Config = struct {
 };
 
 // The turn's settings have one owner, the job's `AgentTurnSettings`
-// (RULES.md R1.8): `Config` holds none of them, so the loop cannot read a
-// second copy.
-test "Config holds no field of the turn's settings" {
+// (RULES.md R1.8): `Config`, the tool context and a tool call's request hold
+// none of them, so neither the loop nor a tool can read a second copy. A tool
+// call brings the job's own (`ToolExecutionRequest.agent_settings`), and the
+// tool context keeps them whole, in `agent_settings`.
+test "Config and the tool context hold no field of the turn's settings" {
     const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
+    const ToolContext = @import("../../tooling/tool_runtime.zig").Context;
+    const ToolExecutionRequest = @import("tool_contracts.zig").ToolExecutionRequest;
     inline for (@typeInfo(AgentTurnSettings).@"struct".field_names) |name| {
         if (@hasField(Config, name)) @compileError("Config holds the turn setting " ++ name ++ "; read it from job.agent_settings");
+        if (@hasField(ToolContext, name)) @compileError("the tool context holds the turn setting " ++ name ++ "; read it from its agent_settings");
+        if (@hasField(ToolExecutionRequest, name)) @compileError("a tool call's request holds the turn setting " ++ name ++ "; send it in its agent_settings");
     }
+    // The reviewer's model is the settings' `review_model`, under no name of
+    // its own.
+    if (@hasField(ToolContext, "reviewer_model")) @compileError("the tool context holds reviewer_model; read agent_settings.review_model");
+    try std.testing.expect(@FieldType(ToolContext, "agent_settings") == AgentTurnSettings);
+    try std.testing.expect(@FieldType(ToolExecutionRequest, "agent_settings") == AgentTurnSettings);
     // A routing is derived from the settings, never kept beside them.
     try std.testing.expect(!@hasField(Config, "gateway_routing"));
+    try std.testing.expect(!@hasField(ToolContext, "gateway_routing"));
 }
 
 test "a request's provider options keep what its model takes and add the provider's caching and the turn's routing" {

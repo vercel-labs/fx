@@ -117,7 +117,7 @@ pub const VisionAgentToolRuntime = struct {
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = 64 * 1024,
-            .max_tool_result_bytes = 64 * 1024,
+            .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
             .api_key = "key",
             .agent_stream_provider = self.agent_stream_provider,
             .model = "anthropic/claude-opus-4.6",
