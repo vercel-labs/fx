@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isProcessAlive } from "./process-alive";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -59,6 +59,7 @@ import {
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
@@ -1431,7 +1432,7 @@ function assertFirstPostEnterOutputShowsSubmittedPrompt(
 // so a CI log alone can reproduce it. The tape is read after the failure, so
 // it can hold frames the live session wrote after the replay read it.
 function replayTape(tapePath: string, args: readonly string[]): string {
-  const result = spawnSync(FX_BIN, ["replay", tapePath, ...args], { encoding: "utf8" });
+  const result = spawnFxSync(["replay", tapePath, ...args], { encoding: "utf8" });
   if (!result.error && result.status === 0) return result.stdout;
   const tape = readFileSync(tapePath);
   const logged = tape.subarray(0, FAILED_REPLAY_TAPE_BYTES);
@@ -3103,7 +3104,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       hold.release?.();
       await session.waitForText(finalText, TIMEOUT);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], {
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
       const grids = readdirSync(join(framesRoot, "frames"))
@@ -5530,7 +5531,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       if (!sessionId) throw new Error("session log was not found");
 
       const readSavedSession = () =>
-        execFileSync(FX_BIN, ["session", "--id", sessionId, "--json"], {
+        execFxSync(["session", "--id", sessionId, "--json"], {
           cwd: workspace,
           env: fxChildEnv({ HOME: home }),
           encoding: "utf8",
@@ -5694,7 +5695,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         TIMEOUT,
       );
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], {
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
       assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
@@ -5782,7 +5783,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendKeys("C-c");
       await session.waitForText("What can fx do differently?", TIMEOUT);
 
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], {
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
       assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
@@ -6045,7 +6046,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const firstOutput = tapeFrames.slice(enterIndex + 1).find((frame) => frame.kind === 1)!;
       expect(firstOutput).toBeDefined();
       const framesRoot = join(root, "steering-frames");
-      execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
       const firstGrid = readFileSync(
         join(framesRoot, "frames", `${String(firstOutput.index).padStart(4, "0")}.grid.txt`),
         "utf8",
@@ -6105,7 +6106,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(existsSync(tapePath)).toBe(true);
       expect(existsSync(tracePath)).toBe(true);
       expect(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+        execFxSync(["replay", tapePath, "--json"], {
           encoding: "utf8",
         }),
       ).not.toBe("");
@@ -6246,7 +6247,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const prompt = contentText(parseGatewayRequest(continued[0]!.body).prompt);
         expect(prompt).toContain(steering);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
-        expect(execFileSync(FX_BIN, ["replay", tapePath, "--frames"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })).toContain(finalText);
+        expect(execFxSync(["replay", tapePath, "--frames"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })).toContain(finalText);
         expect(session.isPaneAlive()).toBe(true);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -8276,7 +8277,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(existsSync(tapePath)).toBe(true);
       expect(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+        execFxSync(["replay", tapePath, "--json"], {
           encoding: "utf8",
         }),
       ).not.toBe("");
@@ -8408,7 +8409,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(existsSync(tapePath)).toBe(true);
       expect(
-        execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+        execFxSync(["replay", tapePath, "--json"], {
           encoding: "utf8",
         }),
       ).not.toBe("");
@@ -9799,7 +9800,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The hold is never painted, not even while it waits.
       expect(recorded).not.toContain(refreshLabel);
       expect(recorded).not.toMatch(/command not run|project instructions changed/i);
-      const replay = execFileSync(FX_BIN, ["replay", tapePath], { encoding: "utf8" });
+      const replay = execFxSync(["replay", tapePath], { encoding: "utf8" });
       expect(replay).toContain(finalText);
     },
     TIMEOUT,
@@ -11940,7 +11941,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   session = null;
 
   const framesText = new TextDecoder().decode(
-    Bun.spawnSync([FX_BIN, "replay", tape, "--frames"], { stdout: "pipe", stderr: "pipe" }).stdout,
+    bunSpawnFxSync(["replay", tape, "--frames"], { stdout: "pipe", stderr: "pipe" }).stdout,
   );
   const frames = framesText.split(/^--- frame \d+ .*$/m).filter((chunk) => chunk.trim().length > 0);
   expect(frames.length).toBeGreaterThan(5);

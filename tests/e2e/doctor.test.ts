@@ -9,6 +9,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "fake/doctor-model";
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
@@ -100,7 +101,7 @@ function problemsWithoutFix(stdout: string): string[] {
 
 async function doctor(r: Root, environment: Record<string, string>, args: string[] = [], cwd = r.workspace) {
   const started = performance.now();
-  const proc = Bun.spawn([FX_BIN, "doctor", ...args], { env: environment, cwd, stdout: "pipe", stderr: "pipe" });
+  const proc = bunSpawnFx(["doctor", ...args], { env: environment, cwd, stdout: "pipe", stderr: "pipe" });
   const killer = setTimeout(() => proc.kill("SIGKILL"), 30_000);
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
@@ -483,7 +484,7 @@ describe("fx doctor local checks", () => {
       gitRepo(r);
       const marker = markers[signal];
       writeScript(join(r.bin, "gh"), `/bin/${marker}\nexit 0`);
-      const proc = Bun.spawn([FX_BIN, "doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "20000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
+      const proc = bunSpawnFx(["doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "20000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
       const started = performance.now();
       while (running(marker) === "" && performance.now() - started < 10_000) await Bun.sleep(50);
       expect(running(marker)).not.toBe("");
@@ -642,7 +643,7 @@ describe("fx doctor MCP", () => {
     });
     for (const signal of ["SIGINT", "SIGTERM"] as const) {
       for (const delay of [0, 10, 40]) {
-        const proc = Bun.spawn([FX_BIN, "doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
+        const proc = bunSpawnFx(["doctor"], { env: env(r, { FX_TEST_DOCTOR_DEADLINE_MS: "30000" }), cwd: r.workspace, stdout: "ignore", stderr: "ignore" });
         const started = performance.now();
         while (running(check) === "" && performance.now() - started < 10_000) await Bun.sleep(1);
         if (delay > 0) await Bun.sleep(delay);
@@ -753,7 +754,7 @@ describe("fx doctor MCP", () => {
     ].join("\n"));
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { many: { command: [process.execPath, server] } } }));
     const e = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
-    const shown = spawnSync(FX_BIN, ["mcp", "show", "many", "--json"], { env: e, cwd: r.workspace });
+    const shown = spawnFxSync(["mcp", "show", "many", "--json"], { env: e, cwd: r.workspace });
     expect(shown.status).toBe(0);
     expect(shown.stdout.length).toBeGreaterThan(64 * 1024);
     const result = await doctor(r, e);
