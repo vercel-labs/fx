@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../../core/shared/io.zig");
+const terminal_env = @import("../../core/shared/terminal_env.zig");
 const themes = @import("../../core/themes/themes.zig");
 const shell_runtime = @import("../shell_runtime.zig");
 const terminal_sequences = @import("terminal.zig");
@@ -31,12 +32,7 @@ pub fn detectTheme(_: std.mem.Allocator, terminal_state: *const shell_runtime.Te
         return .{ .light = info.light, .rgb = info.rgb };
     }
 
-    const colorfgbg = io_mod.getenv("COLORFGBG");
-    if (colorfgbg) |value| {
-        if (theme_protocol.parseColorFgBgLight(value)) return .{ .light = true, .rgb = null };
-    }
-
-    return .{ .light = false, .rgb = null };
+    return .{ .light = terminal_env.colorFgBgLightFromEnv() orelse false, .rgb = null };
 }
 
 /// Terminals answer queries in order, so the device attributes fence after

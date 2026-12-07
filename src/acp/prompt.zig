@@ -352,8 +352,12 @@ test "noticeTitle trims a notice and drops whitespace alone" {
     try std.testing.expect(noticeTitle("") == null);
 }
 
+/// The most bytes of an input that `fuzzNoticeTitle` reads. A saved input past it
+/// reads as empty.
+const acp_notice_title_buffer_bytes = 1024;
+
 fn fuzzNoticeTitle(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [acp_notice_title_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     const title = noticeTitle(text) orelse {
@@ -388,8 +392,8 @@ test "a notice title is trimmed text or none on fuzzed text" {
     });
 }
 
-test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_notice_title);
+test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_notice_title, acp_notice_title_buffer_bytes);
 }
 
 const AgentMessageKind = enum {
@@ -1172,8 +1176,7 @@ const AcpContext = struct {
             .max_read_file_lines = self.state.cfg.max_read_file_lines,
             .max_read_file_line_len = self.state.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.state.cfg.max_command_output_bytes,
-            .max_tool_result_bytes = route.turn_settings.max_tool_result_bytes,
-            .auto_compact_percent = route.turn_settings.auto_compact_percent,
+            .agent_settings = route.turn_settings,
             .api_key = sign_in.api_key,
             .agent_stream_provider = server.streamProviderFor(self.state, route.provider),
             .credential_source = sign_in.credential_source,
@@ -1184,17 +1187,10 @@ const AcpContext = struct {
             .secret_store = self.state.cfg.secret_store,
             .gateway_team = sign_in.gateway_team,
             .model = route.model,
-            .reviewer_model = route.turn_settings.review_model,
             .gateway_retry_count = self.state.cfg.gateway_retry_count,
             .gateway_chat_url = self.state.cfg.gateway_chat_url,
             .gateway_models_path = self.state.cfg.gateway_models_path,
             .agent_step_limit = session.agent_step_limit,
-            .fast_mode = route.turn_settings.fast_mode,
-            .ultrafast_mode = route.turn_settings.ultrafast_mode,
-            .effort = route.turn_settings.effort,
-            .provider_order = route.turn_settings.provider_order,
-            .provider_strict = route.turn_settings.provider_strict,
-            .first_call_tool_choice = route.turn_settings.first_call_tool_choice,
             .permission_mode = self.captured_permission_mode orelse session.permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
@@ -2049,10 +2045,14 @@ fn handleManualCompact(
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
-    // The summary request takes the session's settings from the builder its
-    // prompts use, so it sends their routing too.
+    // The summary request takes the session's turn settings, as its prompts
+    // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
-    const provider_options = turn_config.requestProviderOptions(model_capabilities.resolveProviderOptionsForCapabilities(capabilities, turn_config.effort, turn_config.fast_mode));
+    const settings = &session.turn_settings;
+    const provider_options = turn_config.requestProviderOptions(
+        model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode),
+        settings.gatewayRouting(session.provider),
+    );
 
     var compact_usage: types.Usage = .{};
     defer {
@@ -3012,14 +3012,7 @@ fn buildAgentConfig(
         .provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities,
         .custom_tool_guidance = sections.custom_tool_guidance,
         .agent_step_limit = session.agent_step_limit,
-        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
-        .auto_compact_percent = session.turn_settings.auto_compact_percent,
         .cancel_flag = &session.cancel_flag,
-        .fast_mode = session.turn_settings.fast_mode,
-        .ultrafast_mode = session.turn_settings.ultrafast_mode,
-        .effort = session.turn_settings.effort,
-        .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
-        .first_call_tool_choice = session.turn_settings.first_call_tool_choice,
         .workspace_root = state.workspace_root,
         .access_scope = state.workspace_access.scope(state.workspace_root),
         .enforce_response_language = !state.cfg.minimalKernel(),
@@ -4490,7 +4483,7 @@ fn executeToolCall(
     );
     tool_ctx.session_grants = execution_request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
-    tool_ctx.max_tool_result_bytes = request.max_tool_result_bytes;
+    tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
         tool_runtime.executeHostToolCallAuthorized(tool_ctx, execution_request)
     else
@@ -6493,7 +6486,7 @@ test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be an
         .session_grants = &.{},
         .live_authority = null,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     }));
 }
 
@@ -7942,28 +7935,30 @@ test "a gateway turn's request and tool context carry the session's provider rou
     const sign_in = ToolSignIn{ .api_key = "route-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null };
     const session = &state.active_session.?;
 
-    const gateway_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_config.gateway_routing.order);
-    try std.testing.expect(gateway_config.gateway_routing.strict);
+    // A turn's requests take the routing from the job's settings, which are
+    // the session's (`AgentTurnSettings.gatewayRouting`).
+    const gateway_routing = session.turn_settings.gatewayRouting(session.provider);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_routing.order);
+    try std.testing.expect(gateway_routing.strict);
     const gateway_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), gateway_tools.gatewayRouting().order);
     try std.testing.expect(gateway_tools.gatewayRouting().strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.reviewer_model);
+    try std.testing.expectEqualStrings("openai/test-review-model", gateway_tools.agent_settings.review_model);
 
     // Another provider's requests send no gateway routing, as in the
     // terminal and `fx ask`.
     session.provider = .codex;
-    const codex_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
-    try std.testing.expectEqual(@as(usize, 0), codex_config.gateway_routing.order.len);
-    try std.testing.expect(!codex_config.gateway_routing.strict);
+    const codex_routing = session.turn_settings.gatewayRouting(session.provider);
+    try std.testing.expectEqual(@as(usize, 0), codex_routing.order.len);
+    try std.testing.expect(!codex_routing.strict);
     const codex_tools = ctx.toolContextWithSignIn(sign_in, &.{});
     try std.testing.expectEqual(@as(usize, 0), codex_tools.gatewayRouting().order.len);
     try std.testing.expect(!codex_tools.gatewayRouting().strict);
-    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.reviewer_model);
+    try std.testing.expectEqualStrings("openai/test-review-model", codex_tools.agent_settings.review_model);
     // The context keeps the session's settings, so a subagent on AI Gateway
     // that this turn messages still sends them.
-    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), codex_tools.provider_order);
-    try std.testing.expect(codex_tools.provider_strict);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &slugs), codex_tools.agent_settings.provider_order);
+    try std.testing.expect(codex_tools.agent_settings.provider_strict);
 }
 
 test "a refresh and a tool call share the server's sign-in" {
@@ -9232,7 +9227,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
         .authority = .ordinary,
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes,
+        .agent_settings = .{ .max_tool_result_bytes = session.turn_settings.max_tool_result_bytes },
     });
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{
         .api_key = session.api_key,
@@ -9735,6 +9730,7 @@ test "ACP prompt agent config carries request options from active session" {
         .value = .{ .bytes = 17 },
         .source = .command_line,
     };
+    // The tool context takes them from the session's turn settings.
     state.active_session.?.turn_settings.fast_mode = true;
     state.active_session.?.turn_settings.ultrafast_mode = true;
     state.active_session.?.turn_settings.effort = types.ReasoningEffort.literal("high");
@@ -9746,9 +9742,6 @@ test "ACP prompt agent config carries request options from active session" {
         .custom_tool_guidance = "acp custom tool guidance",
     });
 
-    try std.testing.expect(config.fast_mode);
-    try std.testing.expect(config.ultrafast_mode);
-    try std.testing.expectEqual(types.ReasoningEffort.literal("high"), config.effort);
     try std.testing.expectEqual(@as(usize, 17), config.context_limits.project_instruction_file_bytes.effectiveBytes());
     try std.testing.expectEqual(config_runtime.context_limits.Source.command_line, config.context_limits.project_instruction_file_bytes.source);
     try std.testing.expect(tool_projection_mod.containsName(config.advertised_tool_names, "read_file"));
@@ -9774,7 +9767,7 @@ test "ACP prompt agent config carries request options from active session" {
         try std.testing.expectEqualStrings(state.cfg.gateway_chat_url, live.gateway_chat_url);
     }
     try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
-    try std.testing.expect(tool_ctx.ultrafast_mode);
+    try std.testing.expect(tool_ctx.agent_settings.ultrafast_mode);
 }
 
 test "ACP returns a tool-call write the session refuses to the runtime" {
@@ -10871,7 +10864,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .session_grants = &.{},
         .live_authority = live_auth,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     });
     try std.testing.expectEqual(@as(@TypeOf(read_res.status), .success), read_res.status);
     try std.testing.expectError(error.LiveToolAuthorityUnavailable, executeToolCall(&ctx, .{
@@ -10883,7 +10876,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .session_grants = &.{},
         .live_authority = live_auth,
         .advertised_dynamic_tool_names = &.{},
-        .max_tool_result_bytes = 64 * 1024,
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
 }

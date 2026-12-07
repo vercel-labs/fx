@@ -11,7 +11,11 @@
 //! A sign-out dropped before fx could revoke it for any other reason, past
 //! `max_entries` or `max_record_bytes` or in a record fx could not read, is
 //! counted in the record (`List.dropped`), and the next retry reports the
-//! count once, so its caller can tell the person (`DroppedNotice`).
+//! count, so its caller can tell the person (`DroppedNotice`). The count
+//! stays in the record until that caller says the person was told
+//! (`endDropped`), so an fx that dies first, such as by a closed window's
+//! SIGHUP, leaves it for the next retry (`tests/tla/auth/KeptDropped.tla`
+//! `NeverLost`).
 //!
 //! MCP logins keep theirs the same way, with what their revocation needs
 //! (`mcp_host/kept_sign_outs.zig`), and `fx mcp login` and `fx mcp logout`
@@ -147,6 +151,11 @@ pub const Lease = struct {
     fn mine(source: Source, now_ms: i64) Lease {
         return .{ .pid = processId(), .until_ms = now_ms +| sendBudgetMs(source) };
     }
+
+    /// Whether a live fx, this one included, holds it now.
+    fn live(self: Lease, alloc: Allocator, now_ms: i64) bool {
+        return self.until_ms > now_ms and processAlive(alloc, self.pid);
+    }
 };
 
 /// How long sending one sign-out can take: each of its requests within the
@@ -196,7 +205,7 @@ const Entry = struct {
     /// Whether a live fx, this one included, is sending it now.
     fn beingSent(self: Entry, alloc: Allocator, now_ms: i64) bool {
         const lease = self.lease orelse return false;
-        return lease.until_ms > now_ms and processAlive(alloc, lease.pid);
+        return lease.live(alloc, now_ms);
     }
 
     fn init(alloc: Allocator, saved_at_ms: i64, tokens: Tokens) !Entry {
@@ -222,14 +231,50 @@ const Entry = struct {
     }
 };
 
+/// The part of a record's dropped count that one retry tells the person now,
+/// and the lease of the fx that tells it.
+const Telling = struct {
+    count: u32,
+    lease: Lease,
+};
+
 /// The kept sign-outs of one source, oldest first.
 const List = struct {
     entries: std.ArrayList(Entry) = .empty,
-    /// Sign-outs dropped before fx could revoke them, which no retry has
-    /// reported yet: past `max_entries` or `max_record_bytes`, or in a record
+    /// Sign-outs dropped before fx could revoke them, which nobody told the
+    /// person of yet: past `max_entries` or `max_record_bytes`, or in a record
     /// fx could not read, which counts as one since its count is unknown.
     /// Expired and unusable sign-outs are dropped on purpose and not counted.
     dropped: u32 = 0,
+    /// The part of `dropped` that a retry tells now. Never more than
+    /// `dropped`, so the told end takes out exactly what it held
+    /// (`tests/tla/auth/KeptDropped.tla` `HoldInRecord`).
+    telling: ?Telling = null,
+
+    /// Takes the dropped count for a retry to tell, held with `lease`, and
+    /// returns it: 0 when nothing is dropped, or when another live fx tells
+    /// it now. A hold whose fx died, or whose lease ended, is taken again.
+    fn claimDropped(self: *List, alloc: Allocator, lease: Lease, now_ms: i64) u32 {
+        if (self.dropped == 0) return 0;
+        if (self.telling) |held| if (held.lease.live(alloc, now_ms)) {
+            debug_trace.logf("auth", "dropped kept sign-outs left to the fx that tells them count={d} pid={d}", .{ held.count, held.lease.pid });
+            return 0;
+        };
+        self.telling = .{ .count = self.dropped, .lease = lease };
+        return self.dropped;
+    }
+
+    /// Ends `lease`'s hold on the dropped count, and returns whether the list
+    /// changed. Told takes the held count out; not told leaves it for the next
+    /// retry. A hold that another retry took after `lease` ended stays, and
+    /// that retry tells it too.
+    fn endTelling(self: *List, lease: Lease, end: DroppedEnd) bool {
+        const held = self.telling orelse return false;
+        if (!std.meta.eql(held.lease, lease)) return false;
+        if (end == .told) self.dropped -|= held.count;
+        self.telling = null;
+        return true;
+    }
 
     fn deinit(self: *List, alloc: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(alloc);
@@ -307,7 +352,9 @@ const List = struct {
 
 /// Reads a record that `stringify` wrote. A sign-out whose refresh token came
 /// earlier is skipped, and past `max_entries` the oldest are dropped and
-/// counted. A record without `dropped`, from an older fx, counts none.
+/// counted. A record without `dropped`, from an older fx, counts none, and one
+/// without `telling` has nobody telling it. An older fx that rewrites the
+/// record leaves `telling` out and tells the whole count itself.
 fn parse(alloc: Allocator, bytes: []const u8) !List {
     if (bytes.len > max_record_bytes) return error.InvalidKeptSignOuts;
     // The parse's arena holds the tokens, so every block it gives back is wiped.
@@ -327,6 +374,14 @@ fn parse(alloc: Allocator, bytes: []const u8) !List {
     var list: List = .{};
     errdefer list.deinit(alloc);
     list.dropped = std.math.cast(u32, try integerField(object, "dropped")) orelse return error.InvalidKeptSignOuts;
+    const telling = std.math.cast(u32, try integerField(object, "telling")) orelse return error.InvalidKeptSignOuts;
+    const teller_pid = try integerField(object, "teller_pid");
+    const telling_until_ms = try integerField(object, "telling_until_ms");
+    // A hold is part of the count; more than the count holds all of it.
+    const held_count = @min(telling, list.dropped);
+    if (held_count != 0 and teller_pid != 0) {
+        list.telling = .{ .count = held_count, .lease = .{ .pid = teller_pid, .until_ms = telling_until_ms } };
+    }
     for (entries.array.items) |item| {
         if (item != .object) return error.InvalidKeptSignOuts;
         const saved_at = item.object.get("saved_at_ms") orelse return error.InvalidKeptSignOuts;
@@ -386,6 +441,9 @@ fn stringify(alloc: Allocator, list: List) ![]u8 {
     }
     try out.writer.writeByte(']');
     if (list.dropped != 0) try out.writer.print(",\"dropped\":{d}", .{list.dropped});
+    if (list.telling) |held| {
+        try out.writer.print(",\"telling\":{d},\"teller_pid\":{d},\"telling_until_ms\":{d}", .{ held.count, held.lease.pid, held.lease.until_ms });
+    }
     try out.writer.writeAll("}\n");
     return out.toOwnedSlice();
 }
@@ -706,27 +764,35 @@ pub fn forgetIn(alloc: Allocator, place: Place, refresh_token: []const u8) void 
     };
 }
 
-/// Puts back `count` dropped sign-outs that a retry took from the record but
-/// nobody told the person about, such as when the TUI quit first, so the next
-/// retry tells them.
-pub fn restoreDropped(alloc: Allocator, source: Source, count: u32) void {
-    restoreDroppedIn(alloc, .of(source), count);
+/// Whether the person was told of the dropped sign-outs a retry reported.
+pub const DroppedEnd = enum { told, not_told };
+
+/// Ends the hold that `outcome`'s retry took on the dropped count it
+/// reported. Told takes that count out of the record; not told, such as
+/// when the terminal hung up or the TUI quit first, leaves it for the next
+/// retry, in this fx too. An fx that dies first ends nothing, and its hold
+/// ends with it (`tests/tla/auth/KeptDropped.tla` `NeverLost`). Without a
+/// dropped count, it reads nothing.
+pub fn endDropped(alloc: Allocator, source: Source, outcome: RetryOutcome, end: DroppedEnd) void {
+    endDroppedIn(alloc, .of(source), outcome, end);
 }
 
-/// `restoreDropped`, at `place`.
-pub fn restoreDroppedIn(alloc: Allocator, place: Place, count: u32) void {
-    if (count == 0) return;
-    restoreDroppedAt(alloc, place, count) catch |err| {
-        debug_trace.logf("auth", "dropped kept sign-outs not put back source={t} count={d} err={s}", .{ place.source, count, @errorName(err) });
+/// `endDropped`, at `place`.
+pub fn endDroppedIn(alloc: Allocator, place: Place, outcome: RetryOutcome, end: DroppedEnd) void {
+    const lease = outcome.dropped_lease orelse return;
+    endDroppedAt(alloc, place, lease, end) catch |err| {
+        // The hold stays until this fx exits or its lease ends; then the
+        // next retry tells the count, once more if it was told.
+        debug_trace.logf("auth", "dropped kept sign-outs hold not ended source={t} count={d} end={t} err={s}", .{ place.source, outcome.dropped, end, @errorName(err) });
     };
 }
 
-fn restoreDroppedAt(alloc: Allocator, place: Place, count: u32) !void {
-    var mutation = (try Mutation.begin(place, .create)) orelse return error.KeptSignOutsUnavailable;
+fn endDroppedAt(alloc: Allocator, place: Place, lease: Lease, end: DroppedEnd) !void {
+    var mutation = (try Mutation.begin(place, .existing)) orelse return;
     defer mutation.deinit();
     var list = try mutation.load(alloc);
     defer list.deinit(alloc);
-    list.dropped +|= count;
+    if (!list.endTelling(lease, end) and !mutation.dropped_unreadable) return;
     try mutation.save(alloc, &list);
 }
 
@@ -766,10 +832,13 @@ pub const RetryOutcome = struct {
     revoked: usize = 0,
     /// A revocation failed; it and the ones after it stay kept.
     failed: bool = false,
-    /// Sign-outs dropped before fx could revoke them since a retry last
-    /// reported them (`List.dropped`). The caller tells the person, with
-    /// `DroppedNotice`.
+    /// Sign-outs dropped before fx could revoke them that nobody told the
+    /// person of yet (`List.dropped`). The caller tells the person, with
+    /// `DroppedNotice`, then ends this retry's hold on them with
+    /// `endDropped`.
     dropped: u32 = 0,
+    /// This retry's lease on `dropped` in the record; null when it holds none.
+    dropped_lease: ?Lease = null,
 };
 
 /// What fx tells the person about kept sign-outs it dropped before it could
@@ -799,9 +868,10 @@ pub const DroppedNotice = struct {
 /// still go. It gives back the lease on the ones a failure leaves kept, so
 /// the next retry, also in this fx, sends them again, such as the one
 /// `fx login` runs once it signed in. Runs `before` once, before the first
-/// request. Reports, once,
-/// how many sign-outs were dropped unrevoked since the last retry; a retry
-/// that fails before it saves the record leaves that count for the next one.
+/// request. Reports how many sign-outs were dropped unrevoked that nobody
+/// told the person of, and holds that count in the record until the caller
+/// ends the hold (`endDropped`); a retry at the same time reports none of
+/// it. A retry that fails before it saves the record reports none.
 pub fn retry(alloc: Allocator, source: Source, revoker: Revoker, before: ?oauth.BeforeRevocation) RetryOutcome {
     return retryIn(alloc, .of(source), revoker, before);
 }
@@ -831,18 +901,15 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
             try claimed.entries.append(alloc, try entry.clone(alloc));
             changed = true;
         }
-        // The dropped count moves to this retry, which reports it. Until the
-        // save succeeds, the record still holds it for the next retry.
-        claimed.dropped = list.dropped;
-        list.dropped = 0;
+        // The dropped count stays in the record, held for this retry, so an
+        // fx that dies before its caller tells it leaves it for the next one.
+        claimed.dropped = list.claimDropped(alloc, lease, now_ms);
         if (changed or claimed.dropped != 0) try mutation.save(alloc, &list);
         break :blk claimed;
     };
     defer kept.deinit(alloc);
 
-    // From here on the record no longer holds the dropped count, so every
-    // return carries it.
-    var outcome: RetryOutcome = .{ .dropped = kept.dropped };
+    var outcome: RetryOutcome = .{ .dropped = kept.dropped, .dropped_lease = if (kept.dropped != 0) lease else null };
     if (kept.entries.items.len == 0) return outcome;
     if (before) |notice| notice.run(notice.context);
     // The servers that failed this retry, by `server_url`: each one is likely
@@ -1185,6 +1252,7 @@ test "a sign-out dropped past the limit is reported dropped by the next retry, o
     const first = try retryAt(testing.allocator, place, 100, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 1), first.dropped);
     try testing.expect(first.failed);
+    endDroppedIn(testing.allocator, place, first, .told);
     const second = try retryAt(testing.allocator, place, 101, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 0), second.dropped);
     const kept = try keptTokens(testing.allocator, place);
@@ -1202,6 +1270,9 @@ test "a record fx cannot read is reported as one dropped sign-out, once" {
     const first = try retryAt(testing.allocator, place, 1, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 1), first.dropped);
     try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+    // The count of one stays in a record of its own until the person is told.
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "chatgpt-revocations.json"));
+    endDroppedIn(testing.allocator, place, first, .told);
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "chatgpt-revocations.json"));
     const second = try retryAt(testing.allocator, place, 2, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 0), second.dropped);
@@ -1214,17 +1285,28 @@ test "a record fx cannot read is reported as one dropped sign-out, once" {
     try testing.expectEqual(@as(usize, 1), third.revoked);
 }
 
-test "a record that holds only a dropped count stays until a retry reports it" {
+/// Saves a record at `place` that keeps no sign-out, only `dropped` and the
+/// hold `telling` on it, as an earlier fx left it.
+fn saveDropped(place: Place, dropped: u32, telling: ?Telling) !void {
+    var mutation = (try Mutation.begin(place, .create)).?;
+    defer mutation.deinit();
+    var list: List = .{ .dropped = dropped, .telling = telling };
+    defer list.deinit(testing.allocator);
+    try mutation.save(testing.allocator, &list);
+}
+
+/// The record at `place` as it reads now. The caller frees it with `deinit`.
+fn loadList(place: Place) !List {
+    var mutation = (try Mutation.begin(place, .existing)).?;
+    defer mutation.deinit();
+    return mutation.load(testing.allocator);
+}
+
+test "a record that holds only a dropped count stays until the person is told" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const place = testPlace(&tmp, .grok);
-    {
-        var mutation = (try Mutation.begin(place, .create)).?;
-        defer mutation.deinit();
-        var list: List = .{ .dropped = 2 };
-        defer list.deinit(testing.allocator);
-        try mutation.save(testing.allocator, &list);
-    }
+    try saveDropped(place, 2, null);
     try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "grok-revocations.json"));
     // Forgetting a sign-out that is not kept leaves the count.
     try forgetAt(testing.allocator, place, "absent");
@@ -1234,6 +1316,9 @@ test "a record that holds only a dropped count stays until a retry reports it" {
     defer fake.deinit();
     const outcome = try retryAt(testing.allocator, place, 1, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 2), outcome.dropped);
+    // The retry reported it, but fx could still die before it tells.
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "grok-revocations.json"));
+    endDroppedIn(testing.allocator, place, outcome, .told);
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "grok-revocations.json"));
 }
 
@@ -1307,23 +1392,147 @@ test "the dropped notice says how many, and whose when it names a provider" {
     );
 }
 
-test "dropped sign-outs put back after a retry took them are told by the next retry" {
+test "dropped sign-outs nobody was told of are told by the next retry, in this fx too" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const place = testPlace(&tmp, .codex);
     var fake: FakeRevoker = .{};
     defer fake.deinit();
-    // With no record, the count gets one of its own.
-    restoreDroppedIn(testing.allocator, place, 2);
-    try testing.expect(try place.recordExists());
-    try testing.expectEqual(@as(u32, 2), (try retryAt(testing.allocator, place, 0, fake.revoker(), null)).dropped);
+    try saveDropped(place, 2, null);
+    const missed = try retryAt(testing.allocator, place, 0, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), missed.dropped);
+    endDroppedIn(testing.allocator, place, missed, .not_told);
+    const told = try retryAt(testing.allocator, place, 0, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), told.dropped);
+    endDroppedIn(testing.allocator, place, told, .told);
     try testing.expectEqual(@as(u32, 0), (try retryAt(testing.allocator, place, 0, fake.revoker(), null)).dropped);
-    // Next to a kept sign-out, the count joins it and the sign-out is still sent.
+    try testing.expect(!try place.recordExists());
+
+    // Next to a kept sign-out, the count stays while the sign-out is sent.
     try keepAt(testing.allocator, place, .{ .refresh_token = "kept-refresh" }, 0, null);
-    restoreDroppedIn(testing.allocator, place, 1);
+    {
+        var list = try loadList(place);
+        defer list.deinit(testing.allocator);
+        list.dropped = 1;
+        var mutation = (try Mutation.begin(place, .existing)).?;
+        defer mutation.deinit();
+        try mutation.save(testing.allocator, &list);
+    }
     const outcome = try retryAt(testing.allocator, place, 0, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 1), outcome.dropped);
     try testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try testing.expect(try place.recordExists());
+    endDroppedIn(testing.allocator, place, outcome, .told);
+    try testing.expect(!try place.recordExists());
+}
+
+test "a dropped count whose fx died before it told it is told by the next retry" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .mcp);
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    // No process has this ID: its fx was killed, such as by a closed
+    // window's SIGHUP, while its retry still sent the sign-outs.
+    const gone: i64 = std.math.maxInt(i32);
+    try saveDropped(place, 3, .{ .count = 3, .lease = .{ .pid = gone, .until_ms = 50_000 } });
+    const outcome = try retryAt(testing.allocator, place, 1_000, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 3), outcome.dropped);
+    endDroppedIn(testing.allocator, place, outcome, .told);
+    try testing.expect(!try place.recordExists());
+}
+
+test "a retry leaves the dropped count to a live fx that tells it until its lease ends" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .grok);
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    try saveDropped(place, 2, null);
+    const first = try retryAt(testing.allocator, place, 1_000, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), first.dropped);
+    // Another retry at the same time, in this fx or another, tells nothing.
+    const meanwhile = try retryAt(testing.allocator, place, 1_001, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 0), meanwhile.dropped);
+    try testing.expectEqual(@as(?Lease, null), meanwhile.dropped_lease);
+    // Once the first one's lease ends, a retry takes the count again and tells it too.
+    const late = try retryAt(testing.allocator, place, first.dropped_lease.?.until_ms, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), late.dropped);
+    // The first one's end leaves alone the hold the late one took.
+    endDroppedIn(testing.allocator, place, first, .told);
+    {
+        var list = try loadList(place);
+        defer list.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 2), list.dropped);
+        try testing.expectEqual(late.dropped_lease.?, list.telling.?.lease);
+    }
+    endDroppedIn(testing.allocator, place, late, .told);
+    try testing.expect(!try place.recordExists());
+}
+
+test "a told end takes out only what its retry held, so a drop meanwhile is told next" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .codex);
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    try keepNumbered(place, max_entries + 1);
+    const outcome = try retryAt(testing.allocator, place, 100, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 1), outcome.dropped);
+    // Another fx keeps one more than the limit while this one tells.
+    try keepNumbered(place, max_entries + 1);
+    endDroppedIn(testing.allocator, place, outcome, .told);
+    var list = try loadList(place);
+    defer list.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 1), list.dropped);
+    try testing.expectEqual(@as(?Telling, null), list.telling);
+}
+
+test "a retry with nothing dropped holds nothing" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .codex);
+    var fake: FakeRevoker = .{ .refuse = &.{"kept"} };
+    defer fake.deinit();
+    try keepAt(testing.allocator, place, .{ .refresh_token = "kept" }, 0, null);
+    const outcome = try retryAt(testing.allocator, place, 1, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 0), outcome.dropped);
+    try testing.expectEqual(@as(?Lease, null), outcome.dropped_lease);
+    var list = try loadList(place);
+    defer list.deinit(testing.allocator);
+    try testing.expectEqual(@as(?Telling, null), list.telling);
+}
+
+test "a hold on the dropped count reads back, older records read with none, and a hold past the count holds all of it" {
+    const alloc = testing.allocator;
+    var held: List = .{ .dropped = 3, .telling = .{ .count = 2, .lease = .{ .pid = 7, .until_ms = 9 } } };
+    const text = try stringify(alloc, held);
+    defer secret.zeroAndFree(alloc, text);
+    try testing.expectEqualStrings("{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":2,\"teller_pid\":7,\"telling_until_ms\":9}\n", text);
+    var again = try parse(alloc, text);
+    defer again.deinit(alloc);
+    try testing.expectEqual(held.telling, again.telling);
+    held.deinit(alloc);
+
+    // An older fx wrote no hold, or rewrote the record and left it out.
+    var older = try parse(alloc, "{\"version\":1,\"entries\":[],\"dropped\":3}");
+    defer older.deinit(alloc);
+    try testing.expectEqual(@as(?Telling, null), older.telling);
+    var no_pid = try parse(alloc, "{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":2}");
+    defer no_pid.deinit(alloc);
+    try testing.expectEqual(@as(?Telling, null), no_pid.telling);
+    var past = try parse(alloc, "{\"version\":1,\"entries\":[],\"dropped\":1,\"telling\":5,\"teller_pid\":7,\"telling_until_ms\":9}");
+    defer past.deinit(alloc);
+    try testing.expectEqual(@as(u32, 1), past.telling.?.count);
+    var nothing = try parse(alloc, "{\"version\":1,\"entries\":[],\"telling\":5,\"teller_pid\":7,\"telling_until_ms\":9}");
+    defer nothing.deinit(alloc);
+    try testing.expectEqual(@as(?Telling, null), nothing.telling);
+
+    for ([_][]const u8{ "-1", "4294967296", "1.5", "\"2\"" }) |bad| {
+        var buffer: [96]u8 = undefined;
+        const record = try std.mem.print(&buffer, "{{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":{s},\"teller_pid\":7}}", .{bad});
+        try testing.expectError(error.InvalidKeptSignOuts, parse(alloc, record));
+    }
 }
 
 test "an empty, cut off, other-version, oversized, or shared record is dropped and replaced" {
@@ -1353,8 +1562,12 @@ test "an empty, cut off, other-version, oversized, or shared record is dropped a
     try writeRecord(&tmp, "chatgpt-revocations.json", big, 0o600);
     var fake: FakeRevoker = .{};
     defer fake.deinit();
-    _ = try retryAt(testing.allocator, testPlace(&tmp, .codex), 1, fake.revoker(), null);
+    const outcome = try retryAt(testing.allocator, testPlace(&tmp, .codex), 1, fake.revoker(), null);
     try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+    try testing.expectEqual(@as(u32, 1), outcome.dropped);
+    // Only the count of one stays, until the person is told.
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "chatgpt-revocations.json"));
+    endDroppedIn(testing.allocator, testPlace(&tmp, .codex), outcome, .told);
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "chatgpt-revocations.json"));
 }
 
@@ -1857,8 +2070,12 @@ test "keeping and forgetting a sign-out gives back no block that still holds its
     }
 }
 
+/// The most bytes of an input that `fuzzRecord` reads. A saved input past it
+/// reads as empty.
+const kept_sign_outs_buffer_bytes = 4096;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [kept_sign_outs_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const alloc = testing.allocator;
     var list = parse(alloc, buffer[0..len]) catch |err| switch (err) {
@@ -1875,6 +2092,8 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     defer again.deinit(alloc);
     try testing.expectEqual(list.entries.items.len, again.entries.items.len);
     try testing.expectEqual(list.dropped, again.dropped);
+    try testing.expectEqual(list.telling, again.telling);
+    if (list.telling) |held| try testing.expect(held.count != 0 and held.count <= list.dropped);
     for (list.entries.items, again.entries.items) |want, got| {
         try testing.expectEqual(want.saved_at_ms, got.saved_at_ms);
         inline for (field_names) |name| try testing.expectEqualStrings(@field(want, name), @field(got, name));
@@ -1898,12 +2117,14 @@ test "a kept sign-out record parses or is refused on fuzzed bytes, and what pars
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"r\",\"client_secret\":7}]}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1.5,\"refresh_token\":\"r\"}]}",
             "{\"version\":1,\"entries\":[],\"dropped\":3}",
+            "{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":2,\"teller_pid\":7,\"telling_until_ms\":9}",
+            "{\"version\":1,\"entries\":[],\"dropped\":1,\"telling\":4294967295,\"teller_pid\":-1,\"telling_until_ms\":-9223372036854775808}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"\\u0000\\ud800\"}]}",
             "[1,2,3]",
         }) ++ @import("fuzz_corpus").kept_sign_outs.*),
     });
 }
 
-test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_sign_outs);
+test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").kept_sign_outs, kept_sign_outs_buffer_bytes);
 }

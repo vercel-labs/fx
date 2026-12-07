@@ -298,17 +298,11 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         io_mod.getenv("TERM_PROGRAM"),
     );
     ui_render.setTruecolorSupport(truecolor);
-    // Theme selection: FX_THEME wins over the settings "theme" key; an empty
-    // FX_THEME counts as unset per the codebase convention. light, dark, and
-    // off pin their theme and skip the OSC 11 probe; fx follows the terminal;
-    // any other value names a theme.
-    var configured_theme: ?[]const u8 = state.theme;
-    var theme_origin: themes.Origin = .settings;
-    if (themes.envOverride()) |value| {
-        configured_theme = value;
-        theme_origin = .env;
-    }
-    const theme_value: themes.Value = if (configured_theme) |text| themes.parseValue(text) orelse .fx else .fx;
+    // light, dark, and off pin their theme and skip the OSC 11 probe; fx
+    // follows the terminal; any other value names a theme.
+    const configured_theme = themes.configured(state.theme);
+    const theme_value = configured_theme.value;
+    const theme_origin = configured_theme.origin orelse .settings;
     switch (theme_value) {
         .light, .dark => {
             // Any configured pin locks live theme updates out.
@@ -545,6 +539,16 @@ pub const ShutdownStageTrace = struct {
         return .{ .started_ms = now_ms, .last_ms = now_ms };
     }
 
+    /// Logs that a step that can wait starts, so a stuck exit names its step
+    /// while it waits, not only after it ends.
+    pub fn begin(self: *const ShutdownStageTrace, step: []const u8) void {
+        debug_trace.logf(
+            "shutdown",
+            "stage_begin name={s} total_ms={d}",
+            .{ step, io_mod.milliTimestamp() - self.started_ms },
+        );
+    }
+
     pub fn mark(self: *ShutdownStageTrace, stage: []const u8) void {
         const now_ms = io_mod.milliTimestamp();
         const step_ms = now_ms - self.last_ms;
@@ -663,6 +667,33 @@ test "shutdown stage trace advances monotonically and records stages" {
     try std.testing.expect(trace.last_ms >= trace.started_ms);
     try std.testing.expectEqual(@as(usize, 2), trace.recordedStages().len);
     try std.testing.expectEqualStrings("first", trace.recordedStages()[0].name);
+}
+
+test "shutdown stage trace names a step when it begins and records only finished stages" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("worker_join");
+    switch (io_mod.readRegularFile(alloc, path, 64 * 1024)) {
+        .bytes => |before_end| {
+            defer alloc.free(before_end);
+            try std.testing.expect(std.mem.find(u8, before_end, "[shutdown] stage_begin name=worker_join total_ms=") != null);
+        },
+        else => return error.TestExpectedBytes,
+    }
+    try std.testing.expectEqual(@as(usize, 0), trace.recordedStages().len);
+
+    trace.mark("worker_thread_joined");
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
 }
 
 test "shutdown stage trace bounds recorded stages" {

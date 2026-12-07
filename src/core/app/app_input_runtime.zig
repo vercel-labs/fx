@@ -9042,6 +9042,33 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
+test "app_input_runtime only an effort pick with nothing moved or typed keeps the saved effort" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.7";
+    // The model lists low and high, so the saved xhigh runs at high.
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    const Case = struct { text: []const u8, keys: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\x1b[D\r\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\t\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " high", .keys = "\r\r", .saved = "high" },
+        .{ .text = "/model " ++ model ++ " high ", .keys = "\r", .saved = "high" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\x1b[A\x1b[B\r\r", .saved = "high" },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, true);
+        app.model_completion_values = &.{model};
+        app.agent().effort = types.ReasoningEffort.literal("xhigh");
+        try app.input_runtime.textReplacementState().replace(alloc, case.text);
+        try feedRoutingBytes(&app, case.keys);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(case.saved, app.agent().effort.displayLabel());
+    }
+}
+
 test "app_input_runtime model picker commits a model without options directly" {
     const alloc = std.testing.allocator;
     const completions = [_][]const u8{"openai/gpt-4o"};
@@ -17744,6 +17771,7 @@ const FakeSubmitApp = struct {
     fn deinit(self: *FakeSubmitApp) void {
         if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
         self.agent().submission.pending = null;
+        self.agent().submission.freeHeld(self.alloc);
         self.prompt_history.deinit(self.alloc);
         self.clearPendingImages(&self.main_agent);
         self.agent().pending_images.deinit(self.alloc);
@@ -17846,6 +17874,17 @@ const FakeSubmitApp = struct {
         );
         self.agent().worker.queued_images_alloc = self.alloc;
         self.agent().worker.queued_turn_id = draft.turn_id;
+    }
+
+    pub fn admitHeldPrompt(
+        self: *FakeSubmitApp,
+        _: anytype,
+        draft: *const input_submit_runtime.PendingPromptDraft,
+    ) !void {
+        const prompt_copy = try self.alloc.dupe(u8, draft.prompt);
+        if (self.last_prompt) |old| self.alloc.free(old);
+        self.last_prompt = prompt_copy;
+        self.queue_accept_count += 1;
     }
 
     pub fn enqueuePrompt(self: *FakeSubmitApp, text: []const u8) !bool {
@@ -18440,7 +18479,7 @@ test "app_input_runtime submit during a running turn queues without a blocking c
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
 }
 
-test "app_input_runtime second Enter preserves the newer draft until pending acknowledgement" {
+test "app_input_runtime a second Enter holds the newer prompt behind the first and runs /help while the first waits" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
     defer app.deinit();
@@ -18453,10 +18492,14 @@ test "app_input_runtime second Enter preserves the newer draft until pending ack
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
+    // The composer clears and Up history has the prompt at once; the worker gets it after the first (R3.8).
     try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
-    try std.testing.expectEqualStrings("newer draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
+    try std.testing.expectEqualStrings("newer draft", app.agent().submission.held.items[0].prompt);
     try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.composer_history.count());
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.composer_history.count());
+    try std.testing.expectEqualStrings("newer draft", app.input_runtime.composer_history.entryText(1).?);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(@as(usize, 0), app.command_count);
     try std.testing.expectEqual(@as(usize, 0), app.capture_count);
@@ -18467,9 +18510,92 @@ test "app_input_runtime second Enter preserves the newer draft until pending ack
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
-    try std.testing.expectEqualStrings("/help", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("/help", app.last_command.?);
+    try std.testing.expectEqual(@as(usize, 1), app.command_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
-    try std.testing.expectEqual(@as(usize, 0), app.command_count);
+    try std.testing.expect(app.agent().worker.held);
+}
+
+test "app_input_runtime a prompt sent with the full transcript open while another waits is held, not sent ahead of it" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().worker.hold_available = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "pending first");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    app.shell.full_transcript_active = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "sent from the full transcript");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
+    try std.testing.expectEqualStrings("sent from the full transcript", app.agent().submission.held.items[0].prompt);
+}
+
+test "app_input_runtime images alone sent while a prompt waits for a sign-in are a prompt, not a sign-in retry" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().worker.hold_available = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "pending first");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+
+    try appendOwnedPendingImage(&app, 1, "/tmp/held-image.png");
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
+    try std.testing.expectEqual(input_submit_runtime.PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
+    try std.testing.expectEqualStrings("", app.agent().submission.held.items[0].prompt);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items[0].images.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime an image prompt keeps its snapshot in Up history when a prompt held behind it takes its place" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "first.png");
+    const image_path = try realTmpPath(alloc, &tmp, "first.png");
+    defer alloc.free(image_path);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var app = FakeSubmitApp{ .alloc = alloc, .snapshot_dir = snapshot_dir };
+    defer app.deinit();
+    app.agent().worker.hold_available = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, image_path);
+    app.input_runtime.edit_state.cursor = image_path.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().submission.pending.?.draft.images.len);
+
+    // The held prompt is now the latest history entry, not the image prompt.
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "second");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.composer_history.count());
+
+    try std.testing.expect(input_submit_runtime.SubmitRuntime(FakeSubmitApp).cancelPendingSubmission(&app, (&app).agent()));
+    try std.testing.expectEqualStrings("second", app.agent().submission.pending.?.draft.prompt);
+    try std.testing.expectEqual(@as(usize, 1), try countTestSnapshotFiles(snapshot_dir));
+
+    // Up twice recalls the image prompt with its image.
+    const Completion = input_completion_runtime.CompletionRuntime(FakeSubmitApp);
+    try Completion.navigatePromptHistory(&app, (&app).agent(), -1);
+    try Completion.navigatePromptHistory(&app, (&app).agent(), -1);
+    try std.testing.expectEqualStrings("[Image #2]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 2), try countTestSnapshotFiles(snapshot_dir));
 }
 
 test "app_input_runtime recalls a submitted slash command with history previous" {
@@ -19494,7 +19620,8 @@ test "app_input_runtime terminal pending cleanup preserves image history" {
         }
 
         if (case.session_transition) {
-            PendingRuntime.clearPendingSubmissionForSessionTransition(&app, (&app).agent());
+            // Only a prompt the worker never had leaves no record behind.
+            try std.testing.expectEqual(@as(usize, if (case.queued) 0 else 1), PendingRuntime.clearPendingSubmissionForSessionTransition(&app, (&app).agent()));
             app.input_runtime.inputResetState().resetForSession(alloc);
         } else {
             try std.testing.expect(PendingRuntime.cancelPendingSubmission(&app, (&app).agent()));

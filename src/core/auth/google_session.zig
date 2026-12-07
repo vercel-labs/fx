@@ -1335,8 +1335,12 @@ fn checkParseAllocationFailures(alloc: Allocator) !void {
     record.deinit(alloc);
 }
 
+/// The most bytes of an input that `fuzzRecord` reads. A saved input past it
+/// reads as empty.
+const google_session_parse_buffer_bytes = 8192;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
-    var buffer: [8192]u8 = undefined;
+    var buffer: [google_session_parse_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const alloc = testing.allocator;
 
@@ -1390,6 +1394,6 @@ test "a Google session record parses or is refused on fuzzed bytes, and what par
     });
 }
 
-test "every saved input of the google_session_parse fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_session_parse);
+test "every saved input of the google_session_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_session_parse, google_session_parse_buffer_bytes);
 }

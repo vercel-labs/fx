@@ -642,6 +642,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             var steering = try agent.worker.snapshotSteeringPresentation(app.alloc);
             defer steering.deinit(app.alloc);
+            if (comptime agents.hasAgentField(App, "submission")) try agent.submission.addHeldToSteering(app.alloc, &steering);
             const requested_banner_rows = render_input.steeringBannerRowsForMessages(
                 steering.messages,
                 steering.waits_for_boundary,
@@ -1427,8 +1428,10 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const model = try app.alloc.dupe(u8, query.model);
                     defer app.alloc.free(model);
                     const speed = selectedSpeedCompletion(app, query, query.capabilities) orelse return;
+                    const untouched = app.input_runtime.picker.untouched_effort;
                     try setModelComposerText(app, "/model {s} {s} {s}", .{ model, query.effort.displayLabel(), speed.label });
                     app.input_runtime.picker.speed_highlight = speed.label;
+                    app.input_runtime.picker.untouched_effort = untouched;
                 },
             }
             app.shell.render_requests.request(.footer);
@@ -1496,12 +1499,17 @@ pub fn CompletionRuntime(comptime App: type) type {
                         return true;
                     };
                     const capabilities = pickerCapabilitiesFrom(model, raw);
+                    // Read before the composer changes: a level the person
+                    // moved to or typed is their own.
+                    const untouched = app.input_runtime.picker.effort_highlight == null and isBlank(query.query);
                     if (capabilities.supports_fast_mode) {
                         // The speed column starts on the speed in use.
                         try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.displayLabel() });
+                        if (untouched) app.input_runtime.picker.untouched_effort = effort;
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickedEffort(app, agent, raw, effort), pickerFastMode(app, agent, model), false);
+                        const saved = if (untouched) pickedEffort(app, agent, raw, effort) else effort;
+                        try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, saved, pickerFastMode(app, agent, model), false);
                     }
                     app.shell.render_requests.request(.footer);
                     return true;
@@ -1514,7 +1522,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         return true;
                     };
-                    const saved = pickedEffort(app, agent, capabilities, query.effort);
+                    const saved = if (untouchedEffortPick(app, query)) pickedEffort(app, agent, capabilities, query.effort) else query.effort;
                     app.input_runtime.inputResetState().clearCurrent(app.alloc);
                     try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, capabilities, saved, speed.fast_mode, speed.ultrafast_mode);
                     app.shell.render_requests.request(.footer);
@@ -1674,10 +1682,17 @@ pub fn CompletionRuntime(comptime App: type) type {
             return offered;
         }
 
-        /// The effort a pick of `picked` saves. A pick of the level the model
-        /// runs at for the saved effort keeps the saved effort, so a pick that
-        /// changes nothing keeps a level this model lacks for the models that
-        /// offer it. Any other pick saves `picked`.
+        /// Whether the level the speed column's text holds is the one an
+        /// untouched Enter in the effort column wrote.
+        fn untouchedEffortPick(app: *App, query: picker_state.ModelPickerQuery) bool {
+            const untouched = app.input_runtime.picker.untouched_effort orelse return false;
+            return untouched.eql(query.effort);
+        }
+
+        /// The effort an untouched pick of `picked` saves: the saved effort
+        /// itself when `picked` is the level the model runs at for it, so a
+        /// pick that changes nothing keeps a level this model lacks for the
+        /// models that offer it; else `picked`.
         fn pickedEffort(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities, picked: types.ReasoningEffort) types.ReasoningEffort {
             const wish = pickerTarget(app, agent).effort;
             return if (model_capabilities.effectiveEffort(capabilities, wish).eql(picked)) wish else picked;
@@ -1722,8 +1737,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .fast => {
                     if (query.capabilities.reasoning_efforts.len > 0) {
                         // The speed column starts on the speed in use again.
+                        // An untouched level stays untouched: the column
+                        // starts on it as the level in use.
+                        const untouched = untouchedEffortPick(app, query);
                         try setModelComposerText(app, "/model {s} ", .{model});
-                        app.input_runtime.picker.effort_highlight = query.effort;
+                        if (!untouched) app.input_runtime.picker.effort_highlight = query.effort;
                     } else {
                         try restoreModelPickerModelStage(app, model);
                     }

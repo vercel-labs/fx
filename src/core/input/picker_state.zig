@@ -180,6 +180,10 @@ pub const State = struct {
     /// speed column's highlight to, or null for the speed in use.
     speed_highlight: ?[]const u8 = null,
     model_picker_fast_window_start: usize = 0,
+    /// The level an Enter in the effort column wrote while nothing was moved
+    /// or typed there: the level in use. A pick that still holds it keeps
+    /// the saved effort, which this model may not offer.
+    untouched_effort: ?types.ReasoningEffort = null,
     provider_picker_stage: ProviderPickerStage = .provider,
     provider_picker_pending_provider: std.ArrayList(u8) = .empty,
     provider_picker_pending_method: std.ArrayList(u8) = .empty,
@@ -522,6 +526,7 @@ pub const State = struct {
         self.model_picker_effort_window_start = 0;
         self.speed_highlight = null;
         self.model_picker_fast_window_start = 0;
+        self.untouched_effort = null;
     }
 };
 

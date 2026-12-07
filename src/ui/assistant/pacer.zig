@@ -166,62 +166,61 @@ pub const SgrState = struct {
         if (seq[0] != 0x1b or seq[1] != '[') return;
         if (seq[seq.len - 1] != 'm') return;
         const body = seq[2 .. seq.len - 1];
+        // A private marker, such as `ESC[>4;0m`, makes it no SGR.
+        if (body.len > 0 and body[0] >= '<' and body[0] <= '?') return;
 
-        if (body.len == 0 or std.mem.eql(u8, body, "0")) {
-            self.* = .{};
-            return;
-        }
-
-        // Exact full-body match against the known single-parameter codes the
-        // markdown renderer emits; multi-parameter SGRs (e.g. "1;38;5;245")
-        // count for every attribute and the color they carry.
-        if (std.mem.eql(u8, body, "1")) self.bold = true else if (std.mem.eql(u8, body, "2")) self.dim = true else if (std.mem.eql(u8, body, "3")) self.italic = true else if (std.mem.eql(u8, body, "4")) self.underline = true else if (std.mem.eql(u8, body, "9")) self.strike = true else if (std.mem.eql(u8, body, "22")) {
-            self.bold = false;
-            self.dim = false;
-        } else if (std.mem.eql(u8, body, "23")) self.italic = false else if (std.mem.eql(u8, body, "24")) self.underline = false else if (std.mem.eql(u8, body, "29")) self.strike = false else if (std.mem.eql(u8, body, "39")) {
-            self.fg = .none;
-        } else {
-            // Multi-parameter SGRs (e.g. "1;38;5;245") apply each attribute
-            // they carry; color-spec parameters are not attributes.
-            if (std.mem.findScalar(u8, body, ';') != null) {
-                var params = std.mem.splitScalar(u8, body, ';');
-                while (params.next()) |param| {
-                    if (std.mem.eql(u8, param, "38") or std.mem.eql(u8, param, "48")) {
-                        // Skip the color space and value parameters so their
-                        // digits are not mistaken for attributes.
-                        if (params.next()) |space| {
-                            const skip: usize = if (std.mem.eql(u8, space, "2")) 3 else 1;
-                            for (0..skip) |_| _ = params.next();
-                        }
-                        continue;
-                    }
-                    if (std.mem.eql(u8, param, "1")) self.bold = true else if (std.mem.eql(u8, param, "2")) self.dim = true else if (std.mem.eql(u8, param, "3")) self.italic = true else if (std.mem.eql(u8, param, "4")) self.underline = true else if (std.mem.eql(u8, param, "9")) self.strike = true;
+        // Each parameter in order, by its value, as a terminal reads it: 0
+        // or an empty one resets, so `ESC[00m` and `ESC[;m` do, and an off
+        // code turns its style off in a multi-parameter SGR too, such as the
+        // 22 of `ESC[22;39m`. A color's parameters are not attributes.
+        var sets_fg = false;
+        var params = std.mem.splitScalar(u8, body, ';');
+        while (params.next()) |param| {
+            if (std.mem.eql(u8, param, "38") or std.mem.eql(u8, param, "48") or std.mem.eql(u8, param, "58")) {
+                if (param[0] == '3') sets_fg = true;
+                if (params.next()) |space| {
+                    const skip: usize = if (std.mem.eql(u8, space, "2")) 3 else 1;
+                    for (0..skip) |_| _ = params.next();
                 }
+                continue;
             }
-            if (hasForegroundColor(body)) {
-                if (std.mem.eql(u8, seq, shared_theme.current().inline_code_open)) {
-                    self.fg = .inline_code;
-                } else if (std.mem.eql(u8, seq, shared_theme.current().link_style)) {
-                    self.fg = .link;
-                } else if (seq.len <= self.fg_buf.len) {
-                    @memcpy(self.fg_buf[0..seq.len], seq);
-                    self.fg_len = @intCast(seq.len);
-                    self.fg = .other;
-                }
+            const value = if (param.len == 0) 0 else std.fmt.parseInt(u16, param, 10) catch continue;
+            switch (value) {
+                0 => {
+                    self.* = .{};
+                    sets_fg = false;
+                },
+                1 => self.bold = true,
+                2 => self.dim = true,
+                3 => self.italic = true,
+                4 => self.underline = true,
+                9 => self.strike = true,
+                22 => {
+                    self.bold = false;
+                    self.dim = false;
+                },
+                23 => self.italic = false,
+                24 => self.underline = false,
+                29 => self.strike = false,
+                30...37, 90...97 => sets_fg = true,
+                39 => {
+                    self.fg = .none;
+                    sets_fg = false;
+                },
+                else => {},
             }
         }
-    }
-
-    /// True when the SGR body sets a foreground color (a 38-prefixed extended
-    /// color or a basic 30-37/90-97), including combined forms like 1;38;5;245.
-    fn hasForegroundColor(body: []const u8) bool {
-        var it = std.mem.splitScalar(u8, body, ';');
-        while (it.next()) |param| {
-            if (std.mem.eql(u8, param, "38")) return true;
-            const value = std.fmt.parseInt(u8, param, 10) catch continue;
-            if ((value >= 30 and value <= 37) or (value >= 90 and value <= 97)) return true;
+        if (sets_fg) {
+            if (std.mem.eql(u8, seq, shared_theme.current().inline_code_open)) {
+                self.fg = .inline_code;
+            } else if (std.mem.eql(u8, seq, shared_theme.current().link_style)) {
+                self.fg = .link;
+            } else if (seq.len <= self.fg_buf.len) {
+                @memcpy(self.fg_buf[0..seq.len], seq);
+                self.fg_len = @intCast(seq.len);
+                self.fg = .other;
+            }
         }
-        return false;
     }
 
     /// Serialize open codes for the currently-active attributes into `buf`.
@@ -1876,6 +1875,35 @@ test "sgr state clears after closing code" {
     try pacer.enqueue(alloc, "\x1b[1mA\x1b[22mB");
     try pacer.tick(alloc, 0, cap.callbacks());
     try std.testing.expect(!pacer.sgr.bold);
+}
+
+test "sgr state reads each parameter by its value, as a terminal does" {
+    // From #4802's ship gate: an off code in a multi-parameter SGR, and a
+    // reset with a leading zero, left the style on, so a wrapped tool
+    // status row opened again a style its text had ended.
+    const Case = struct { opens: []const u8, then: []const u8, bold: bool, italic: bool = false, underline: bool = false, fg: bool = false };
+    for ([_]Case{
+        .{ .opens = "\x1b[1;38;5;1m", .then = "\x1b[22;39m", .bold = false },
+        .{ .opens = "\x1b[1m", .then = "\x1b[1;22m", .bold = false },
+        .{ .opens = "\x1b[4;1m", .then = "\x1b[24;39m", .bold = true },
+        .{ .opens = "\x1b[1;3m", .then = "\x1b[00m", .bold = false },
+        .{ .opens = "\x1b[1;3m", .then = "\x1b[0;3m", .bold = false, .italic = true },
+        .{ .opens = "\x1b[1m", .then = "\x1b[;4m", .bold = false, .underline = true },
+        // A color's parameters are not attributes, and a private marker
+        // makes no SGR.
+        .{ .opens = "", .then = "\x1b[38;5;1;1m", .bold = true, .fg = true },
+        .{ .opens = "", .then = "\x1b[48;2;1;3;4m", .bold = false },
+        .{ .opens = "\x1b[1m", .then = "\x1b[>4;0m", .bold = true },
+    }) |case| {
+        errdefer std.debug.print("opens {s} then {s}\n", .{ case.opens[@min(1, case.opens.len)..], case.then[1..] });
+        var sgr: SgrState = .{};
+        if (case.opens.len > 0) sgr.apply(case.opens);
+        sgr.apply(case.then);
+        try std.testing.expectEqual(case.bold, sgr.bold);
+        try std.testing.expectEqual(case.italic, sgr.italic);
+        try std.testing.expectEqual(case.underline, sgr.underline);
+        try std.testing.expectEqual(case.fg, sgr.fg != .none);
+    }
 }
 
 test "tick on empty pacer without deferred finish is a no-op" {
