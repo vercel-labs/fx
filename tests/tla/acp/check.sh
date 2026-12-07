@@ -407,6 +407,8 @@ AcpCatalogLoad AcpCatalogLoad-witness-load-after-cancel WitnessLoadAfterCancel
 AcpCatalogLoad AcpCatalogLoad-joiner-fetches-inline AtMostOneFetch
 AcpCatalogLoad AcpCatalogLoad-joiner-fetches-inline-others -
 AcpCatalogLoad AcpCatalogLoad-witness-inline-joiner WitnessInlineJoiner
+AcpCatalogLoad AcpCatalogLoad-any-list-answers NoEarlyCold
+AcpCatalogLoad AcpCatalogLoad-any-list-answers-others -
 MCAcpTuiClient MCAcpTuiClient -
 MCAcpTuiClient AcpTuiClient-protocol -
 MCAcpTuiClient AcpTuiClientToday SameMessages

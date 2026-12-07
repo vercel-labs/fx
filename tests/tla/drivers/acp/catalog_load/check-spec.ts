@@ -80,6 +80,12 @@ const BUGS: Bug[] = [
     expect: "NoInheritedCancel",
   },
   {
+    id: "any-list-answers",
+    note: "X199: a request answers at once from a load in flight when the catalog holds any list, even another key's (the Planted value)",
+    constants: { reports: true, planted: "any-list-answers" },
+    expect: "NoEarlyCold",
+  },
+  {
     id: "joiner-fetches-inline",
     note: "X198: a request that joined a load whose thread did not start fetches it too (the Planted value)",
     constants: { reports: true, planted: "joiner-fetches-inline" },

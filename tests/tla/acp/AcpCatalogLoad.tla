@@ -29,7 +29,9 @@
 (*   waits for it anyway.                                                  *)
 (* - NoEarlyCold: a cold load (no list for the key yet) is joined by every  *)
 (*   request that needs it, so no request answers from another list while  *)
-(*   the cold load runs. Planted: cold-answers-at-once answers at once.     *)
+(*   the cold load runs. Planted: cold-answers-at-once answers at once;    *)
+(*   any-list-answers answers at once when the catalog holds any list,     *)
+(*   even another key's (X199).                                            *)
 (* - WitnessJoinerWaits: a joiner waits with no lock held (must be violated, *)
 (*   so the joining is reached).                                           *)
 (* - WitnessOverlap: a second request answers while another's load is in   *)
@@ -73,7 +75,7 @@ CONSTANTS
     SpawnFails, \* TRUE: a load's thread may fail to start, so its starter fetches it
     Planted     \* "none", "wait-under-lock", "install-stale", "switch-under-lock",
                 \* "refresh-waits", "cold-answers-at-once", "keep-cancelled-load",
-                \* or "joiner-fetches-inline"
+                \* "joiner-fetches-inline", or "any-list-answers"
 
 None == "none"
 Kept == "kept"   \* own[s] = Kept: the request waits on the load kept for the next call
@@ -174,6 +176,7 @@ BeginWith(s, th) ==
     /\ cHold = None
     /\ IF (Planted /= "refresh-waits" /\ Refreshing(s))
           \/ (Planted = "cold-answers-at-once" /\ ColdLoading(s))
+          \/ (Planted = "any-list-answers" /\ installed # None /\ (Joinable(s) # {} \/ KeptJoinable(s)))
        THEN /\ sphase' = [sphase EXCEPT ![s] = "answered"]
             /\ shold' = [shold EXCEPT ![s] = FALSE]
             /\ earlyCold' = (earlyCold \/ ColdLoading(s))
