@@ -1545,7 +1545,7 @@ describe("@ file picker", () => {
   );
 
   tmuxTest(
-    "shows a 50k result and releases zero-match Enter after dismissal",
+    "shows a 50k result, brings a zero-match list back on the next edit, and releases Enter after dismissal",
     async () => {
       const current = createFixture("fx-file-picker-repaint-");
       for (let index = 0; index < 50_000; index += 1) {
@@ -1576,7 +1576,15 @@ describe("@ file picker", () => {
           !pane.includes("no matching files"),
         TIMEOUT,
       );
+      // The next edit shows the list again, and Esc hides it again.
       await active.sendLiteral("x");
+      await active.waitForPane(
+        (pane) =>
+          pane.includes("@not_present_anywherex") &&
+          pane.includes("no matching files"),
+        TIMEOUT,
+      );
+      await active.sendKeys("Escape");
       await active.waitForPane(
         (pane) =>
           pane.includes("@not_present_anywherex") &&
