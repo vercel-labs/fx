@@ -110,7 +110,12 @@ const Posted = union(enum) {
             .session => |s| gpa.free(s.id),
             .ended => |e| if (e.challenge) |c| gpa.free(c),
             .fetched => |f| {
-                if (f.body) |b| gpa.free(b);
+                // A fetch's answer can be the tokens themselves, or a
+                // refusal that quotes the credential it refused.
+                if (f.body) |b| {
+                    std.crypto.secureZero(u8, b);
+                    gpa.free(b);
+                }
                 if (f.location) |l| gpa.free(l);
                 if (f.media) |m| gpa.free(m);
                 if (f.challenge) |c| gpa.free(c);
@@ -142,6 +147,10 @@ const Slot = struct {
 pub const Client = struct {
     io: Io,
     gpa: std.mem.Allocator,
+    /// `gpa` for memory that can hold the server's credential: each
+    /// request's copies, the `std.http` connections that send and read it,
+    /// and a fetch's answer.
+    wiping: Wiping,
     options: Options,
     uri: std.Uri,
     http: std.http.Client,
@@ -170,20 +179,22 @@ pub const Client = struct {
     /// `options.url` must outlive the client.
     pub fn init(c: *Client, io: Io, gpa: std.mem.Allocator, options: Options) Error!void {
         const slots = try gpa.alloc(Slot, options.max_in_flight + waiting_room);
-        for (slots) |*s| s.* = .{ .arena = .init(gpa) };
         c.* = .{
             .io = io,
             .gpa = gpa,
+            .wiping = .{ .child = gpa },
             .options = options,
             .uri = parseUrl(options.url) catch {
                 gpa.free(slots);
                 return error.InvalidUrl;
             },
-            .http = .{ .allocator = gpa, .io = io, .http_proxy = options.proxy.http, .https_proxy = options.proxy.https },
+            .http = .{ .allocator = undefined, .io = io, .http_proxy = options.proxy.http, .https_proxy = options.proxy.https },
             .queue = undefined,
             .slots = slots,
             .budget = .{ .max = options.max_message },
         };
+        c.http.allocator = c.wiping.allocator();
+        for (slots) |*s| s.* = .{ .arena = .init(c.wiping.allocator()) };
         c.queue = .init(&c.queue_buffer);
         c.own.init(io);
     }
@@ -683,7 +694,7 @@ pub const Client = struct {
         // The head's bytes don't outlive reading the body.
         if (response.head.content_type) |media| got.media = c.gpa.dupe(u8, media) catch null;
         var transfer: [64]u8 = undefined;
-        got.body = response.reader(&transfer).allocRemaining(c.gpa, .limited(1 << 20)) catch |err| {
+        got.body = response.reader(&transfer).allocRemaining(c.wiping.allocator(), .limited(1 << 20)) catch |err| {
             if (err == error.ReadFailed and req.connection != null and connectionCanceled(req.connection.?)) return error.Canceled;
             return got;
         };
@@ -770,6 +781,42 @@ test {
     // conformance suite; this makes sure every declaration compiles.
     std.testing.refAllDecls(Client);
 }
+
+/// An allocator that wipes every block before it gives it back to `child`.
+/// `resize` and `remap` succeed only for growth in place, so a block that
+/// has to move or shrink is copied by its caller and the old one freed, and
+/// so wiped, never handed to a realloc that frees it as it is. Blocks come
+/// straight from `child`, so one may be freed through `child` once wiped.
+/// The engine imports only `std`, so it keeps this one of its own.
+const Wiping = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(w: *Wiping) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Wiping = @ptrCast(@alignCast(ctx));
+        return w.child.rawAlloc(len, a, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const w: *Wiping = @ptrCast(@alignCast(ctx));
+        // A shrink would give its tail back unwiped.
+        if (new_len < memory.len) return false;
+        return w.child.rawResize(memory, a, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, memory, a, new_len, ra)) memory.ptr else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const w: *Wiping = @ptrCast(@alignCast(ctx));
+        std.crypto.secureZero(u8, @volatileCast(memory));
+        w.child.rawFree(memory, a, ra);
+    }
+};
 
 /// Ends `req`, closing its connection when it sent a body and its answer was
 /// never read. `std.http` reads such an answer to its end to keep the
@@ -1094,6 +1141,86 @@ test "an error status whose JSON body is no JSON-RPC message stays an http_failu
         .timeout => return error.TestTimeout,
         else => {},
     };
+}
+
+/// `testing.allocator` that looks at each block as it is given back and
+/// counts the ones that still hold `needle`. It never resizes or remaps, so
+/// every growth gives back a block for it to look at, as a realloc that
+/// moves does.
+const ReleaseScan = struct {
+    needle: []const u8,
+    released: std.atomic.Value(usize) = .init(0),
+    holding: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(s: *ReleaseScan) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(_: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return testing.allocator.rawAlloc(len, a, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *ReleaseScan = @ptrCast(@alignCast(ctx));
+        _ = s.released.fetchAdd(1, .monotonic);
+        if (std.mem.find(u8, memory, s.needle) != null) _ = s.holding.fetchAdd(1, .monotonic);
+        testing.allocator.rawFree(memory, a, ra);
+    }
+
+    fn expectWiped(s: *const ReleaseScan) !void {
+        try testing.expect(s.released.load(.monotonic) > 0);
+        try testing.expectEqual(@as(usize, 0), s.holding.load(.monotonic));
+    }
+};
+
+/// Reads one request on `server`, head and body, answers it with `status`
+/// and `body` as JSON, and closes.
+fn serveRead(server: *Io.net.Server, status: []const u8, body: []const u8) !void {
+    const stream = try server.accept(testing.io);
+    defer stream.close(testing.io);
+    var in: [4096]u8 = undefined;
+    var r = stream.reader(testing.io, &in);
+    try readRequest(&r.interface);
+    var out: [1024]u8 = undefined;
+    var w = stream.writer(testing.io, &out);
+    try w.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{ status, body.len });
+    try w.interface.writeAll(body);
+    try w.interface.flush();
+}
+
+test "a fetch that sends a credential gives back wiped every block that held it, its answer that quotes it too" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const token = "SECRET_MARK-mcp-token";
+    // Long enough that the answer grows through several blocks as it is read.
+    const pad: [6000]u8 = @splat('x');
+    const answer = "{\"error\":\"invalid_grant\",\"error_description\":\"" ++ token ++ " was refused\",\"pad\":\"" ++ pad ++ "\"}";
+    var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var serving = try testing.io.concurrent(serveRead, .{ &server, "400 Bad Request", answer });
+    defer serving.cancel(testing.io) catch {};
+    var url: [64]u8 = undefined;
+    const token_url = try std.mem.print(&url, "http://127.0.0.1:{d}/token", .{server.socket.address.getPort()});
+    var scan: ReleaseScan = .{ .needle = token };
+    {
+        var c: Client = undefined;
+        try c.init(testing.io, scan.allocator(), .{ .url = token_url });
+        defer c.deinit();
+        try c.fetch(1, .post, token_url, "grant_type=refresh_token&refresh_token=" ++ token, "application/x-www-form-urlencoded", &.{
+            .{ .name = "authorization", .value = "Bearer " ++ token },
+        });
+        while (true) switch (try c.next(test_wait_ms)) {
+            .fetched => |f| {
+                try testing.expectEqual(@as(u16, 400), f.status);
+                try testing.expectEqualStrings(answer, f.body);
+                break;
+            },
+            .timeout => return error.TestTimeout,
+            else => {},
+        };
+    }
+    try scan.expectWiped();
 }
 
 /// Answers one request on `server` with a 202 that has no length, then holds
