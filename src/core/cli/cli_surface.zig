@@ -5682,6 +5682,7 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
+        error.InvalidThemeArgs,
         error.InvalidSlackArguments,
         => "invalid arguments",
         error.UnknownConfigSetting => "unknown setting",
@@ -6060,9 +6061,28 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const text = try cli_theme.render(arena_state.allocator(), opts, startup.theme);
+    const text = try cli_theme.render(arena_state.allocator(), opts, startup.theme, themeSettingOrigin(alloc));
     try writeFormattedOutput(deps, text, opts.format);
     return .handled_success;
+}
+
+/// Where settings.json sets `theme`, as `fx config get theme` reads it: the
+/// workspace's override when it has one, or else the top level.
+fn themeSettingOrigin(alloc: Allocator) cli_theme.SettingOrigin {
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return .global;
+    defer alloc.free(workspace_root);
+    var paths = config_runtime.discoverPaths(alloc, workspace_root) catch return .global;
+    defer paths.deinit(alloc);
+    var failed_file: ?[]const u8 = null;
+    var loaded = cli_config.load(alloc, paths, workspace_root, .all, &failed_file) catch return .global;
+    defer loaded.deinit(alloc);
+    var origin: cli_theme.SettingOrigin = .global;
+    for (loaded.entries.items) |entry| {
+        if (!std.mem.eql(u8, entry.key, "theme")) continue;
+        if (entry.origin == .workspace) origin = .workspace;
+        if (entry.origin == .global) origin = .global;
+    }
+    return origin;
 }
 
 fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Options) !RunResult {

@@ -28,6 +28,9 @@ pub const Clash = catalog.Clash;
 pub const Dirs = catalog.Dirs;
 pub const Live = catalog.Live;
 pub const describe = catalog.describe;
+pub const menuOrder = catalog.menuOrder;
+pub const isCurrent = catalog.isCurrent;
+pub const max_files_per_folder = catalog.max_files_per_folder;
 
 /// Lists the themes in `dirs` now, as `scanProfile` does for other folders.
 pub fn scanIn(gpa: std.mem.Allocator, dirs: Dirs) !Catalog {
@@ -170,33 +173,32 @@ pub fn envValue() ?[]const u8 {
     return if (text.len > 0) text else null;
 }
 
-/// How fx knows which mode's colors it shows.
+/// How fx knows whether the terminal is light or dark.
 pub const ModeFrom = enum {
-    /// The theme value is `light` or `dark`.
+    /// The theme value is `light` or `dark`, which fixes the mode.
     pin,
     /// `COLORFGBG` names the terminal's background.
     colorfgbg,
-    /// Nothing says, so fx shows dark colors, as it does at startup when the
-    /// terminal does not answer.
-    assumed,
 };
 
+/// Whether the terminal is light or dark, and how fx knows.
 pub const Mode = struct {
     light: bool,
     from: ModeFrom,
-
-    pub fn text(self: Mode) []const u8 {
-        return if (self.light) "light" else "dark";
-    }
 };
 
-/// The mode of the colors fx shows for `value` on a terminal whose mode is
-/// `terminal`, or null when that is not known.
-pub fn shownMode(value: Value, terminal: ?Mode) Mode {
+pub fn modeText(light: bool) []const u8 {
+    return if (light) "light" else "dark";
+}
+
+/// The mode fx takes the terminal to be in for `value`: the one `light` or
+/// `dark` fixes, or else `detected`. Null when nothing says; fx then shows
+/// dark colors, as it does at startup when the terminal does not answer.
+pub fn terminalMode(value: Value, detected: ?Mode) ?Mode {
     return switch (value) {
         .light => .{ .light = true, .from = .pin },
         .dark => .{ .light = false, .from = .pin },
-        .off, .fx, .named => terminal orelse .{ .light = false, .from = .assumed },
+        .off, .fx, .named => detected,
     };
 }
 
@@ -208,8 +210,8 @@ pub fn terminalModeFromEnv() ?Mode {
 
 /// Writes why fx shows its own colors for `name` on a terminal in `mode`,
 /// when the theme has no file for that mode.
-pub fn writeOtherModeNotice(writer: *std.Io.Writer, name: []const u8, mode: Mode) std.Io.Writer.Error!void {
-    try writer.print("{f} has no {s} theme, so fx uses its own colors", .{ text_utils.terminalSafe(name), mode.text() });
+pub fn writeOtherModeNotice(writer: *std.Io.Writer, name: []const u8, light: bool) std.Io.Writer.Error!void {
+    try writer.print("{f} has no {s} theme, so fx uses its own colors", .{ text_utils.terminalSafe(name), modeText(light) });
 }
 
 /// Writes why fx does not show the theme `origin` names, with how to fix

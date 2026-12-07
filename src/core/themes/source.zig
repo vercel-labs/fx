@@ -554,7 +554,9 @@ fn readThemeFile(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return .{ .broken = .unreadable };
     if (stat.size > shared_theme.max_theme_bytes) return .{ .broken = .too_large };
-    const bytes = io_mod.readFileToEnd(alloc, &file, shared_theme.max_theme_bytes) catch |err| return switch (err) {
+    // `readFileToEnd` refuses a file of exactly its limit, and a theme of
+    // exactly `max_theme_bytes` is allowed.
+    const bytes = io_mod.readFileToEnd(alloc, &file, shared_theme.max_theme_bytes + 1) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => .{ .broken = .too_large },
         else => .{ .broken = .unreadable },
@@ -807,6 +809,10 @@ test "a theme file that does not load says why, and never falls through to a the
     const big = try arena.alloc(u8, shared_theme.max_theme_bytes + 1);
     @memset(big, ' ');
     try tmp.dir.writeFile(io, .{ .sub_path = "themes/big.json", .data = big });
+    // A theme of exactly the limit loads.
+    const edge = big[0..shared_theme.max_theme_bytes];
+    @memcpy(edge[0..theme_json.len], theme_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/edge.json", .data = edge });
     try tmp.dir.symLink(io, "kept.json", "themes/linked.json", .{});
     try tmp.dir.symLink(io, "loop-b.json", "themes/loop-a.json", .{});
     try tmp.dir.symLink(io, "loop-a.json", "themes/loop-b.json", .{});
@@ -817,6 +823,7 @@ test "a theme file that does not load says why, and never falls through to a the
         .{ .name = "half", .problem = .not_json },
         .{ .name = "list", .problem = .not_a_theme },
         .{ .name = "big", .problem = .too_large },
+        .{ .name = "edge", .problem = null },
         .{ .name = "folder", .problem = .not_a_file },
         .{ .name = "loop-a", .problem = .not_a_file },
         .{ .name = "dangling", .problem = .dangling_link },
