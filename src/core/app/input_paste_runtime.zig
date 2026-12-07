@@ -896,10 +896,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 structured_start,
                 structured_start + stage.replacement.items.len,
             );
-            if (image_count > 0) {
-                app.input_runtime.picker.clearModelPickerFlow();
-                app.input_runtime.picker.resetFilePickerIndex();
-            }
+            if (image_count > 0) app.input_runtime.picker.resetFilePickerIndex();
         }
 
         fn reportImageTooLarge(app: *App) !void {

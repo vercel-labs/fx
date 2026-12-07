@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { bunSpawnFx } from "./fx-spawn";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
@@ -763,9 +764,9 @@ async function setupTwoFolders() {
     FX_AUTO_UPGRADE: "0",
     FX_PERMISSION_MODE: "full-access",
   };
-  const created = Bun.spawn([FX_BIN, "ask", "--json", "FOLDER_START"], {
+  const created = bunSpawnFx(["ask", "--json", "FOLDER_START"], {
     cwd: first,
-    env: fxChildEnv(env) as Record<string, string>,
+    env: fxChildEnv(env),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -778,9 +779,9 @@ async function setupTwoFolders() {
 
 /// The folder each saved session works in, as `fx sessions --all --json` lists it.
 async function sessionFolders(fixture: Awaited<ReturnType<typeof setupTwoFolders>>): Promise<string[][]> {
-  const listed = Bun.spawn([FX_BIN, "sessions", "--all", "--json"], {
+  const listed = bunSpawnFx(["sessions", "--all", "--json"], {
     cwd: fixture.other,
-    env: fxChildEnv(fixture.env) as Record<string, string>,
+    env: fxChildEnv(fixture.env),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -860,6 +861,16 @@ test.skipIf(!tmuxAvailable())(
         const text = stripAnsi(pane);
         return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume") && text.includes("FOLDER_START");
       }, TIMEOUT);
+      // Tab changes the scope, which goes back to the list too.
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("[Current workspace]");
+      }, TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("[All workspaces]") && stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
 
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);

@@ -191,6 +191,22 @@ fn modelPickerStageForTest(app_ref: anytype) picker_state.ModelPickerStage {
     return query.stage;
 }
 
+/// The `/model` column the composer text is in, as the footer draws it.
+fn modelColumnForTest(app: *RoutingFakeApp) input_completion_runtime.CompletionRuntime(RoutingFakeApp).ModelColumn {
+    const Columns = struct {
+        var buf: [32][]const u8 = undefined;
+    };
+    const query = modelPickerQueryForTest(app).?;
+    return input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelColumn(app, query.query, &Columns.buf);
+}
+
+/// The speed the open `/model` speed column highlights.
+fn speedHighlightForTest(app: *RoutingFakeApp) []const u8 {
+    const query = modelPickerQueryForTest(app).?;
+    const column = input_completion_runtime.CompletionRuntime(RoutingFakeApp).speedColumn(app, query, query.capabilities);
+    return column.labels[column.index];
+}
+
 /// The model an open `/model` effort or speed column picked in the text, or "".
 fn pendingModelForTest(app_ref: anytype) []const u8 {
     const query = modelPickerQueryForTest(app_ref) orelse return "";
@@ -2649,10 +2665,11 @@ pub fn Runtime(comptime App: type) type {
                 session_rt.answerFolderQuestion(app, agent, chosen);
                 return true;
             }
-            // Ctrl+V reads the clipboard into the search, Tab completes, and
-            // Ctrl+J and Ctrl+K move the list behind the question.
+            // Ctrl+V reads the clipboard into the search, and Ctrl+J and
+            // Ctrl+K move the list behind the question. Tab changes the
+            // scope, which goes back to the list, as Shift+Tab does.
             switch (byte) {
-                ctrl_v_byte, '\t', 10, 11 => {},
+                ctrl_v_byte, 10, 11 => {},
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "folder_question");
@@ -7905,7 +7922,6 @@ test "model picker spaces do not commit before enter" {
         alloc,
         "/model anthropic/claude-sonnet-4.6 auto",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
     try std.testing.expect(
         !try Runtime(RoutingFakeApp).advanceModelPickerOnSpace(&app, (&app).agent()),
@@ -7927,7 +7943,6 @@ test "model picker space from effort reads the picked model's capabilities once"
         alloc,
         "/model anthropic/claude-sonnet-4.6 high",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.capability_reads = 0;
 
     // The model has no speed stage, so the space does not open one.
@@ -7946,7 +7961,6 @@ test "model picker submit from effort reads the picked model's capabilities once
         alloc,
         "/model anthropic/claude-sonnet-4.6 high",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.capability_reads = 0;
 
     try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
@@ -7964,7 +7978,6 @@ test "model picker submit from speed reads the picked model's capabilities once"
         alloc,
         "/model anthropic/claude-opus-4.7 auto ",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.capability_reads = 0;
 
     try std.testing.expect(try input_completion_runtime.CompletionRuntime(RoutingFakeApp).submitModelPicker(&app, (&app).agent()));
@@ -8047,7 +8060,6 @@ test "model picker enter commits normal speed from the speed stage" {
         alloc,
         "/model anthropic/claude-opus-4.7 auto ",
     );
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
@@ -8081,7 +8093,6 @@ test "active stream Enter commits a complete model choice for the next turn" {
     app.setGatewayControls(model, &efforts, false);
 
     try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " auto");
-    app.input_runtime.picker.beginModelPickerColumns(0, false, false);
     app.agent().stream.active = true;
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
@@ -8221,11 +8232,11 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    const columns = input_completion_runtime.CompletionRuntime(RoutingFakeApp);
     var projected: [32][]const u8 = undefined;
-    const projected_count = input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerCompletions(&app, "", &projected);
-    const projected_index = input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerIndex(&app, projected[0..projected_count]);
-    try std.testing.expectEqual(@as(usize, 6), projected_index);
-    try std.testing.expectEqual(@as(usize, 1), input_completion_runtime.CompletionRuntime(RoutingFakeApp).modelPickerWindowStart(&app, projected_count, projected_index));
+    const model_column = columns.modelColumn(&app, "", &projected);
+    try std.testing.expectEqual(@as(usize, 6), model_column.index);
+    try std.testing.expectEqual(@as(usize, 1), model_column.window_start);
     try std.testing.expectEqualStrings(current_model, app.selected_model.items);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
     try std.testing.expect(!app.fast_mode);
@@ -8236,13 +8247,12 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
 
     try std.testing.expectEqual(ModelPickerStage.effort, modelPickerStageForTest(&app));
     try std.testing.expectEqualStrings(current_model, pendingModelForTest(&app));
-    // The effort stage lands on the level the model runs at for the
-    // session's effort, so Enter keeps it.
-    try std.testing.expectEqual(
-        1,
-        app.input_runtime.picker.model_picker_effort_index,
-    );
-    try std.testing.expect((app.input_runtime.picker.model_picker_fast_index == 1));
+    // The effort column starts on the level the model runs at for the
+    // session's effort, and the speed column on the session's speed, so
+    // Enter keeps both.
+    const effort_column = columns.effortColumn(&app, modelPickerQueryForTest(&app).?);
+    try std.testing.expect(effort_column.highlighted().?.eql(types.ReasoningEffort.literal("high")));
+    try std.testing.expectEqualStrings("normal", columns.speedInUse(&app));
     try std.testing.expectEqualStrings(current_model, app.selected_model.items);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
     try std.testing.expect(!app.fast_mode);
@@ -8321,29 +8331,33 @@ test "app_input_runtime stream model picker opens navigates and selects" {
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }
 
-test "app_input_runtime fast-only model opens the Fast stage while streaming" {
+test "app_input_runtime fast-only model opens the Fast stage while streaming, and Enter keeps the session's speed" {
     const alloc = std.testing.allocator;
     const model = "provider/fast-only-model";
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    app.setGatewayControls(model, &.{}, true);
-    app.model_completion_values = &.{model};
-    app.agent().stream.active = true;
-    try app.input_runtime.textReplacementState().replace(alloc, "/model provider/fast");
+    inline for (.{ false, true }) |fast| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, true);
+        app.model_completion_values = &.{model};
+        app.fast_mode = fast;
+        app.agent().stream.active = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "/model provider/fast");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
-    const query = modelPickerQueryForTest(&app) orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(ModelPickerStage.fast, query.stage);
-    try std.testing.expectEqualStrings("", query.query);
+        const query = modelPickerQueryForTest(&app) orelse return error.TestExpectedEqual;
+        try std.testing.expectEqual(ModelPickerStage.fast, query.stage);
+        try std.testing.expectEqualStrings("", query.query);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
-    try std.testing.expect(app.agent().stream.active);
-    try std.testing.expectEqualStrings(model, app.selected_model.items);
-    try std.testing.expect(app.fast_mode);
-    try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
-    try std.testing.expectEqualStrings("Next turn will use " ++ model ++ " (effort: default, speed: fast)", app.notice_body.items);
+        try std.testing.expect(app.agent().stream.active);
+        try std.testing.expectEqualStrings(model, app.selected_model.items);
+        try std.testing.expectEqual(fast, app.fast_mode);
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        const notice = if (fast) " (effort: default, speed: fast)" else " (effort: default, speed: normal)";
+        try std.testing.expectEqualStrings("Next turn will use " ++ model ++ notice, app.notice_body.items);
+    }
 }
 
 test "app_input_runtime Enter submits a dismissed slash skill query as text" {
@@ -8949,14 +8963,14 @@ test "app_input_runtime model picker window moves up before reverse scrolling" {
 
     var down: usize = 0;
     while (down < 6) : (down += 1) {
-        Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     }
-    try std.testing.expectEqual(@as(usize, 6), app.input_runtime.picker.model_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 6), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 1), modelColumnForTest(&app).window_start);
 
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, -1, list_window.default_max_picker_rows);
-    try std.testing.expectEqual(@as(usize, 5), app.input_runtime.picker.model_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_completion_window_start);
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, -1, list_window.default_max_picker_rows);
+    try std.testing.expectEqual(@as(usize, 5), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 1), modelColumnForTest(&app).window_start);
 }
 
 test "app_input_runtime model picker on a short terminal moves up without jumping" {
@@ -8979,11 +8993,11 @@ test "app_input_runtime model picker on a short terminal moves up without jumpin
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
     for (0..4) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
-    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqual(@as(usize, 4), modelColumnForTest(&app).index);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_completion_window_start);
 
     try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
-    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqual(@as(usize, 3), modelColumnForTest(&app).index);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_completion_window_start);
 }
 
@@ -9020,7 +9034,7 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     app.model_completion_values = &completions;
     app.fast_mode = true;
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
-    app.input_runtime.picker.model_completion_index = 1;
+    try app.input_runtime.picker.highlightModel(alloc, "anthropic/claude-opus-4.7");
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ModelPickerStage.effort, modelPickerStageForTest(&app));
@@ -9040,23 +9054,23 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try feedRoutingBytes(&app, "\x1b[D");
     try std.testing.expectEqual(ModelPickerStage.model, modelPickerStageForTest(&app));
     try std.testing.expectEqualStrings("/model anthropic/claude-opus-4.7", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_completion_index);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-4.7", app.input_runtime.picker.modelHighlight().?);
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
     try std.testing.expectEqualStrings(
         "/model anthropic/claude-opus-4.7 medium ",
         app.input_runtime.edit_state.input.items,
     );
-    // The fast stage lands on the recommended fast default; navigation
-    // still reaches normal and back.
-    try std.testing.expect((app.input_runtime.picker.model_picker_fast_index == 1));
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
-    try std.testing.expect(!(app.input_runtime.picker.model_picker_fast_index == 1));
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
-    try std.testing.expect((app.input_runtime.picker.model_picker_fast_index == 1));
+    // The speed column starts on the session's speed, fast here; the arrows
+    // still reach normal and back.
+    try std.testing.expectEqualStrings("fast", speedHighlightForTest(&app));
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+    try std.testing.expectEqualStrings("normal", speedHighlightForTest(&app));
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+    try std.testing.expectEqualStrings("fast", speedHighlightForTest(&app));
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -9066,6 +9080,33 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), app.last_preference_effort.?);
     try std.testing.expectEqual(true, app.last_preference_fast_mode.?);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime only an effort pick with nothing moved or typed keeps the saved effort" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.7";
+    // The model lists low and high, so the saved xhigh runs at high.
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    const Case = struct { text: []const u8, keys: []const u8, saved: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\x1b[D\r\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\r\t\r", .saved = "xhigh" },
+        .{ .text = "/model " ++ model ++ " high", .keys = "\r\r", .saved = "high" },
+        .{ .text = "/model " ++ model ++ " high ", .keys = "\r", .saved = "high" },
+        .{ .text = "/model " ++ model ++ " ", .keys = "\x1b[A\x1b[B\r\r", .saved = "high" },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, true);
+        app.model_completion_values = &.{model};
+        app.agent().effort = types.ReasoningEffort.literal("xhigh");
+        try app.input_runtime.textReplacementState().replace(alloc, case.text);
+        try feedRoutingBytes(&app, case.keys);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(case.saved, app.agent().effort.displayLabel());
+    }
 }
 
 test "app_input_runtime model picker commits a model without options directly" {
@@ -9133,7 +9174,7 @@ test "app_input_runtime model picker exposes opaque Gateway reasoning effort" {
         pendingModelForTest(&app),
     );
 
-    Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+    try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -10035,7 +10076,6 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
         const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
         app.setGatewayControls("openai/gpt-5", &efforts, false);
         try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5 ");
-        app.input_runtime.picker.beginModelPickerColumns(0, false, false);
 
         try feedRoutingBytes(&app, "\x1b[D");
         try std.testing.expectEqualStrings("/model openai/gpt-5 ", app.input_runtime.edit_state.input.items);
@@ -18087,7 +18127,8 @@ test "composer shortcut line delete handles decoded and raw mutations" {
         try primeComposerHistoryForTest(RoutingFakeApp, &app, "draft");
         try app.input_runtime.textReplacementState().replace(alloc, "alpha\nleftMIDright\ngamma");
         app.input_runtime.edit_state.cursor = "alpha\nleftMID".len;
-        app.input_runtime.picker.beginModelPickerColumns(3, true, false);
+        app.input_runtime.picker.effort_highlight = .auto;
+        app.input_runtime.picker.speed_highlight = "fast";
         app.input_runtime.picker.file_completion_index = 4;
 
         _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(
@@ -18101,8 +18142,8 @@ test "composer shortcut line delete handles decoded and raw mutations" {
         );
         try std.testing.expectEqualStrings("alpha\nright\ngamma", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_effort_index);
-        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);
+        try std.testing.expect(app.input_runtime.picker.effort_highlight == null);
+        try std.testing.expect(app.input_runtime.picker.speed_highlight == null);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.file_completion_index);
         try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
         try std.testing.expectEqualStrings("draft", app.input_runtime.composer_history.draftText().?);
@@ -18170,14 +18211,15 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         .path = try alloc.dupe(u8, "/tmp/8.png"),
         .media_type = try alloc.dupe(u8, "image/png"),
     });
-    app.input_runtime.picker.beginModelPickerColumns(3, true, false);
+    app.input_runtime.picker.effort_highlight = .auto;
+    app.input_runtime.picker.speed_highlight = "fast";
     app.input_runtime.edit_state.cursor = 0;
 
     const line_start_action = test_ui_input.shortcutFromControlByte(21);
     try std.testing.expectEqual(@as(?input_action.ShortcutAction, .delete_to_line_start), line_start_action);
     try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
 
@@ -18192,10 +18234,11 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
 
     app.shell.render_requests.clearReason(.footer);
-    app.input_runtime.picker.beginModelPickerColumns(4, true, false);
+    app.input_runtime.picker.effort_highlight = .auto;
+    app.input_runtime.picker.speed_highlight = "fast";
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(
         &app,
@@ -18207,7 +18250,7 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
-    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
 }
 
 test "composer shortcut line delete joins at non-final line end and rejects unknown bytes" {
@@ -21028,7 +21071,8 @@ test "app_input_runtime image path paste rejects the complete edit without chang
     defer app.deinit();
     try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
     app.input_runtime.edit_state.cursor = 2;
-    app.input_runtime.picker.beginModelPickerColumns(2, true, false);
+    app.input_runtime.picker.effort_highlight = .auto;
+    app.input_runtime.picker.speed_highlight = "fast";
     app.input_runtime.picker.file_completion_index = 4;
     try appendOwnedPendingImage(&app, 3, "/tmp/original.png");
     app.next_image_id_counter = 7;
@@ -21040,8 +21084,8 @@ test "app_input_runtime image path paste rejects the complete edit without chang
 
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
-    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_index);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_picker_fast_index);
+    try std.testing.expect(app.input_runtime.picker.effort_highlight != null);
+    try std.testing.expect(app.input_runtime.picker.speed_highlight != null);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);

@@ -196,11 +196,18 @@ fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, styles: *cons
         } else {
             // The sequences right before the first character past the fill
             // are for it, so they come after the switch to the terminal's
-            // colors, as at a row's cut (`hardCutEnd`).
-            const on_fill = content[0..hardCutEnd(content, display_width.prefixByWidthIgnoringAnsi(content, fill_end).len)];
-            try writer.writeAll(on_fill);
+            // colors, as at a row's cut (`hardCutEnd`). The fill among them,
+            // which ends a skill token, stays before the switch: after it,
+            // it would bring the fill back on the character.
+            const prefix_len = display_width.prefixByWidthIgnoringAnsi(content, fill_end).len;
+            var cut = hardCutEnd(content, prefix_len);
+            const fill = styles.fill();
+            if (fill.len > 0) {
+                if (std.mem.findLast(u8, content[cut..prefix_len], fill)) |at| cut += at + fill.len;
+            }
+            try writer.writeAll(content[0..cut]);
             try writer.writeAll(if (styles.fill_sets_foreground) default_colors_style else default_background_style);
-            try writer.writeAll(content[on_fill.len..]);
+            try writer.writeAll(content[cut..]);
         }
     }
     try writer.writeAll(reset_style);
@@ -1756,6 +1763,67 @@ test "a skill token's character past the fill keeps the token's color with the g
     const got = (try tokenCellForTest(alloc, narrow, 4, 0x6f22)).?;
     try std.testing.expect(!want.style.fg.eql(.default));
     try std.testing.expect(got.style.fg.eql(want.style.fg));
+}
+
+test "a wide character past the fill right after a skill token takes the terminal's colors, and the token's own keeps its color" {
+    // From #4793's review: the reset and the fill that end a token moved past
+    // the switch to the terminal's colors with the sequences for the next
+    // character, so the fill came back on a wide character past the fill,
+    // into the last column, and with a guessed fill its text color too.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Token = visual_layout.SkillTokenSpan;
+    // `first` is the first character a token draws, and `token_wide` says,
+    // for each wide character in order, whether a token draws it.
+    const Case = struct { text: []const u8, tokens: []const Token, first: u21, wide: u21, token_wide: []const bool };
+    const cases = [_]Case{
+        .{ .text = "$a\u{6f22}", .tokens = &.{.{ .raw_start = 0, .raw_end = 2, .name = "a", .path = "/tmp/skill" }}, .first = 'a', .wide = 0x6f22, .token_wide = &.{false} },
+        .{ .text = "$\u{6f22}\u{6f22}", .tokens = &.{.{ .raw_start = 0, .raw_end = 4, .name = "\u{6f22}", .path = "/tmp/skill" }}, .first = 0x6f22, .wide = 0x6f22, .token_wide = &.{ true, false } },
+        .{ .text = "$a$\u{6f22}", .tokens = &.{
+            .{ .raw_start = 0, .raw_end = 2, .name = "a", .path = "/tmp/skill" },
+            .{ .raw_start = 2, .raw_end = 6, .name = "\u{6f22}", .path = "/tmp/skill" },
+        }, .first = 'a', .wide = 0x6f22, .token_wide = &.{true} },
+        .{ .text = "$review\u{3001}", .tokens = &.{.{ .raw_start = 0, .raw_end = 7, .name = "review", .path = "/tmp/skill" }}, .first = 'r', .wide = 0x3001, .token_wide = &.{false} },
+    };
+    const Mode = struct { light: bool, terminal: ?Rgb, truecolor: bool };
+    const modes = [_]Mode{
+        .{ .light = false, .terminal = dark_terminal, .truecolor = false },
+        .{ .light = false, .terminal = dark_terminal, .truecolor = true },
+        .{ .light = false, .terminal = null, .truecolor = false },
+        .{ .light = true, .terminal = light_terminal, .truecolor = false },
+        .{ .light = true, .terminal = null, .truecolor = false },
+    };
+    // Four columns leave the text one column on the fill, so each wide
+    // character is past it.
+    const cols: u16 = 4;
+    for (cases) |case| for (modes) |mode| {
+        errdefer std.debug.print("{s}, light {}, terminal {any}, truecolor {}\n", .{ case.text, mode.light, mode.terminal, mode.truecolor });
+        useFill(mode.light, mode.terminal, mode.truecolor);
+        const wide_card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, 40, case.tokens);
+        defer alloc.free(wide_card);
+        const accent = (try tokenCellForTest(alloc, wide_card, 40, case.first)).?.style.fg;
+        try std.testing.expect(!accent.eql(.default));
+        const card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, cols, case.tokens);
+        defer alloc.free(card);
+        var grid = try gridWithCard(alloc, card, cols, 12);
+        defer grid.deinit();
+        var seen: usize = 0;
+        var row: u16 = 1;
+        while (row <= grid.rows) : (row += 1) {
+            try std.testing.expect(grid.cellAt(row, cols).?.style.bg.eql(.default));
+            const cell = grid.cellAt(row, 3).?;
+            if (cell.codepoint != case.wide) continue;
+            try std.testing.expect(seen < case.token_wide.len);
+            try std.testing.expect(cell.style.bg.eql(.default));
+            if (case.token_wide[seen]) {
+                try std.testing.expect(cell.style.fg.eql(accent));
+            } else {
+                try std.testing.expect(cell.style.fg.eql(.default));
+            }
+            seen += 1;
+        }
+        try std.testing.expectEqual(case.token_wide.len, seen);
+    };
 }
 
 test "a skill token's wide character forced onto its own row leaves no blank row after it" {
