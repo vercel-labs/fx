@@ -115,6 +115,7 @@
     {"name": "acp_jsonrpc", "module": "fx", "test": "ACP frames stay one parseable line and read the same however they are split", "iterations": 400000},
     {"name": "trace_record_text", "module": "fx", "test": "trace records stay one valid JSON line for fuzzed text", "iterations": 12000},
     {"name": "mcp_object_fields", "module": "fx", "test": "the engine reads an object's field names as std.json decodes them", "iterations": 1000000},
+    {"name": "theme_parse", "module": "fx", "test": "a theme file loads the same with and without a report on fuzzed bytes", "iterations": 100000},
     {"name": "acp_command_output_utf8", "module": "fx", "test": "command output text is valid UTF-8 and matches the whole output however it is split", "iterations": 20000},
     {"name": "mcp_wire", "module": "fx", "test": "MCP wire decoding returns only whole JSON values from valid input", "iterations": 900000},
     {"name": "mcp_input_round", "module": "fx", "test": "a round the engine read gets the answer the text form gets, with its keys and state as written", "iterations": 300000},

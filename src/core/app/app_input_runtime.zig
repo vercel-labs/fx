@@ -18519,6 +18519,42 @@ test "app_input_runtime a second Enter holds the newer prompt behind the first a
     try std.testing.expect(app.agent().worker.held);
 }
 
+test "app_input_runtime a credential command after images or in a paste keeps waiting while a prompt waits to start" {
+    const alloc = std.testing.allocator;
+    const after_image = "[Image #1] /model claude";
+    const paste = "[Pasted text #7, 1 line]";
+    for ([_][]const u8{ after_image, paste }) |input| {
+        var app = FakeSubmitApp{ .alloc = alloc };
+        defer app.deinit();
+        app.agent().worker.hold_available = true;
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "pending first");
+        app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+        app.input_runtime.edit_state.cursor = input.len;
+        if (input.ptr == after_image.ptr) {
+            try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+            try appendImageTokenForPlaceholderAt(&app, 1, 0);
+        } else {
+            try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+                .id = 7,
+                .text = try alloc.dupe(u8, "/model claude"),
+                .line_count = 1,
+                .span = .{ .raw_start = 0, .raw_end = paste.len },
+            });
+        }
+        try Runtime(FakeSubmitApp).submit(&app, 100);
+
+        // As `/model claude` typed alone: it stays in the composer and nothing checks a credential yet.
+        try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
+        try std.testing.expect(app.last_command == null);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+        try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
+    }
+}
+
 test "app_input_runtime a prompt sent with the full transcript open while another waits is held, not sent ahead of it" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };

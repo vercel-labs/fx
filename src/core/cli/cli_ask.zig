@@ -71,6 +71,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_store = @import("../session/session_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const resume_folder = @import("../session/resume_folder.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
@@ -1701,6 +1702,114 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     };
 }
 
+/// Makes the session `id` last worked in this process's folder, before the
+/// run reads its settings, instructions, and tools from the folder, and says
+/// so on stderr. A folder that is gone leaves the run here with a warning
+/// (`resume_folder.zig`). No terminal can answer a question here (R5.2), so
+/// the run takes the default the terminal app offers: the session's folder.
+/// Returns the folder the run started in when the run moved away from it,
+/// so paths the person typed keep naming what they named there; the caller
+/// owns it.
+fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bool, deps: RunDeps) !?[]u8 {
+    const home = io_mod.homeDir() orelse return null;
+    const saved = session_adapter.sessionFolderInProfile(alloc, home, id) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            // The resume itself reports a session it cannot read.
+            debug_trace.logf("session", "event=resume_folder_unread err={s}", .{@errorName(err)});
+            return null;
+        },
+    };
+    defer if (saved) |folder| alloc.free(folder);
+    // A folder that is gone has no real path; the run reports it unless the
+    // session's own folder still exists.
+    const here: ?[]u8 = io_mod.realpathAlloc(alloc, ".") catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+    errdefer if (here) |folder| alloc.free(folder);
+    const saved_real = if (saved) |folder| try io_mod.realFolderAlloc(alloc, folder) else null;
+    defer if (saved_real) |folder| alloc.free(folder);
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    try line.writer.writeAll("fx ask: ");
+    switch (resume_folder.choose(saved, saved_real, here)) {
+        .here => {
+            if (here) |folder| alloc.free(folder);
+            return null;
+        },
+        .elsewhere => |folder| {
+            // From a folder that is gone, a relative --add-dir names nothing,
+            // and the run reports it as before, never finds it in the
+            // session's folder.
+            if (here == null and relative_directories) return null;
+            std.process.setCurrentPath(io_mod.getIo(), folder) catch |err| {
+                debug_trace.logf("session", "event=resume_folder_enter_failed err={s}", .{@errorName(err)});
+                if (here) |current| {
+                    try resume_folder.writeGone(&line.writer, folder, current);
+                    try line.writer.writeByte('\n');
+                    try deps.write_stderr(deps.stderr_ctx, line.written());
+                    alloc.free(current);
+                }
+                return null;
+            };
+            try resume_folder.writeWentBack(&line.writer, folder);
+        },
+        // `choose` names a gone folder only while fx runs in one that exists.
+        .gone => |folder| {
+            try resume_folder.writeGone(&line.writer, folder, here.?);
+            try line.writer.writeByte('\n');
+            try deps.write_stderr(deps.stderr_ctx, line.written());
+            alloc.free(here.?);
+            return null;
+        },
+    }
+    try line.writer.writeByte('\n');
+    try deps.write_stderr(deps.stderr_ctx, line.written());
+    return here;
+}
+
+/// `directories` as the person meant them in `launch_folder`: a relative
+/// path there names a folder under it, wherever the run then works. Caller
+/// owns the list and each path.
+fn directoriesFrom(alloc: Allocator, launch_folder: []const u8, directories: []const []const u8) ![][]const u8 {
+    const resolved = try alloc.alloc([]const u8, directories.len);
+    var filled: usize = 0;
+    errdefer {
+        for (resolved[0..filled]) |path| alloc.free(path);
+        alloc.free(resolved);
+    }
+    for (directories) |path| {
+        resolved[filled] = if (std.Io.Dir.path.isAbsolute(path))
+            try alloc.dupe(u8, path)
+        else
+            try std.Io.Dir.path.resolveAlloc(alloc, &.{ launch_folder, path });
+        filled += 1;
+    }
+    return resolved;
+}
+
+fn hasRelativePath(paths: []const []const u8) bool {
+    for (paths) |path| {
+        if (!std.Io.Dir.path.isAbsolute(path)) return true;
+    }
+    return false;
+}
+
+fn freeDirectories(alloc: Allocator, directories: [][]const u8) void {
+    for (directories) |path| alloc.free(path);
+    alloc.free(directories);
+}
+
+test "a relative --add-dir names the folder under the one the run started in" {
+    const alloc = std.testing.allocator;
+    const resolved = try directoriesFrom(alloc, "/b", &.{ "./extra", "/abs", "../up" });
+    defer freeDirectories(alloc, resolved);
+    try std.testing.expectEqualStrings("/b/extra", resolved[0]);
+    try std.testing.expectEqualStrings("/abs", resolved[1]);
+    try std.testing.expectEqualStrings("/up", resolved[2]);
+}
+
 fn runWithParsedOptions(
     alloc: Allocator,
     options: *AskOptions,
@@ -1714,9 +1823,21 @@ fn runWithParsedOptions(
         defer alloc.free(workspace_root);
         if (!try preflightAskImages(alloc, workspace_root, options, deps)) return 1;
     }
+    const launch_folder: ?[]u8 = if (options.resume_target) |target| switch (target) {
+        .id => |id| try enterSessionFolder(alloc, id, hasRelativePath(cfg.additional_directories), deps),
+        // The newest session of this folder already works here.
+        .last => null,
+    } else null;
+    defer if (launch_folder) |folder| alloc.free(folder);
+    const directories: ?[][]const u8 = if (launch_folder) |folder|
+        try directoriesFrom(alloc, folder, cfg.additional_directories)
+    else
+        null;
+    defer if (directories) |list| freeDirectories(alloc, list);
     if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
 
     var effective_cfg = cfg;
+    if (directories) |list| effective_cfg.additional_directories = list;
     if (options.system_prompt_override) |sp| {
         effective_cfg.prompt_policy.system_prompt = sp;
     }

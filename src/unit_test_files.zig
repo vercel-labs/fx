@@ -463,6 +463,7 @@ test {
     _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/session/result_store.zig");
+    _ = @import("core/session/resume_folder.zig");
     _ = @import("core/session/session.zig");
     _ = @import("core/session/session_adapter.zig");
     _ = @import("core/session/session_authority.zig");

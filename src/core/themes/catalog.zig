@@ -35,6 +35,8 @@ pub const Entry = struct {
     light: ?bool = null,
     /// Why the file does not load; null when it does.
     problem: ?source.Problem = null,
+    /// The parser's first error, for a file that is not a theme fx can read.
+    detail: ?[]const u8 = null,
 };
 
 /// A theme name that more than one enabled mod has, so neither mod's loads.
@@ -83,6 +85,7 @@ pub const Snapshot = struct {
         if (self.capped != other.capped) return false;
         for (self.entries, other.entries) |a, b| {
             if (!std.mem.eql(u8, a.name, b.name) or a.kind != b.kind or a.light != b.light or a.problem != b.problem) return false;
+            if (!std.mem.eql(u8, a.detail orelse "", b.detail orelse "")) return false;
             if (!std.mem.eql(u8, a.mod orelse "", b.mod orelse "")) return false;
         }
         for (self.clashes, other.clashes) |a, b| {
@@ -204,7 +207,13 @@ const FolderScanner = struct {
         const inspection = try self.inspect(dir, dir_path, stem, if (mod_name == null) .follow else .no_follow);
         return switch (inspection) {
             .light => |light| .{ .name = name, .kind = kind, .mod = mod, .light = light },
-            .broken => |problem| .{ .name = name, .kind = kind, .mod = mod, .problem = problem },
+            .broken => |failure| .{
+                .name = name,
+                .kind = kind,
+                .mod = mod,
+                .problem = failure.problem,
+                .detail = if (failure.detail.text()) |text| try self.arena.dupe(u8, text) else null,
+            },
             // Removed while the folder was read.
             .absent => .{ .name = name, .kind = kind, .mod = mod, .problem = .unreadable },
         };

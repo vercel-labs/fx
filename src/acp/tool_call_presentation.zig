@@ -42,9 +42,10 @@ pub fn mapToolKind(tool_name: []const u8) acp_types.ToolCallKind {
 pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, call: ToolCall) ![]const u8 {
     if (registry.lookup(call.name)) |tool| {
         if (try tool_presentation.formatSubagentPlainAction(arena, call, .identity)) |title| return title;
-        // A read's input is an opaque handle, so its verb alone says nothing
-        // about what it reads.
-        if (tool.executor_kind == .read_tool_result) {
+        // A read's input is an opaque handle, and a toolbox open or search
+        // shows no input an editor reads, so the verb alone says nothing
+        // about what they do.
+        if (tool.executor_kind == .read_tool_result or tool.executor_kind == .toolbox) {
             return tool_presentation.formatPlainAction(arena, .{ .tool_registry = registry, .call = call });
         }
     }
@@ -62,7 +63,8 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
 
 /// The call an editor is shown for `call`: for a toolbox run, the tool it
 /// runs with that tool's arguments, under the toolbox call's id; any other
-/// call as it is. Opening and searching show as toolbox, an internal tool.
+/// call as it is. Opening and searching stay toolbox calls, which fx marks
+/// internal, and their titles say what they open or search.
 pub fn shownCall(arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
     const run = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return call;
     var shown = call;
@@ -197,8 +199,10 @@ test "describeToolCall flags internal discovery and names MCP identity" {
 
     const search = try describeToolCall(registry, arena, .{ .id = "a", .name = "toolbox", .arguments_json = "{\"search\":\"echo\"}" }, null);
     try std.testing.expect(search.meta.internal);
-    const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_mini_echo\"}" }, null);
+    try std.testing.expectEqualStrings("Searching skills and tools for echo", search.title);
+    const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }, null);
     try std.testing.expect(open.meta.internal);
+    try std.testing.expectEqualStrings("Opening demo-review", open.title);
     const read = try describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" }, null);
     try std.testing.expect(!read.meta.internal);
     try std.testing.expect(read.meta.mcp == null);

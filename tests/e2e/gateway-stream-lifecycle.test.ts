@@ -13209,6 +13209,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       // The resumed run's child waits for a turn past the ones the first run
       // committed.
       hold.mark();
+      // A resume goes back to the session's own workspace while it exists
+      // (D112), so it moves to the other one only once the first is gone.
+      rmSync(root.workspace, { recursive: true, force: true });
 
       const second = await runFx(
         [
@@ -13227,6 +13230,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
       hold.check();
       if (second.code !== 0) throw new Error(`Resumed child failed: ${second.stderr}\n${second.stdout}`);
+      expect(second.stderr).toContain(`${root.workspace} no longer exists · this session now works in ${resumedWorkspace}`);
       const secondOutput = parseAskJson(second.stdout).output;
       if (!secondOutput.includes("PARENT_SECOND_COMPLETE")) {
         throw new Error(`persistent resume output=${secondOutput} requests=${gateway.requestCount()} bodies=${gateway.requests.map((request) => promptText(request.body)).join("\n---\n")}`);
@@ -13251,11 +13255,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         !promptText(request.body).includes(secondMessage))!;
       expect(resumedParent.headers.get("ai-language-model-id")).toBe(smallModel);
       expect(resumedChild.headers.get("ai-language-model-id")).toBe(MODEL);
-      // A resume, here in another workspace with a smaller model, sends the
-      // menu each conversation sent first, byte for byte, and the toolbox it
-      // holds now arrives as a change note at the end of the new turn
-      // (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed, D103). The
-      // persistent child resumes its own saved conversation the same way.
+      // A resume, here in another workspace once the first is gone and with
+      // a smaller model, sends the menu each conversation sent first, byte
+      // for byte, and the toolbox it holds now arrives as a change note at
+      // the end of the new turn (tests/tla/toolbox/Toolbox.tla MenuFixed and
+      // Informed, D103). The persistent child resumes its own saved
+      // conversation the same way.
       for (const [first, resumed] of [[firstParent, resumedParent], [firstChild, resumedChild]] as const) {
         const firstMenu = taggedBlock(first.body, "toolbox");
         expect(firstMenu).toContain("- original-workspace-only:");
@@ -13276,7 +13281,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           "DIRECT_CHILD_RESUME_MUST_FAIL",
         ],
         {
-          cwd: root.workspace,
+          cwd: resumedWorkspace,
           env: fixtureEnv(root, gateway, tracePath),
           timeoutMs: 10_000,
         },
