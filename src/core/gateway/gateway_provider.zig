@@ -428,6 +428,10 @@ pub const CapabilityResolver = struct {
         /// The caller's request, borrowed until `completeRefresh` returns. It is
         /// set only when no load object exists, so the caller runs the fetch itself.
         input: ?model_catalog.FetchInput = null,
+        /// True for the request that made a load whose thread could not start: it
+        /// runs the load's fetch, and the requests that join the load wait for it
+        /// (`tests/tla/acp/AcpCatalogLoad.tla` AtMostOneFetch).
+        runs_fetch: bool = false,
     };
 
     /// Starts the due refresh, or joins the first load in flight for the same
@@ -476,13 +480,14 @@ pub const CapabilityResolver = struct {
         const load = started catch return .{ .load = null, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = self.generation, .input = input };
         load.waiters = 1;
         self.pending_load = load;
-        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation };
+        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation, .runs_fetch = load.thread == null };
     }
 
     /// Waits for the ticket's load with no lock held, then installs its result
     /// under `lock`, unless a newer generation has started since the ticket was
-    /// made. A load whose thread could not start is run here, on the caller's
-    /// thread, as the requester's own fetch. A cancelled wait leaves the load
+    /// made. A load whose thread could not start is run here, on the thread of
+    /// the request that made it, as that request's own fetch; a request that
+    /// joined it waits for that fetch. A cancelled wait leaves the load
     /// running for the next call, unless its provider does not report its
     /// connection and no other request waits on it: then the load is left
     /// (`tests/tla/acp/AcpCatalogLoad.tla` NoInheritedCancel).
@@ -502,7 +507,7 @@ pub const CapabilityResolver = struct {
             }
             return self.adopt(alloc, ticket.provider, ticket.requested, model_catalog.clockMs(), result);
         };
-        if (load.thread == null) load.fetch(alloc, ticket.cancel_flag orelse &load.cancel_requested);
+        if (load.thread == null and ticket.runs_fetch) load.fetch(alloc, ticket.cancel_flag orelse &load.cancel_requested);
         var cancelled = false;
         var timed_out = false;
         if (!load.finished.load(.acquire)) debug_trace.logf("gateway", "model catalog {s} wait started", .{ticket.kind});
