@@ -2171,6 +2171,12 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
     // escape ends a run, so a space before an escape stays on its line.
     const SpaceRun = struct { start: usize, width: usize };
     var space_run: ?SpaceRun = null;
+    // Where the sequences right before the next byte start. When a character
+    // after them does not fit, they go with it to the next row, as in
+    // `scanToolStatusLine`: a link that opens for that character stays off
+    // this row. A zero-width mark after them marks the character before
+    // them, so it ends the run and keeps them on this row.
+    var sequences_start: ?usize = null;
     while (index < text.len) {
         const byte = text[index];
         if (byte == 0x1b) {
@@ -2178,9 +2184,12 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             if (sequence_end <= index) return .{ .end = index, .next = index + 1 };
             updateNoticeHyperlinkState(text[index..sequence_end], &link);
             space_run = null;
+            if (sequences_start == null) sequences_start = index;
             index = sequence_end;
             continue;
         }
+        const cut = sequences_start orelse index;
+        sequences_start = null;
         if (byte == '\n' or byte == '\r') {
             const next = if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n')
                 index + 2
@@ -2212,10 +2221,12 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             if (last_wrap_end) |end| {
                 if (end > start) return .{ .end = end, .next = last_wrap_next };
             }
-            if (index == start) {
+            // A row with nothing on it yet takes the character anyway, with
+            // the sequences before it, so the scan always moves on.
+            if (cut == start) {
                 return .{ .end = index + unit.byte_len, .next = index + unit.byte_len };
             }
-            return .{ .end = index, .next = index };
+            return .{ .end = cut, .next = cut };
         }
         width += cell_width;
         index += unit.byte_len;
@@ -4212,6 +4223,43 @@ test "a labeled notice link shows its URL only in the full transcript" {
     const full_row = try gridFirstRowText(alloc, &full_grid);
     defer alloc.free(full_row);
     try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+}
+
+test "a notice row cut inside a word leaves the sequences before the cut to the next row" {
+    // From #4663's deep review: the scan kept a link opener right before a
+    // character that did not fit on the row, which then opened and closed an
+    // empty link at the row's end.
+    const link = "\x1b]8;;https://x.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const at_cut = scanNoticeLine("aaaa" ++ link ++ "bbbb" ++ close, 0, 4, false);
+    try std.testing.expectEqual(@as(usize, 4), at_cut.end);
+    try std.testing.expectEqual(@as(usize, 4), at_cut.next);
+    // A zero-width mark after the sequences marks the character before
+    // them, so they stay with it.
+    const marked = "aa\x1b[1m\u{0301}";
+    const mark = scanNoticeLine(marked ++ "bb", 0, 2, false);
+    try std.testing.expectEqual(marked.len, mark.end);
+    // A row with nothing on it yet takes its first character with the
+    // sequences before it, so no row holds only an opener.
+    const first = scanNoticeLine(link ++ "\u{6f22}x", 0, 1, false);
+    try std.testing.expectEqual((link ++ "\u{6f22}").len, first.end);
+
+    // Rendered, the row before the link holds no link at all.
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "aaaaaaaa" ++ link ++ "bbbb" ++ close,
+    }, .{}, 10);
+    defer alloc.free(rendered);
+    var rows = std.mem.splitScalar(u8, rendered, '\n');
+    var linked_rows: usize = 0;
+    while (rows.next()) |row| {
+        if (std.mem.find(u8, row, "\x1b]8;") == null) continue;
+        linked_rows += 1;
+        try std.testing.expect(std.mem.find(u8, row, "bbbb") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), linked_rows);
 }
 
 test "a notice keeps a short bare URL whole and still links it" {
