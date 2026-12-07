@@ -22,8 +22,6 @@ pub const SlashRegistry = command_specs.SlashRegistry;
 
 const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "Emit machine-readable JSON instead of text" };
 
-/// Options for `fx ask`. `cli_ask` parses against this list and its help is
-/// rendered from it, so the two can't disagree.
 /// Options for local commands that only take `--json`.
 const json_only_option_docs = [_]command_specs.OptionDoc{json_option};
 
@@ -248,7 +246,7 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
 };
 
-/// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
+/// The `fx mcp` subcommands.
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_option_docs },
     .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_option_docs },
@@ -291,6 +289,7 @@ const mcp_add_option_docs = mcp_scope_option_docs ++ [_]command_specs.OptionDoc{
 };
 /// `list --connect` moved to `show NAME`; it is read to say so.
 const mcp_connect_option: command_specs.OptionDoc = .{ .flag = "--connect", .description = "Moved to show NAME", .hidden = true };
+/// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
 const mcp_list_option_docs = [_]command_specs.OptionDoc{ json_option, mcp_connect_option };
 /// `/mcp list` in a session prints no JSON.
 const mcp_list_shell_option_docs = [_]command_specs.OptionDoc{mcp_connect_option};
@@ -362,6 +361,8 @@ fn agentRunOptions(comptime scope: []const u8, comptime kept: []const u8, compti
 const agent_run_usage_base = "[--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast]";
 const agent_run_usage = agent_run_usage_base ++ " [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict]";
 
+/// Options for `fx ask`. `cli_ask` parses against this list and its help is
+/// rendered from it, so the two can't disagree.
 const ask_option_docs = agentRunOptions("this request", saved_choice, .with_provider_order) ++ [_]command_specs.OptionDoc{
     .{ .flag = "--image PATH", .description = "Attach an image file; repeat for multiple images" },
     .{ .flag = "--system TEXT", .description = "Replace the built-in system prompt for this request" },
