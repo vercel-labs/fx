@@ -205,7 +205,7 @@ test "the socket sweep leaves a link, a shared folder, a file, and other names a
     const shared = "fx-mcp-00000000000000ee";
     var shared_listener = (try makeFolder(io, &base, shared, true)).?;
     shared_listener.deinit(io);
-    try base.dir.setPermissions(io, shared, .fromMode(0o755));
+    try base.dir.setFilePermissions(io, shared, .fromMode(0o755), .{});
     // A file with a bridge folder's name, and a stale folder with a wrong name.
     const file = try base.dir.createFile(io, "fx-mcp-00000000000000ff", .{});
     file.close(io);
