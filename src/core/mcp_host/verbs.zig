@@ -498,13 +498,19 @@ const KeptSignOutRetry = struct {
     /// is known before the retry's count is gone. Fails when the terminal hung
     /// up, or when the line could not be written or flushed. The CLI's `err`
     /// empties its buffer before it writes, so a failed line is never written
-    /// later, and the stream takes the verb's next line as before.
+    /// later, and the stream takes the verb's next line as before. It also
+    /// drops a line without an error once the probe would see the hang-up,
+    /// and the probe never forgets one, so the line reached the terminal only
+    /// when the probe still sees none after the flush. A hang-up just after a
+    /// line that did reach it counts as not told too: the next retry tells it
+    /// again, which is better than never.
     fn tellDropped(hung_up: ?HangUpProbe, dropped: u32, err: *Writer) error{NotTold}!void {
         if (hungUp(hung_up)) return error.NotTold;
         if (dropped == 0) return;
         const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
         err.print("fx: {f}\n", .{notice}) catch |write_err| return notTold(dropped, write_err);
         err.flush() catch |write_err| return notTold(dropped, write_err);
+        if (hungUp(hung_up)) return notTold(dropped, error.TerminalHungUp);
     }
 
     fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
@@ -555,6 +561,31 @@ test "the dropped MCP sign-outs are told and flushed on a working terminal, and 
     try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 3, &unused));
     try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 0, &unused));
     try testing.expectEqual(@as(usize, 0), unused.buffered().len);
+}
+
+/// A stream whose terminal hangs up as the line is flushed, after the probe
+/// looked, and that then drops the line without an error, as the CLI's stderr
+/// does once its stdout watch sees the hang-up (`DepsWriter.quiet_after_watch`).
+const HangUpAtFlush = struct {
+    terminal: *TestHangUp,
+    interface: Writer,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *HangUpAtFlush = @alignCast(@fieldParentPtr("interface", w));
+        self.terminal.gone = true;
+        w.end = 0;
+        var dropped: usize = 0;
+        for (data[0 .. data.len - 1]) |d| dropped += d.len;
+        return dropped + data[data.len - 1].len * splat;
+    }
+};
+
+test "a dropped MCP sign-outs line that a hang-up drops at its flush is not told, so its count goes back" {
+    var terminal: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var stream: HangUpAtFlush = .{ .terminal = &terminal, .interface = .{ .vtable = &.{ .drain = HangUpAtFlush.drain }, .buffer = &buffer } };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(terminal.probe(), 3, &stream.interface));
+    try testing.expect(terminal.gone);
 }
 
 /// Runs `fx mcp ARGS` or `/mcp ARGS` and returns the exit code: 0 for
