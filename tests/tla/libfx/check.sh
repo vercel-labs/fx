@@ -36,6 +36,7 @@
 #   engine-reads-profile   the engine reads a profile's files itself   ProfilesThroughSocket
 #   core-owns-trace        the MCP core traces to a sink of its own    TraceThroughSocket
 #   engine-reads-snapshot  the engine reads an image snapshot itself   ImagesThroughSocket
+#   engine-renders         the engine renders a reply for its host     RenderedByFrontEnd
 #
 # sockets-mutation-post-tool-early-others.cfg plants the same defect and checks
 # every other rule, which must hold: the defect breaks only HookOrder.
@@ -49,8 +50,9 @@
 # sockets-mutation-engine-walks-change-others.cfg for WorkspaceThroughSocket,
 # sockets-mutation-engine-reviews-others.cfg for ReviewThroughSocket, and
 # sockets-mutation-engine-reads-profile-others.cfg for ProfilesThroughSocket,
-# sockets-mutation-core-owns-trace-others.cfg for TraceThroughSocket, and
-# sockets-mutation-engine-reads-snapshot-others.cfg for ImagesThroughSocket.
+# sockets-mutation-core-owns-trace-others.cfg for TraceThroughSocket,
+# sockets-mutation-engine-reads-snapshot-others.cfg for ImagesThroughSocket, and
+# sockets-mutation-engine-renders-others.cfg for RenderedByFrontEnd.
 #
 # sockets-lease.cfg and the drop-on-failure configs run the lease part of the
 # model (MCSocketsLease.tla): one call, two writes, a cancel and a person who
@@ -99,6 +101,12 @@
 # snapshots at a turn's end. sockets-images-today.cfg is the code before
 # L18g-6 (history): the engine read the snapshot files itself, so
 # ImagesThroughSocket must fail there.
+#
+# sockets-render.cfg, sockets-render-today.cfg and the engine-renders configs
+# run the render part (MCSocketsRender.tla): each reply the front end renders
+# from its source, and the engine's text facts of it read from the source.
+# sockets-render-today.cfg is fx ask on a terminal before L18g-8 (history):
+# the engine rendered the reply for it, so RenderedByFrontEnd must fail there.
 #
 # UnregisteredIsToolError is temporal: its tool-error part is liveness under the
 # weak fairness of ToolError in Spec, so its mutation reports a temporal
@@ -191,6 +199,10 @@ MCSocketsImages sockets-images -
 MCSocketsImages sockets-images-today ImagesThroughSocket
 MCSocketsImages sockets-mutation-engine-reads-snapshot ImagesThroughSocket
 MCSocketsImages sockets-mutation-engine-reads-snapshot-others -
+MCSocketsRender sockets-render -
+MCSocketsRender sockets-render-today RenderedByFrontEnd
+MCSocketsRender sockets-mutation-engine-renders RenderedByFrontEnd
+MCSocketsRender sockets-mutation-engine-renders-others -
 HostSteer host-steer -
 HostSteer host-steer-today NoLoss
 HostSteer host-steer-stuck HeldJoins
