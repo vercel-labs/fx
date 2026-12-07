@@ -9429,9 +9429,15 @@ pub const TranscriptRuntime = struct {
             "state={s} view={d} history={d} terminal={d}x{d} owned_top={d} cursor={d},{d}",
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, self.cursor_row, self.cursor_col },
         );
+        self.forgetScreenPaintCut(.terminal_reset);
+        self.terminal_reset_pending = true;
+        try self.anchorViewportForReset(metrics);
+    }
+
+    /// The viewport a reset paints from, at the current layout.
+    fn anchorViewportForReset(self: *TranscriptRuntime, metrics: *Metrics) !void {
         const min_body_rows = self.min_visible_viewport_rows;
         self.reflow_clear_guard_rows = 0;
-        self.forgetScreenPaintCut(.terminal_reset);
         self.resize_history_row_delta = null;
         self.viewport_clear_pending = false;
         // Job-control resume (and other full resets) reanchor at row 1. Drop
@@ -9442,7 +9448,6 @@ pub const TranscriptRuntime = struct {
         self.render_requests.clearPendingInvalidations();
         self.footer_viewport.has_frame = false;
         self.footer_viewport.clearExternalInvalidation();
-        self.terminal_reset_pending = true;
         try self.initViewportWithReservedRows(metrics, 1, min_body_rows);
     }
 
@@ -9617,6 +9622,20 @@ pub const TranscriptRuntime = struct {
         history_row_delta: ?i32,
     ) !void {
         try self.requestTerminalReset(metrics);
+        self.resize_history_row_delta = history_row_delta;
+    }
+
+    /// Moves the reset a settled resize queued, which has not committed
+    /// yet, to the current layout and `history_row_delta`. It stays the one
+    /// reset that resize requested, so it commits once, and the start of a
+    /// cut paint it kept stays (FXC-3360).
+    pub fn rebaseTerminalResetAfterResize(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        history_row_delta: ?i32,
+    ) !void {
+        std.debug.assert(self.terminal_reset_pending);
+        try self.anchorViewportForReset(metrics);
         self.resize_history_row_delta = history_row_delta;
     }
 
