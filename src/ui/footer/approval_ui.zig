@@ -1377,6 +1377,8 @@ fn appendApprovalPlaceholder(
     placeholder: []const u8,
 ) !void {
     var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
+    // The writer holds the row's bytes, so a write that fails gives them back.
+    errdefer out.* = writer.toArrayList();
     try writeApprovalPlaceholder(&writer.writer, placeholder);
     out.* = writer.toArrayList();
 }
@@ -3511,32 +3513,61 @@ test "file approval preview rows fill the row when the diff style has a backgrou
     try std.testing.expectEqual(@as(usize, 20), display_width.visibleWidthIgnoringAnsi(plain.items));
 }
 
-fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjection, row_count: u16) !void {
+fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjection, width: u16, row_count: u16) !void {
     var row_index: u16 = 0;
     while (row_index < row_count) : (row_index += 1) {
-        var row = try composeInlineApprovalPanelRow(alloc, approval, 160, 24, row_index);
+        var row = try composeInlineApprovalPanelRow(alloc, approval, width, 24, row_index);
         row.deinit(alloc);
     }
+}
+
+test "an approval placeholder that runs out of memory while it grows gives the row back" {
+    // From #4679's deep review: the placeholder hands the row to a writer,
+    // and a write that failed left the writer holding the row's bytes.
+    const placeholder = "and tell fx what to do " ++ text_utils.repeat("x", 300);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        out.appendSlice(alloc, "> ") catch continue;
+        appendApprovalPlaceholder(alloc, &out, placeholder) catch |err| {
+            const any: anyerror = err;
+            if (any != error.OutOfMemory and any != error.WriteFailed) return err;
+            continue;
+        };
+        if (!failing.has_induced_failure) break;
+    }
+    // The row's own allocation, and at least one that the writer makes after
+    // it holds the row.
+    try std.testing.expect(fail_index > 1);
 }
 
 test "inline approval rows that run out of memory while they grow are freed" {
     const alloc = std.testing.allocator;
     // Rows long enough to grow more than once, so a later growth can fail
     // after an earlier one. The action row draws an MCP tool's arguments
-    // with its own cut.
-    const requests = [_]permission_request.PermissionRequest{
-        .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" },
-        .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" },
+    // with its own cut. From #4679's deep review: a request with no preview
+    // grows the action row, and a long explanation grows the row below it,
+    // more than once each at 200 columns.
+    const Case = struct { request: permission_request.PermissionRequest, width: u16 };
+    const cases = [_]Case{
+        .{ .request = .{ .label = "shell.run printf 'INLINE_COMMAND_START " ++ text_utils.repeat("x", 300) ++ " INLINE_COMMAND_END'" }, .width = 160 },
+        .{ .request = .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"" ++ text_utils.repeat("x", 300) ++ "\"}" }, .width = 160 },
+        .{ .request = .{ .label = "web.fetch https://example.com/" ++ text_utils.repeat("x", 220) }, .width = 200 },
+        .{ .request = .{ .label = "web.fetch https://example.com/", .explanation = text_utils.repeat("detailed permission explanation ", 7) }, .width = 200 },
     };
-    for (requests) |request| {
+    for (cases) |case| {
+        const request = case.request;
         var prompt = ApprovalPrompt{};
         defer prompt.deinit(alloc);
         try std.testing.expect(try prompt.syncRequest(alloc, request));
-        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, 160, 24);
+        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, case.width, 24);
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
             var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
-            composeInlineApprovalRowsAndFree(failing.allocator(), prompt.projection().?, row_count) catch |err| {
+            composeInlineApprovalRowsAndFree(failing.allocator(), prompt.projection().?, case.width, row_count) catch |err| {
                 const any: anyerror = err;
                 if (any != error.OutOfMemory and any != error.WriteFailed) return err;
             };
