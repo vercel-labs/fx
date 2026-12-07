@@ -21,6 +21,7 @@ pub const Check = source.Check;
 pub const check = source.check;
 pub const validThemeName = source.validThemeName;
 pub const siblingName = source.siblingName;
+pub const hasProfileFile = source.hasProfileFile;
 pub const Catalog = catalog.Snapshot;
 pub const Entry = catalog.Entry;
 pub const EntryKind = catalog.Kind;
@@ -104,6 +105,32 @@ pub const Value = union(enum) {
 /// The values that are not theme names, so a theme file cannot take one.
 pub const reserved_values = [_][]const u8{ "off", "fx", "light", "dark" };
 
+/// `FX_THEME`, which beats the `theme` setting: its text trimmed, or null
+/// when it is unset or blank (`io_mod.envOverrideText`). Every reader of the
+/// variable goes through it, so a padded or blank value reads the same in
+/// `fx config`, the screen, and its notice.
+pub fn envOverride() ?[]const u8 {
+    return io_mod.envOverrideText("FX_THEME");
+}
+
+test "FX_THEME reads trimmed, and a blank value is unset" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expect(envOverride() == null);
+    for ([_][]const u8{ "", " ", " \t\r\n" }) |blank| {
+        try env.put("FX_THEME", blank);
+        try std.testing.expect(envOverride() == null);
+    }
+    for ([_][2][]const u8{ .{ "dark", "dark" }, .{ " dark ", "dark" }, .{ "\tsolarized light\n", "solarized light" } }) |case| {
+        try env.put("FX_THEME", case[0]);
+        try std.testing.expectEqualStrings(case[1], envOverride().?);
+    }
+    try env.put("FX_THEME", " Dark ");
+    try std.testing.expectEqual(Value.dark, parseValue(envOverride().?).?);
+}
+
 /// Reads a `theme` value. Null for an empty one, which leaves the theme
 /// unset. Reserved words match in any case.
 pub fn parseValue(text: []const u8) ?Value {
@@ -157,20 +184,14 @@ pub const Configured = struct {
     origin: ?Origin,
 };
 
-/// The theme value a run uses: `FX_THEME` when it is set and not empty, then
-/// the `theme` setting, then `fx`.
+/// The theme value a run uses: `FX_THEME` (`envOverride`), then the `theme`
+/// setting, then `fx`.
 pub fn configured(setting: ?[]const u8) Configured {
-    if (envValue()) |text| return .{ .value = parseValue(text).?, .origin = .env };
+    if (envOverride()) |text| return .{ .value = parseValue(text).?, .origin = .env };
     if (setting) |text| {
         if (parseValue(text)) |value| return .{ .value = value, .origin = .settings };
     }
     return .{ .value = .fx, .origin = null };
-}
-
-/// `FX_THEME`, or null when it is unset or empty.
-pub fn envValue() ?[]const u8 {
-    const text = io_mod.getenv("FX_THEME") orelse return null;
-    return if (text.len > 0) text else null;
 }
 
 /// How fx knows whether the terminal is light or dark.

@@ -143,12 +143,18 @@ pub const SnapshotStored = struct {
 };
 
 /// What a save of the whole session takes from the live session beside its
-/// history: its preferences and the time.
+/// history: its provider, its model and speeds, each with where it came
+/// from, and the time. The save keeps a value only when it is the session's
+/// own choice (`session_codec.runChoices`), so an environment value, which
+/// applies to every run of the process, is never kept.
 pub const LiveSession = struct {
-    model: []const u8,
-    provider: model_provider.ProviderId,
-    effort: types.ReasoningEffort,
-    fast_mode: bool,
+    /// The provider the session runs on: what it saved, or the
+    /// environment's. A snapshot session never changes it.
+    provider: session_codec.Sourced(model_provider.ProviderId),
+    model: session_codec.Sourced([]const u8),
+    effort: session_codec.Sourced(types.ReasoningEffort),
+    fast_mode: session_codec.Sourced(bool),
+    ultrafast_mode: session_codec.Sourced(bool),
     now_ms: i64,
 };
 
@@ -976,10 +982,9 @@ pub const SessionSink = union(enum) {
     }
 
     /// The session changed: a snapshot store saves it again whole, with
-    /// `runtime`'s history, permissions, and language and `live`'s
-    /// preferences. Ultrafast keeps the snapshot's own setting, not the
-    /// process-local one (`ultrafastChanged` changes it). Another store
-    /// keeps no whole session. The caller holds the session's write lock.
+    /// `runtime`'s history, permissions, and language, and the preferences
+    /// it keeps after `live`'s choices (`takeLive`). Another store keeps no
+    /// whole session. The caller holds the session's write lock.
     pub fn wholeSessionChanged(self: SessionSink, runtime: *session_runtime.SessionRuntime, live: LiveSession) !void {
         const stored = switch (self) {
             .none, .v2, .journal => return error.SessionPersistenceUnavailable,
@@ -998,16 +1003,14 @@ pub const SessionSink = union(enum) {
     }
 
     /// The history was compacted to `history`, which `runtime` takes after
-    /// this: a snapshot store saves the session again whole with it. Unlike
-    /// `wholeSessionChanged`, the save takes Ultrafast from `ultrafast`, the
-    /// live session's own setting. Another store keeps no whole session and
+    /// this: a snapshot store saves the session again whole with it, as
+    /// `wholeSessionChanged` does. Another store keeps no whole session and
     /// saves nothing. The caller holds the session's write lock.
     pub fn wholeSessionCompacted(
         self: SessionSink,
         runtime: *session_runtime.SessionRuntime,
         history: []const types.HistoryTurn,
         live: LiveSession,
-        ultrafast: bool,
     ) !void {
         const stored = switch (self) {
             .none, .v2, .journal => return,
@@ -1021,26 +1024,8 @@ pub const SessionSink = union(enum) {
         types.freeHistoryTurnSlice(alloc, next.history);
         next.history = compacted;
         try takeLive(alloc, &next, runtime, live);
-        next.preferences.ultrafast_mode = ultrafast;
         try saveWhole(stored, next);
         next_owned = false;
-    }
-
-    /// The person turned Ultrafast to `ultrafast`: a snapshot store saves
-    /// the session again whole with it as the snapshot's own setting
-    /// (`wholeSessionChanged`), and keeps the old one when the save fails.
-    /// The caller holds the session's write lock.
-    pub fn ultrafastChanged(self: SessionSink, runtime: *session_runtime.SessionRuntime, live: LiveSession, ultrafast: bool) !void {
-        const stored = switch (self) {
-            .none, .v2, .journal => return error.SessionPersistenceUnavailable,
-            .snapshot_store => |stored| stored,
-        };
-        const previous = stored.state.preferences.ultrafast_mode;
-        stored.state.preferences.ultrafast_mode = ultrafast;
-        self.wholeSessionChanged(runtime, live) catch |err| {
-            stored.state.preferences.ultrafast_mode = previous;
-            return err;
-        };
     }
 
     // -- reads --------------------------------------------------------------
@@ -1117,8 +1102,10 @@ pub const SessionSink = union(enum) {
 };
 
 /// Puts into `next`, a whole session about to be saved, what the live session
-/// holds beside its history: `runtime`'s permissions and language, and
-/// `live`'s preferences and time. Its history starts the context.
+/// holds beside its history: `runtime`'s permissions and language, the time,
+/// and the preferences the session keeps after `live`'s own choices, through
+/// the same rule every host keeps a run's choices by
+/// (`session_codec.runChoices`). Its history starts the context.
 fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime: *session_runtime.SessionRuntime, live: LiveSession) !void {
     const permission_state = try runtime.snapshotPermissionState(alloc);
     next.permission_state.deinit(alloc);
@@ -1126,12 +1113,21 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
     next.context_history_start = 0;
     next.conversation_language = runtime.languageSnapshot();
     next.updated_at_ms = live.now_ms;
-    const model = try alloc.dupe(u8, live.model);
+    const choices = session_codec.runChoices(.{
+        // A model the session chose is kept only with a provider that
+        // outlives the run: not the environment's.
+        .provider = live.provider,
+        .model = live.model,
+        .effort = live.effort,
+        .fast_mode = live.fast_mode,
+        .ultrafast_mode = live.ultrafast_mode,
+    });
+    // Borrows a chosen model from `live` until it is copied.
+    const kept = next.preferences.withRunChoices(choices);
+    const model = try alloc.dupe(u8, kept.model);
     alloc.free(next.preferences.model);
+    next.preferences = kept;
     next.preferences.model = model;
-    next.preferences.provider = live.provider;
-    next.preferences.effort = live.effort;
-    next.preferences.fast_mode = live.fast_mode;
 }
 
 /// Saves `next` as the whole session in place of `stored`'s last save, naming

@@ -18452,7 +18452,7 @@ test "app_input_runtime submit during a running turn queues without a blocking c
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
 }
 
-test "app_input_runtime second Enter preserves the newer draft until pending acknowledgement" {
+test "app_input_runtime a second Enter keeps a newer draft and runs /help while the first prompt waits" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
     defer app.deinit();
@@ -18479,9 +18479,12 @@ test "app_input_runtime second Enter preserves the newer draft until pending ack
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
-    try std.testing.expectEqualStrings("/help", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("/help", app.last_command.?);
+    try std.testing.expectEqual(@as(usize, 1), app.command_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
-    try std.testing.expectEqual(@as(usize, 0), app.command_count);
+    try std.testing.expect(app.agent().worker.held);
 }
 
 test "app_input_runtime recalls a submitted slash command with history previous" {
@@ -19507,7 +19510,8 @@ test "app_input_runtime terminal pending cleanup preserves image history" {
         }
 
         if (case.session_transition) {
-            PendingRuntime.clearPendingSubmissionForSessionTransition(&app, (&app).agent());
+            // Only a prompt the worker never had leaves no record behind.
+            try std.testing.expectEqual(!case.queued, PendingRuntime.clearPendingSubmissionForSessionTransition(&app, (&app).agent()));
             app.input_runtime.inputResetState().resetForSession(alloc);
         } else {
             try std.testing.expect(PendingRuntime.cancelPendingSubmission(&app, (&app).agent()));

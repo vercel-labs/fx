@@ -69,6 +69,7 @@ from scripts.pgso.pipeline import (
     zig_build_env,
 )
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 class PgsoPipelineTests(unittest.TestCase):
@@ -1723,6 +1724,78 @@ print('{{}}')""",
         self.assertIn(str(mac_paths.bitcode), mac_lines[0].split())
         self.assertFalse(any("opt-size" in line for line in mac_lines))
         self.assertFalse(any("no-outline" in line for line in mac_lines))
+
+    def test_apply_profile_refuses_an_opt_size_list_that_is_not_utf_8(self) -> None:
+        # The deep review of #4691: the list was read as UTF-8 with no
+        # handler, so a list that is not ended the run in a traceback.
+        actions = self.root / "optsize-bad-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_bytes(b"startup.cold\n\xff\n")
+
+        with self.assertRaisesRegex(PgsoError, "opt-size function list is not UTF-8: "):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                opt_size_functions=self.paths.startup_exempt,
+            )
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
+    def test_apply_profile_reports_an_opt_size_list_it_cannot_read(self) -> None:
+        # The deep review of #4714: only UnicodeDecodeError was caught, so a
+        # list without read permission ended the run in a traceback.
+        actions = self.root / "optsize-unreadable-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        listed = self.root / "unreadable\n[pgso] fake.txt"
+        listed.write_text("startup.cold\n", encoding="utf-8")
+        denied = PermissionError(13, "Permission denied", str(listed))
+
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=denied):
+            with self.assertRaises(PgsoError) as caught:
+                apply_profile(
+                    toolchain,
+                    self.paths,
+                    sha256_file(self.paths.bitcode),
+                    opt_size_functions=listed,
+                )
+        message = str(caught.exception)
+        self.assertEqual(
+            "could not read opt-size function list: " + display(str(listed)) + ": Permission denied",
+            message,
+        )
+        self.assertNotIn("\n", message)
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
+    def test_apply_profile_names_a_bad_opt_size_list_on_one_line(self) -> None:
+        # The #4714 gate: a line feed in the list's path printed a second
+        # stderr line, because display_text keeps line feeds.
+        actions = self.root / "optsize-path-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        listed = self.root / "bad\n[pgso] fake\x1b[2J\u202e.txt"
+        listed.write_bytes(b"startup.cold\n\xff\n")
+        missing = self.root / "gone\n[pgso] fake.txt"
+
+        for path, reason in ((listed, "is not UTF-8"), (missing, "is missing")):
+            with self.subTest(reason=reason):
+                with self.assertRaises(PgsoError) as caught:
+                    apply_profile(
+                        toolchain,
+                        self.paths,
+                        sha256_file(self.paths.bitcode),
+                        opt_size_functions=path,
+                    )
+                message = str(caught.exception)
+                self.assertIn(f"opt-size function list {reason}: ", message)
+                self.assertIn("\\x0a[pgso] fake", message)
+                for raw in ("\n", "\x1b", "\u202e"):
+                    self.assertNotIn(raw, message)
+        self.assertFalse(actions.exists() and actions.read_text().strip())
 
     def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
         profdata = self.write_executable(

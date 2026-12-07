@@ -64,6 +64,11 @@ describe("fx theme list", () => {
     writeFileSync(join(r.themes, "t500.json"), "{}");
     const over = JSON.parse(fx(r, ["theme", "list", "--json"]).stdout);
     expect(over.capped).toBe(true);
+    // A file the list leaves out still loads, and show says where it is.
+    const left_out = over.themes.length === 506 ? Array.from({ length: 501 }, (_, i) => `t${i}`).find((n) => !over.themes.some((t: { name: string }) => t.name === n)) : undefined;
+    expect(left_out).toBeDefined();
+    const shown = JSON.parse(fx(r, ["theme", "show", "--json"], { FX_THEME: left_out }).stdout);
+    expect(shown).toMatchObject({ value: left_out, shown: left_out, source: "file", file: `~/.fx/themes/${left_out}.json`, problems: [] });
     expect(fx(r, ["theme"]).stdout).toContain("fx lists at most 500 files from each themes folder, so some files are left out\n");
   });
 });

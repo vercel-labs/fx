@@ -1264,6 +1264,51 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// The trace lines, from the start, that name each exit step.
+function exitTraceLines(tracePath: string): string[] {
+  return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes("[shutdown]") || line.includes("[hooks]"));
+}
+
+test.skipIf(!tmuxAvailable())(
+  "/quit with a SessionEnd hook that waits: the trace names the session close step before the hook ends, and the steps after the last stage",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "session-end-quit.pid");
+    const tracePath = join(fixture.root, "exit-trace.log");
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-holder", `echo $$ > '${pidFile}'; exec sleep 30`));
+    await trust(fixture, "end-holder");
+    shell = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("first answer")], { models: () => catalog }),
+      { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "shutdown,hooks" },
+    );
+    const { session } = shell;
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForText("first answer", TIMEOUT);
+
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    try {
+      const lines = exitTraceLines(tracePath);
+      const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
+      const hookEnd = lines.findIndex((line) => line.includes("[hooks]") && line.includes("end-holder"));
+      const closed = lines.findIndex((line) => line.includes("stage name=transcript_loads_stopped"));
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(hookEnd).toBeGreaterThan(begin);
+      expect(closed).toBeGreaterThan(hookEnd);
+      const complete = lines.findIndex((line) => line.includes("stage name=complete"));
+      expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_written"))).toBeGreaterThan(complete);
+      expect(lines.at(-1)).toContain("exit_ready");
+    } finally {
+      if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 test.skipIf(!tmuxAvailable())(
   "/statusline waits for a ConfigChange hook: the working line shows, typing still works, and the item changes when the hook allows",
   async () => {

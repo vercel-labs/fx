@@ -844,6 +844,19 @@ class IrSizeErrorTests(unittest.TestCase):
         self.assertEqual(1, len(result.stderr.splitlines()), result.stderr)
         self.assertIn("a\\x0a[pgso] fake line", result.stderr)
 
+    def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
+        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # anywhere in a line.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", f"{tmp}/x ##[add-mask]lib.so", "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertNotIn("##[", result.stderr)
+        self.assertIn("x ##\\x5badd-mask]lib.so", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

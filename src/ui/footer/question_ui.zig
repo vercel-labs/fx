@@ -298,7 +298,10 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
         if (unit.byte_len == 0 or visible + unit.cell_width > width) break;
         visible += unit.cell_width;
         cut = unit_start + unit.byte_len;
-        if (row[unit_start] != ' ') text_end = cut;
+        // A zero-width mark before any text has no character of its own to
+        // mark, so it makes no text: the row is blank, or it would accent
+        // its indent.
+        if (row[unit_start] != ' ' and (unit.cell_width > 0 or text_end > 0)) text_end = cut;
     }
 
     // Spaces before the cut are dropped, and with them the sequences that go
@@ -1214,6 +1217,26 @@ test "a cut question row closes its link and keeps its indent" {
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "    ", 40);
     try std.testing.expectEqualStrings("  …" ++ ui_render.reset_style, out.written());
+}
+
+test "a cut question row with only a mark before its cut is blank" {
+    // From #4712's deep review: a zero-width mark counted as the row's text,
+    // so the row drew it alone before the ellipsis, or on its indent.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for ([_]struct { row: []const u8, budget: usize }{
+        .{ .row = "\u{0301}\u{6f22}", .budget = 2 },
+        .{ .row = "  \u{0301}\u{6f22}", .budget = 3 },
+        .{ .row = "  \x1b[1m\u{0301}\u{6f22}", .budget = 3 },
+    }) |case| {
+        out.clearRetainingCapacity();
+        try writeRowWithEllipsis(&out.writer, case.row, case.budget);
+        try std.testing.expectEqualStrings("  …" ++ ui_render.reset_style, out.written());
+    }
+    // A mark after drawn text stays with it.
+    out.clearRetainingCapacity();
+    try writeRowWithEllipsis(&out.writer, "  a\u{0301}\u{6f22}", 4);
+    try std.testing.expectEqualStrings("  a\u{0301}…" ++ ui_render.reset_style, out.written());
 }
 
 test "a cut question row writes no sequence of the text it leaves out" {

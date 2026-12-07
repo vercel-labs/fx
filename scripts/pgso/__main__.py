@@ -37,7 +37,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, display_text, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -612,7 +612,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments = parse_args(argv)
             if arguments.command == "report":
                 payload = load_read_only_manifest(arguments.output_dir)
-                show_result(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+                show_result(json_result(payload, indent=2, sort_keys=True))
                 return 0
             if arguments.command == "unit-tests":
                 output_dir = ensure_fresh_output(arguments.output_dir)
@@ -624,13 +624,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     update_channel=arguments.update_channel,
                     shard=arguments.shard,
                 )
-                show_result(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+                show_result(json_result(summary, indent=2, sort_keys=True))
                 return 0
             manifest_path = run_command(arguments)
             show_result(f"{manifest_path}\n")
             return 0
     except PgsoError as error:
-        show(sys.stderr, f"PGSO failed: {display_text(str(error))}\n")
+        show(sys.stderr, f"PGSO failed: {entry_text(str(error))}\n")
         return 1
 
 

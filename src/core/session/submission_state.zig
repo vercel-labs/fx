@@ -100,6 +100,31 @@ test "a prompt waits for its skill refresh only until the limit" {
     try std.testing.expect(waitsForSkillRefresh(1_000, 500));
 }
 
+/// What Enter does while a prompt waits to start.
+pub const PendingEnter = enum {
+    /// A command that starts no turn runs at once, whatever the prompt waits for (R2.1).
+    run_local_command,
+    /// An empty Enter on a prompt held for a sign-in tries the sign-in again.
+    retry_sign_in,
+    /// Anything else stays in the composer until the prompt starts.
+    keep_waiting,
+};
+
+pub fn pendingEnter(phase: PendingPhase, local_command: bool, composer_empty: bool) PendingEnter {
+    if (local_command) return .run_local_command;
+    if (phase == .awaiting_auth and composer_empty) return .retry_sign_in;
+    return .keep_waiting;
+}
+
+test "a local command runs in every phase of a waiting prompt" {
+    for (std.enums.values(PendingPhase)) |phase| {
+        try std.testing.expectEqual(PendingEnter.run_local_command, pendingEnter(phase, true, false));
+        const empty_enter: PendingEnter = if (phase == .awaiting_auth) .retry_sign_in else .keep_waiting;
+        try std.testing.expectEqual(empty_enter, pendingEnter(phase, false, true));
+        try std.testing.expectEqual(PendingEnter.keep_waiting, pendingEnter(phase, false, false));
+    }
+}
+
 pub const State = struct {
     pending: ?PendingSubmission = null,
     /// The prompt from `fx "<prompt>"`, sent once the first frame is on

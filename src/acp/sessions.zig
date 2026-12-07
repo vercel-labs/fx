@@ -200,13 +200,15 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     const session_id = try alloc.dupe(u8, durable.id);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model = try alloc.dupe(u8, durable.preferences.model);
+    // The session runs with the run's pair, which may be the environment's;
+    // its first snapshot keeps the settings' pair (`freshAcpState`).
+    const model = try alloc.dupe(u8, state.configured_model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
-    const provider = durable.preferences.provider;
+    const provider = state.provider;
     const sink = session_sink.SessionSink.createSnapshot(alloc, durable) catch
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -218,6 +220,7 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     state.active_session = .{
         .session_id = session_id,
         .sink = sink,
+        .run_sources = startingRunSources(state),
         .model = model,
         .provider = provider,
         .mode = start.id,
@@ -241,14 +244,30 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     try writeNewSessionResponse(state, alloc, msg, session_id, observer_hooks);
 }
 
-/// What a save of the whole session takes from `session` beside its history.
+/// What a save of the whole session takes from `session` beside its history:
+/// its model and speeds, each with where it came from, so the save keeps
+/// only the session's own choices.
 pub fn liveSession(session: *const server.ActiveSessionState) session_sink.LiveSession {
     return .{
-        .model = session.model,
-        .provider = session.provider,
-        .effort = session.turn_settings.effort,
-        .fast_mode = session.turn_settings.fast_mode,
+        .provider = .{ .value = session.provider, .source = session.run_sources.provider },
+        .model = .{ .value = session.model, .source = session.run_sources.model },
+        .effort = .{ .value = session.turn_settings.effort, .source = session.run_sources.effort },
+        .fast_mode = .{ .value = session.turn_settings.fast_mode, .source = session.run_sources.fast_mode },
+        .ultrafast_mode = .{ .value = session.turn_settings.ultrafast_mode, .source = session.run_sources.ultrafast_mode },
         .now_ms = io_mod.milliTimestamp(),
+    };
+}
+
+/// Where a wasm session's provider, model, and speeds come from as it
+/// starts: the environment's, where the process has one, else what the
+/// session keeps.
+fn startingRunSources(state: *const server.ServerState) server.RunSources {
+    return .{
+        .provider = if (state.process_provider_override) .env else .session,
+        .model = if (state.process_model_override) .env else .session,
+        .effort = if (state.process_effort_override != null) .env else .session,
+        .fast_mode = if (state.process_fast_override != null) .env else .session,
+        .ultrafast_mode = if (state.process_ultrafast_override != null) .env else .session,
     };
 }
 
@@ -265,11 +284,16 @@ pub fn commitWasmSession(session: *server.ActiveSessionState) !void {
     try commitWasmSessionLocked(session);
 }
 
+/// The client turned Ultrafast to `ultrafast`, the session's own choice: the
+/// save keeps it, and the session runs with it once the save landed.
 pub fn commitWasmUltrafastPreference(session: *server.ActiveSessionState, ultrafast: bool) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    try session.sink.ultrafastChanged(&session.session_rt, liveSession(session), ultrafast);
+    var live = liveSession(session);
+    live.ultrafast_mode = .{ .value = ultrafast, .source = .flag };
+    try session.sink.wholeSessionChanged(&session.session_rt, live);
     session.turn_settings.ultrafast_mode = ultrafast;
+    session.run_sources.ultrafast_mode = .flag;
 }
 
 test "ACP ultrafast WASM saves preserve baselines and failed preference writes roll back" {
@@ -312,6 +336,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .cfg = acpSessionTestConfig(),
         .writer = jsonrpc.Writer.init(),
         .configured_model = @constCast("openai/test"),
+        .seed_model = @constCast("openai/test"),
         .configured_ultrafast_mode = true,
     };
     var fresh = try freshAcpState(&state, alloc, "/workspace");
@@ -366,13 +391,26 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
     try std.testing.expect(Host.stored_ultrafast);
     Host.status = 0;
+    // The environment's Ultrafast applies to the run, and no save keeps it,
+    // a compaction's neither (FXC-3397).
     active.turn_settings.ultrafast_mode = false;
+    active.run_sources.ultrafast_mode = .env;
     try commitWasmSession(&active);
     try std.testing.expect(Host.stored_ultrafast);
-    // A compaction's save takes Ultrafast from the live session instead.
-    try active.sink.wholeSessionCompacted(&active.session_rt, &.{}, liveSession(&active), active.turn_settings.ultrafast_mode);
-    try std.testing.expect(!Host.stored_ultrafast);
-    try std.testing.expect(!active.sink.savedSnapshot().?.preferences.ultrafast_mode);
+    try active.sink.wholeSessionCompacted(&active.session_rt, &.{}, liveSession(&active));
+    try std.testing.expect(Host.stored_ultrafast);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.ultrafast_mode);
+    // The same for effort and Fast; a value the client chose is kept.
+    active.turn_settings.effort = .literal("high");
+    active.run_sources.effort = .env;
+    active.turn_settings.fast_mode = true;
+    active.run_sources.fast_mode = .env;
+    try commitWasmSession(&active);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.effort.eql(.auto));
+    try std.testing.expect(!active.sink.savedSnapshot().?.preferences.fast_mode);
+    active.run_sources.effort = .flag;
+    try commitWasmSession(&active);
+    try std.testing.expect(active.sink.savedSnapshot().?.preferences.effort.eql(.literal("high")));
 }
 
 pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -631,7 +669,13 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const model_copy = try alloc.dupe(u8, saved.preferences.model);
+    // The process's provider and model apply to the run, over the pair the
+    // session saved, as on every host.
+    const run_pair = session_codec.resumedRunPair(.{ .provider = saved.preferences.provider, .model = saved.preferences.model }, .{
+        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
+        .model = if (state.process_model_override) state.selected_model else null,
+    });
+    const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -649,8 +693,9 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     state.active_session = .{
         .session_id = sid_copy,
         .sink = sink,
+        .run_sources = startingRunSources(state),
         .model = model_copy,
-        .provider = saved.preferences.provider,
+        .provider = run_pair.provider,
         .mode = start.id,
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
@@ -658,11 +703,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
-        .turn_settings = sessionTurnSettings(state, .{
-            .fast_mode = saved.preferences.fast_mode,
-            .ultrafast_mode = restoredUltrafastMode(state, saved.preferences.ultrafast_mode),
-            .effort = saved.preferences.effort,
-        }),
+        .turn_settings = sessionTurnSettings(state, restoredRunSettings(state, saved.preferences)),
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
@@ -869,18 +910,12 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    const effective_provider = if (state.process_provider_override)
-        state.provider
-    else
-        durable.preferences.provider;
     // A session saved with no model (`session_codec.no_model`) keeps its
     // provider and takes the model a new session takes for it: a flag or
     // FX_MODEL, else the settings' model for it, else the not-selected
     // refusal, before the session loads.
-    const effective_model = if (state.process_model_override or state.process_provider_override)
-        state.selected_model
-    else if (session_codec.isNoModel(durable.preferences.model))
-        server.settingsModelFor(state, effective_provider) catch |missing| {
+    const saved_model = if (!state.process_model_override and !state.process_provider_override and session_codec.isNoModel(durable.preferences.model))
+        server.settingsModelFor(state, durable.preferences.provider) catch |missing| {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = config_runtime.modelNotSelectedMessage(missing).?,
@@ -888,6 +923,14 @@ fn handleRestoreSession(
         }
     else
         durable.preferences.model;
+    // The process's provider and model apply to the run, over the pair the
+    // session saved, as on every host.
+    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = saved_model }, .{
+        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
+        .model = if (state.process_model_override) state.selected_model else null,
+    });
+    const effective_provider = run_pair.provider;
+    const effective_model = run_pair.model;
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
@@ -1262,7 +1305,9 @@ fn freshAcpState(
     errdefer alloc.free(origin);
     const workspace = try alloc.dupe(u8, workspace_root);
     errdefer alloc.free(workspace);
-    const model = try alloc.dupe(u8, state.configured_model);
+    // The settings' pair, or fx's default: the environment's applies to every
+    // run of the process, and a session never keeps it (R4.7).
+    const model = try alloc.dupe(u8, state.seed_model);
     errdefer alloc.free(model);
     const history = try alloc.alloc(types.HistoryTurn, 0);
     errdefer alloc.free(history);
@@ -1274,10 +1319,12 @@ fn freshAcpState(
         .updated_at_ms = now,
         .conversation_language = session_runtime.ConversationLanguage.default(),
         .preferences = .{
-            .provider = state.provider,
+            .provider = state.seed_provider,
             .model = model,
-            .effort = state.turn_settings.effort,
-            .fast_mode = state.turn_settings.fast_mode,
+            // The settings' values: the environment's apply to every run of
+            // the process, and a session never keeps them.
+            .effort = state.configured_effort,
+            .fast_mode = state.configured_fast_mode,
             .ultrafast_mode = state.configured_ultrafast_mode,
         },
         .history = history,
@@ -1288,6 +1335,23 @@ fn freshAcpState(
 
 fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) bool {
     return state.process_ultrafast_override orelse preference;
+}
+
+/// A loaded wasm session's effort, Fast, and Ultrafast: the environment's
+/// where the process has one, else what the session saved. Fast and
+/// Ultrafast exclude each other, so the one the environment set wins over a
+/// saved one.
+fn restoredRunSettings(state: *const server.ServerState, saved: session_codec.DurableSessionPreferences) SavedTurnSettings {
+    var fast = state.process_fast_override orelse saved.fast_mode;
+    var ultrafast = restoredUltrafastMode(state, saved.ultrafast_mode);
+    if (fast and ultrafast) {
+        if (state.process_fast_override == null) fast = false else if (state.process_ultrafast_override == null) ultrafast = false;
+    }
+    return .{
+        .fast_mode = fast,
+        .ultrafast_mode = ultrafast,
+        .effort = state.process_effort_override orelse saved.effort,
+    };
 }
 
 /// What a saved session keeps of its own turn settings.

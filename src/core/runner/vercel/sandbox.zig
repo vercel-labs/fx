@@ -9,6 +9,7 @@ const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const chat_completions_protocol = @import("../../../gateway/chat_completions_protocol.zig");
 const testing = std.testing;
 const credentials = @import("credentials.zig");
 const transport = @import("transport.zig");
@@ -711,7 +712,9 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
 }
 
 pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Response) Error {
-    const message = try errorMessage(ctx.alloc, response.body);
+    // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (R4.8).
+    const masked = try chat_completions_protocol.redact_error_detail(ctx.alloc, response.body, transport.bearerToken(ctx.base, ctx.token));
+    const message = try errorMessage(ctx.alloc, masked);
     const names_vcpus = response.status == 400 and
         (std.mem.find(u8, response.body, "vcpus") != null or std.mem.find(u8, response.body, "resources") != null);
     const detail = if (names_vcpus) try fmt_rt.allocPrint(ctx.alloc, "vcpus: {s}", .{message}) else message;
@@ -2146,6 +2149,34 @@ test "a create that names vcpus in a 400 is refused with that detail, and nothin
     try std.testing.expect(std.mem.startsWith(u8, failure.detail, "vcpus: "));
     server.close();
     try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
+}
+
+test "a refusal that quotes the sent token keeps it out of the failure detail (R4.8)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    // While the override is honored, a request sends the test token, not the login's.
+    var ctx = contextFor(arena, &cancel, transport.resolveBaseUrl("http://127.0.0.1:9"), &capture, &state_dir);
+    ctx.token = .{ .value = "vca_real_fake" };
+
+    const cases = [_]struct { status: u16, body: []const u8, prefix: []const u8 }{
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token " ++ transport.test_token ++ "\"}}", .prefix = "invalid token " },
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"forbidden\",\"message\":\"invalid token \\u0066x-test\\u002dtoken\"}}", .prefix = "invalid token " },
+        .{ .status = 400, .body = "{\"error\":{\"code\":\"bad_request\",\"message\":\"resources.vcpus is odd for " ++ transport.test_token ++ "\"}}", .prefix = "vcpus: resources.vcpus is odd for " },
+    };
+    for (cases) |case| {
+        const body = try arena.dupe(u8, case.body);
+        try std.testing.expectEqual(error.Refused, refuseStatus(&ctx, "create", .{ .status = case.status, .body = body }));
+        try std.testing.expectEqual(case.status, ctx.failure.status);
+        try std.testing.expect(std.mem.startsWith(u8, ctx.failure.detail, case.prefix));
+        try std.testing.expect(std.mem.find(u8, ctx.failure.detail, transport.test_token) == null);
+    }
 }
 
 test "a create answer without a session is refused, and nothing is written (V3)" {

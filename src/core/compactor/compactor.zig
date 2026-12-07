@@ -30,7 +30,7 @@ const model = @import("model.zig");
 const progress = @import("progress.zig");
 const checkpoint = @import("checkpoint.zig");
 const records = @import("records.zig");
-const settings = @import("settings.zig");
+const settings = @import("../config/auto_compact_percent.zig");
 const trace = @import("trace.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -68,8 +68,6 @@ pub const resetTrace = trace.reset;
 // The `auto_compact_percent` setting.
 pub const default_percent = settings.default_percent;
 pub const isValidPercent = settings.isValidPercent;
-pub const resolvePercent = settings.resolvePercent;
-pub const parsePercent = settings.parsePercent;
 
 // Saved checkpoints, read back when a session is loaded or shown.
 pub const modelText = checkpoint.modelText;
@@ -860,8 +858,12 @@ test "an unreadable checkpoint numbers new turns, tool calls and ledgers after t
 
 // The fuzz binary reaches the compactor only through this file, so the
 // count's fuzz target lives here.
+/// The most bytes of an input that `fuzzNotesCount` reads. A saved input past it
+/// reads as empty.
+const compaction_progress_buffer_bytes = 1024;
+
 fn fuzzNotesCount(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [compaction_progress_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     var flags: [2][64]bool = undefined;
@@ -908,8 +910,8 @@ test "the notes count keeps its laws on fuzzed replies" {
     try std.testing.fuzz({}, fuzzNotesCount, .{ .corpus = &(seeds ++ @import("fuzz_corpus").compaction_progress.*) });
 }
 
-test "every saved input of the compaction_progress fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").compaction_progress);
+test "every saved input of the compaction_progress fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").compaction_progress, compaction_progress_buffer_bytes);
 }
 
 test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
@@ -925,9 +927,13 @@ test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
     });
 }
 
-test "every saved input of the checkpoint_provider_block fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").checkpoint_provider_block);
+test "every saved input of the checkpoint_provider_block fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").checkpoint_provider_block, checkpoint_provider_block_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzProviderBlock` reads. A saved input past it
+/// reads as empty.
+const checkpoint_provider_block_buffer_bytes = 4096;
 
 /// A provider block a saved checkpoint holds reads back unchanged after fx
 /// writes it again, and another model still gets fx's text for it. So does
@@ -936,7 +942,7 @@ fn fuzzProviderBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [checkpoint_provider_block_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const payload = try checkpoint.parse(arena, bytes) orelse return;
     const encoded = try checkpoint.encode(arena, payload);

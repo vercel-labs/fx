@@ -10,7 +10,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
-const login_words = @import("login_words.zig");
+const status_words = @import("status_words.zig");
 
 pub const Screen = enum { list, server, confirm };
 
@@ -554,8 +554,11 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
         needs += 1;
     }
     if (needs == 1) {
+        // `w` writes into the fixed `buf`: a full buffer only cuts the line, and `whole` ends it at a whole character.
         writeSafe(&w, first.?.name);
-        fmt_rt.print(&w, " {s} · /mcp", .{attention(first.?).?}) catch {};
+        w.writeByte(' ') catch {};
+        writeAttention(&w, first.?);
+        w.writeAll(" · /mcp") catch {};
     } else if (needs > 1) {
         fmt_rt.print(&w, "{d} MCP need attention · /mcp", .{needs}) catch {};
     } else if (notes > 0) {
@@ -568,20 +571,21 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
 /// and the list's "Needs attention" group. A disabled or rejected server
 /// was the user's choice, so it doesn't.
 pub fn needsAttention(s: runtime.Status) bool {
-    return s.state != .disabled and s.state != .rejected and attention(s) != null;
+    return status_words.attention(s) != null;
 }
 
-/// What a server needs from the user, if anything.
-fn attention(s: runtime.Status) ?[]const u8 {
-    if (s.needs_login) return login_words.attention(s.reason);
-    return switch (s.state) {
-        .waiting_for_approval => "is waiting for approval",
-        .failed => "failed",
-        .missing_env => "needs a variable",
-        .invalid_env => "can't use a variable",
-        else => null,
-    };
+/// What a server needs from the user, in `status_words`' words. The variable a
+/// server names comes from config, so it is written safe like a name.
+fn writeAttention(w: *std.Io.Writer, s: runtime.Status) void {
+    var buf: [max_attention_bytes]u8 = undefined;
+    var words: std.Io.Writer = .fixed(&buf);
+    // A name longer than `buf` only cuts the words; `whole` ends them at a whole character.
+    words.print("{f}", .{status_words.attention(s).?}) catch {};
+    writeSafe(w, whole(words.buffered()));
 }
+
+/// Room for the longest attention words with a variable's name; a longer name is cut at a whole character.
+const max_attention_bytes = 160;
 
 /// Names and reasons come from config and servers: control characters,
 /// C1 included, become `?`.
@@ -616,6 +620,15 @@ test "the status line puts news first, then what needs the user, and is quiet wh
     try testing.expectEqualStrings("Signing in to plain · /mcp", statusLine(&buf, &.{ plain, ready }, "plain", null, 0));
     try testing.expectEqualStrings("plain needs login · /mcp", statusLine(&buf, &.{ plain, ready, off }, null, null, 0));
     try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ plain, proj, ready }, null, null, 3));
+    // One server says its row words (`status_words`), why it needs a login included.
+    try testing.expectEqualStrings("proj waiting for approval · /mcp", statusLine(&buf, &.{ proj, ready }, null, null, 0));
+    const keyed: runtime.Status = .{ .name = "keyed", .source = .profile, .transport = .http, .state = .missing_env, .missing = "TOKEN\x1b" };
+    try testing.expectEqualStrings("keyed needs $TOKEN? · /mcp", statusLine(&buf, &.{keyed}, null, null, 0));
+    var refused = plain;
+    refused.reason = .{ .kind = .login_refused, .code = "invalid_token" };
+    try testing.expectEqualStrings("plain needs login · login refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
+    refused.reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400 };
+    try testing.expectEqualStrings("plain needs login · renewal refused · /mcp", statusLine(&buf, &.{refused}, null, null, 0));
     try testing.expectEqualStrings("MCP config has 2 problems · /mcp list", statusLine(&buf, &.{ready}, null, null, 2));
     // All is well, starting included: nothing to say.
     const starting: runtime.Status = .{ .name = "web", .source = .profile, .transport = .http, .state = .connecting };
@@ -627,10 +640,10 @@ test "the status line waits for servers to finish starting, at most startup_quie
     const ready: runtime.Status = .{ .name = "a", .source = .profile, .transport = .http, .state = .ready };
     const login: runtime.Status = .{ .name = "b", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
     const connecting: runtime.Status = .{ .name = "c", .source = .profile, .transport = .http, .state = .connecting };
-    const not_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
+    const never_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
     // A server still starting holds the count back.
     try testing.expect(!startupSettled(&.{ ready, login, connecting }, 100));
-    try testing.expect(!startupSettled(&.{ ready, not_started }, 100));
+    try testing.expect(!startupSettled(&.{ ready, never_started }, 100));
     // Waiting on a login is an answer, not a server still starting.
     try testing.expect(startupSettled(&.{ ready, login }, 100));
     // A slow server doesn't hide the count for long.

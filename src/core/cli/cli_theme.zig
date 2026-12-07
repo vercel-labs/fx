@@ -116,7 +116,17 @@ fn showSnapshot(
     }
     switch (resolved) {
         .theme => {
-            const entry = catalog.find(name) orelse return snapshot;
+            const entry = catalog.find(name) orelse {
+                // Past the list's cap of files in one folder, the loader
+                // still finds a theme: the person's file, or else a mod's.
+                if (try themes.hasProfileFile(arena, name)) {
+                    snapshot.source = "file";
+                    snapshot.file = try filePath(arena, name);
+                } else {
+                    snapshot.source = "mod";
+                }
+                return snapshot;
+            };
             snapshot.source = @tagName(entry.kind);
             snapshot.mod = entry.mod;
             if (entry.kind == .file) snapshot.file = try filePath(arena, try shownFile(arena, entry, light));

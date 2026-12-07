@@ -341,6 +341,16 @@ pub const PinnedSource = if (build_options.libfx) struct {
 /// Whether the folder has an entry for the theme, whatever it is, so a
 /// broken file is found and reported rather than skipped. A folder that
 /// cannot be opened has none.
+/// Whether `~/.fx/themes` has a file called `name`, the first place the
+/// loader looks.
+pub fn hasProfileFile(alloc: std.mem.Allocator, name: []const u8) !bool {
+    if (!validThemeName(name)) return false;
+    const home = io_mod.homeDir() orelse return false;
+    const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
+    defer alloc.free(dir_path);
+    return hasThemeFileInDir(alloc, dir_path, name);
+}
+
 fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) !bool {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch |err| {
         if (err != error.FileNotFound and err != error.NotDir) {

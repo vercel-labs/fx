@@ -5,7 +5,7 @@
 //! that room.
 
 const std = @import("std");
-const settings = @import("settings.zig");
+const settings = @import("../config/auto_compact_percent.zig");
 const history_range = @import("../shared/history_range.zig");
 const token_estimate = @import("../shared/token_estimate.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
