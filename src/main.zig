@@ -11539,6 +11539,50 @@ test "a hidden subagent's approval is lent to main's screen, answered on its wor
     try std.testing.expect(app.lentApproval() == null);
 }
 
+test "a subagent's fx mcp call approval lent to main's screen in a run main started still reports the subagent blocked on it" {
+    const alloc = std.testing.allocator;
+    // A switch writes the tab title, so keep it off the test runner's stdout.
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| agent.approval_prompt.deinit(alloc);
+    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var child_run = try testChildRun(alloc, &resolver, false, null);
+    child_run.work_id = try alloc.dupe(u8, "work-1");
+    try App.AgentsAppRuntime.installChildRun(&app, writer, child_run);
+    // Only whether a turn is set is read: main's run is going.
+    var turn: subagent_execution.TurnContext = undefined;
+    writer.agent.child_run.?.turn = &turn;
+    defer writer.agent.child_run.?.turn = null;
+    const request: permission_request.PermissionRequest = .{ .id = 7, .label = "fx mcp call docs.search", .origin = .{ .subagent = "writer" } };
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, request);
+    writer.agent.approval_prompt.any_time = true;
+
+    var buffer: ui_program_status.SubagentReportBuffer = undefined;
+    var message: ui_program_status.MessageBuilder = .{};
+    var blocked: ui_program_status.SubagentRecord = .{};
+    _ = blocked.update(&buffer, writer.id, writer.displayName(), .{ .blocked = .{
+        .kind = .permission,
+        .message = @import("ui/footer/approval_ui.zig").programStatusMessage(request, &message),
+    } });
+
+    // A command's call asks the person, never main, so main's screen shows
+    // it, and the subagent's record says it waits on the person, not that
+    // it works.
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expectEqual(@as(?*app_agents_runtime.ChildAgent, writer), app.approval_lender);
+    App.AgentsAppRuntime.reportSubagentStatus(&app);
+    try std.testing.expectEqual(true, writer.status_slot);
+    try std.testing.expectEqual(blocked.last_hash, writer.status_record.last_hash);
+}
+
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
