@@ -11852,7 +11852,7 @@ test "a wait for a post or a nudge counts its limit from the call, not from each
     defer waker.finish();
     try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, null), runtime.waitForPostOrNudgeTimeout(joinedMailBound(200)));
     try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
-    try std.testing.expect(waker.wakes.load(.seq_cst) < cond_wait.TestWaker.max_wakes);
+    try std.testing.expect(!waker.gave_up.load(.seq_cst));
 }
 
 test "a cancelled restart keeps a nudge a subagent made" {
