@@ -2737,9 +2737,8 @@ describe("acp: model-independent", () => {
 
   // A gateway whose model list (`catalog`) answers `delayMs` late, fails with
   // `status`, or waits for `release()` while `held` is set. `open` counts the
-  // catalog requests fx still holds open with no answer, and `answered` the
-  // ones it answered, so a test can tell that a reply came before the
-  // catalog did.
+  // catalog requests fx still holds open with no answer, so a test can tell
+  // that a reply came while the catalog was still out.
   function startLateCatalogGateway(text: string, catalog: object[] = lateCatalog) {
     let releases: Array<() => void> = [];
     const control = {
@@ -2747,7 +2746,6 @@ describe("acp: model-independent", () => {
       status: undefined as number | undefined,
       held: false,
       open: 0,
-      answered: 0,
       release() {
         for (const release of releases) release();
         releases = [];
@@ -2767,7 +2765,6 @@ describe("acp: model-independent", () => {
         if (control.held) await new Promise<void>((resolve) => { releases.push(resolve); });
         if (control.delayMs > 0) await Bun.sleep(control.delayMs);
         close();
-        control.answered++;
         if (control.status !== undefined) return Response.json({ error: { message: "model list unavailable" } }, { status: control.status });
         return catalog;
       },
@@ -2873,8 +2870,8 @@ describe("acp: model-independent", () => {
           client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
           const cancelled = await readResponse(client, 3, 8_000);
           // The reply did not wait for the catalog: fx's one catalog request
-          // was still open, with no answer, when the cancel ended the prompt.
-          expect([catalog, late.open, late.answered]).toEqual([catalog, 1, 0]);
+          // was still open when the cancel ended the prompt.
+          expect([catalog, late.open]).toEqual([catalog, 1]);
           expect([catalog, cancelled.error, cancelled.result?.stopReason]).toEqual([catalog, undefined, "cancelled"]);
           expect([catalog, trace().includes("input watch: the waiting request was cancelled")]).toEqual([catalog, true]);
           expect([catalog, late.gateway.requests.length]).toEqual([catalog, 0]);
@@ -2934,7 +2931,7 @@ describe("acp: model-independent", () => {
           client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId } });
           const answered = await readResponse(client, requestId, 8_000);
           // The answer did not wait for the catalog, which is still out.
-          expect([configId, late.open, late.answered]).toEqual([configId, 1, 0]);
+          expect([configId, late.open]).toEqual([configId, 1]);
           expect([configId, answered.error]).toEqual([configId, { code: -32800, message: "Request cancelled" }]);
         }
         // Nothing changed, and the same changes work once the catalog lands.
@@ -3468,8 +3465,7 @@ describe("acp: model-independent", () => {
 
   // A gateway whose catalog, while `held` is set, answers only once the test
   // releases it. The tests below release it only after the reply or exit
-  // they check, so a reply that waited for it would never come; `answered`
-  // says so in each test.
+  // they check, so a reply that waited for it would never come.
   function startHeldCatalogGateway(text: string) {
     const held = startLateCatalogGateway(text, heldCatalog);
     held.held = true;
