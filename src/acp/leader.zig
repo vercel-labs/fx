@@ -25,8 +25,8 @@ pub const max_socket_path_bytes = 103;
 /// one client cannot hold every thread.
 const max_connections = 16;
 /// How long one reply may take to reach a client, counted over the whole
-/// reply. `stop` waits for every connection, so no write may take longer than
-/// this: a client that stops reading, or reads too slowly, is dropped after it.
+/// reply: a client that stops reading, or reads too slowly, is dropped after it.
+/// `stop` does not wait for it, since it ends each connection's write at once.
 const max_write_wait_ms = 1000;
 /// How often the accept loop and each connection check the stop flag. A
 /// connection's read therefore sees a stop within this long. The accept loop
@@ -104,6 +104,9 @@ pub const Leader = struct {
     connections: std.Io.Group = .init,
     mutex: std.Io.Mutex = .init,
     open_connections: usize = 0,
+    /// The connections being served, so that `stop` can end each one at once.
+    /// Guarded by `mutex`; each slot is listed and unlisted by its own connection.
+    served: [max_connections]?*Served = @splat(null),
     stop_flag: std.atomic.Value(bool) = .init(false),
     /// `stop` writes one byte to `wake[1]`, so the accept loop, which polls
     /// `wake[0]` with the listener, sees the stop at once. Both ends are
@@ -177,11 +180,12 @@ pub const Leader = struct {
     }
 
     /// Stops the leader and frees it. The accept loop wakes at once through the
-    /// wake pipe. With connections open it returns within `poll_ms` plus twice
-    /// `max_write_wait_ms`: each connection sees the stop flag at its next
-    /// poll, and each connection's drain sends what it holds for at most
-    /// `max_write_wait_ms`, a frame it started ending at its own send time limit.
-    /// Then the socket and its folder are removed.
+    /// wake pipe, and each open connection ends at once (`Served.end`): the
+    /// frames it has not sent are dropped with a trace line, and its socket is
+    /// shut down, which ends a write that its client blocks and its reader. So
+    /// `stop` waits on no client, not even for one `max_write_wait_ms`, only for
+    /// each connection's threads to see that end (R2.5). Then the socket and
+    /// its folder are removed.
     pub fn stop(self: *Leader, io: std.Io) void {
         self.stop_flag.store(true, .release);
         const byte = [1]u8{0};
@@ -189,6 +193,7 @@ pub const Leader = struct {
             debug_trace.logf("acp", "event=leader_wake_not_written errno={s}", .{@tagName(posix.errno(-1))});
         }
         if (self.accept_task) |*task| task.await(io);
+        self.endServed();
         closeWakePipe(self.wake);
         self.connections.cancel(io);
         self.listener.deinit(io);
@@ -244,6 +249,39 @@ pub const Leader = struct {
         return true;
     }
 
+    /// Lists a connection for `stop`. A connection that comes in while `stop` runs, after its
+    /// pass over the list, finds the stop flag set here and ends at once: either `stop`'s pass
+    /// sees it, or it sees the flag, since `stop` sets the flag before it takes `mutex`.
+    fn listServed(self: *Leader, served: *Served) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (&self.served) |*slot| {
+            if (slot.* != null) continue;
+            slot.* = served;
+            break;
+        } else unreachable; // `reserveConnection` keeps at most `max_connections` open.
+        if (self.stop_flag.load(.acquire)) served.end();
+    }
+
+    /// Unlists a connection whose drain has returned, before its queue is freed and its
+    /// socket closed, so `stop` never reaches either afterwards.
+    fn unlistServed(self: *Leader, served: *Served) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (&self.served) |*slot| {
+            if (slot.* == served) slot.* = null;
+        }
+    }
+
+    /// Ends every listed connection at once (`Served.end`).
+    fn endServed(self: *Leader) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.served) |slot| {
+            if (slot) |served| served.end();
+        }
+    }
+
     /// Closes the stream and frees its slot, so the next connection can come in.
     fn finishConnection(self: *Leader, stream: std.Io.net.Stream) void {
         stream.close(self.io);
@@ -259,6 +297,8 @@ pub const Leader = struct {
     /// Its frames go through a queue that a drain thread of this connection sends, so a thread
     /// that offers a frame never waits on the client. At the end, after the runner has taken the
     /// connection out of every audience, the drain is stopped and joined before the queue goes.
+    /// When its client ends the connection, the drain still sends what is queued for at most
+    /// `max_write_wait_ms`; when the leader stops, `stop` ends it at once (`Served.end`).
     fn serveConnection(self: *Leader, stream: std.Io.net.Stream) void {
         defer self.finishConnection(stream);
         const fd = stream.socket.handle;
@@ -269,14 +309,34 @@ pub const Leader = struct {
             debug_trace.logf("acp", "event=leader_connection_dropped err={s}", .{@errorName(err)});
             return;
         };
+        var served: Served = .{ .fd = fd, .outbox = &outbox };
+        self.listServed(&served);
         defer {
             outbox.stop(max_write_wait_ms);
             drain.join();
+            self.unlistServed(&served);
         }
         const writer = frame_writer.Writer.initQueued(&outbox);
         var source: SocketSource = .{ .stop_flag = &self.stop_flag, .fd = fd };
         const reader = transport.Reader.initCallback(&source, SocketSource.read);
         self.runner.run(self.runner.context, reader, writer);
+    }
+};
+
+/// One served connection as `stop` sees it: its socket and its queue, both owned by
+/// `serveConnection`, which unlists it before either goes.
+const Served = struct {
+    fd: posix.socket_t,
+    outbox: *frame_writer.Outbox,
+
+    /// Ends the connection at once. The queue is cut first, so the frames not sent are dropped
+    /// with `reason=leader_stopped` (R3.8) and a thread waiting for room wakes; then the socket is
+    /// shut down, so a write that the client blocks fails now, not at its `max_write_wait_ms`
+    /// deadline, and the reader sees the end. The caller holds the leader's `mutex`.
+    fn end(served: *Served) void {
+        served.outbox.cut("leader_stopped");
+        // A failed shutdown means the socket is already gone, and its threads end by themselves.
+        _ = std.c.shutdown(served.fd, std.c.SHUT.RDWR);
     }
 };
 
@@ -548,8 +608,7 @@ test "a leader hands each connection a reader and a writer: a request reaches th
 }
 
 const request_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n";
-/// The most lines the stall test sends. The test fails if the client never
-/// stops sending within this many lines; then this number must go up.
+/// The most lines the frame cut test sends before it waits for the cut.
 const never_read_lines = 5000;
 
 /// Sends one whole line without waiting. Returns false when the client can send
