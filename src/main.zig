@@ -1454,7 +1454,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinitForProcessExit();
         if (comptime !build_options.libfx) {
-            // It waits up to 2 s for mod servers to stop.
+            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
+            // stop. Mod MCP servers stop in the MCP step above.
             shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
@@ -1595,7 +1596,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
         if (comptime !build_options.libfx) {
-            // It waits up to 2 s for mod servers to stop.
+            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
+            // stop. Mod MCP servers stop in the MCP step above.
             shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
