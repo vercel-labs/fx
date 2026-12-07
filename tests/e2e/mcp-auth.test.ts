@@ -249,7 +249,7 @@ function startAuthFixture(
      * `revokeOnReplay` the newest login of the chain stops working too.
      */
     singleUseRefresh?: { graceMs: number; revokeOnReplay?: boolean };
-    /** With `singleUseRefresh`, answer each refresh this late, after retiring the token it sent. */
+    /** With `singleUseRefresh`, answer each refresh this late, after retiring the token it sent; with `refreshAnswer`, give that answer this late. */
     refreshDelayMs?: number;
     /** The code exchange waits for this file, after writing the other. */
     codeBarrierStartedPath?: string;
@@ -515,7 +515,10 @@ function startAuthFixture(
               { status: 400 },
             );
           }
-          if (options.refreshAnswer) return configured(options.refreshAnswer);
+          if (options.refreshAnswer) {
+            if (options.refreshDelayMs) await Bun.sleep(options.refreshDelayMs);
+            return configured(options.refreshAnswer);
+          }
           return tokenAnswer({
             access_token: ACCESS_REFRESHED,
             refresh_token: REFRESH_ROTATED,
@@ -1854,6 +1857,26 @@ describe("MCP login", () => {
     const after = await runFx(["mcp", "list"], { cwd: root.workspace, env });
     expect(after.stdout).toMatch(/^fixture +~\/\.fx\/mcp\.json +http +idle · saved login$/m);
   }, 90_000);
+
+  // The user logs out in one fx while another's refresh is out. When that refresh is refused, the login
+  // it would renew is gone already: the logout stays a logout, with no record of a drop.
+  test("a refresh refused after a logout in another fx records no drop", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { refreshAnswer: { status: 400, body: { error: "invalid_grant" } }, refreshDelayMs: 4_000 });
+    const root = createRoot(auth);
+    seedV2Credential(root, auth, { expires_at_ms: 0 });
+    const env = v2Env(root);
+    const showing = runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 30_000 });
+    const deadline = Date.now() + 15_000;
+    while (auth.refreshes === 0 && Date.now() < deadline) await Bun.sleep(25);
+    expect(auth.refreshes).toBe(1);
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    await showing;
+    expect(existsSync(DROPPED(root)) ? readFileSync(DROPPED(root), "utf8") : "").not.toContain("refresh_refused");
+    const listed = JSON.parse((await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env })).stdout).servers[0];
+    expect(listed.status).not.toBe("needs_login");
+    expect(listed.error).toBeNull();
+  }, 60_000);
 
   test("a refresh the token endpoint can't answer now keeps the login and records no drop", async () => {
     upstream = startModernMcpHttpFixture("json");
