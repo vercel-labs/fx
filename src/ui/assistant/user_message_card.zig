@@ -194,7 +194,10 @@ fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, styles: *cons
             try writer.writeAll(content);
             if (width < fill_end) try writer.print(erase_cells_format, .{fill_end - width});
         } else {
-            const on_fill = display_width.prefixByWidthIgnoringAnsi(content, fill_end);
+            // The sequences right before the first character past the fill
+            // are for it, so they come after the switch to the terminal's
+            // colors, as at a row's cut (`hardCutEnd`).
+            const on_fill = content[0..hardCutEnd(content, display_width.prefixByWidthIgnoringAnsi(content, fill_end).len)];
             try writer.writeAll(on_fill);
             try writer.writeAll(if (styles.fill_sets_foreground) default_colors_style else default_background_style);
             try writer.writeAll(content[on_fill.len..]);
@@ -265,8 +268,10 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
         if (unit.byte_len == 0) return .{ .keep_bytes = 0, .skip_bytes = text.len };
         return .{ .keep_bytes = first + unit.byte_len, .skip_bytes = first + unit.byte_len };
     }
-    // An indentation wider than the row is a wrap point itself.
-    if (!hasVisibleText(prefix)) return .{ .keep_bytes = 0, .skip_bytes = prefix.len };
+    // An indentation wider than the row is a wrap point itself. The
+    // sequences after it are for the character that does not fit, so they
+    // start the next row with it.
+    if (!hasVisibleText(prefix)) return .{ .keep_bytes = 0, .skip_bytes = hardCutEnd(text, prefix.len) };
     const end = hardCutEnd(text, prefix.len);
     return .{ .keep_bytes = end, .skip_bytes = end };
 }
@@ -750,6 +755,15 @@ fn collectLogicalLinesWithFirstPrefix(
                 continue;
             }
             const fragment = row_text[0..c.keep_bytes];
+            // The sequences left after a line's last character, such as a
+            // skill token's reset after a character forced onto its own
+            // row, draw nothing, so they make no row of their own; a link
+            // they close or open still counts.
+            if (line_rows > 0 and display_width.visibleWidthIgnoringAnsi(fragment) == 0) {
+                active_hyperlink = hyperlinkStateAfter(fragment, active_hyperlink);
+                remaining = remaining[used..];
+                continue;
+            }
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
             if (active_hyperlink) |opener| try row_buf.writer.writeAll(opener);
@@ -1669,6 +1683,99 @@ test "a skill token at a cut inside a word keeps its color on the row with its n
         }
         try std.testing.expectEqual(@as(usize, 1), accented);
     }
+}
+
+/// The cell where `token`'s first character draws in `card`, at `cols`.
+fn tokenCellForTest(alloc: std.mem.Allocator, card: []const u8, cols: u16, first: u21) !?vt_emulator.Cell {
+    var grid = try gridWithCard(alloc, card, cols, 12);
+    defer grid.deinit();
+    var row: u16 = 1;
+    while (row <= 12) : (row += 1) {
+        var col: u16 = 3;
+        while (col <= cols) : (col += 1) {
+            const cell = grid.cellAt(row, col).?;
+            if (cell.codepoint == first) return cell;
+        }
+    }
+    return null;
+}
+
+test "a skill token or a badge after an indent wider than the row keeps its color and link" {
+    // From #4732's review: the indent's skip took the token's color and the
+    // badge's link opener with it, so the next row drew them plain.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const image = types.ImageAttachment{ .id = 1, .path = @constCast("/tmp/x.png"), .media_type = @constCast("image/png") };
+    const images = [_]types.ImageAttachment{image};
+    const Case = struct { indent: []const u8, token: []const u8, first: u21, cols: u16, image: bool };
+    for ([_]Case{
+        .{ .indent = "      ", .token = "$review", .first = 'r', .cols = 8, .image = false },
+        .{ .indent = "\t\t", .token = "$review", .first = 'r', .cols = 13, .image = false },
+        .{ .indent = "     ", .token = "$\u{6f22}", .first = 0x6f22, .cols = 8, .image = false },
+        .{ .indent = "      ", .token = "[Image #1]", .first = '[', .cols = 8, .image = true },
+        .{ .indent = "\t\t", .token = "[Image #1]", .first = '[', .cols = 13, .image = true },
+    }) |case| for ([_]bool{ false, true }) |filled| {
+        errdefer std.debug.print("{s}{s} at {d} columns, filled {}\n", .{ case.indent, case.token, case.cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        const text = try std.mem.concat(alloc, u8, &.{ case.indent, case.token });
+        defer alloc.free(text);
+        const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = case.indent.len, .raw_end = text.len, .name = case.token[1..], .path = "/tmp/review" }};
+        const skill: []const visual_layout.SkillTokenSpan = if (case.image) &.{} else &tokens;
+        const attached: []const types.ImageAttachment = if (case.image) &images else &.{};
+        // The same card on a wide screen shows how the token draws.
+        const wide = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, attached, 60, skill);
+        defer alloc.free(wide);
+        const want = (try tokenCellForTest(alloc, wide, 60, case.first)).?;
+        const narrow = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, attached, case.cols, skill);
+        defer alloc.free(narrow);
+        const got = (try tokenCellForTest(alloc, narrow, case.cols, case.first)).?;
+        try std.testing.expect(got.style.fg.eql(want.style.fg));
+        try std.testing.expectEqual(want.style.hyperlink_id != 0, got.style.hyperlink_id != 0);
+    };
+}
+
+test "a skill token's character past the fill keeps the token's color with the guessed fill" {
+    // From #4732's review: the split at the fill's end took the token's
+    // color before the switch to the terminal's colors, which then reset it.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    useFill(false, null, false);
+    const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = 1, .raw_end = "a$\u{6f22}".len, .name = "\u{6f22}", .path = "/tmp/skill" }};
+    const wide = try buildUserPromptCardWithSkillTokens(alloc, "a$\u{6f22}", &.{}, 40, &tokens);
+    defer alloc.free(wide);
+    const want = (try tokenCellForTest(alloc, wide, 40, 0x6f22)).?;
+    const narrow = try buildUserPromptCardWithSkillTokens(alloc, "a$\u{6f22}", &.{}, 4, &tokens);
+    defer alloc.free(narrow);
+    const got = (try tokenCellForTest(alloc, narrow, 4, 0x6f22)).?;
+    try std.testing.expect(!want.style.fg.eql(.default));
+    try std.testing.expect(got.style.fg.eql(want.style.fg));
+}
+
+test "a skill token's wide character forced onto its own row leaves no blank row after it" {
+    // From #4732's review: the token's reset after the character drew a rail
+    // row of its own.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Case = struct { text: []const u8, cols: u16, rows: usize };
+    for ([_]Case{
+        .{ .text = "$\u{6f22}", .cols = 3, .rows = 1 },
+        .{ .text = "a$\u{6f22}", .cols = 4, .rows = 2 },
+    }) |case| for ([_]bool{ false, true }) |filled| {
+        errdefer std.debug.print("{s} at {d} columns, filled {}\n", .{ case.text, case.cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        const start = std.mem.findScalar(u8, case.text, '$').?;
+        const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = start, .raw_end = case.text.len, .name = "\u{6f22}", .path = "/tmp/skill" }};
+        const card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, case.cols, &tokens);
+        defer alloc.free(card);
+        var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, card, "\n"), '\n');
+        var count: usize = 0;
+        while (rows.next()) |row| {
+            count += 1;
+            // Each row draws text after its rail and space.
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) > 2);
+        }
+        try std.testing.expectEqual(case.rows, count);
+    };
 }
 
 test "a space at the wrap point never makes a row of its own, with the fill on and off" {
