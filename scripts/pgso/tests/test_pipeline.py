@@ -2162,6 +2162,33 @@ print('{{"pass": "merge-similar-cold"}}')""",
                 self.assertTrue(any("sparse-constants" in argv for argv in started))
                 self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
 
+    def test_rewrite_sparse_constants_escapes_a_missing_no_merge_list(self) -> None:
+        # The deep review of #4791: #4791 escaped the "is missing" message of
+        # this list with display(), as the opt-size messages do, and no test
+        # held it.
+        from scripts.pgso import pipeline
+
+        missing = self.root / "gone\n[pgso] fake\x1b[2J\u202e.txt"
+        self.paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde")
+        started: list[tuple[str, ...]] = []
+
+        def run_checked(argv, **_kwargs):
+            started.append(tuple(argv))
+            for argument in argv:
+                path = pathlib.Path(argument)
+                if str(path).startswith(str(self.paths.root)) and not path.exists():
+                    path.write_bytes(b"BC\xc0\xde")
+            return mock.Mock(stdout='{"pass": "ok"}', stderr="")
+
+        with mock.patch.object(pipeline, "run_checked", side_effect=run_checked), self.assertRaises(PgsoError) as caught:
+            pipeline.rewrite_sparse_constants(self.toolchain, self.paths, no_merge_functions=missing)
+        message = str(caught.exception)
+        self.assertEqual("no-merge function list is missing: " + display(str(missing)), message)
+        for raw in ("\n", "\x1b", "\u202e"):
+            self.assertNotIn(raw, message)
+        self.assertTrue(any("sparse-constants" in argv for argv in started))
+        self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
+
     def test_no_merge_functions_fails_closed_for_fx_when_profiles_execute_nothing(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions
 
@@ -2206,6 +2233,47 @@ sys.stderr.write('optimizer warning')""",
                 self.paths,
                 sha256_file(self.paths.bitcode),
             )
+
+    def test_profile_use_allows_only_llvm_return_path_warnings(self) -> None:
+        # LLVM drops part of one function's profile when the function has no
+        # return path; the v0.0.19 release stopped on this warning alone.
+        warning = (
+            "warning: /home/runner/work/_temp/fx-pgso-candidate/ir/pgso/fx.bc: "
+            "Profile in core.cli.cli_surface.runNonInteractiveWithDeps partially ignored, "
+            "possibly due to the lack of a return path.\n"
+        )
+        for stderr, allowed in ((warning, True), (warning * 2, True), (warning + "optimizer warning\n", False)):
+            with self.subTest(allowed=allowed, lines=stderr.count("\n")):
+                opt = self.write_executable(
+                    f"return-path-opt-{allowed}-{stderr.count(chr(10))}",
+                    f"""import pathlib,sys
+output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+output.write_bytes(b'profile-use bitcode')
+sys.stderr.write({stderr!r})""",
+                )
+                toolchain = dataclasses.replace(self.toolchain, opt=opt)
+                self.paths.bitcode.write_bytes(b"same bitcode")
+                self.paths.merged_profile.write_bytes(b"profile")
+                if allowed:
+                    # Later steps need tools this test does not fake; profile use
+                    # itself must pass and write its bitcode.
+                    try:
+                        apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode))
+                    except PgsoError as error:
+                        self.assertNotIn("unexpected stderr", str(error))
+                    self.assertEqual(b"profile-use bitcode", self.paths.profile_use_base_bitcode.read_bytes())
+                else:
+                    with self.assertRaisesRegex(PgsoError, "profile use wrote unexpected stderr: optimizer warning"):
+                        apply_profile(toolchain, self.paths, sha256_file(self.paths.bitcode))
+
+    def test_profile_use_return_path_warnings_have_a_limit(self) -> None:
+        # Many functions losing their profile would quietly weaken the build.
+        from scripts.pgso.pipeline import MAX_RETURN_PATH_WARNINGS, check_profile_use_stderr
+
+        line = "warning: fx.bc: Profile in fn.{} partially ignored, possibly due to the lack of a return path.\n"
+        check_profile_use_stderr("".join(line.format(i) for i in range(MAX_RETURN_PATH_WARNINGS)))
+        with self.assertRaisesRegex(PgsoError, "lost part of their profile"):
+            check_profile_use_stderr("".join(line.format(i) for i in range(MAX_RETURN_PATH_WARNINGS + 1)))
 
     def test_profile_use_fails_when_compact_error_names_skips_unexpectedly(self) -> None:
         actions = self.root / "skip-actions"

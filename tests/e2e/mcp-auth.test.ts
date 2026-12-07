@@ -36,6 +36,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { zigGlobalCacheDir } from "./zig-build";
+import { bunSpawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -2844,7 +2845,7 @@ describe("MCP login", () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -3008,7 +3009,7 @@ describe("MCP login", () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -3056,7 +3057,7 @@ describe("MCP login", () => {
     const config = JSON.parse(readFileSync(profile, "utf8"));
     config.mcp.fixture.oauth.scopes = ["custom.scope", "other.scope"];
     writeFileSync(profile, JSON.stringify(config));
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -3165,7 +3166,7 @@ describe("MCP login", () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",
@@ -3202,7 +3203,7 @@ describe("MCP login", () => {
       [".", "access_denied"],
       ["User denied access", "User denied access"],
     ] as const) {
-      const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+      const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
         cwd: root.workspace,
         env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
         stdin: "pipe",
@@ -3238,7 +3239,7 @@ describe("MCP login", () => {
       ["\x0baccess_denied", undefined, "the sign-in page returned an error (access_denied)."],
       ["access_denied", `${kept} more words`, `the sign-in page returned an error (${kept}).`],
     ] as const) {
-      const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "fixture"], {
+      const child = bunSpawnFx(["mcp", "login", "--no-browser", "fixture"], {
         cwd: root.workspace,
         env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
         stdin: "pipe",
@@ -3275,7 +3276,7 @@ describe("MCP login", () => {
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth, true, "http", auth.url, false);
     // A server that isn't configured: fx says so on stderr and exits 1, with nothing on stdout.
-    const child = Bun.spawn([FX_BIN, "mcp", "login", "--no-browser", "nosuchserver"], {
+    const child = bunSpawnFx(["mcp", "login", "--no-browser", "nosuchserver"], {
       cwd: root.workspace,
       env: Object.fromEntries(Object.entries(fxChildEnv(v2Env(root))).filter(([, v]) => v !== undefined)) as Record<string, string>,
       stdin: "pipe",

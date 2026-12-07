@@ -32,6 +32,7 @@ import {
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
+import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const TODAY = utcDate(USAGE_NOW_MS);
@@ -1022,7 +1023,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
         VERCEL_OIDC_TOKEN: undefined,
       };
 
-      const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
+      const seedProc = bunSpawnFx(["usage", "--period", "month"], {
         env: fxChildEnv({
           ...usageEnv(gateway.baseUrl, clock),
           HOME: realpathSync(home),
@@ -1490,7 +1491,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
 
       // Another fx process writes Day 2's cache file while its clock is Day 2.
       allowDay2 = true;
-      const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
+      const seedProc = bunSpawnFx(["usage", "--period", "month"], {
         env: fxChildEnv({
           ...usageEnv(gateway.baseUrl, clock2),
           HOME: realpathSync(home),

@@ -48,6 +48,22 @@ describe("the harness reads only what fx traces after the stop", () => {
     expect(commit).toBeGreaterThan(beforeStop.length);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(commit);
   });
+
+  test("a recovering commit after the stop that comes before its refused write is not a refusal", () => {
+    // The refused write's own frame has not committed yet.
+    const trace = beforeStop +
+      "4 [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=0\n" +
+      "5 [frame_commit] wire_frame bytes=4078 accepted_bytes=3585 applied_scroll_rows=0 cleanup=none err=WouldBlock\n";
+    expect(refusalAfterStop(trace, beforeStop.length)).toBeNull();
+  });
+
+  test("two cuts after the stop are found at the second one's recovering commit", () => {
+    const trace = beforeStop + cut("4") + cut("5") + "6 [terminal] progress owed bytes=71\n";
+    const first = trace.indexOf("transcript_transition_commit state=recovering", beforeStop.length);
+    const last = trace.lastIndexOf("transcript_transition_commit state=recovering");
+    expect(last).toBeGreaterThan(first);
+    expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
 });
 
 describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while the live turn stays on screen", () => {
