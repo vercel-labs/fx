@@ -478,10 +478,12 @@ fn formatRefusedApiKeyMessage(
     body: []const u8,
     credential_secret: ?[]const u8,
 ) Allocator.Error![]u8 {
+    // With a key only the host holds, nothing masks the detail, so the copy
+    // and the growing print go back wiped.
     const detail = try extractRedactedRefusalDetail(alloc, body, credential_secret);
-    defer if (detail) |text| alloc.free(text);
+    defer if (detail) |text| secret.zeroAndFree(alloc, text);
     if (detail) |text| {
-        return alloc.print("Google refused this Gemini API key (HTTP {d}). {s}", .{ status_code, text });
+        return secret.allocPrint(alloc, "Google refused this Gemini API key (HTTP {d}). {s}", .{ status_code, text });
     }
     return alloc.print("Google refused this Gemini API key (HTTP {d}).", .{status_code});
 }

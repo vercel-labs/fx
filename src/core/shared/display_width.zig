@@ -566,6 +566,7 @@ fn isCombining(codepoint: u21) bool {
 fn isZeroWidthContinuation(codepoint: u21) bool {
     return isCombining(codepoint) or
         isInRanges(codepoint, &emoji_modifier_ranges) or
+        codepoint == 0x061c or
         codepoint == 0x200c or
         codepoint == 0x200d or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
@@ -801,6 +802,15 @@ test "a suffix cut by width leaves out the marks of the character it leaves out"
 
 test "visibleWidth counts emoji as two cells" {
     try std.testing.expectEqual(@as(usize, 4), visibleWidth("a\xf0\x9f\x98\x80b"));
+}
+
+test "visibleWidth counts the Arabic letter mark as no cell, like the other bidi marks" {
+    // The deep review of #4645: U+061C took a cell, so text after it was
+    // measured one column too wide.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{061c}b"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{200e}b"));
+    // Its neighbours are Arabic punctuation, which takes a cell.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{061b}\u{061d}"));
 }
 
 test "visibleWidthIgnoringAnsi skips CSI sequences" {

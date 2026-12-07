@@ -91,7 +91,8 @@ fn buildRequest(_: ?*anyopaque, alloc: Allocator, request: stream_provider.Reque
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
     if (host_stream.deadlineExpired(request.deadline)) return error.Timeout;
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    if (!xai_grok.acceptsCredential(request.credential)) {
+    // The host adds the account's token and id, so a direct lease would go out with neither.
+    if (request.credential.credentialSource() != .host_managed) {
         return stream_provider.failResult(error.GrokSubscriptionCredentialRequired);
     }
     // The model travels in a header too.
@@ -202,52 +203,34 @@ test "host Grok stream returns the error body of a rejected request" {
     try std.testing.expectEqual(fake.calls, fake.closed);
 }
 
-test "host Grok stream masks the token a refusal quotes, plain and JSON-escaped" {
-    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
-    const alloc = std.testing.allocator;
+test "host Grok stream refuses a direct Grok lease before it opens a request" {
+    // The host adds the account's token and id, so a direct lease would go out
+    // with neither. Its token never reaches a request, so no refusal can quote it.
+    var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 401, .body = "{\"error\":\"token SECRET_MARK was refused\"}" }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
     const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription } };
-    for ([_][]const u8{
-        "{\"error\":\"token SECRET_MARK was refused\"}",
-        "{\"error\":\"token \\u0053ECRET_MARK was refused\"}",
-    }) |body| {
-        var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 401, .body = body }} };
-        defer fake.deinit();
-        var context = Context{ .transport = fake.transport() };
-        var result = try provider(&context).stream(alloc, fake.request(lease));
-        defer result.deinit(alloc);
-        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
-        const detail = result.failed.detail.?;
-        // The host shows the detail as the recovery diagnostic, which decodes JSON escapes.
-        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
-        defer alloc.free(shown);
-        for ([_][]const u8{ detail, shown }) |text| {
-            try std.testing.expect(std.mem.find(u8, text, "SECRET_MARK") == null);
-            try std.testing.expect(std.mem.find(u8, text, "u0053ECRET_MARK") == null);
-            try std.testing.expect(std.mem.find(u8, text, "was refused") != null);
-        }
-    }
+    try std.testing.expectError(
+        error.GrokSubscriptionCredentialRequired,
+        provider(&context).stream(std.testing.allocator, fake.request(lease)),
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
 test "host Grok stream wipes every block that held a refusal's body" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The marker is not the token, so only wipes keep it out of freed blocks.
-    const leases = [_]stream_provider.CredentialLease{
-        .host_managed,
-        .{ .direct = .{ .secret_bytes = "token-not-quoted", .source = .grok_subscription } },
-    };
-    for (leases) |lease| {
-        for (FakeTransport.quoting_refusals) |refusal| {
-            var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{refusal} };
-            defer fake.deinit();
-            var context = Context{ .transport = fake.transport() };
-            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-            const alloc = scan.allocator();
-            var result = try provider(&context).stream(alloc, fake.request(lease));
-            defer result.deinit(alloc);
-            try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
-            // The detail keeps the body's own text; every other block went back wiped.
-            try scan.expectWiped();
-        }
+    for (FakeTransport.quoting_refusals) |refusal| {
+        var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{refusal} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+        // The detail keeps the body's own text; every other block went back wiped.
+        try scan.expectWiped();
     }
 }
 

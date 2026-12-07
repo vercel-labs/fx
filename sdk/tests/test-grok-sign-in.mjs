@@ -12,6 +12,7 @@ import {
   startSignIn,
 } from "../grok-sign-in.js";
 import { normalizeGrokCredentials } from "../grok.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const clientId = "b1a00492-073a-47ea-816f-4c329264a828";
 const scope = "openid profile email offline_access grok-cli:access api:access";
@@ -150,6 +151,27 @@ await rejectsWith(startDeviceSignIn({ fetch: async () => new Response("no", { st
 }
 await rejectsWith(refreshCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch: xai({ account: "someone-else" }).fetch }), "LIBFX_GROK_ACCOUNT_CHANGED");
 await rejectsWith(refreshCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch: xai({ tokenStatus: 400 }).fetch }), "LIBFX_GROK_REFRESH_FAILED");
+
+// A code exchange carries the code and its verifier, and a refresh the refresh
+// token, in a body a 307 keeps. Neither follows a redirect: each fails with an
+// error that says so, and the redirect's target hears nothing.
+{
+  const issuer = await redirectingIssuer({ access_token: "at-redirected", refresh_token: "rt-redirected", expires_in: 21600, token_type: "Bearer" });
+  const server = xai();
+  const fetch = (url, init) => String(url) === "https://auth.x.ai/oauth2/token" ? issuer.send(url, init) : server.fetch(url, init);
+  try {
+    const exchange = await finishSignIn(signIn, `code=auth-code&state=${signIn.state}`, { fetch }).then(() => null, (error) => error);
+    const refresh = await refreshCredentials({ accessToken: "at-old", refreshToken: "rt-1", accountId }, { fetch }).then(() => null, (error) => error);
+    assert.deepEqual(issuer.reached, [], "no secret may reach the redirect's target");
+    for (const error of [exchange, refresh]) {
+      assert.equal(error?.code, "LIBFX_REDIRECT_REFUSED");
+      assert.equal(error.status, 307);
+      assert.match(error.message, /redirected/);
+    }
+  } finally {
+    await issuer.close();
+  }
+}
 
 // Credentials: an opaque token needs an accountId; a JWT's `sub` supplies one.
 assert.throws(() => normalizeGrokCredentials({ accessToken: "opaque" }), /Grok credentials need an accountId/);

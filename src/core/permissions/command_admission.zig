@@ -4,6 +4,7 @@ const command_effect = @import("../shell_command/command_effect.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const launch = @import("../runner/runner.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 
 pub const CommandExecutionMode = enum {
@@ -176,11 +177,14 @@ pub const DefaultApproval = union(enum) {
     approval_required: command_effect.ApprovalReason,
 };
 
+/// Out of memory is returned: a plan read as a planning failure loses the
+/// plan's reason, such as `unsafe_git`, and an automatic routine command could
+/// then be approved without it.
 pub fn defaultForRunCommand(
     alloc: std.mem.Allocator,
     command_ctx: CommandContext,
     permission_mode: types.PermissionMode,
-) DefaultApproval {
+) std.mem.Allocator.Error!DefaultApproval {
     const requires_shell_authority = command_ctx.execution_mode == .tty or
         switch (command_ctx.environment) {
             .user => true,
@@ -190,13 +194,13 @@ pub fn defaultForRunCommand(
     if (requires_shell_authority) {
         return .{ .approval_required = .dynamic_shell };
     }
-    var admission = command_effect.plan(
+    var admission = try command_effect.plan(
         alloc,
         command_ctx.command,
         command_ctx.resolved_cwd,
         false,
         command_ctx.target_os,
-    ) catch return .{ .approval_required = .planning_failure };
+    );
     defer admission.deinit(alloc);
 
     return switch (admission) {
@@ -211,7 +215,7 @@ test "normalized default emits direct-only only for a direct plan" {
         .resolved_cwd = "/workspace",
         .target_os = .macos,
     };
-    const direct = defaultForRunCommand(std.testing.allocator, direct_ctx, .ask);
+    const direct = try defaultForRunCommand(std.testing.allocator, direct_ctx, .ask);
     switch (direct) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(direct_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
@@ -224,7 +228,7 @@ test "normalized default emits direct-only only for a direct plan" {
     };
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        defaultForRunCommand(std.testing.allocator, write_ctx, .ask).approval_required,
+        (try defaultForRunCommand(std.testing.allocator, write_ctx, .ask)).approval_required,
     );
 }
 
@@ -238,7 +242,7 @@ test "explicit user environment always requires shell authority" {
     for ([_]types.PermissionMode{ .auto, .ask }) |permission_mode| {
         try std.testing.expectEqual(
             command_effect.ApprovalReason.dynamic_shell,
-            defaultForRunCommand(std.testing.allocator, user_ctx, permission_mode).approval_required,
+            (try defaultForRunCommand(std.testing.allocator, user_ctx, permission_mode)).approval_required,
         );
     }
 }
@@ -250,21 +254,38 @@ test "explicit clean environment is direct only in automatic mode" {
         .target_os = .macos,
         .environment = .{ .clean = "/bin/zsh" },
     };
-    const automatic = defaultForRunCommand(std.testing.allocator, clean_ctx, .auto);
+    const automatic = try defaultForRunCommand(std.testing.allocator, clean_ctx, .auto);
     switch (automatic) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(clean_ctx)),
         .approval_required => return error.TestExpectedDirectOnly,
     }
     try std.testing.expectEqual(
         command_effect.ApprovalReason.dynamic_shell,
-        defaultForRunCommand(std.testing.allocator, clean_ctx, .ask).approval_required,
+        (try defaultForRunCommand(std.testing.allocator, clean_ctx, .ask)).approval_required,
     );
     var write_ctx = clean_ctx;
     write_ctx.command = "touch created.txt";
     try std.testing.expectEqual(
         command_effect.ApprovalReason.filesystem_write,
-        defaultForRunCommand(std.testing.allocator, write_ctx, .auto).approval_required,
+        (try defaultForRunCommand(std.testing.allocator, write_ctx, .auto)).approval_required,
     );
+}
+
+fn checkCleanPlanAllocationFailures(alloc: std.mem.Allocator) !void {
+    const clean_ctx = CommandContext{
+        .command = "pwd",
+        .resolved_cwd = "/workspace",
+        .target_os = .macos,
+        .environment = .{ .clean = "/bin/zsh" },
+    };
+    switch (try defaultForRunCommand(alloc, clean_ctx, .auto)) {
+        .direct_only => {},
+        .approval_required => return error.TestExpectedDirectOnly,
+    }
+}
+
+test "out of memory in the plan is returned, never read as a planning failure" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkCleanPlanAllocationFailures, .{});
 }
 
 test "admission fingerprint binds the placement" {

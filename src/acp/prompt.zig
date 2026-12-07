@@ -297,7 +297,7 @@ fn ultrafastPromptAllowed(
     session: *const server.ActiveSessionState,
 ) bool {
     if (!session.turn_settings.ultrafast_mode) return true;
-    const catalog_ready = state.capability_resolver.catalogEntries() != null;
+    const catalog_ready = state.capability_resolver.answered();
     const bundle = state.cfg.provider_set.select(session.provider);
     const capabilities = state.capability_resolver.available(
         session.model,
@@ -476,6 +476,7 @@ const ModelRoute = struct {
     turn_settings: AgentTurnSettings,
     credential_source: ?types.CredentialSource,
     api_key: []u8,
+    credential_refresh_after_ms: ?i64,
     account_id: ?[]u8,
     gateway_team: ?[]u8,
     resolver: gateway_provider.CapabilityResolver,
@@ -498,6 +499,7 @@ const ModelRoute = struct {
             .turn_settings = active.turn_settings,
             .credential_source = active.credential_source,
             .api_key = api_key,
+            .credential_refresh_after_ms = active.credential_refresh_after_ms,
             .account_id = account_id,
             .gateway_team = gateway_team,
             .resolver = resolver,
@@ -2916,8 +2918,22 @@ pub fn runSubagentChild(
         .workspace_capture = childCaptureTarget(state),
         .user_hooks = state.hooksRuntime(),
         .hooks_trust_required = true,
-        .host_manages_provider_routes = server.hostManagesProviderRoutes(state.cfg),
+        // The rule keeps only what this run sends: its own copy of the route.
+        .route_credential = .{ .context = state, .prepare_fn = childRouteCredential },
+        .credential_refresh_after_ms = route.credential_refresh_after_ms,
     }, turn, message, admission, cancel);
+}
+
+/// A subagent's route gets its credential by the main agent's rule.
+fn childRouteCredential(
+    raw: *anyopaque,
+    alloc: Allocator,
+    transport: @import("../core/auth/oauth_transport.zig").Provider,
+    provider: model_provider.ProviderId,
+    copy: subagent_agent_adapter.CredentialInUse,
+) subagent_agent_adapter.RouteCredentialError!?credentials.Credential {
+    const state: *server.ServerState = @ptrCast(@alignCast(raw));
+    return server.prepareChildCredentialForRoute(state, alloc, transport, provider, copy);
 }
 
 fn refreshProjectContext(
@@ -8599,6 +8615,260 @@ test "a subagent's model route is its own copy, which a switch of the session le
     try std.testing.expectEqual(model_provider.ProviderId.gateway, live.provider);
     try std.testing.expectEqualStrings("second-key", (try own.toolSignIn(arena)).api_key);
     try std.testing.expect(own.capabilityResolver() == &state.capability_resolver);
+}
+
+/// What a subagent's one model request carried, and how often its run read
+/// fx's own sign-in through the OAuth transport or the secret store.
+const AcpRoutedChildForTest = struct {
+    const oauth_transport = @import("../core/auth/oauth_transport.zig");
+    const authority = @import("../core/subagent/authority.zig");
+
+    source: ?types.CredentialSource = null,
+    secret_buf: [64]u8 = undefined,
+    secret_len: usize = 0,
+    requests: usize = 0,
+    transport_calls: usize = 0,
+    store_calls: usize = 0,
+
+    fn secret(self: *const AcpRoutedChildForTest) []const u8 {
+        return self.secret_buf[0..self.secret_len];
+    }
+
+    fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        try request.admission.admit();
+        self.requests += 1;
+        self.source = request.credential.credentialSource();
+        const bytes = request.credential.secret() orelse "";
+        self.secret_len = @min(bytes.len, self.secret_buf.len);
+        @memcpy(self.secret_buf[0..self.secret_len], bytes[0..self.secret_len]);
+        return .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    }
+
+    fn execute(raw: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.transport_calls += 1;
+        return error.TestUnexpectedResult;
+    }
+
+    fn storeDisabled(raw: ?*anyopaque) bool {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return false;
+    }
+
+    fn storePresence(raw: ?*anyopaque) host.SecretStorePresence {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return .missing;
+    }
+
+    fn storeLoad(raw: ?*anyopaque, _: Allocator) host.SecretStoreLoadError!?[]u8 {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return null;
+    }
+
+    fn storeWrite(raw: ?*anyopaque, _: Allocator, _: []const u8) host.SecretStoreWriteError!void {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+    }
+
+    fn storeInteractive(raw: ?*anyopaque) host.SecretStoreWriteError!bool {
+        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return false;
+    }
+
+    fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+};
+
+const AcpRoutedChildCase = struct {
+    parent_provider: model_provider.ProviderId = .gateway,
+    child_provider: model_provider.ProviderId,
+    child_model: []const u8,
+    /// A libfx host that manages every provider route but Gateway and hands
+    /// fx its Gateway key; otherwise plain `fx acp`.
+    libfx_host: bool = true,
+    /// The live session holds a ready Grok login of its own.
+    live_grok_login: bool = false,
+    /// Runs the adapter with ACP's route rule on this copy of the parent's
+    /// sign-in, the copy `runSubagentChild` holds when the client switched
+    /// the session after it was taken.
+    stale_copy: ?ToolSignIn = null,
+};
+
+/// Runs one subagent turn as `case` says: through `runSubagentChild`, or the
+/// adapter with ACP's route rule on a stale copy. HOME holds a stored Grok
+/// and Codex login.
+fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
+    const parent_provider = case.parent_provider;
+    const alloc = std.testing.allocator;
+    const profile_paths = @import("../core/shared/profile_paths.zig");
+    const stored_login_testing = @import("../core/auth/stored_login_testing.zig");
+    const child_state = @import("../core/subagent/child_state.zig");
+    const tool_host = @import("../core/subagent/tool_host.zig");
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const login = "{\"version\":1,\"access_token\":\"stored-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_fixture\"}";
+    for ([_][]const u8{ profile_paths.grok_auth_file_name, profile_paths.chatgpt_auth_file_name }) |file_name| {
+        var path_buf: [128]u8 = undefined;
+        try home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = try std.mem.print(&path_buf, ".fx/{s}", .{file_name}),
+            .data = login,
+            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        });
+    }
+
+    var observed: AcpRoutedChildForTest = .{};
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.cfg.auth_mode = .local;
+    if (case.libfx_host) {
+        // What a libfx host's ACP config sets (`napi_core_main.zig`, `wasm_core_main.zig`).
+        state.cfg.provider_auth_mode = .host_managed;
+        state.cfg.credential_override = "host-gateway-key";
+    }
+    state.cfg.gateway_provider.oauth_transport = .{ .context = &observed, .execute_fn = AcpRoutedChildForTest.execute };
+    state.cfg.secret_store = .{
+        .context = &observed,
+        .backend_label = "counting store",
+        .is_disabled_fn = AcpRoutedChildForTest.storeDisabled,
+        .presence_fn = AcpRoutedChildForTest.storePresence,
+        .load_fn = AcpRoutedChildForTest.storeLoad,
+        .store_fn = AcpRoutedChildForTest.storeWrite,
+        .store_interactive_fn = AcpRoutedChildForTest.storeInteractive,
+    };
+    const fake_stream: provider_set.Bundle = .{
+        .agent_stream = .{ .context = &observed, .stream_fn = AcpRoutedChildForTest.stream },
+    };
+    state.cfg.provider_set = .{ .gateway = fake_stream, .codex = fake_stream, .grok = fake_stream, .google = fake_stream };
+    var capture_dir = std.testing.tmpDir(.{});
+    defer capture_dir.cleanup();
+    var capture = try capture_dir.dir.createFile(io_mod.getIo(), "acp-out.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = capture };
+
+    const active = &state.active_session.?;
+    active.provider = parent_provider;
+    if (case.live_grok_login) {
+        // The client switched the session to Grok, which signed in.
+        secret.zeroAndFree(alloc, state.api_key);
+        state.api_key = try alloc.dupe(u8, "live-grok-token");
+        state.credential_source = .grok_subscription;
+        active.api_key = state.api_key;
+        active.credential_source = .grok_subscription;
+    } else if (parent_provider != .gateway) {
+        // The parent's turn on a route the host manages left the host marker.
+        secret.zeroAndFree(alloc, state.api_key);
+        state.api_key = &.{};
+        state.credential_source = .host_managed;
+        active.api_key = &.{};
+        active.credential_source = .host_managed;
+    }
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const subagent_host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = AcpRoutedChildForTest.resolve }, .{});
+    state.subagent_host = subagent_host;
+    // The host ends here, before the store it reads, and not in `state.deinit`.
+    defer {
+        state.subagent_host = null;
+        subagent_host.deinit();
+    }
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "routed-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try subagent_execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    turn.active_work_id = "routed-work";
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "routed-work"),
+        .message = try alloc.dupe(u8, "hello"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "routed-child", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = AcpRoutedChildForTest.authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = AcpRoutedChildForTest.resolve },
+    };
+    turn.live_authority = &resolver;
+    turn.child_id = "routed-child";
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = case.child_model,
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = case.child_provider,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    const message: subagent_domain.QueuedMessage = .{
+        .id = @constCast("routed-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("hello"),
+        .created_at_ms = 0,
+    };
+    const outcome = if (case.stale_copy) |copy| outcome: {
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        break :outcome try subagent_agent_adapter.run(.{
+            .host = subagent_host,
+            .tool_context = ctx.toolContextWithSignIn(copy, &.{}),
+            .provider_set = state.cfg.provider_set,
+            .system_prompt = "",
+            .context_registry = state.cfg.context_registry,
+            .context_enabled = false,
+            .route_credential = .{ .context = &state, .prepare_fn = childRouteCredential },
+        }, &turn, message, admission, &cancel);
+    } else try runSubagentChild(&state, &turn, message, admission, &cancel);
+    try std.testing.expectEqual(subagent_execution.RunOutcome.completed, outcome);
+    return observed;
+}
+
+test "a libfx subagent sends the host marker on the routes its host manages and the host's key on Gateway" {
+    // A Grok child under a Gateway parent reads no login of fx's own.
+    const grok = try runAcpRoutedChildForTest(.{ .child_provider = .grok, .child_model = "grok-4.5" });
+    try std.testing.expectEqual(@as(usize, 1), grok.requests);
+    try std.testing.expectEqual(types.CredentialSource.host_managed, grok.source.?);
+    try std.testing.expectEqualStrings("", grok.secret());
+    try std.testing.expectEqual(@as(usize, 0), grok.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), grok.store_calls);
+
+    // A Gateway child under a Grok parent, which holds the host marker, sends the host's Gateway key.
+    const gateway = try runAcpRoutedChildForTest(.{ .parent_provider = .grok, .child_provider = .gateway, .child_model = "test-model" });
+    try std.testing.expectEqual(@as(usize, 1), gateway.requests);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, gateway.source.?);
+    try std.testing.expectEqualStrings("host-gateway-key", gateway.secret());
+    try std.testing.expectEqual(@as(usize, 0), gateway.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), gateway.store_calls);
+}
+
+test "a subagent never sends its copy of the Gateway key on a Grok route that the live session signed in to" {
+    // The child took its copy while the session was on Gateway; the client
+    // then switched the session to Grok. Only the copy decides what it keeps.
+    const grok = try runAcpRoutedChildForTest(.{
+        .parent_provider = .grok,
+        .child_provider = .grok,
+        .child_model = "grok-4.5",
+        .libfx_host = false,
+        .live_grok_login = true,
+        .stale_copy = .{ .api_key = "gateway-key", .credential_source = .ai_gateway_api_key, .account_id = null, .gateway_team = null },
+    });
+    try std.testing.expectEqual(@as(usize, 1), grok.requests);
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, grok.source.?);
+    try std.testing.expect(!std.mem.eql(u8, grok.secret(), "gateway-key"));
+    try std.testing.expectEqualStrings("stored-access", grok.secret());
 }
 
 test "ACP refreshes typed registry context and propagates enabled gathering errors" {

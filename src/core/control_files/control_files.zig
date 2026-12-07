@@ -275,9 +275,17 @@ pub fn classifyPath(alloc: std.mem.Allocator, target: []const u8) !PathClass {
     const home = io_mod.homeDir() orelse return .free;
     const raw_root = (try profile_paths.activeRoot(alloc, home)) orelse return .free;
     defer alloc.free(raw_root);
-    const root = io_mod.realpathAlloc(alloc, raw_root) catch try alloc.dupe(u8, raw_root);
+    // Out of memory is returned: an unresolved folder would not name the file a target resolves to through a
+    // symlink, so the write would pass as free.
+    const root = io_mod.realpathAlloc(alloc, raw_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try alloc.dupe(u8, raw_root),
+    };
     defer alloc.free(root);
-    const real_home = io_mod.realpathAlloc(alloc, home) catch try alloc.dupe(u8, home);
+    const real_home = io_mod.realpathAlloc(alloc, home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try alloc.dupe(u8, home),
+    };
     defer alloc.free(real_home);
     for (items.all) |item| {
         const path = try items.path(alloc, item, root, real_home);

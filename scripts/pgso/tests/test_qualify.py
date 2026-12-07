@@ -579,6 +579,14 @@ class PgsoQualificationTests(unittest.TestCase):
         ):
             _read_hyperfine_samples(path, expected_samples=50)
 
+    def test_startup_measurement_refuses_a_hyperfine_export_that_is_not_utf_8(self) -> None:
+        # The gate of #4661: UnicodeDecodeError was not caught.
+        path = self.write_hyperfine_export([])
+        path.write_bytes(b"\xff{}")
+
+        with self.assertRaisesRegex(PgsoError, "could not read Hyperfine export: "):
+            _read_hyperfine_samples(path, expected_samples=50)
+
     def test_startup_measurement_rejects_duplicate_hyperfine_labels(self) -> None:
         path = self.write_hyperfine_export(
             [

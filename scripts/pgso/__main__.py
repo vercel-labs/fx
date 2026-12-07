@@ -66,7 +66,7 @@ def load_read_only_manifest(path: pathlib.Path) -> Mapping[str, object]:
         raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read PGSO manifest: {error}") from error
     if not isinstance(payload, dict) or payload.get("schema_version") != 1:
         raise PgsoError("unsupported PGSO manifest")

@@ -7,6 +7,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory, supportsJspi } from "../node.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const backend = process.argv[2] || "native";
 if (!new Set(["native", "wasm"]).has(backend)) throw new Error("usage: test-agent-codex.mjs [native|wasm]");
@@ -299,6 +300,28 @@ for (const status of [302, 307]) {
   assert.match(text, new RegExp(`moved for Bearer \\*{${access.length}}`), `the ${status} reaches the host with the token masked`);
   const decoded = text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
   assert.equal(decoded.includes(access), false, `the ${status} must not repeat the token`);
+}
+
+// 8. A refresh carries the refresh token in its body, and a 307 keeps the
+// body, so the refresh never follows a redirect: it fails, the redirect's
+// target hears nothing, and no reply is sent on the expiring token.
+{
+  const issuer = await redirectingIssuer({ access_token: jwt("redirected", tenDays), refresh_token: "rt-redirected", expires_in: tenDays });
+  const world = codexWorld({ refreshedToken: jwt("unused", tenDays) });
+  const shown = [];
+  try {
+    const outcome = await runTurn({
+      fetch: (input, init) => String(input?.url ?? input) === "https://auth.openai.com/oauth/token" ? issuer.send(input, init) : world.fetch(input, init),
+      onEvent: (event) => shown.push(event),
+      credentials: () => ({ accessToken: jwt("expiring", 60), refreshToken: "rt-1" }),
+    }).catch((error) => ({ error }));
+    assert.deepEqual(issuer.reached, [], "the refresh token must not reach the redirect's target");
+    assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", "the turn fails without a refresh");
+    assert.equal(replyRequests(world.log).length, 0, "nothing is sent on the expiring credentials");
+    assert.ok(shown.some((event) => event.type === "transport.error"), "the refresh fails the request");
+  } finally {
+    await issuer.close();
+  }
 }
 
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Codex agent passed`);

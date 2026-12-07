@@ -1135,6 +1135,53 @@ test "the hooks trust file is refused as a file-mutation target, the other contr
     try std.testing.expect(!plain.control_file);
 }
 
+fn checkHooksTrustFileRefusedAllocationFailures(alloc: std.mem.Allocator, workspace: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    switch (try prepareFileMutationTargets(arena_state.allocator(), workspace, testWriteMutationInput(".fx/hooks-trust.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => return error.TestExpectedRefusal,
+    }
+}
+
+test "out of memory while resolving the hooks trust folder is returned, never read as another file" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    try tmp.dir.createDirPath(io_mod.getIo(), "real/.fx");
+    const real = try std.Io.Dir.path.join(alloc, &.{ base, "real" });
+    defer alloc.free(real);
+    try tmp.dir.symLink(io_mod.getIo(), real, "link", .{ .is_directory = true });
+    // HOME reaches the trust file through a symlink, so only the resolved
+    // folder names the file the target resolves to.
+    const home = try std.Io.Dir.path.join(alloc, &.{ base, "link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkHooksTrustFileRefusedAllocationFailures,
+        .{real},
+    );
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = fail_index };
+        if (checkHooksTrustFileRefusedAllocationFailures(once.allocator(), real)) |_| {
+            if (once.induced) return error.SwallowedOutOfMemoryError;
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+}
+
 test "allowsExternalPath preserves the exact eligible tool set" {
     const expected = [_][]const u8{
         "read_file",
@@ -1962,9 +2009,11 @@ fn isCanonicalizableWebFetchIpv6Literal(host: []const u8) bool {
     return true;
 }
 
+/// Rules match this text, so out of memory is returned: the absolute path in
+/// its place would miss a rule written relative to the workspace.
 fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
     if (std.Io.Dir.path.isAbsolute(target_path) and pathing.pathInside(workspace_root, target_path)) {
-        const relative = std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, target_path) catch return alloc.dupe(u8, target_path);
+        const relative = try std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, target_path);
         if (relative.len == 0) {
             alloc.free(relative);
             return alloc.dupe(u8, ".");
@@ -2474,6 +2523,27 @@ test "displayTargetForPolicy renders workspace-relative paths and command cwd" {
     const unknown = try displayTargetForPolicy(alloc, "/tmp/workspace", "/tmp/workspace/src/app.zig", .none);
     defer alloc.free(unknown);
     try std.testing.expectEqualStrings("/tmp/workspace/src/app.zig", unknown);
+}
+
+fn checkReadDenyAllocationFailures(alloc: std.mem.Allocator, rules: types.PermissionRuleSet) !void {
+    try std.testing.expectEqual(
+        RuleDecision.deny,
+        try ruleDecisionFor(alloc, rules, "/tmp/workspace", "read_file", "/tmp/workspace/secrets/key.txt", .path_existing),
+    );
+}
+
+test "out of memory while matching a path to a configured rule is returned, never read as no rule" {
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("secrets/**"), .action = .deny }};
+    const rules: types.PermissionRuleSet = .{ .rules = &deny };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkReadDenyAllocationFailures, .{rules});
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = fail_index };
+        if (checkReadDenyAllocationFailures(once.allocator(), rules)) |_| {
+            if (once.induced) return error.SwallowedOutOfMemoryError;
+            break;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
 }
 
 test "mcpRules gives no rules in full access and the host's rules in every other mode" {

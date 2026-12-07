@@ -762,6 +762,26 @@ class OverlayConstantTests(LlvmCase):
         self.assertEqual({"big_b", "small", "none"}, set(_blob_layout(ir)[1]))
 
 
+
+class IrSizeErrorTests(unittest.TestCase):
+    def test_an_error_names_the_library_path_escaped(self) -> None:
+        # The gate of #4664: the pipeline copies this script's stderr to the
+        # terminal, and the error printed the --libllvm path raw.
+        with tempfile.TemporaryDirectory() as tmp:
+            library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
+            result = subprocess.run(
+                [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(library), "sparse-constants", str(pathlib.Path(tmp) / "in.bc"), str(pathlib.Path(tmp) / "out.bc")],
+                capture_output=True,
+                text=True,
+                errors="surrogateescape",
+            )
+        self.assertEqual(1, result.returncode)
+        self.assertTrue(result.stderr.startswith("ir_size: "), result.stderr)
+        self.assertIn("lib\\x1b]0;t\\x07\\u202e.so", result.stderr)
+        for raw in ("\x1b", "\x07", "\u202e"):
+            self.assertNotIn(raw, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
 

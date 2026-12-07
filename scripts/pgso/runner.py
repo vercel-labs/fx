@@ -102,7 +102,11 @@ def display_text(text: str) -> str:
 
 
 def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
-    show(sys.stdout, f"[pgso] {message}\n", give_up)
+    """Writes one progress line. Its message often names outside text, such
+    as a command's arguments, a log path under TMPDIR, or a tool's error, so
+    it goes through display_text here, once for every caller. Text a caller
+    already escaped stays the same, because display() leaves a backslash."""
+    show(sys.stdout, f"[pgso] {display_text(message)}\n", give_up)
 
 
 def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:

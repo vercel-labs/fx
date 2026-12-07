@@ -63,6 +63,8 @@ NAMED_FILES = (
     "src/core/config/model_capabilities.zig",
     # The turn settings' owner, a file the turn-settings rule allows.
     "src/core/agent/worker_runtime.zig",
+    # The catalog's owner, a file the capability-resolver rule allows.
+    "src/core/gateway/gateway_provider.zig",
     # The process door's own files and the files its rule names.
     *dict.fromkeys(
         (*check_boundaries.RULES["process-door"][0].allowed, *(path for path, _function, _reason in check_boundaries.RULES["process-door"][0].exceptions))
@@ -155,7 +157,7 @@ class BoundaryCheckTests(unittest.TestCase):
             self.assertNotIn(raw, stderr)
 
     def test_every_check_passes_on_a_tree_that_keeps_its_rules(self) -> None:
-        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing"):
+        for name in (*FRONT_DOORS, "mods-store", "toolbox", "request-door", "session-log-writer", "process-door", "thread-start", "tmux-door", "gateway-routing", "turn-settings", "capability-resolver"):
             with self.subTest(name):
                 result = self.repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -756,6 +758,12 @@ class ScanTests(unittest.TestCase):
                     "const Fake = struct {\n"
                     "    agent_turn_settings: u8 = 0,\n"
                     "};\n"
+                    # The field named by a string (the gate of #4615).
+                    "fn byName(agent: *Agent) bool {\n"
+                    '    return @field(agent.worker, "agent_turn_settings").fast_mode;\n'
+                    "}\n"
+                    "// @field(agent.worker, \"agent_turn_settings\") in a note\n"
+                    'const field_note = "@field(worker, agent_turn_settings_name)";\n'
                 ),
             }
         )
@@ -763,7 +771,37 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b"src/core/session/speed.zig:2:     agent.worker.agent_turn_settings.ultrafast_mode = false;\n", result.stderr)
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"worker_runtime.zig"):
+        self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"worker_runtime.zig"):
+            self.assertNotIn(line, result.stderr)
+
+    def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
+        # The deep review of #4553: two ACP checks read `state == .failed`
+        # where the others asked whether the catalog answered.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/gateway/gateway_provider.zig": "pub fn answered(self: *const R) bool {\n    return self.state == .loaded;\n}\n",
+                "src/acp/speed.zig": (
+                    "fn fast(state: *State) bool {\n"
+                    "    if (state.capability_resolver.state == .failed) return true;\n"
+                    "    return state.capability_resolver.answered();\n"
+                    "}\n"
+                    'test "t" {\n'
+                    "    try expect(resolver.state == .idle);\n"
+                    "}\n"
+                    'const note = "capability_resolver.state";\n'
+                    "// resolver.state in a note\n"
+                    "const other = session.state;\n"
+                ),
+            }
+        )
+        result = repo.check("capability-resolver")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/acp/speed.zig:2:     if (state.capability_resolver.state == .failed) return true;\n", result.stderr)
+        # Tests ask the one rule too.
+        self.assertIn(b"src/acp/speed.zig:6:     try expect(resolver.state == .idle);\n", result.stderr)
+        for line in (b"speed.zig:3:", b"speed.zig:8:", b"speed.zig:9:", b"speed.zig:10:", b"gateway_provider.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_a_request_opened_past_net_proxy_open_is_found(self) -> None:

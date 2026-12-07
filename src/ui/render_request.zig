@@ -220,6 +220,14 @@ pub const RenderRequestState = struct {
         self.pending_settled_width_reflow = false;
     }
 
+    /// The terminal reset that carries the settled width reflow is
+    /// requested: the reflow is no longer owed, and its reset commits on its
+    /// own (`resize_runtime.acknowledgeFrameCommit`). One resize requests one
+    /// reset, even while the frames that would commit it are cut.
+    pub fn handSettledReflowToReset(self: *RenderRequestState) void {
+        self.pending_settled_width_reflow = false;
+    }
+
     pub fn resizeLifecyclePending(self: RenderRequestState) bool {
         return self.resize_dirty or self.pending_settled_width_reflow;
     }

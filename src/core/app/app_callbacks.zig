@@ -975,7 +975,29 @@ pub fn Bindings(comptime App: type) type {
 
         fn agentReadCapabilitiesForLaunchEffort(ctx: *anyopaque, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            return appOf(agent).resolveModelCapabilitiesForLaunchEffort(agent, model);
+            const app = appOf(agent);
+            // A launch `--effort` check always needs the catalog.
+            try beginCapabilityRead(app, agent, true);
+            return app.resolveModelCapabilitiesForLaunchEffort(agent, model);
+        }
+
+        /// The step every capability read of a turn takes first, the turn's
+        /// own (`agentResolveModelCapabilities`) and a launch `--effort`
+        /// check's (`agentReadCapabilitiesForLaunchEffort`). On cooperative
+        /// WebAssembly the transport moves only when the loop pulses it, so a
+        /// read that needs the catalog warms the cache and pulses once first;
+        /// elsewhere it does nothing.
+        fn beginCapabilityRead(app: *App, agent: *AppAgent, needs_catalog: bool) model_capabilities.ResolveError!void {
+            if (comptime !runtime_profile.allows(App, .cooperative_agent)) return;
+            if (!needs_catalog) return;
+            if (agent.worker.isCancelRequested()) return error.Cancelled;
+            app.ensureModelCache();
+            // A host abort can settle the fetch before queued input reaches the worker.
+            app.cooperativeTransportPulse(agent) catch |err| {
+                debug_trace.logf("gateway", "model catalog transport pulse failed err={s}", .{@errorName(err)});
+                return error.Cancelled;
+            };
+            if (agent.worker.isCancelRequested()) return error.Cancelled;
         }
 
         /// The worker's next turns run at the settled effort at once; the
@@ -991,17 +1013,9 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime runtime_profile.allows(App, .cooperative_agent)) {
+                // Only Fast and Ultrafast need the catalog for a turn's read.
                 const settings = agent.worker.effectiveAgentTurnSettings();
-                if (settings.fast_mode or settings.ultrafast_mode) {
-                    if (agent.worker.isCancelRequested()) return error.Cancelled;
-                    app.ensureModelCache();
-                    // A host abort can settle the fetch before queued input reaches the worker.
-                    app.cooperativeTransportPulse(agent) catch |err| {
-                        debug_trace.logf("gateway", "model catalog transport pulse failed err={s}", .{@errorName(err)});
-                        return error.Cancelled;
-                    };
-                    if (agent.worker.isCancelRequested()) return error.Cancelled;
-                }
+                try beginCapabilityRead(app, agent, settings.fast_mode or settings.ultrafast_mode);
             }
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
                 return app.resolveModelCapabilitiesForRequest(agent, model);
@@ -2893,6 +2907,52 @@ test "cooperative speed capability resolution uses active request settings and h
         try std.testing.expectEqual(case.warmups, app.warmups);
         try std.testing.expectEqual(case.warmups, app.pulses);
     }
+}
+
+test "a launch --effort check on cooperative WebAssembly pulses the transport before it reads the catalog" {
+    const App = struct {
+        pub const host_profile = runtime_profile.wasm;
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+        } = .{},
+        warmups: usize = 0,
+        pulses: usize = 0,
+        /// How many pulses ran when the check read the catalog.
+        pulses_at_read: ?usize = null,
+        cancel_on_pulse: bool = false,
+
+        pub fn ensureModelCache(self: *@This()) void {
+            self.warmups += 1;
+        }
+
+        pub fn cooperativeTransportPulse(self: *@This(), _: anytype) error{PulseFailed}!void {
+            self.pulses += 1;
+            if (self.cancel_on_pulse) self.agent().worker.requestCancel();
+        }
+
+        pub fn resolveModelCapabilitiesForLaunchEffort(self: *@This(), _: anytype, _: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
+            self.pulses_at_read = self.pulses;
+            return .{ .capabilities = .{}, .catalog_read = self.pulses > 0 };
+        }
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    // The check needs the catalog with Fast and Ultrafast off too, so it
+    // pulses once before it reads.
+    var app: App = .{};
+    defer app.agent().worker.deinit(std.testing.allocator);
+    const read = try Bindings(App).agentReadCapabilitiesForLaunchEffort(@ptrCast((&app).agent()), "openai/test");
+    try std.testing.expect(read.catalog_read);
+    try std.testing.expectEqual(@as(?usize, 1), app.pulses_at_read);
+    try std.testing.expectEqual(@as(usize, 1), app.warmups);
+
+    // A cancel during the pulse ends the check before it reads.
+    var cancelled: App = .{ .cancel_on_pulse = true };
+    defer cancelled.agent().worker.deinit(std.testing.allocator);
+    try std.testing.expectError(error.Cancelled, Bindings(App).agentReadCapabilitiesForLaunchEffort(@ptrCast((&cancelled).agent()), "openai/test"));
+    try std.testing.expectEqual(@as(?usize, null), cancelled.pulses_at_read);
 }
 
 test "agent deps record rejected tool calls in feedback diagnostics" {
