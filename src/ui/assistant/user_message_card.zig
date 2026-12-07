@@ -211,13 +211,20 @@ fn isBreakSpace(byte: u8) bool {
     return byte == ' ' or byte == '\t';
 }
 
+/// The last space or tab in `slice` that is not part of a sequence, such as
+/// a space in an OSC 8 URL or the last byte of `ESC` and a tab.
 fn lastSpaceIn(slice: []const u8) ?usize {
-    var i: usize = slice.len;
-    while (i > 0) {
-        i -= 1;
-        if (isBreakSpace(slice[i])) return i;
+    var last: ?usize = null;
+    var i: usize = 0;
+    while (i < slice.len) {
+        if (slice[i] == 0x1b) {
+            i = display_width.ansiSequenceEnd(slice, i);
+            continue;
+        }
+        if (isBreakSpace(slice[i])) last = i;
+        i += @max(display_width.displayUnitAt(slice, i).byte_len, 1);
     }
-    return null;
+    return last;
 }
 
 /// Whether `slice` draws anything but spaces and tabs.
@@ -252,7 +259,7 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
     if (space) |sp| {
         // The row ends at its last word: the spaces before the break stay
         // off it too.
-        const kept = std.mem.trimEnd(u8, text[0..sp], " \t");
+        const kept = display_width.withoutSpacesAtEnd(text[0..sp]);
         if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = kept.len, .skip_bytes = sp + 1 };
     }
 
@@ -2473,4 +2480,18 @@ test "pending terminal card keeps only the visible tail rows" {
     try std.testing.expect(std.mem.find(u8, card, "row2") == null);
     try std.testing.expect(std.mem.find(u8, card, "row3") != null);
     try std.testing.expect(std.mem.find(u8, card, "row4") != null);
+}
+
+test "a card row breaks only at a space outside a sequence, and keeps the sequence whole" {
+    // From #4741's review: the break search and the trim before it read raw
+    // bytes, so a space in an OSC 8 URL was taken as a break, and the trim
+    // took the tab off `ESC` and a tab: either row ended inside a sequence.
+    const linked = "aaaa \x1b]8;;file:///x y\x1b\\bbbb\x1b]8;;\x1b\\";
+    const link_cut = wrapCut(linked, 6);
+    try std.testing.expectEqualStrings("aaaa", linked[0..link_cut.keep_bytes]);
+    try std.testing.expectEqual(@as(usize, 5), link_cut.skip_bytes);
+    const tabbed = "ab\x1b\t cd";
+    const tab_cut = wrapCut(tabbed, 2);
+    try std.testing.expectEqualStrings("ab\x1b\t", tabbed[0..tab_cut.keep_bytes]);
+    try std.testing.expectEqual(@as(usize, 5), tab_cut.skip_bytes);
 }
