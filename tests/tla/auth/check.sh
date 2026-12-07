@@ -63,6 +63,24 @@
 #                   an fx that died                                  NoRetake
 #
 #
+# Model-check several agents in several fx processes, each agent sending with
+# the credential of its own route (LoginRoutes.tla, not landed: fx has no
+# per-route vault yet). LoginRoutes-current.cfg is fx today, where a process
+# holds one credential for every agent, and ExactBinding must catch it.
+# Designs A (one vault per process, one refresh owner per credential) and B
+# (each agent refreshes its own copy) must pass, also with every agent on one
+# shared login; LoginRoutes-design-b-reads.cfg shows that B repeats store
+# reads (NoRedundantRead). Each mutant plants one defect in design A, and the
+# rule it names must catch it:
+#
+#   decide-outside-lock     reads the saved login before the lock     SignOutSticks
+#   signout-keeps-memory    keeps the process's copy after a sign-out SignOutSticks
+#   clear-on-offline        deletes the login when the issuer is down ClearOnlyWithCause
+#
+# The two simulate configs run 20,000 random behaviors of design A, with and
+# without environment events. No driver walks it yet.
+#
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -98,4 +116,15 @@ KeptDropped KeptDropped-subtract NeverLost
 KeptDropped KeptDropped-mutant-clear-all NeverLost
 KeptDropped KeptDropped-mutant-any-hold NeverLost
 KeptDropped KeptDropped-witness-retaken NoRetake
+LoginRoutes LoginRoutes-current ExactBinding
+LoginRoutes LoginRoutes-design-a -
+LoginRoutes LoginRoutes-design-b -
+LoginRoutes LoginRoutes-design-a-shared-login -
+LoginRoutes LoginRoutes-design-b-shared-login -
+LoginRoutes LoginRoutes-design-b-reads NoRedundantRead
+LoginRoutes LoginRoutes-mutant-decide-outside-lock SignOutSticks
+LoginRoutes LoginRoutes-mutant-signout-keeps-memory SignOutSticks
+LoginRoutes LoginRoutes-mutant-clear-on-offline ClearOnlyWithCause
+LoginRoutes LoginRoutes-simulate-ideal simulate -simulate num=20000 -depth 40 -seed 1
+LoginRoutes LoginRoutes-simulate-nonideal simulate -simulate num=20000 -depth 40 -seed 1
 VERDICTS
