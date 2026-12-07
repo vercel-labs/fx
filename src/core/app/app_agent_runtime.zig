@@ -67,7 +67,7 @@ else
     struct {};
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
-const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");

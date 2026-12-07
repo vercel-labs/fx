@@ -40,8 +40,8 @@ const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const permission_request = @import("../permissions/permission_request.zig");
-const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
-const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 
 const Allocator = std.mem.Allocator;
 
