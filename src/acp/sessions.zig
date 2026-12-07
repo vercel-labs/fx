@@ -910,18 +910,12 @@ fn handleRestoreSession(
     const sid_copy = try alloc.dupe(u8, durable.id);
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
-    const effective_provider = if (state.process_provider_override)
-        state.provider
-    else
-        durable.preferences.provider;
     // A session saved with no model (`session_codec.no_model`) keeps its
     // provider and takes the model a new session takes for it: a flag or
     // FX_MODEL, else the settings' model for it, else the not-selected
     // refusal, before the session loads.
-    const effective_model = if (state.process_model_override or state.process_provider_override)
-        state.selected_model
-    else if (session_codec.isNoModel(durable.preferences.model))
-        server.settingsModelFor(state, effective_provider) catch |missing| {
+    const saved_model = if (!state.process_model_override and !state.process_provider_override and session_codec.isNoModel(durable.preferences.model))
+        server.settingsModelFor(state, durable.preferences.provider) catch |missing| {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
                 .message = config_runtime.modelNotSelectedMessage(missing).?,
@@ -929,6 +923,14 @@ fn handleRestoreSession(
         }
     else
         durable.preferences.model;
+    // The process's provider and model apply to the run, over the pair the
+    // session saved, as on every host.
+    const run_pair = session_codec.resumedRunPair(.{ .provider = durable.preferences.provider, .model = saved_model }, .{
+        .provider = if (state.process_provider_override) .{ .provider = state.provider, .model = state.selected_model } else null,
+        .model = if (state.process_model_override) state.selected_model else null,
+    });
+    const effective_provider = run_pair.provider;
+    const effective_model = run_pair.model;
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
