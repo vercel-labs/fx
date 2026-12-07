@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Merge structurally identical cold (minsize) functions via parameterized thunks.
 
-    ir_merge_similar.py --libllvm <libLLVM> [--max-k 8] [--min-insts 4] <in.bc> <out.bc>
+    ir_merge_similar.py --libllvm <libLLVM> [--max-k 32] [--min-insts 3] <in.bc> <out.bc>
 
-Merges cold (`minsize`), strictly non-address-taken, local (`internal`/`private`,
-non-comdat) functions that share the exact same CFG, SSA dataflow, opcodes,
-types, flags, calling convention, ABI attributes, and deny-by-default canonical
-IR text, differing only in up to `max_k` scalar integer constants, global
-pointers, or direct callees of matching signature. Address-taken functions,
-hot (non-`minsize`) functions, varargs, EH personalities/pads, `musttail`
+Merges cold (`minsize`), local (`internal`/`private`, non-comdat) functions that
+share the exact same CFG, SSA dataflow, opcodes, types, flags, calling convention,
+ABI attributes, and deny-by-default canonical IR text, differing only in up to
+`max_k` scalar integer constants, global pointers, or direct callees of matching
+signature. Address-taken members always keep their own symbol as a distinct thunk
+to preserve pointer identity, and thunks whose address is compared (`icmp`),
+converted (`ptrtoint`), or shared by identical thunk arguments stay without
+`unnamed_addr` so linker ICF never folds them. Hot (non-`minsize`) functions,
+excluded benchmark/startup functions, varargs, EH personalities/pads, `musttail`
 callers, atomics, and inline-asm functions are untouched.
 """
 
@@ -37,6 +40,7 @@ OP_UDIV, OP_SDIV, OP_FDIV, OP_FREM = 14, 15, 16, 19
 OP_SHL, OP_LSHR, OP_ASHR, OP_OR = 20, 21, 22, 24
 OP_ALLOCA, OP_LOAD, OP_STORE, OP_GEP = 26, 27, 28, 29
 OP_TRUNC, OP_ZEXT = 30, 31
+OP_PTRTOINT = 39
 OP_ICMP, OP_FCMP, OP_PHI, OP_CALL, OP_SELECT = 42, 43, 44, 45, 46
 OP_VAARG = 49
 OP_SHUFFLEVECTOR, OP_EXTRACTVALUE, OP_INSERTVALUE = 52, 53, 54
@@ -77,6 +81,8 @@ TK_POINTER = 12
 
 LINK_INTERNAL = 8
 LINK_PRIVATE = 9
+UNNAMED_ADDR_NONE = 0
+UNNAMED_ADDR_GLOBAL = 2
 TCK_NONE = 0
 TCK_MUSTTAIL = 2
 ATTR_FN_INDEX = 0xFFFFFFFF
@@ -257,6 +263,7 @@ class _LlvmApi:
         self.IsDeclaration = bind("LLVMIsDeclaration", B, P)
         self.GetLinkage = bind("LLVMGetLinkage", U, P)
         self.SetLinkage = bind("LLVMSetLinkage", None, P, U)
+        self.SetUnnamedAddress = bind("LLVMSetUnnamedAddress", None, P, U)
         self.GetComdat = bind("LLVMGetComdat", P, P)
         self.GetSection = bind("LLVMGetSection", STR, P)
         self.GetGC = bind("LLVMGetGC", STR, P)
@@ -275,6 +282,9 @@ class _LlvmApi:
         self.TypeOf = bind("LLVMTypeOf", P, P)
         self.GetTypeKind = bind("LLVMGetTypeKind", U, P)
         self.GetIntTypeWidth = bind("LLVMGetIntTypeWidth", U, P)
+        self.CountStructElementTypes = bind("LLVMCountStructElementTypes", U, P)
+        self.GetStructElementTypes = bind("LLVMGetStructElementTypes", None, P, C.POINTER(P))
+        self.IsPackedStruct = bind("LLVMIsPackedStruct", B, P)
         self.PrintTypeToString = bind("LLVMPrintTypeToString", P, P)
         self.PrintValueToString = bind("LLVMPrintValueToString", P, P)
         self.PrintModuleToString = bind("LLVMPrintModuleToString", P, P)
@@ -285,6 +295,10 @@ class _LlvmApi:
         self.GetNextUse = bind("LLVMGetNextUse", P, P)
         self.GetUser = bind("LLVMGetUser", P, P)
         self.IsAInstruction = bind("LLVMIsAInstruction", P, P)
+        self.IsAConstant = bind("LLVMIsAConstant", P, P)
+        self.IsAConstantExpr = bind("LLVMIsAConstantExpr", P, P)
+        self.IsAGlobalVariable = bind("LLVMIsAGlobalVariable", P, P)
+        self.GetConstOpcode = bind("LLVMGetConstOpcode", U, P)
         self.IsAIntrinsicInst = bind("LLVMIsAIntrinsicInst", P, P)
         self.IsAInlineAsm = bind("LLVMIsAInlineAsm", P, P)
 
@@ -926,12 +940,12 @@ def merge_similar_cold(
     input_bc: pathlib.Path,
     output_bc: pathlib.Path,
     *,
-    max_k: int = 8,
-    min_insts: int = 4,
+    max_k: int = 32,
+    min_insts: int = 3,
     exclude_functions: frozenset[str] | set[str] | tuple[str, ...] = (),
     _include_switch_cases_in_hash: bool = True,
 ) -> dict[str, int | str]:
-    """Merge cold, non-address-taken functions with identical structure and <= max_k operand diffs."""
+    """Merge cold local functions with identical structure and <= max_k operand diffs."""
     api = _LlvmApi(libllvm_path)
     ctx = api.ContextCreate()
     mod = C.c_void_p()
@@ -1166,6 +1180,18 @@ def merge_similar_cold(
                 return True
             return False
 
+        def is_reg_return_type(ty: Any) -> bool:
+            tk = int(api.GetTypeKind(ty))
+            if tk == TK_VOID or is_single_gpr_type(ty):
+                return True
+            if tk == TK_STRUCT and not api.IsPackedStruct(ty):
+                nel = int(api.CountStructElementTypes(ty))
+                if 1 <= nel <= 2:
+                    el_tys = (C.c_void_p * nel)()
+                    api.GetStructElementTypes(ty, el_tys)
+                    return all(is_single_gpr_type(el_tys[i]) for i in range(nel))
+            return False
+
         def fn_has_stack_pass_param(target_fn: Any, n_params: int) -> bool:
             for pi in range(n_params):
                 for kind in stack_pass_kinds:
@@ -1178,7 +1204,7 @@ def merge_similar_cold(
             if int(api.GetFunctionCallConv(target_fn)) not in (0, 8):
                 return False
             ret_ty = api.GetReturnType(api.GlobalGetValueType(target_fn))
-            if int(api.GetTypeKind(ret_ty)) != TK_VOID and not is_single_gpr_type(ret_ty):
+            if not is_reg_return_type(ret_ty):
                 return False
             gprs = 0
             for pi in range(n_orig):
@@ -1196,9 +1222,38 @@ def merge_similar_cold(
                 gprs += 1
             return gprs <= max_ra_gprs
 
-        # Collect cold (minsize), local (internal/private, non-comdat), strictly non-address-taken functions.
+        def use_compares_or_converts_addr(user: Any, depth: int = 0, visited: set[int] | None = None) -> bool:
+            if depth > 16:
+                return True
+            uid = int(user)
+            if visited is None:
+                visited = set()
+            if uid in visited:
+                return False
+            visited.add(uid)
+            if api.IsAInstruction(user):
+                return int(api.GetInstructionOpcode(user)) in (OP_ICMP, OP_PTRTOINT)
+            if api.IsAConstantExpr(user):
+                if int(api.GetConstOpcode(user)) in (OP_ICMP, OP_PTRTOINT):
+                    return True
+                u = api.GetFirstUse(user)
+                while u:
+                    if use_compares_or_converts_addr(api.GetUser(u), depth + 1, visited):
+                        return True
+                    u = api.GetNextUse(u)
+                return False
+            if api.IsAConstant(user) and not api.IsAGlobalVariable(user):
+                u = api.GetFirstUse(user)
+                while u:
+                    if use_compares_or_converts_addr(api.GetUser(u), depth + 1, visited):
+                        return True
+                    u = api.GetNextUse(u)
+            return False
+
+        # Collect cold (minsize), local (internal/private, non-comdat) functions.
         excluded = frozenset(exclude_functions)
         candidates: list[tuple[str, Any, bool]] = []
+        fn_addr_info: dict[int, tuple[bool, bool]] = {}
         skipped_addr_taken = 0
         skipped_linkage_or_comdat = 0
         skipped_excluded = 0
@@ -1216,30 +1271,29 @@ def merge_similar_cold(
                     skipped_linkage_or_comdat += 1
                 else:
                     addr_taken = False
+                    addr_compared = False
                     called_by_hot = False
                     use = api.GetFirstUse(fn)
                     while use:
                         user = api.GetUser(use)
-                        if not api.IsAInstruction(user):
+                        is_direct_call = (
+                            bool(api.IsAInstruction(user))
+                            and int(api.GetInstructionOpcode(user)) == OP_CALL
+                            and api.GetCalledValue(user) == fn
+                            and sum(1 for oi in range(api.GetNumOperands(user)) if api.GetOperand(user, oi) == fn) == 1
+                        )
+                        if not is_direct_call:
                             addr_taken = True
-                            break
-                        op = api.GetInstructionOpcode(user)
-                        if op != OP_CALL or api.GetCalledValue(user) != fn:
-                            addr_taken = True
-                            break
-                        nops = api.GetNumOperands(user)
-                        if sum(1 for oi in range(nops) if api.GetOperand(user, oi) == fn) != 1:
-                            addr_taken = True
-                            break
-                        caller_bb = api.GetInstructionParent(user)
-                        caller_fn = api.GetBasicBlockParent(caller_bb)
-                        if not api.GetEnumAttributeAtIndex(caller_fn, ATTR_FN_INDEX, minsize_kind):
-                            called_by_hot = True
+                            if not addr_compared and use_compares_or_converts_addr(user):
+                                addr_compared = True
+                        else:
+                            caller_bb = api.GetInstructionParent(user)
+                            caller_fn = api.GetBasicBlockParent(caller_bb)
+                            if not api.GetEnumAttributeAtIndex(caller_fn, ATTR_FN_INDEX, minsize_kind):
+                                called_by_hot = True
                         use = api.GetNextUse(use)
-                    if addr_taken:
-                        skipped_addr_taken += 1
-                    else:
-                        candidates.append((fn_name, fn, called_by_hot))
+                    fn_addr_info[int(fn)] = (addr_taken, addr_compared)
+                    candidates.append((fn_name, fn, called_by_hot))
             fn = api.GetNextFunction(fn)
 
         candidates.sort(key=lambda item: item[0])
@@ -1696,7 +1750,9 @@ def merge_similar_cold(
         deferred_delete: list[Any] = []
         merged_groups = 0
         merged_fns = 0
+        merged_addr_taken_fns = 0
         k0_rauw_fns = 0
+        k0_addr_taken_thunk_fns = 0
         skipped_unprofitable = 0
         skipped_k_cap = 0
         skipped_returnaddress = 0
@@ -1771,13 +1827,11 @@ def merge_similar_cold(
                 if n_orig:
                     api.GetParamTypes(fty, orig_ptys)
 
-                if has_frame_sensitive and k > 0 and not frame_sensitive_budget_ok(rep_fn, orig_ptys, n_orig, diff_params):
-                    skipped_returnaddress += 1
-                    continue
+                any_addr_taken = any(fn_addr_info.get(int(m[1]), (False, False))[0] for m in members)
 
-                # For k == 0, never RAUW a cold function directly called by a hot (non-minsize) function,
-                # so hot functions remain bit-for-bit unchanged in IR and machine code.
-                if k == 0 and any(m[2] for m in members):
+                # For k == 0 non-address-taken groups, never RAUW a cold function directly called by a hot
+                # (non-minsize) function, so hot functions remain bit-for-bit unchanged in IR and machine code.
+                if k == 0 and not any_addr_taken and any(m[2] for m in members):
                     cold_only_members = [m for m in members if not m[2]]
                     if len(cold_only_members) < 2:
                         continue
@@ -1789,8 +1843,21 @@ def merge_similar_cold(
                     if n_orig:
                         api.GetParamTypes(fty, orig_ptys)
 
+                member_uses_rauw = [
+                    k == 0 and (not fn_addr_info.get(int(m[1]), (False, False))[0]) and (not m[2])
+                    for m in members
+                ]
+                n_thunks = sum(1 for use_rauw in member_uses_rauw if not use_rauw)
+
+                if has_frame_sensitive and n_thunks > 0 and not frame_sensitive_budget_ok(rep_fn, orig_ptys, n_orig, diff_params):
+                    skipped_returnaddress += 1
+                    continue
+
                 n_mem = len(members)
-                if k > 0 and (n_mem - 1) * inst_count <= n_mem * (3 + 2 * k):
+                if k > 0 and (n_mem - 1) * inst_count <= n_mem * (2 + k):
+                    skipped_unprofitable += 1
+                    continue
+                if k == 0 and n_thunks > 0 and (n_mem - 1) * inst_count <= n_thunks * 2:
                     skipped_unprofitable += 1
                     continue
 
@@ -1817,6 +1884,7 @@ def merge_similar_cold(
                 cc = int(api.GetFunctionCallConv(rep_fn))
                 merged_fn = api.AddFunction(mod, mname, new_fty)
                 api.SetLinkage(merged_fn, LINK_INTERNAL)
+                api.SetUnnamedAddress(merged_fn, UNNAMED_ADDR_GLOBAL)
                 api.SetFunctionCallConv(merged_fn, cc)
                 rep_align = int(api.GetAlignment(rep_fn))
                 if rep_align:
@@ -1856,17 +1924,32 @@ def merge_similar_cold(
                     api.RemoveBasicBlockFromParent(bb)
                     api.AppendExistingBasicBlock(merged_fn, bb)
 
+                thunk_arg_keys = [
+                    tuple(int(resolve_val(dp[1][mi])) for dp in diff_params)
+                    for mi in range(n_mem)
+                ]
+                thunk_arg_counts = collections.Counter(
+                    thunk_arg_keys[mi] for mi in range(n_mem) if not member_uses_rauw[mi]
+                )
+
                 thunk_can_tail = not fn_has_stack_pass_param(rep_fn, n_orig)
                 for mi, (_, mf, _, _, _, _, _, _) in enumerate(members):
+                    m_addr_taken, m_addr_compared = fn_addr_info.get(int(mf), (False, False))
                     if mi > 0:
                         clear_function_body(mf)
                     api.SetSubprogram(mf, None)
-                    if k == 0:
+                    if member_uses_rauw[mi]:
                         api.ReplaceAllUsesWith(mf, merged_fn)
                         rauw_map[int(mf)] = merged_fn
                         deferred_delete.append(mf)
                         k0_rauw_fns += 1
                     else:
+                        if m_addr_taken:
+                            merged_addr_taken_fns += 1
+                            if k == 0:
+                                k0_addr_taken_thunk_fns += 1
+                        if m_addr_compared or (m_addr_taken and thunk_arg_counts[thunk_arg_keys[mi]] > 1):
+                            api.SetUnnamedAddress(mf, UNNAMED_ADDR_NONE)
                         entry = api.AppendBasicBlockInContext(ctx, mf, b"entry")
                         api.PositionBuilderAtEnd(builder, entry)
                         call_args = [api.GetParam(mf, pi) for pi in range(n_orig)] + [
@@ -1898,7 +1981,9 @@ def merge_similar_cold(
             "max_k": max_k,
             "merged_groups": merged_groups,
             "merged_fns": merged_fns,
+            "merged_addr_taken_fns": merged_addr_taken_fns,
             "k0_rauw_fns": k0_rauw_fns,
+            "k0_addr_taken_thunk_fns": k0_addr_taken_thunk_fns,
             "skipped_addr_taken": skipped_addr_taken,
             "skipped_linkage_or_comdat": skipped_linkage_or_comdat,
             "skipped_excluded": skipped_excluded,
@@ -1946,8 +2031,8 @@ def _display_rule() -> Callable[[str], str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Merge structurally identical cold functions in LLVM bitcode.")
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
-    parser.add_argument("--max-k", type=int, default=8)
-    parser.add_argument("--min-insts", type=int, default=4)
+    parser.add_argument("--max-k", type=int, default=32)
+    parser.add_argument("--min-insts", type=int, default=3)
     parser.add_argument("--exclude-functions", type=pathlib.Path, default=None)
     parser.add_argument("input_bc", type=pathlib.Path)
     parser.add_argument("output_bc", type=pathlib.Path)
