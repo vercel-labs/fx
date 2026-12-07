@@ -416,8 +416,8 @@ def is_zig_text(node: ast.AST, text_names: set[str]) -> bool:
     called = node.func
     if isinstance(called.value, ast.Name) and called.value.id == "zig_text":
         return called.attr in ("read", "decode")
-    # `.text(path)`, with its path given by position or by keyword.
-    return called.attr == "text" and bool(node.args or node.keywords)
+    # `.text(path)`, with its path given by position or as `path=`.
+    return called.attr == "text" and bool(node.args or any(keyword.arg == "path" for keyword in node.keywords))
 
 
 def scope_body(scope: ast.AST) -> list[ast.AST]:
@@ -684,8 +684,10 @@ class ZigTextTests(unittest.TestCase):
                 tree.text(path=source).splitlines()
                 tree.text(source).splitlines()
                 tree.text().splitlines()
+                tree.text(encoding="utf-8").splitlines()
             """
         ).encode()
+        # Only a path counts, not another keyword (the #4880 gate).
         self.assertEqual(["t.py:3: splitlines", "t.py:4: splitlines"], zig_text_reads(source, "t.py"))
 
     def test_the_check_looks_in_every_scope_and_every_binding(self) -> None:
@@ -792,8 +794,13 @@ def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
     entry_text itself, whatever its sink."""
     function = call.func
     if isinstance(function, ast.Name) and function.id == "print" and any(keyword.arg == "file" and is_stderr(keyword.value) for keyword in call.keywords):
-        # `**options` can hold `sep` or `end`, so it counts as text too.
-        return list(call.args) + [keyword.value for keyword in call.keywords if keyword.arg in ("sep", "end", None)]
+        # `**options` can hold `sep` or `end`, so it counts as text too; a
+        # dict written in place counts by its values.
+        texts = list(call.args) + [keyword.value for keyword in call.keywords if keyword.arg in ("sep", "end")]
+        for keyword in call.keywords:
+            if keyword.arg is None:
+                texts += [value for value in keyword.value.values] if isinstance(keyword.value, ast.Dict) else [keyword.value]
+        return texts
     if isinstance(function, ast.Attribute) and function.attr == "write" and is_stderr(function.value):
         return list(call.args)
     sink_keyword = any(keyword.arg is not None and is_stderr(keyword.value) for keyword in call.keywords)
@@ -976,6 +983,7 @@ class StderrTests(unittest.TestCase):
             "print('ok', end=raw, file=sys.stderr)": 'import sys\ndef f(raw):\n    print("ok", end=raw, file=sys.stderr)\n',
             # The deep review of #4831: `**options` can supply `sep` or `end`.
             "print('ok', file=sys.stderr, **options)": 'import sys\ndef f(options):\n    print("ok", file=sys.stderr, **options)\n',
+            "print('ok', file=sys.stderr, **{'sep': raw})": 'import sys\ndef f(raw):\n    print("ok", file=sys.stderr, **{"sep": raw})\n',
         }
         for name, source in raw.items():
             with self.subTest(raw=name):
@@ -993,6 +1001,8 @@ class StderrTests(unittest.TestCase):
             # The deep review of #4831: emit_progress called through its module.
             "runner.emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(f"{raw}", sink=sys.stderr)\n',
             "runner.emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    runner.emit_progress(raw, None, sys.stderr)\n',
+            # The #4880 gate: a dict written in place counts by its values.
+            "print('ok', file=sys.stderr, **{'sep': ' '})": 'import sys\ndef f():\n    print("ok", file=sys.stderr, **{"sep": " "})\n',
         }
         for name, source in safe.items():
             with self.subTest(safe=name):
