@@ -1141,6 +1141,18 @@ fn lifecycleFallbackLine(
     };
 }
 
+/// What a late end gives a row that keeps its cancelled end: only the
+/// stored output that Ctrl+O opens. Every other part of the end, such as
+/// its notice, exit status, or what it started or reopened, would change
+/// what the row shows.
+fn storedOutputOnly(memory: ?types.ToolResultMemory) ?types.ToolResultMemory {
+    const value = memory orelse return null;
+    return .{
+        .output_handle = value.output_handle,
+        .command_output_replay = value.command_output_replay,
+    };
+}
+
 fn lifecycleFallbackDisposition(
     outcome: types.TurnPresentationOutcome,
     was_provisional: bool,
@@ -7214,11 +7226,7 @@ pub const TranscriptRuntime = struct {
         else
             try lifecycleTerminalLine(alloc, outcome.kind, outcome.summary);
         defer alloc.free(line);
-        // An exit status would add a row under the kept one.
-        var kept_memory = result_memory;
-        if (keeps_cancelled_row) {
-            if (kept_memory) |*memory| memory.command_process_presentation = null;
-        }
+        const kept_memory = if (keeps_cancelled_row) storedOutputOnly(result_memory) else result_memory;
         const append_turn_cancellation = shown_kind != .cancelled and
             self.notebook.lifecycle_state.needsTurnCancellationNoticeAfterTerminal(id);
         const turn_cancellation_line = if (append_turn_cancellation)
@@ -7287,7 +7295,7 @@ pub const TranscriptRuntime = struct {
             &detail_update,
         );
         if (self.toolDetailPtr(record.entry_id)) |detail| {
-            detail.check_found_command_ended = check_found_command_ended;
+            if (!keeps_cancelled_row) detail.check_found_command_ended = check_found_command_ended;
             if (owned_resolved_path) |path| {
                 if (detail.resolved_path) |old| alloc.free(old);
                 detail.resolved_path = path;
@@ -7383,11 +7391,20 @@ pub const TranscriptRuntime = struct {
                 fallback.record.activity_kind,
                 null,
             ));
-            const line = try lifecycleFallbackLine(
-                alloc,
-                finished.outcome,
-                fallback.was_provisional,
-            );
+            // An interrupted call reads as the cancel key would show it,
+            // with its own words when its start sent them.
+            const own_cancelled_summary = if (finished.outcome == .interrupted)
+                if (self.toolDetailPtr(fallback.record.entry_id)) |detail| detail.cancelled_summary else null
+            else
+                null;
+            const line = if (own_cancelled_summary) |summary|
+                try lifecycleTerminalLine(alloc, .cancelled, summary)
+            else
+                try lifecycleFallbackLine(
+                    alloc,
+                    finished.outcome,
+                    fallback.was_provisional,
+                );
             lines.append(alloc, line) catch |err| {
                 alloc.free(line);
                 return err;
