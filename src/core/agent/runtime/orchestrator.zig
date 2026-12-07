@@ -2991,8 +2991,12 @@ test "terminal request projection cleans every partial allocation failure" {
 
 const max_fuzz_request_text_bytes: usize = 16 * 1024;
 
+/// The most bytes of an input that `fuzzRequestWrapperText` reads: one past the
+/// fuzzed text's limit. A saved input past it reads as empty.
+const request_wrapper_text_buffer_bytes = max_fuzz_request_text_bytes + 1;
+
 fn fuzzRequestWrapperText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_fuzz_request_text_bytes + 1]u8 = undefined;
+    var buffer: [request_wrapper_text_buffer_bytes]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
     // Text that is not UTF-8 fails the argument parse before request is read.
     if (!std.unicode.utf8ValidateSlice(text)) return;
@@ -3053,8 +3057,8 @@ test "request wrappers sent as JSON text unwrap as tool_args reads them" {
     });
 }
 
-test "every saved input of the request_wrapper_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").request_wrapper_text);
+test "every saved input of the request_wrapper_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").request_wrapper_text, request_wrapper_text_buffer_bytes);
 }
 
 test "terminal request normalization reads a wrapper written as JSON text" {
