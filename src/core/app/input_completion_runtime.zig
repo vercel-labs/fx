@@ -2000,18 +2000,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        /// The speed Enter picks in the `/model` speed column: the one the
-        /// arrows moved to, else the one typed in full, else the highlighted
-        /// one. `capabilities` is the picked model's, read once by the caller.
+        /// The speed Enter picks in the `/model` speed column: the row the
+        /// footer highlights (`speedColumn`). `capabilities` is the picked
+        /// model's, read once by the caller.
         pub fn selectedSpeedCompletion(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?SpeedSelection {
             if (query.stage != .fast) return null;
             const column = speedColumn(app, query, capabilities);
             if (column.count == 0) return null;
-            if (column.follows_arrows) return speedSelection(column.labels[column.index]);
-            if (speedSelection(std.mem.trim(u8, query.query, " \t"))) |typed| {
-                if (speedRow(column.rows(), typed.label) == null) return null;
-                return typed;
-            }
             return speedSelection(column.labels[column.index]);
         }
     };
