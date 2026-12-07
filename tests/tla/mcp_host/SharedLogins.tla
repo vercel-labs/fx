@@ -1,7 +1,8 @@
 ---- MODULE SharedLogins ----
 \* Several fx processes sharing one saved login for one MCP server
 \* (src/core/mcp_host/runtime.zig pickUpLogin, refreshDue and saveCredential,
-\* credentials.zig removeIfSame and tryRefreshLock).
+\* credentials.zig removeIfSame, put, remove and tryRefreshLock, and the
+\* record of a dropped login, dropped_logins.zig).
 \*
 \* The store holds the version of the login last saved, 0 for none; each
 \* sign-in or refresh anywhere is a new, higher version. Each process holds a
@@ -31,6 +32,11 @@
 \*     logged out: it signs out too, rather than saving its refresh back.
 \*     With SaveFaults the save of what it got may fail: it keeps using it,
 \*     and the saved login it had stays its own.
+\*   - The record of a dropped login (`dropped`): a drop that leaves no login
+\*     saved records why, in the same step, under the store's lock; a save
+\*     (sign-in or refresh) and a logout clear it in theirs. Other processes
+\*     and the next run read it to say why the server needs a login, so it
+\*     must never outlive a login saved since (DroppedOnlyWhileNoLogin).
 EXTENDS Naturals
 
 CONSTANTS
@@ -52,6 +58,7 @@ VARIABLES
     dead,     \* the versions the server no longer takes
     chain,    \* [Vers -> the sign-in each version descends from, 0 if unused]
     out,      \* the user logged out, and nobody signed in since
+    dropped,  \* the store holds a record of why the last saved login was dropped
     \* Ghosts.
     erased,   \* a refusal removed a newer login another process saved
     retook,   \* a process took a version it had or tried before
@@ -60,7 +67,7 @@ VARIABLES
     resurrected, \* a refresh saved a login while the user's logout stood
     leftValid    \* a logout left the saved login valid at a server that revokes
 
-vars == <<store, held, tried, needs, unsaved, next, dead, chain, out, erased, retook, replayed, stale, resurrected, leftValid>>
+vars == <<store, held, tried, needs, unsaved, next, dead, chain, out, dropped, erased, retook, replayed, stale, resurrected, leftValid>>
 ghosts == <<erased, retook, replayed, stale, resurrected, leftValid>>
 
 TypeOK ==
@@ -73,6 +80,7 @@ TypeOK ==
     /\ dead \subseteq Vers
     /\ chain \in [Vers -> 0..MaxVer]
     /\ out \in BOOLEAN
+    /\ dropped \in BOOLEAN
     /\ erased \in BOOLEAN /\ retook \in BOOLEAN /\ replayed \in BOOLEAN /\ stale \in BOOLEAN
     /\ resurrected \in BOOLEAN /\ leftValid \in BOOLEAN
 
@@ -86,6 +94,7 @@ Init ==
     /\ dead = {}
     /\ chain = [v \in Vers |-> 0]
     /\ out = FALSE
+    /\ dropped = FALSE
     /\ erased = FALSE /\ retook = FALSE /\ replayed = FALSE /\ stale = FALSE
     /\ resurrected = FALSE /\ leftValid = FALSE
 
@@ -99,6 +108,7 @@ SignIn(p) ==
     /\ next' = next + 1
     /\ chain' = [chain EXCEPT ![next] = next]
     /\ out' = FALSE
+    /\ dropped' = FALSE   \* put clears the record of the login before
     /\ UNCHANGED <<dead, erased, retook, replayed, stale, resurrected, leftValid>>
 
 \* p's tokens drop and it needs a login; it removes the saved login only if
@@ -108,6 +118,8 @@ Drop(p) ==
     /\ needs' = [needs EXCEPT ![p] = TRUE]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ store' = IF store = tried[p] THEN 0 ELSE store
+    \* removeIfSame records why when no login is saved after it.
+    /\ dropped' = (dropped \/ store' = 0)
     /\ erased' = (erased \/ (store > tried[p] /\ store' = 0))
     /\ stale' = (stale \/ (store' # 0 /\ store' < held[p] /\ store' \in dead /\ chain[store'] = chain[held[p]]))
 
@@ -121,7 +133,7 @@ NeedsScope(p) ==
     /\ held[p] # 0
     /\ ~needs[p]
     /\ needs' = [needs EXCEPT ![p] = TRUE]
-    /\ UNCHANGED <<store, held, tried, unsaved, next, dead, chain, out>>
+    /\ UNCHANGED <<store, held, tried, unsaved, next, dead, chain, out, dropped>>
     /\ UNCHANGED ghosts
 
 PickUp(p) ==
@@ -133,7 +145,7 @@ PickUp(p) ==
     /\ needs' = [needs EXCEPT ![p] = FALSE]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ retook' = (retook \/ store = tried[p])
-    /\ UNCHANGED <<store, next, dead, chain, out, erased, replayed, stale, resurrected, leftValid>>
+    /\ UNCHANGED <<store, next, dead, chain, out, dropped, erased, replayed, stale, resurrected, leftValid>>
 
 Logout(p) ==
     /\ held' = [held EXCEPT ![p] = 0]
@@ -142,6 +154,7 @@ Logout(p) ==
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ store' = 0
     /\ out' = TRUE
+    /\ dropped' = FALSE   \* remove clears the record too
     /\ dead' = IF Revocation THEN dead \cup ({held[p], store} \ {0}) ELSE dead
     /\ leftValid' = (leftValid \/ (Revocation /\ store # 0 /\ store \notin dead'))
     /\ UNCHANGED <<next, chain, erased, retook, replayed, stale, resurrected>>
@@ -155,7 +168,7 @@ Take(p) ==
     /\ tried' = [tried EXCEPT ![p] = store]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ retook' = (retook \/ store = tried[p])
-    /\ UNCHANGED <<store, needs, next, dead, chain, out, erased, replayed, stale, resurrected, leftValid>>
+    /\ UNCHANGED <<store, needs, next, dead, chain, out, dropped, erased, replayed, stale, resurrected, leftValid>>
 
 \* The saved login is a later version of v's chain, so sending v was avoidable.
 SavedLater(v) == store # 0 /\ chain[store] = chain[v] /\ store > v
@@ -175,9 +188,10 @@ Send(p) ==
                /\ tried' = [tried EXCEPT ![p] = next]
                /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
                /\ resurrected' = (resurrected \/ out)
+               /\ dropped' = FALSE
             \/ /\ SaveFaults
                /\ unsaved' = [unsaved EXCEPT ![p] = TRUE]
-               /\ UNCHANGED <<store, tried, resurrected>>
+               /\ UNCHANGED <<store, tried, resurrected, dropped>>
          /\ UNCHANGED <<needs, out, erased, retook, replayed, stale, leftValid>>
     ELSE /\ replayed' = (replayed \/ SavedLater(v))
          /\ dead' = IF RevokeOnReplay THEN dead \cup {w \in Vers : chain[w] = chain[v]} ELSE dead
@@ -196,7 +210,7 @@ SignOutToo(p) ==
     /\ needs' = [needs EXCEPT ![p] = TRUE]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ dead' = IF Revocation THEN dead \cup {held[p]} ELSE dead
-    /\ UNCHANGED <<store, next, chain, out>>
+    /\ UNCHANGED <<store, next, chain, out, dropped>>
     /\ UNCHANGED ghosts
 
 \* Under the login's refresh lock: a newer saved login if there is one; none
@@ -242,4 +256,8 @@ LogoutStays == ~resurrected
 
 \* A logout leaves no saved login valid at a server that takes revocations.
 LogoutRevokesSaved == ~leftValid
+
+\* The record of why a login was dropped exists only while no login is saved,
+\* so no surface says a saved login is gone.
+DroppedOnlyWhileNoLogin == dropped => store = 0
 ====

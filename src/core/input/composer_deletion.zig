@@ -29,13 +29,11 @@ pub const State = struct {
         self: State,
         alloc: Allocator,
         kind: Kind,
-        picker_policy: composer_insertion.PickerPolicy,
     ) bool {
         const insertion = self.replacement.insertion;
         insertion.vertical_navigation.reset();
 
         if (self.replacement.deleteSelection(alloc)) {
-            applyPickerPolicy(insertion, picker_policy);
             reconcilePicker(insertion);
             return true;
         }
@@ -46,7 +44,6 @@ pub const State = struct {
             insertion.entities,
             kind,
         ) orelse return false;
-        applyPickerPolicy(insertion, picker_policy);
         if (!self.replacement.deleteRange(alloc, range, range.start)) return false;
         reconcilePicker(insertion);
         return true;
@@ -164,16 +161,6 @@ fn wordRightRange(
     return .{ .start = cursor, .end = end };
 }
 
-fn applyPickerPolicy(
-    insertion: composer_insertion.State,
-    picker_policy: composer_insertion.PickerPolicy,
-) void {
-    switch (picker_policy) {
-        .preserve => {},
-        .clear => insertion.picker.clearModelPickerFlow(),
-    }
-}
-
 fn reconcilePicker(insertion: composer_insertion.State) void {
     insertion.picker.reconcileInlinePickerAfterEdit(insertion.edit);
     insertion.picker.resetActiveCompletionIndex();
@@ -224,7 +211,6 @@ test "character and word deletion use terminal-independent ranges" {
     try std.testing.expect(fixture.deletion(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("AB", fixture.edit.input.items);
     try std.testing.expectEqual(@as(usize, 1), fixture.edit.cursor);
@@ -234,25 +220,18 @@ test "character and word deletion use terminal-independent ranges" {
     try std.testing.expect(fixture.deletion(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("foo-", fixture.edit.input.items);
     try std.testing.expectEqualStrings("bar  ", fixture.history.peekUndo().?.removed.items);
 }
 
-test "selection deletion wins and picker policy respects empty boundaries" {
+test "selection deletion wins and forgets the model picker highlights only when the text changes" {
     const alloc = std.testing.allocator;
     var fixture: Fixture = .{};
     defer fixture.deinit(alloc);
     try fixture.edit.setText(alloc, "alpha beta");
-    try fixture.picker.beginModelPickerFlow(
-        alloc,
-        "provider/model",
-        0,
-        false,
-        false,
-        .effort,
-    );
+    fixture.picker.effort_highlight = .auto;
+    fixture.picker.speed_highlight = "fast";
     _ = fixture.edit.beginSelection(2);
     _ = fixture.edit.extendSelection(7);
     fixture.vertical.preferred_column = 4;
@@ -261,37 +240,27 @@ test "selection deletion wins and picker policy respects empty boundaries" {
     try std.testing.expect(fixture.deletion(null).delete(
         alloc,
         .word_right,
-        .preserve,
     ));
     try std.testing.expectEqualStrings("aleta", fixture.edit.input.items);
     try std.testing.expect(fixture.edit.selectionRange() == null);
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical.preferredColumn());
     try std.testing.expect(fixture.rejection.owner == null);
-    try std.testing.expectEqual(
-        picker_state.ModelPickerStage.effort,
-        fixture.picker.model_picker_stage,
-    );
+    try std.testing.expect(fixture.picker.effort_highlight == null);
 
+    fixture.picker.effort_highlight = .auto;
+    fixture.picker.speed_highlight = "fast";
     _ = fixture.edit.setCursor(0);
     try std.testing.expect(!fixture.deletion(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
-    try std.testing.expectEqual(
-        picker_state.ModelPickerStage.effort,
-        fixture.picker.model_picker_stage,
-    );
+    try std.testing.expect(fixture.picker.effort_highlight != null);
 
     try std.testing.expect(fixture.deletion(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
-    try std.testing.expectEqual(
-        picker_state.ModelPickerStage.model,
-        fixture.picker.model_picker_stage,
-    );
+    try std.testing.expect(fixture.picker.effort_highlight == null);
 }
 
 test "registered image deletion is atomic and releases its attachment" {
@@ -319,7 +288,6 @@ test "registered image deletion is atomic and releases its attachment" {
     try std.testing.expect(fixture.deletion(&images).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings(" tail", fixture.edit.input.items);
     try std.testing.expectEqual(@as(usize, 0), fixture.entities.image_tokens.items.len);

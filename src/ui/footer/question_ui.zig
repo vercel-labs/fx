@@ -115,7 +115,7 @@ pub fn composeQuestionPanelText(
 
     if (questionPanelRowCount(question_rows, options.total) > max_rows) {
         try writeWindowedQuestionPanel(alloc, &out.writer, entry, question, options, row_budget, max_rows);
-        return out.toOwnedSlice();
+        return withoutMarksBeforeText(alloc, out.written());
     }
 
     // The question is its own header; batch progress lives in the hint row.
@@ -124,6 +124,45 @@ pub fn composeQuestionPanelText(
     try out.writer.writeAll(options.text);
     try out.writer.writeByte('\n');
 
+    return withoutMarksBeforeText(alloc, out.written());
+}
+
+/// `rows` with each row's zero-width marks before its first character left
+/// out: on the blanks before it, such as the indent, a mark has no character
+/// of the row's own to mark, as in a cut row (`writeRowWithEllipsis`). The
+/// caller owns the result.
+fn withoutMarksBeforeText(alloc: Allocator, rows: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var lines = std.mem.splitScalar(u8, rows, '\n');
+    var first = true;
+    while (lines.next()) |row| {
+        if (!first) try out.writer.writeByte('\n');
+        first = false;
+        // The bytes from `kept` on are still to write.
+        var kept: usize = 0;
+        var index: usize = 0;
+        while (index < row.len) {
+            if (row[index] == 0x1b) {
+                const end = display_width.ansiSequenceEnd(row, index);
+                if (end <= index) break;
+                index = end;
+                continue;
+            }
+            const unit = display_width.displayUnitAt(row, index);
+            if (unit.byte_len == 0) break;
+            const blank = row[index] == ' ';
+            if (unit.cell_width > 0 and !blank) break;
+            // A blank keeps its own byte, and a mark alone keeps none.
+            const keep: usize = if (blank) 1 else 0;
+            if (unit.byte_len > keep) {
+                try out.writer.writeAll(row[kept .. index + keep]);
+                kept = index + unit.byte_len;
+            }
+            index += unit.byte_len;
+        }
+        try out.writer.writeAll(row[kept..]);
+    }
     return out.toOwnedSlice();
 }
 
@@ -798,6 +837,43 @@ pub fn composeCancelResolution(alloc: std.mem.Allocator, label: []const u8) ![]u
 }
 
 const unbounded_rows = std.math.maxInt(u16);
+
+test "a question panel row draws no mark on the blanks before its text" {
+    // From #4750's ship gate (FXC-3447): a row whose text starts with a
+    // zero-width mark, such as a question that starts with one or a row that
+    // a wrap starts after a space, drew the mark on its indent, which has no
+    // character of the row's own to mark.
+    const alloc = std.testing.allocator;
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const options = [_]types.QuestionOption{
+        .{ .label = "\u{0301}Yes", .description = "\u{0301}go ahead" },
+        .{ .label = "No" },
+    };
+    for ([_][]const u8{ "\u{0301}Pick one", "Pick one of these \u{0301}words to go on with" }) |question| for ([_]bool{ false, true }) |markdown| {
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const entries = [_]types.QuestionBatchEntry{.{ .question = question, .markdown = markdown, .options = &options }};
+        try prompt.syncFrom(alloc, &entries);
+        var cols: u16 = 10;
+        while (cols <= 40) : (cols += 1) {
+            const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, unbounded_rows);
+            defer alloc.free(text);
+            var rows = std.mem.splitScalar(u8, text, '\n');
+            while (rows.next()) |row| {
+                errdefer std.debug.print("markdown {} cols {d}: {s}\n", .{ markdown, cols, row });
+                var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+                defer grid.deinit();
+                try grid.feed(row);
+                var col: u16 = 1;
+                while (col <= cols) : (col += 1) {
+                    const cell = grid.cellAt(1, col).?;
+                    if (cell.codepoint != ' ' and cell.codepoint != 0) break;
+                    try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+                }
+            }
+        }
+    };
+}
 
 test "question footer composes prompt inside decision panel" {
     var prompt = question_prompt.QuestionPrompt{};

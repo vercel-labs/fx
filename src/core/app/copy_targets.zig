@@ -2164,8 +2164,8 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
     });
 }
 
-test "every saved input of the copy_targets fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").copy_targets);
+test "every saved input of the copy_targets fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").copy_targets, max_fuzz_bytes);
 }
 
 /// Splits the input at NUL bytes into at most three replies, newest first.

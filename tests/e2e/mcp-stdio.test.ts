@@ -29,6 +29,7 @@ import {
 } from "./tmux-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, arrayOf, escapedString, expectRawRetry, longNumber, longString, nested, objectOf, rawForm, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
+import { bunSpawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -39,7 +40,6 @@ const LEGACY_RESULT = "LEGACY_MCP_TOOL_RESULT";
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const LEGACY_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-legacy-stdio.mjs");
 const DEEP_ELICIT_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-deep-elicit-stdio.mjs");
-const REPO_ROOT = realpathSync(join(import.meta.dirname, "..", ".."));
 
 type FixtureRoot = {
   root: string;
@@ -428,6 +428,16 @@ async function expectProcessesExited(pids: Iterable<number>, timeoutMs = 5_000) 
   }
   const live = [...uniquePids].filter(isProcessAlive);
   throw new Error(`MCP fixture processes did not exit: ${live.join(", ")}`);
+}
+
+/** Waits until fx's trace log holds `line`: the event fx writes when it happens. */
+async function waitForTraceLine(path: string, line: string, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path) && readFileSync(path, "utf8").includes(line)) return;
+    await Bun.sleep(50);
+  }
+  throw new Error(`the trace never said: ${line}`);
 }
 
 async function waitForTtyAskExit(
@@ -1053,6 +1063,49 @@ describe("modern MCP stdio compatibility", () => {
     await expectFixtureProcessesExited(wire);
   }, 40_000);
 
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "after an idle stop, /mcp, /mcp list and /mcp show say idle with the tool count, and that it starts on demand",
+    async () => {
+      const root = createRoot("idle-words", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "300" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      // The server starts with the shell, lists its one tool, and stops once it has been idle for 300 ms.
+      await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
+      expect(readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list")).toBe(true);
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
+
+      // The status follows the stop within one publish, so `/mcp list` is asked until it says so.
+      const listed = /fixture +~\/\.fx\/mcp\.json +stdio +idle · 1 tool · starts on demand/;
+      for (let attempt = 1; ; attempt++) {
+        await tui.sendText("/mcp list");
+        try {
+          await tui.waitForText(listed, 2_000);
+          break;
+        } catch (error) {
+          if (attempt === 5) throw error;
+        }
+      }
+      expect(await tui.captureFullScrollback()).not.toContain("not started");
+
+      await tui.sendText("/mcp");
+      const menu = await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 10_000);
+      expect(menu).not.toContain("not started");
+      await tui.sendKeys("Escape");
+      await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+
+      // `/mcp show` lists the tools from the list fx kept, so nothing starts again, and says the same words.
+      const pidsBefore = new Set(readWire(root.wireLogPath).map((entry) => entry.pid));
+      await tui.sendText("/mcp show fixture");
+      await tui.waitForText(/status +idle · 1 tool · starts on demand/, 10_000);
+      await tui.waitForText("Echo text through the modern MCP fixture", 10_000);
+      expect(new Set(readWire(root.wireLogPath).map((entry) => entry.pid))).toEqual(pidsBefore);
+    },
+    60_000,
+  );
+
   for (const matchingPath of [false, true]) {
     test.skipIf(process.platform === "win32" || !tmuxAvailable())(
       `MCP slash add preserves scoped arguments with ${matchingPath ? "a matching" : "no matching"} local path`,
@@ -1100,7 +1153,7 @@ describe("modern MCP stdio compatibility", () => {
           .toEqual({ command: process.execPath, args: [LEGACY_FIXTURE, packageArg] });
         expect(await tui.captureFullScrollback()).not.toContain("no matching files");
         await tui.sendText("/mcp");
-        await tui.waitForText(/literal +ready, 1 tool +profile/, 15_000);
+        await tui.waitForText(/literal +ready · 1 tool +profile/, 15_000);
         expect(gateway.requests).toHaveLength(0);
         await tui.sendKeys("Escape");
         await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
@@ -1198,13 +1251,13 @@ describe("modern MCP stdio compatibility", () => {
       });
 
       await tui.waitForComposer(15_000);
-      await tui.waitForText("fixture is waiting for approval · /mcp", 10_000);
+      await tui.waitForText("fixture waiting for approval · /mcp", 10_000);
       expect(existsSync(root.launchLogPath)).toBe(false);
 
       await tui.sendText("/mcp approve fixture");
       await tui.waitForText("Approved fixture", 10_000);
       await tui.sendText("/mcp");
-      await tui.waitForText(/fixture +ready, 1 tool/, 15_000);
+      await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       expect(readAttemptedPids(root.launchLogPath).length).toBeGreaterThanOrEqual(1);
       await tui.sendKeys("Escape");
       await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
@@ -3604,12 +3657,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const activeGateway = startToolGateway(`${surface} terminal-safe elicitation complete.`);
         gateway = activeGateway;
         const stderrPath = join(root.root, "stderr.log");
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the unsafe MCP elicitation fixture.")}`,
+                cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the unsafe MCP elicitation fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3685,12 +3737,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const activeGateway = startToolGateway(`${surface} declined form complete.`);
         gateway = activeGateway;
         const stderrPath = join(root.root, "stderr.log");
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the secret form fixture.")}`,
+                cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the secret form fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3735,12 +3786,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const activeGateway = startToolGateway(`${surface} collision form complete.`);
         gateway = activeGateway;
         const stderrPath = join(root.root, "stderr.log");
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
           ...(surface === "Ask"
             ? {
-                cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the colliding MCP form fixture.")}`,
+                cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the colliding MCP form fixture.")}`,
                 remainOnExit: true,
               }
             : { stderrPath }),
@@ -3936,11 +3986,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     gateway = activeGateway;
     const stderrPath = join(root.root, "stderr.log");
-    const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
     const session = await TmuxSession.create({
       isolated: true,
       ...(surface === "Ask"
-        ? { cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`, remainOnExit: true }
+        ? { cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`, remainOnExit: true }
         : { stderrPath }),
       cwd: root.workspace,
       width: 120,
@@ -4154,10 +4203,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       writeFakeUrlOpeners(fakeBin, "#!/bin/sh\nexit 0\n");
       const activeGateway = startToolGateway("Url and form complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the raw round fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 40,
@@ -4310,11 +4358,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Interactive Ask elicitation complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const prompt = "Call the MRTR MCP fixture interactively.";
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify(prompt)}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify(prompt)}`,
         cwd: root.workspace,
         width: 120,
         height: 34,
@@ -4362,11 +4409,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Interactive Ask elicitation complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const prompt = "Call the MRTR MCP fixture interactively.";
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify(prompt)}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify(prompt)}`,
         cwd: root.workspace,
         width: 120,
         height: 34,
@@ -4408,10 +4454,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         });
         const activeGateway = startToolGateway(`Legacy ${legacyVersion} elicitation complete.`);
         gateway = activeGateway;
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the direct legacy elicitation fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the direct legacy elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -4468,10 +4513,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         });
         const activeGateway = startToolGateway(`Legacy ${legacyVersion} URL question checked.`);
         gateway = activeGateway;
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
           cwd: root.workspace,
           width: 140,
           height: 36,
@@ -4519,11 +4563,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Legacy URL-required complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the legacy URL-required fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -4582,10 +4625,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Legacy multiple URL completion complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the multiple legacy URL fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the multiple legacy URL fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 36,
@@ -4651,10 +4693,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Legacy malformed completion complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the malformed completion fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the malformed completion fixture.")}`,
         cwd: root.workspace,
         width: 120,
         height: 36,
@@ -4704,13 +4745,12 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("must not complete");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const fakeBin = join(root.root, "fake-bin");
       mkdirSync(fakeBin);
       writeFakeUrlOpeners(fakeBin, "#!/bin/sh\nexit 0\n");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call and cancel the legacy URL fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call and cancel the legacy URL fixture.")}`,
         cwd: root.workspace,
         width: 110,
         height: 34,
@@ -4746,13 +4786,12 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Legacy URL timeout handled.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       const fakeBin = join(root.root, "fake-bin");
       mkdirSync(fakeBin);
       writeFakeUrlOpeners(fakeBin, "#!/bin/sh\nexit 0\n");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call and wait for the legacy URL fixture.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call and wait for the legacy URL fixture.")}`,
         cwd: root.workspace,
         width: 110,
         height: 34,
@@ -4789,10 +4828,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       });
       const activeGateway = startToolGateway("Interactive Ask full form complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       tui = await TmuxSession.create({
         isolated: true,
-        cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Complete the full MCP form.")}`,
+        cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Complete the full MCP form.")}`,
         cwd: root.workspace,
         width: 120,
         height: 38,
@@ -4922,11 +4960,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Interactive Ask URL elicitation complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 36,
@@ -5003,11 +5040,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
       const activeGateway = startToolGateway("Interactive Ask URL refusal complete.");
       gateway = activeGateway;
-      const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
       try {
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Decline the URL elicitation fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Decline the URL elicitation fixture.")}`,
           cwd: root.workspace,
           width: 120,
           height: 34,
@@ -5068,10 +5104,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         });
         const activeGateway = startToolGateway("URL rule checked.");
         gateway = activeGateway;
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the URL elicitation fixture.")}`,
           cwd: root.workspace,
           width: 140,
           height: 36,
@@ -5135,7 +5170,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       fakeGatewayToolCall("cancel_startup", "toolbox", { search: "echo", server: "fixture" }),
       fakeGatewayFinalText("Unexpected continuation."),
     ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const proc = Bun.spawn([join(REPO_ROOT, "zig-out", "bin", "fx"), "ask", "--json", "--auto", "--no-save", "Find the fixture tool"], {
+    const proc = bunSpawnFx(["ask", "--json", "--auto", "--no-save", "Find the fixture tool"], {
       cwd: root.workspace, env: fxChildEnv(fixtureEnv(root, gateway)), stdout: "ignore", stderr: "ignore",
     });
     try {
@@ -5323,7 +5358,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await tui.waitForComposer(15_000);
       // Servers start when first needed; the menu starts this one.
       await tui.sendText("/mcp");
-      await tui.waitForText(/fixture +ready, 1 tool/, 15_000);
+      await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       await tui.sendKeys("Escape");
       await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
       const firstPid = Number(readFileSync(join(root.root, "mcp.pid"), "utf8"));
@@ -6305,7 +6340,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
   };
   const runClient = async (env: Record<string, string | undefined>) => {
-    const child = Bun.spawn([FX_BIN, "mcp", "call", TOOL_NAME, '{"text":"hello"}'], {
+    const child = bunSpawnFx(["mcp", "call", TOOL_NAME, '{"text":"hello"}'], {
       env: fxChildEnv({ FX_MCP_CALL_SOCKET: undefined, FX_MCP_CALL_TOKEN: undefined, FX_SOUND: "0", ...env }),
       stdout: "pipe",
       stderr: "pipe",

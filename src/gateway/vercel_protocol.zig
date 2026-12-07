@@ -1119,9 +1119,13 @@ test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
     });
 }
 
-test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
+test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").provider_compaction_block, provider_compaction_block_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzCompactionBlock` reads. A saved input past it
+/// reads as empty.
+const provider_compaction_block_buffer_bytes = 2048;
 
 /// A reply fx takes for a block goes back to its provider as that block,
 /// with the identity the provider gave it, or fx refuses the parts as it
@@ -1130,7 +1134,7 @@ fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [2048]u8 = undefined;
+    var buffer: [provider_compaction_block_buffer_bytes]u8 = undefined;
     const parts = buffer[0..@intCast(smith.slice(&buffer))];
     if (!holdsCompactionBlock(arena, parts)) return;
     const block = (try std.json.parseFromSliceLeaky(std.json.Value, arena, parts, .{})).array.items[0].object;

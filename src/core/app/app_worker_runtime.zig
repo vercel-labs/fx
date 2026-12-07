@@ -645,14 +645,24 @@ pub fn Runtime(comptime App: type) type {
         /// (`WorkerRuntime.settleLaunchEffort`) as the session's, unless the
         /// person chose an effort since. A launch effort that the model did
         /// not list is not tried again in the sessions this launch opens,
-        /// also when it equals the effort the turn runs at.
+        /// also when it equals the effort the turn runs at, and no session
+        /// keeps it; one the turn accepted is the session's choice, which it
+        /// saves (`saveLaunchEffort`).
         fn applySettledLaunchEffort(app: *App, agent: *AppAgent, settled: model_capabilities.SettledLaunchEffort) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
-            const launch = agent.session_persistence.process_effort_override orelse return;
-            if (settled.refused) agent.session_persistence.process_effort_override = null;
+            const persistence = &agent.session_persistence;
+            const launch = persistence.process_effort_override orelse return;
+            // Only an app that saves sessions keeps the launch's choices.
+            const keeps_choices = comptime @hasField(@TypeOf(persistence.*), "launch_choices");
+            const choice: ?types.ReasoningEffort = if (comptime keeps_choices) persistence.launch_effort_choice else null;
+            if (comptime keeps_choices) persistence.launch_effort_choice = null;
+            if (settled.refused) persistence.process_effort_override = null;
             if (!agent.effort.eql(launch)) return;
             agent.effort = settled.effort;
             app.shell.render_requests.request(.footer);
+            if (comptime keeps_choices) if (choice) |chosen| if (!settled.refused and chosen.eql(settled.effort)) {
+                app_session_runtime.Runtime(App).saveLaunchEffort(app, agent, settled.effort);
+            };
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {

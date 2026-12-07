@@ -1,0 +1,77 @@
+//! The folder a resumed session works in. A session is a conversation about
+//! the folder it last worked in: its saved paths, project instructions,
+//! skills, hooks, and project MCP servers all come from there. So a resume
+//! goes back to that folder while it exists, and fx never moves a session to
+//! another folder without saying so. Pure: the caller reads the saved folder
+//! and the real paths of both folders.
+
+const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
+
+/// Where a resumed session should work, from the folder it last worked in
+/// and the folder fx runs in. Borrows the saved folder.
+pub const Choice = union(enum) {
+    /// The session last worked here, or fx cannot tell where: work here.
+    here,
+    /// The session last worked in this other folder, which still exists.
+    elsewhere: []const u8,
+    /// The session last worked in this folder, which no longer exists:
+    /// work here, and say so.
+    gone: []const u8,
+};
+
+/// `saved` is null when fx cannot tell where the session last worked, such
+/// as for a session only the older format holds. `saved_real` is the real
+/// path of the folder `saved` names now, null when it names none, so a link
+/// to the folder fx runs in counts as here. `here` is the real path of the
+/// folder fx runs in, null when that folder is gone: the session then goes
+/// back to its own folder while that exists, and else the run reports the
+/// missing folder as it would without a resume.
+pub fn choose(saved: ?[]const u8, saved_real: ?[]const u8, here: ?[]const u8) Choice {
+    const folder = saved orelse return .here;
+    const real = saved_real orelse return if (here != null) .{ .gone = folder } else .here;
+    if (here) |current| if (std.mem.eql(u8, real, current)) return .here;
+    return .{ .elsewhere = folder };
+}
+
+/// The line that says a session went back to its own folder.
+pub fn writeWentBack(writer: *std.Io.Writer, saved: []const u8) std.Io.Writer.Error!void {
+    try writer.print("working in {f}, this session's folder", .{text_utils.terminalSafe(saved)});
+}
+
+/// The warning that a session's folder is gone, so it now works in `here`.
+pub fn writeGone(writer: *std.Io.Writer, saved: []const u8, here: []const u8) std.Io.Writer.Error!void {
+    try writer.print("{f} no longer exists · this session now works in {f}", .{ text_utils.terminalSafe(saved), text_utils.terminalSafe(here) });
+}
+
+test "a session goes back to the folder it last worked in while that folder exists" {
+    try std.testing.expectEqualDeep(Choice.here, choose("/w", "/w", "/w"));
+    try std.testing.expectEqualDeep(Choice{ .elsewhere = "/a" }, choose("/a", "/a", "/b"));
+}
+
+test "a saved folder that is a link to the folder fx runs in is here" {
+    try std.testing.expectEqualDeep(Choice.here, choose("/link", "/w", "/w"));
+}
+
+test "a session whose folder is gone works here and says so" {
+    try std.testing.expectEqualDeep(Choice{ .gone = "/a" }, choose("/a", null, "/b"));
+}
+
+test "a run from a folder that is gone goes back to the session's folder, or reports the missing folder" {
+    try std.testing.expectEqualDeep(Choice{ .elsewhere = "/a" }, choose("/a", "/a", null));
+    try std.testing.expectEqualDeep(Choice.here, choose("/a", null, null));
+}
+
+test "a session with no known folder works here" {
+    try std.testing.expectEqualDeep(Choice.here, choose(null, null, "/b"));
+    try std.testing.expectEqualDeep(Choice.here, choose(null, null, null));
+}
+
+test "the folder lines show only terminal-safe text" {
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeGone(&writer, "/a\x1b[2J", "/b");
+    try std.testing.expect(std.mem.findScalar(u8, writer.buffered(), 0x1b) == null);
+    try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "/a"));
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "now works in /b"));
+}
