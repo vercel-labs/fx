@@ -251,14 +251,8 @@ pub const Store = struct {
 
     /// Touches no disk: a session's folder appears with its first turn.
     pub fn open(alloc: Allocator, home: []const u8) !Store {
-        // Resolved as v1 resolves its sessions root, so a home reached
-        // through a symlink (macOS `/var`) passes the no-follow opens below.
-        const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
-            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={t} using=given", .{err});
-            break :blk try alloc.dupe(u8, home);
-        };
+        const owned_home = try checkedHome(alloc, home);
         errdefer alloc.free(owned_home);
-        try checkSessionsPath(owned_home);
         const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
         defer alloc.free(root);
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
@@ -270,6 +264,20 @@ pub const Store = struct {
         const pid = processId();
         traceWiring("StoreOpen", "-", "", pid);
         return .{ .manager = manager, .home = owned_home, .pid = pid };
+    }
+
+    /// `home` as every read of its sessions takes it: resolved as v1
+    /// resolves its sessions root, so a home reached through a symlink
+    /// (macOS `/var`) passes the no-follow opens, and refused when its
+    /// sessions folders are not real folders (D67). Caller owns the result.
+    fn checkedHome(alloc: Allocator, home: []const u8) ![]u8 {
+        const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
+            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={t} using=given", .{err});
+            break :blk try alloc.dupe(u8, home);
+        };
+        errdefer alloc.free(owned_home);
+        try checkSessionsPath(owned_home);
+        return owned_home;
     }
 
     /// Refuses, before any session is asked for, a `~/.fx`, `~/.fx/sessions`
@@ -662,8 +670,12 @@ pub fn readSession(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
 /// so a resume can go back there (`resume_folder.zig`). It reads without the
 /// session's lock (D37), writes nothing, and traces no store of its own, for
 /// a launch that opens no store yet. Null when no v2 root session has that
-/// id, such as one only v1 holds. Caller owns the result.
+/// id, such as one only v1 holds; `error.SessionPathUnsafe` for a profile a
+/// store refuses (D67). Caller owns the result.
 pub fn sessionFolderInProfile(alloc: Allocator, home: []const u8, id: []const u8) !?[]u8 {
+    // The same checks a store makes, so a linked `~/.fx`, `FX_HOME`, or
+    // sessions folder names no session's folder (D67).
+    alloc.free(try Store.checkedHome(alloc, home));
     const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
     defer alloc.free(root);
     const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
@@ -10109,6 +10121,51 @@ test "a session's folder is the one it last worked in" {
     try testing.expectEqualStrings("/x", moved);
 
     try testing.expect((try sessionFolderInProfile(testing.allocator, t.home, "no-such-session")) == null);
+}
+
+test "a session's folder is read only from a profile whose folders are real, as a store is (D67)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    // A real profile elsewhere holds a session.
+    try tmp.dir.createDirPath(io, "other");
+    const other = try std.Io.Dir.path.join(testing.allocator, &.{ root, "other" });
+    defer testing.allocator.free(other);
+    var store = try Store.open(testing.allocator, other);
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    store.deinit(testing.allocator);
+    const direct = (try sessionFolderInProfile(testing.allocator, other, id)).?;
+    defer testing.allocator.free(direct);
+    try testing.expectEqualStrings("/w", direct);
+
+    // `~/.fx` is a link to that profile's folder.
+    try tmp.dir.createDirPath(io, "linked-fx");
+    try tmp.dir.symLink(io, "../other/.fx", "linked-fx/.fx", .{ .is_directory = true });
+    const linked_fx = try std.Io.Dir.path.join(testing.allocator, &.{ root, "linked-fx" });
+    defer testing.allocator.free(linked_fx);
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, linked_fx, id));
+
+    // `~/.fx/sessions` is a link.
+    try tmp.dir.createDirPath(io, "linked-sessions/.fx");
+    try tmp.dir.symLink(io, "../../other/.fx/sessions", "linked-sessions/.fx/sessions", .{ .is_directory = true });
+    const linked_sessions = try std.Io.Dir.path.join(testing.allocator, &.{ root, "linked-sessions" });
+    defer testing.allocator.free(linked_sessions);
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, linked_sessions, id));
+
+    // `FX_HOME` is a link.
+    try tmp.dir.symLink(io, "other/.fx", "fx-home-link", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "fx-home-link" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, root, id));
 }
 
 test "the store refuses a sessions folder that is a file or a symlink, and opens a missing one (D67)" {
