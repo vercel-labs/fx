@@ -588,6 +588,132 @@ class UnreadablePathTests(unittest.TestCase):
         repository_copy._link_outputs(repo, snapshot, "missing", set())
         self.assertFalse((snapshot / "missing").exists())
 
+    # The deep review of #4820: corpus.load_corpus listed tests/e2e with
+    # Path.glob, which gives no files for a folder it cannot list, and the
+    # scenario and training binary checks called a path they could not read
+    # missing on Python 3.14.
+
+    def corpus_repo(self, *e2e_files: str) -> pathlib.Path:
+        """A repository with tests/e2e and a corpus manifest of the required
+        direct commands and exclusions, plus one scenario for each file in
+        `e2e_files`. Returns the manifest."""
+        e2e = self.root / "tests" / "e2e"
+        e2e.mkdir(parents=True)
+        exclusions = {name: "excluded" for name in corpus.REQUIRED_EXCLUSIONS}
+        for name in (*exclusions, *e2e_files):
+            (e2e / name).write_text("test", encoding="utf-8")
+        direct = [
+            {"name": f"direct-{index}", "argv": ["{binary}", *command], "cwd": ".", "timeout_seconds": 30, "requires_tmux": False}
+            for index, command in enumerate(corpus.REQUIRED_DIRECT_COMMANDS)
+        ]
+        tests = [
+            {"name": f"e2e-{index}", "argv": ["bun", "test", "--max-concurrency", "1", f"./{name}"], "cwd": "tests/e2e", "timeout_seconds": 30, "requires_tmux": False, "test_file": name}
+            for index, name in enumerate(e2e_files)
+        ]
+        manifest = self.root / "corpus.json"
+        manifest.write_text(
+            json.dumps({"version": 1, "intentional_exclusions": exclusions, "scenarios": direct + tests}),
+            encoding="utf-8",
+        )
+        return manifest
+
+    @contextlib.contextmanager
+    def unlistable(self, folder: pathlib.Path) -> Iterator[None]:
+        """`folder` has search but not read permission (mode 111), on every
+        Python: os.scandir raises PermissionError, and Path.glob gives no
+        entries, as it does for a folder it cannot list."""
+        import os
+
+        real_scandir, real_glob = os.scandir, pathlib.Path.glob
+
+        def scandir(path=".", *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder:
+                raise PermissionError(13, "Permission denied", str(folder))
+            return real_scandir(path, *args, **kwargs)
+
+        def glob(path, *args, **kwargs):
+            return iter(()) if path == folder else real_glob(path, *args, **kwargs)
+
+        with mock.patch.object(os, "scandir", scandir), mock.patch.object(pathlib.Path, "glob", glob):
+            yield
+
+    def test_an_e2e_test_folder_that_cannot_be_listed(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        with self.unlistable(e2e), self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(f"could not read E2E test folder: {display(str(e2e))}: Permission denied", str(raised.exception))
+        loaded = corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(["a.test.ts"], [scenario.test_file for scenario in loaded.scenarios if scenario.test_file])
+
+    def test_a_missing_e2e_test_folder_still_has_no_test_files(self) -> None:
+        import shutil
+
+        manifest = self.corpus_repo()
+        shutil.rmtree(self.root / "tests" / "e2e")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("excluded E2E test files do not exist: " + ", ".join(sorted(corpus.REQUIRED_EXCLUSIONS)), str(raised.exception))
+
+    def test_the_e2e_listing_finds_what_glob_found(self) -> None:
+        # Path.glob("*.test.ts") gives every entry directly in the folder
+        # whose name matches, case and all: hidden names, folders, and links,
+        # a broken one too, and nothing in a folder below.
+        e2e = self.root / "e2e"
+        (e2e / "sub").mkdir(parents=True)
+        (e2e / "folder.test.ts").mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        (other / "real.ts").write_text("x", encoding="utf-8")
+        for name in ("a.test.ts", ".hidden.test.ts", "B.TEST.TS", "c.test.tsx", "d.test.ts.bak", " space.test.ts", "line\nfeed.test.ts", "sub/nested.test.ts"):
+            (e2e / name).write_text("x", encoding="utf-8")
+        (e2e / "link.test.ts").symlink_to(other / "real.ts")
+        (e2e / "broken.test.ts").symlink_to(other / "gone.ts")
+        (e2e / "linked-folder.test.ts").symlink_to(other, target_is_directory=True)
+        expected = {"a.test.ts", ".hidden.test.ts", " space.test.ts", "line\nfeed.test.ts", "folder.test.ts", "link.test.ts", "broken.test.ts", "linked-folder.test.ts"}
+        self.assertEqual(expected, {path.name for path in e2e.glob("*.test.ts")})
+        self.assertEqual(expected, corpus._e2e_test_files(e2e))
+        self.assertEqual(set(), corpus._e2e_test_files(self.root / "missing"))
+
+    def test_a_scenario_cwd_or_test_file_that_cannot_be_checked(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        test_file = e2e / "a.test.ts"
+        for prefix, path, method in (
+            ("could not read scenario cwd: ", e2e, "is_dir"),
+            ("could not read E2E test file: ", test_file, "is_file"),
+        ):
+            for name, patch in ((method, denied(method, path)), ("3.14", unsearchable_on_3_14(path))):
+                with self.subTest(prefix=prefix, case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        corpus.load_corpus(manifest, repo_root=self.root)
+                    self.assert_could_not_read(raised.exception, prefix, path)
+        test_file.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("test file does not exist: a.test.ts", str(raised.exception))
+        e2e.rename(self.root / "tests" / "moved")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("scenario cwd does not exist: tests/e2e", str(raised.exception))
+
+    def test_a_training_binary_that_cannot_be_checked(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        for name, patch in (("is_file", denied("is_file", binary)), ("stat", denied("stat", binary)), ("3.14", unsearchable_on_3_14(binary))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        self.assertFalse((self.root / "zig-out").exists())
+        binary.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertEqual(f"training binary is missing or empty: {binary}", str(raised.exception))
+
 
 class CommandSafetyNetTests(unittest.TestCase):
     """An OSError that no step turned into a PgsoError ends each PGSO command
