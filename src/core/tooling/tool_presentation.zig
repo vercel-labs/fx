@@ -1062,8 +1062,12 @@ fn checkRawStreamedArguments(alloc: Allocator, bytes: []const u8) !void {
     try expectSafeToolboxValue(bytes, got.toolbox);
 }
 
+/// The most bytes of an input that `fuzzStreamedArguments` reads. A saved input past it
+/// reads as empty.
+const tool_streamed_arguments_buffer_bytes = 1024;
+
 fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [tool_streamed_arguments_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var tape: StreamedTape = .{ .bytes = buffer[0..len] };
     const alloc = std.testing.allocator;
@@ -1089,8 +1093,8 @@ test "a streaming call's row shows only a value the whole call will have, for fu
     });
 }
 
-test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_streamed_arguments);
+test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_streamed_arguments, tool_streamed_arguments_buffer_bytes);
 }
 
 test "subagent rows name the subagents a call concerns when their host listed them" {

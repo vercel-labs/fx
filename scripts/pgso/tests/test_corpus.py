@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -935,7 +937,8 @@ class PgsoCorpusTests(unittest.TestCase):
             cleaned_tmux_dirs.append(tmux_dir)
             tmux_dir.rmdir()
 
-        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux):
+        stderr = io.StringIO()
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), contextlib.redirect_stderr(stderr):
             result = run_corpus(
                 corpus,
                 binary,
@@ -951,6 +954,9 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertNotEqual(calls[0]["TMUX_TMPDIR"], calls[1]["TMUX_TMPDIR"])
         self.assertEqual(2, len(cleaned_tmux_dirs))
         self.assertEqual(["tui-retry-module-2-.profraw"], merged_profiles)
+        # The deep review of #4730: the retry line goes to stderr through
+        # emit_progress, with its prefix, and nothing else does.
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-retry\n", stderr.getvalue())
 
     def test_tmux_e2e_second_failure_remains_fatal(self) -> None:
         scenario = dataclasses_replace_test_file(

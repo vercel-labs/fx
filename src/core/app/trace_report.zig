@@ -6337,8 +6337,12 @@ fn checkSubagentText(fuzzed: []const u8) !void {
     }
 }
 
+/// The most bytes of an input that `fuzzSubagentText` reads. A saved input past it
+/// reads as empty.
+const subagent_task_line_buffer_bytes = 512;
+
 fn fuzzSubagentText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [subagent_task_line_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkSubagentText(buffer[0..len]);
 }
@@ -6356,8 +6360,8 @@ test "trace subagent records stay valid JSON lines and never show part of a plan
     });
 }
 
-test "every saved input of the subagent_task_line fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_task_line);
+test "every saved input of the subagent_task_line fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_task_line, subagent_task_line_buffer_bytes);
 }
 
 test "trace tool calls name why an MCP server refused the parameters" {
@@ -8301,8 +8305,12 @@ fn checkReviewAndSetupRecords(input: []const u8) !void {
     try std.testing.expect((try testString(try trace.one("skill_problem"), "path")).len <= line_bound);
 }
 
+/// The most bytes of an input that `fuzzReviewAndSetupRecords` reads. A saved input past it
+/// reads as empty.
+const trace_review_records_buffer_bytes = 2048;
+
 fn fuzzReviewAndSetupRecords(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [trace_review_records_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkReviewAndSetupRecords(buffer[0..len]);
 }
@@ -8319,8 +8327,8 @@ test "trace review and setup records stay valid JSON lines for fuzzed text" {
     });
 }
 
-test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_review_records);
+test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_review_records, trace_review_records_buffer_bytes);
 }
 
 test "trace log tail leaves out a line its read starts inside" {
@@ -8487,8 +8495,12 @@ fn checkTextRoundTrip(input: []const u8) !void {
     if (std.unicode.utf8ValidateSlice(input)) try std.testing.expectEqualStrings(input, try testString(record, "plain"));
 }
 
+/// The most bytes of an input that `fuzzRecordText` reads. A saved input past it
+/// reads as empty.
+const trace_record_text_buffer_bytes = 2048;
+
 fn fuzzRecordText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [trace_record_text_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkTextRoundTrip(buffer[0..len]);
 }
@@ -8505,8 +8517,8 @@ test "trace records stay one valid JSON line for fuzzed text" {
     });
 }
 
-test "every saved input of the trace_record_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_record_text);
+test "every saved input of the trace_record_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_record_text, trace_record_text_buffer_bytes);
 }
 
 test "trace stays well formed with every ring full and a long transcript" {

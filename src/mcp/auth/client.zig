@@ -188,6 +188,9 @@ pub const Auth = struct {
     /// The refresh refusal that ended the login, until a sign-in or a
     /// restored credential brings another.
     refusal: ?oauth.Refusal = null,
+    /// A refresh of the refresh token held got no answer, so a refusal of it
+    /// later says so (`oauth.Refusal.resent`). A new refresh token clears it.
+    refresh_unanswered: bool = false,
     /// The 401 that refused a token fx sent, until a sign-in, a restored
     /// credential, a sign-out, or an answer the server accepts. Kept in
     /// place, so keeping it can't fail: status 0 is none.
@@ -718,6 +721,11 @@ pub const Auth = struct {
         return if (a.revoke_key == 0) null else a.revoke_key;
     }
 
+    /// The refresh refusal that ended the login, as `refusal` holds it.
+    pub fn lastRefusal(a: *const Auth) ?oauth.Refusal {
+        return a.refusal;
+    }
+
     /// The status the last sign-out's revocation was answered with, as
     /// `revoke_answer` holds it.
     pub fn revocationAnswer(a: *const Auth) ?u16 {
@@ -833,10 +841,12 @@ pub const Auth = struct {
             if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
             return;
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        // Status 0 is no answer: a timeout or a lost connection.
+        if (status == 0) a.refresh_unanswered = true;
         // An answer naming a refusal refuses the refresh token for good, and
         // the sign-in it asks for says why.
         const refusal = oauth.refreshRefusal(status, body);
-        if (refusal) |r| a.refusal = r;
+        if (refusal) |r| a.refusal = .{ .status = r.status, .code = r.code, .resent = a.refresh_unanswered };
         try a.refreshEnded(if (refusal != null) .refused else .failed);
     }
 
@@ -877,6 +887,7 @@ pub const Auth = struct {
         if (refresh) |r| {
             free(a.gpa, &a.refresh_token);
             a.refresh_token = r;
+            a.refresh_unanswered = false;
         }
         // Refresh in the last 30 s, or the last half of a shorter-lived
         // token, so a short one isn't refreshed before every request.
@@ -890,6 +901,7 @@ pub const Auth = struct {
         free(a.gpa, &a.bearer);
         free(a.gpa, &a.refresh_token);
         a.expires_at_ms = null;
+        a.refresh_unanswered = false;
     }
 
     fn internIssuer(a: *Auth, issuer: []const u8) Error!u8 {
@@ -1105,6 +1117,32 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
         };
         try testing.expectEqual(@as(usize, 1), asked);
         try testing.expectEqual(@as(?[]u8, null), a.access);
+    }
+}
+
+test "a refused refresh says whether its token went out before in a refresh that got no answer" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{\"access\":\"at1\",\"refresh\":\"rt-1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    for ([_]bool{ false, true }) |unanswered_first| {
+        try testing.expect(try a.restore(saved));
+        if (unanswered_first) {
+            // No answer, as a timeout ends it: the tokens stay, and the same refresh token goes out again.
+            a.refresh_key = a.newKey();
+            _ = try a.fetched(a.refresh_key, 0, "", null, "");
+            try testing.expect(a.refresh_token != null);
+        }
+        a.refresh_key = a.newKey();
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        const refused = a.lastRefusal() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(unanswered_first, refused.resent);
+        // The dropped tokens take the fact with them.
+        try testing.expect(!a.refresh_unanswered);
     }
 }
 

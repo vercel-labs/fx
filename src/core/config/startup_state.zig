@@ -212,7 +212,9 @@ pub const StartupState = struct {
     pub fn modelCatalogAccess(self: *const StartupState) credentials.CatalogAccess {
         if (self.auth_mode == .host_managed) return .host_managed;
         const access = credentials.catalogAccessAt(self.credential, io_mod.milliTimestamp());
-        return if (self.credential_source_preference == null)
+        // A preference the provider reads as none chose nothing: the read
+        // took the automatic precedence.
+        return if (credentials.effectivePreferred(self.provider, self.credential_source_preference) == null)
             access
         else
             access.withExplicitAuthority();
@@ -281,8 +283,9 @@ pub const StartupState = struct {
         }
     }
 
-    /// Applies per-launch turn overrides after session preferences are
-    /// configured, so they shape runtime state without rewriting persistence.
+    /// Applies the launch's turn flags to this launch's runtime state. The
+    /// configured preferences keep their pre-flag values; the sessions keep
+    /// the flags as the person's choices (`Persistence.launch_choices`).
     pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
         if (effort) |value| {
             // The first turn checks it against the model's levels, also when
@@ -303,9 +306,9 @@ pub const StartupState = struct {
         if (self.ultrafast_mode) self.fast_mode = false;
     }
 
-    /// Applies per-launch `--provider-order`/`--provider-strict` flags. Like
-    /// the turn overrides, flags shape this launch only and never rewrite
-    /// stored settings.
+    /// Applies per-launch `--provider-order`/`--provider-strict` flags.
+    /// Routing flags shape this launch only and are never saved, on every
+    /// host.
     pub fn applyLaunchProviderRouting(self: *StartupState, alloc: Allocator, order: ?[]const []const u8, strict: ?bool) !void {
         if (order) |slugs| {
             const owned = try alloc.alloc([]const u8, slugs.len);
@@ -489,10 +492,15 @@ pub fn loadEmbeddedStartupState(
     );
 }
 
+/// A libfx host's startup: it reads no settings files, so it runs `model`,
+/// the environment's (`FX_MODEL`) or fx's default, and a new session keeps
+/// fx's default model on AI Gateway (`seed_provider`, `seed_model`), never
+/// the environment's.
 pub fn loadLibfxStartupState(
     alloc: Allocator,
     workspace_root: []const u8,
     model: []const u8,
+    default_model: []const u8,
     default_agent_step_limit: usize,
 ) Allocator.Error!StartupState {
     const owned_workspace = try alloc.dupe(u8, workspace_root);
@@ -500,10 +508,14 @@ pub fn loadLibfxStartupState(
     const selected_model = try alloc.dupe(u8, model);
     errdefer alloc.free(selected_model);
     const configured_model = try alloc.dupe(u8, model);
+    errdefer alloc.free(configured_model);
+    const seed_model = try alloc.dupe(u8, default_model);
     return .{
         .workspace_root = owned_workspace,
         .selected_model = selected_model,
         .configured_model = configured_model,
+        .seed_provider = .gateway,
+        .seed_model = seed_model,
         .permission_mode = .auto,
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
@@ -665,7 +677,8 @@ fn keychainReadDeferrable(
     env_credential_present: bool,
 ) bool {
     if (!is_macos or keychain_disabled or provider != .gateway) return false;
-    const source = preferred orelse return !env_credential_present;
+    // A preference the Gateway reads as none walks the automatic precedence.
+    const source = credentials.effectivePreferred(provider, preferred) orelse return !env_credential_present;
     return switch (source) {
         .fx_login, .stored_key => true,
         .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => false,
@@ -871,7 +884,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
     state.agent_step_limit = loadAgentStepLimit(state.agent_step_limit, settings.max_agent_steps);
     state.max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
-    state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
+    state.auto_compact_percent = config_runtime.resolveAutoCompactPercent(settings.auto_compact_percent);
     state.context_limits = config_runtime.resolveContextLimits(settings, &.{});
     state.tool_placement = settings.tool_placement;
     state.context_enabled = settings.context orelse true;
@@ -928,7 +941,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
         owned.* = map.*;
         state.personal_shortcuts = owned;
     }
-    const sound_override = soundEnvOverride();
+    const sound_override = env_settings.soundEnvOverride();
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
@@ -940,11 +953,6 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
     state.experimental_hooks = settings.experimental_hooks orelse false;
-}
-
-/// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
-pub fn themeEnvOverride() ?[]const u8 {
-    return themes.envValue();
 }
 
 const StartupFastMode = struct {
@@ -1027,11 +1035,7 @@ test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
 }
 
 fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {
-    return agent_steps.resolveMaxAgentStepsWithOverride(
-        configured,
-        fallback,
-        io_mod.getenv("FX_MAX_AGENT_STEPS"),
-    );
+    return config_runtime.resolveMaxAgentSteps(configured, fallback);
 }
 
 fn initialModelId(default_model: []const u8, configured: ?[]const u8) []const u8 {
@@ -1178,10 +1182,6 @@ fn loadStartupStatusModel(alloc: Allocator, default_model: []const u8, configure
 
 pub fn credentialOnboardingDisabled() bool {
     return env_settings.testSwitchOn(io_mod.getenv("FX_TEST_SKIP_ONBOARDING"));
-}
-
-fn soundEnvOverride() ?env_settings.SoundPreset {
-    return env_settings.soundPreset(io_mod.getenv("FX_SOUND") orelse return null);
 }
 
 const EnvEntry = struct {
@@ -1333,7 +1333,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     );
 }
 
-test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL or FX_PERMISSION_MODE value fx cannot use" {
+test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL, FX_PERMISSION_MODE, FX_MAX_AGENT_STEPS or FX_AUTO_COMPACT_PERCENT value fx cannot use" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1356,6 +1356,12 @@ test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL 
         .{ .key = "FX_PROVIDER_ORDER", .value = " , , ", .err = error.InvalidProviderOrderOverride },
         .{ .key = "FX_REVIEW_MODEL", .value = "bad\x07model", .err = error.InvalidReviewModelOverride },
         .{ .key = "FX_PERMISSION_MODE", .value = "ful-access", .err = error.InvalidPermissionModeOverride },
+        // A step limit or compaction percent fx cannot read never falls back
+        // to the saved one or the default without a word.
+        .{ .key = "FX_MAX_AGENT_STEPS", .value = "many", .err = error.InvalidMaxAgentStepsOverride },
+        .{ .key = "FX_MAX_AGENT_STEPS", .value = "-3", .err = error.InvalidMaxAgentStepsOverride },
+        .{ .key = "FX_AUTO_COMPACT_PERCENT", .value = "5", .err = error.InvalidAutoCompactPercentOverride },
+        .{ .key = "FX_AUTO_COMPACT_PERCENT", .value = "half", .err = error.InvalidAutoCompactPercentOverride },
     };
     for (cases) |case| {
         try env.map.put(case.key, case.value);
@@ -1638,6 +1644,35 @@ test "only a Keychain-backed Gateway credential is deferred past the first frame
     try std.testing.expect(!keychainReadDeferrable(true, false, .codex, .fx_login, false));
     try std.testing.expect(!keychainReadDeferrable(true, true, .gateway, .fx_login, false));
     try std.testing.expect(!keychainReadDeferrable(false, false, .gateway, .fx_login, false));
+}
+
+test "a preference the Gateway reads as none defers the Keychain read as no preference does" {
+    for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription }) |source| {
+        try std.testing.expect(keychainReadDeferrable(true, false, .gateway, source, false));
+        // An environment credential still wins automatic precedence.
+        try std.testing.expect(!keychainReadDeferrable(true, false, .gateway, source, true));
+    }
+}
+
+test "a preference the Gateway reads as none leaves the model catalog's access automatic" {
+    const alloc = std.testing.allocator;
+    var state: StartupState = .{
+        .agent_step_limit = 1,
+        .provider = .gateway,
+        .credential = .{
+            .token = try alloc.dupe(u8, "startup-token"),
+            .source = .fx_login,
+            .team_id = try alloc.dupe(u8, "team_fixture"),
+        },
+        .credential_source_preference = .chatgpt_subscription,
+    };
+    defer state.deinit(alloc);
+    // An automatic sign-in that the catalog refuses falls back to the public
+    // catalog; only a chosen one does not.
+    try std.testing.expect(state.modelCatalogAccess().publicFallbackAfterRejection() != null);
+
+    state.credential_source_preference = .fx_login;
+    try std.testing.expect(state.modelCatalogAccess().publicFallbackAfterRejection() == null);
 }
 
 fn keychainEnabledForTest(_: ?*anyopaque) bool {

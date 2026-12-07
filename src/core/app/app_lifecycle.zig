@@ -539,6 +539,16 @@ pub const ShutdownStageTrace = struct {
         return .{ .started_ms = now_ms, .last_ms = now_ms };
     }
 
+    /// Logs that a step that can wait starts, so a stuck exit names its step
+    /// while it waits, not only after it ends.
+    pub fn begin(self: *const ShutdownStageTrace, step: []const u8) void {
+        debug_trace.logf(
+            "shutdown",
+            "stage_begin name={s} total_ms={d}",
+            .{ step, io_mod.milliTimestamp() - self.started_ms },
+        );
+    }
+
     pub fn mark(self: *ShutdownStageTrace, stage: []const u8) void {
         const now_ms = io_mod.milliTimestamp();
         const step_ms = now_ms - self.last_ms;
@@ -565,11 +575,14 @@ pub const ShutdownStageTrace = struct {
 };
 
 /// Persists the shutdown breakdown for the next session's /trace report.
-/// Best-effort: a diagnostics write failure must never fail exit.
-pub fn writeLastShutdownReport(alloc: Allocator, trace: *const ShutdownStageTrace) void {
+/// Best-effort: a diagnostics write failure must never fail exit. The write's
+/// own stage is marked after the report is saved, so the report never holds it.
+pub fn writeLastShutdownReport(alloc: Allocator, trace: *ShutdownStageTrace) void {
+    trace.begin("shutdown_report_write");
     writeLastShutdownReportInner(alloc, trace) catch |err| {
         debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
     };
+    trace.mark("shutdown_report_written");
 }
 
 fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTrace) !void {
@@ -657,6 +670,77 @@ test "shutdown stage trace advances monotonically and records stages" {
     try std.testing.expect(trace.last_ms >= trace.started_ms);
     try std.testing.expectEqual(@as(usize, 2), trace.recordedStages().len);
     try std.testing.expectEqualStrings("first", trace.recordedStages()[0].name);
+}
+
+test "shutdown stage trace names a step when it begins and records only finished stages" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    var trace = ShutdownStageTrace.init();
+    trace.begin("worker_join");
+    switch (io_mod.readRegularFile(alloc, path, 64 * 1024)) {
+        .bytes => |before_end| {
+            defer alloc.free(before_end);
+            try std.testing.expect(std.mem.find(u8, before_end, "[shutdown] stage_begin name=worker_join total_ms=") != null);
+        },
+        else => return error.TestExpectedBytes,
+    }
+    try std.testing.expectEqual(@as(usize, 0), trace.recordedStages().len);
+
+    trace.mark("worker_thread_joined");
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+}
+
+test "the last shutdown report write is traced when it starts and ends, and saves only the finished stages" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+
+    var trace = ShutdownStageTrace.init();
+    trace.mark("complete");
+    writeLastShutdownReport(alloc, &trace);
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    const write_begin = std.mem.find(u8, trace_text, "[shutdown] stage_begin name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWriteBegin;
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_written ") orelse
+        return error.TestExpectedReportWritten;
+    try std.testing.expect(write_begin < written);
+
+    const report_path = try profile_paths.lastShutdownReportPath(alloc, home);
+    defer alloc.free(report_path);
+    const report = switch (io_mod.readRegularFile(alloc, report_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(report);
+    try std.testing.expect(std.mem.startsWith(u8, report, "{\"version\":1,\"recorded_at_ms\":"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "\"name\":"));
+    try std.testing.expect(std.mem.find(u8, report, "\"name\":\"complete\"") != null);
 }
 
 test "shutdown stage trace bounds recorded stages" {

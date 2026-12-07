@@ -300,39 +300,28 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
 )
 
 
-# A store's own file, field, or case that only src/core/session/ may name
-# (`session_sink.zig`): src/acp reaches a session's store through the sink,
-# never past it. A journal's file and its handle: `libfx_journal`,
-# `libfxJournal`, `Journaled`, and the sink's journal case, read, matched, or
-# built: a `.journal` field read after a name, `)`, `]`, `.*` or `.?`,
-# however the sink was named first (`sink.journal`, `store.journal`,
-# `ptr.*.journal`, `maybe.?.journal`, `.journal.log`), a `.journal =>` prong,
-# a `.journal = .{` literal, the case's name as a string, which `@field` takes
-# (`"journal"`), and a switch over the sink itself, whose `inline else` takes
-# any case.
-SESSION_JOURNAL_NAMES = (
-    r"\blibfx_?[jJ]ournal\b",
-    r"\bJournaled\b",
-    r"(?<=[\w)\]*?])\s*\.\s*journal\b(?!\s*\()",
-    r"\.\s*journal\s*\.\s*log\b",
-    r"\.journal\s*=>",
-    r"\.journal\s*=\s*\.\{",
-    r"@field\s*\([^,]*,\s*\"(?:journal|v2)\"",
-    r"(?<!\\)\"journal\"",
+# The session log's case of the sink, a plain `*Session` that src/acp could
+# use: its name as a string, which `@field` takes, and a switch over the sink
+# itself, whose `inline else` takes any case. session_sink.zig's test finds a
+# `.v2` field. The journal's and the snapshot store's cases are opaque handles
+# that only session_sink.zig opens, so the build refuses every reach into
+# them, and the rule checks only that src/acp imports no file that holds a
+# store: the journal's, the snapshot store's, and session_persistence.zig,
+# whose JsHostSessionStore also loads and commits the host's snapshots.
+SESSION_LOG_NAMES = (
+    r"@field\s*\([^,]*,\s*\"v2\"",
     r"\bswitch\s*\([^()]*\bsink\s*\)",
-)
-
-# The snapshot store's file, its case and its struct
-# (`js_host_session_store`, `.snapshot_store`, `SnapshotStored`, and the
-# case's name as a string, which `@field` takes), and the fields the session
-# held it in before the sink did (`.wasm_state`, `.wasm_revision`).
-SESSION_SNAPSHOT_NAMES = (
-    r"\bjs_host_session_store\b",
-    r"\.\s*snapshot_store\b",
-    r"\bSnapshotStored\b",
-    r"\.\s*wasm_(?:state|revision)\b",
-    r"@field\s*\([^,]*,\s*\"(?:snapshot_store|wasm_state|wasm_revision)\"",
-    r"(?<!\\)\"snapshot_store\"",
+    # A host import declared here, such as the snapshot store's own
+    # `fx_session_load`, reaches a store with no import of its file at all.
+    # Any `extern`, since a string escape can spell the library's name
+    # (`"\x66x"`); src/acp declares none.
+    r"\bextern\b",
+    r"@extern\s*\(",
+    # The build target's store pick, which the sink's case types make once
+    # (`v2` is `noreturn` where a host keeps no session logs). The sink's own
+    # test finds an `is_wasm` pick beside store work in src/acp.
+    r"\bhas_v2_session_store\b",
+    r"\bdurable_sessions\b",
 )
 
 
@@ -372,7 +361,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "The compactor may import only shared basics; hand anything else in through its API:",
             names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils"))
-            + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig"),
+            + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
     ),
     "continuation": (
@@ -592,7 +581,15 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     "session-store": (
         NoReach(
             "src/acp",
-            ("src/core/session/libfx_journal.zig", "src/core/session/js_host_session_store.zig"),
+            (
+                "src/core/session/libfx_journal.zig",
+                "src/core/session/js_host_session_store.zig",
+                # Its JsHostSessionStore reaches the wasm host's snapshot store too.
+                "src/core/session/session_persistence.zig",
+                # The wasm host's wait for its journal, which fx-core.wasm's
+                # entry gives as `acp_runner.Config.journal_flush`.
+                "src/core/hosts/js_host_journal.zig",
+            ),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
             "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md R6.6). "
             "Call the sink:",
@@ -601,20 +598,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         ),
         Scan(
             "src/acp",
-            SESSION_JOURNAL_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no journal's "
-            "file, handle, or case here, so no code holds a journal or appends to one past the sink (RULES.md R6.6). "
-            "Call the sink:",
-            view="code_and_strings",
-            outside_tests=True,
-            multiline=True,
-        ),
-        Scan(
-            "src/acp",
-            SESSION_SNAPSHOT_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no snapshot "
-            "store's file, field, or case here, so no code holds a snapshot or writes one past the sink (RULES.md R6.6). "
-            "Call the sink:",
+            SESSION_LOG_NAMES,
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
+            "over the sink, no @field of its session log, no host import declared here, and no pick of the store by "
+            "the build target, which the sink's case types make once (RULES.md R6.6). Call the sink:",
             view="code_and_strings",
             outside_tests=True,
             multiline=True,

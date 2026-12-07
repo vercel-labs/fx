@@ -15,6 +15,7 @@ const schema = @import("schema.zig");
 pub const LoadError = source.LoadError;
 pub const Problem = source.Problem;
 pub const Broken = source.Broken;
+pub const Detail = source.Detail;
 pub const Resolved = source.Resolved;
 pub const Source = source.PinnedSource;
 pub const resolveNamed = source.resolveNamed;
@@ -34,6 +35,7 @@ pub const color_slot_names = shared_theme.color_slot_names;
 pub const syntax_slot_names = shared_theme.syntax_slot_names;
 pub const writeSchema = schema.write;
 pub const schema_url = schema.url;
+pub const hasProfileFile = source.hasProfileFile;
 pub const Catalog = catalog.Snapshot;
 pub const Entry = catalog.Entry;
 pub const EntryKind = catalog.Kind;
@@ -41,6 +43,9 @@ pub const Clash = catalog.Clash;
 pub const Dirs = catalog.Dirs;
 pub const Live = catalog.Live;
 pub const describe = catalog.describe;
+pub const menuOrder = catalog.menuOrder;
+pub const isCurrent = catalog.isCurrent;
+pub const max_files_per_folder = catalog.max_files_per_folder;
 
 /// Lists the themes in `dirs` now, as `scanProfile` does for other folders.
 pub fn scanIn(gpa: std.mem.Allocator, dirs: Dirs) !Catalog {
@@ -114,6 +119,32 @@ pub const Value = union(enum) {
 /// The values that are not theme names, so a theme file cannot take one.
 pub const reserved_values = [_][]const u8{ "off", "fx", "light", "dark" };
 
+/// `FX_THEME`, which beats the `theme` setting: its text trimmed, or null
+/// when it is unset or blank (`io_mod.envOverrideText`). Every reader of the
+/// variable goes through it, so a padded or blank value reads the same in
+/// `fx config`, the screen, and its notice.
+pub fn envOverride() ?[]const u8 {
+    return io_mod.envOverrideText("FX_THEME");
+}
+
+test "FX_THEME reads trimmed, and a blank value is unset" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expect(envOverride() == null);
+    for ([_][]const u8{ "", " ", " \t\r\n" }) |blank| {
+        try env.put("FX_THEME", blank);
+        try std.testing.expect(envOverride() == null);
+    }
+    for ([_][2][]const u8{ .{ "dark", "dark" }, .{ " dark ", "dark" }, .{ "\tsolarized light\n", "solarized light" } }) |case| {
+        try env.put("FX_THEME", case[0]);
+        try std.testing.expectEqualStrings(case[1], envOverride().?);
+    }
+    try env.put("FX_THEME", " Dark ");
+    try std.testing.expectEqual(Value.dark, parseValue(envOverride().?).?);
+}
+
 /// Reads a `theme` value. Null for an empty one, which leaves the theme
 /// unset. Reserved words match in any case.
 pub fn parseValue(text: []const u8) ?Value {
@@ -167,49 +198,42 @@ pub const Configured = struct {
     origin: ?Origin,
 };
 
-/// The theme value a run uses: `FX_THEME` when it is set and not empty, then
-/// the `theme` setting, then `fx`.
+/// The theme value a run uses: `FX_THEME` (`envOverride`), then the `theme`
+/// setting, then `fx`.
 pub fn configured(setting: ?[]const u8) Configured {
-    if (envValue()) |text| return .{ .value = parseValue(text).?, .origin = .env };
+    if (envOverride()) |text| return .{ .value = parseValue(text).?, .origin = .env };
     if (setting) |text| {
         if (parseValue(text)) |value| return .{ .value = value, .origin = .settings };
     }
     return .{ .value = .fx, .origin = null };
 }
 
-/// `FX_THEME`, or null when it is unset or empty.
-pub fn envValue() ?[]const u8 {
-    const text = io_mod.getenv("FX_THEME") orelse return null;
-    return if (text.len > 0) text else null;
-}
-
-/// How fx knows which mode's colors it shows.
+/// How fx knows whether the terminal is light or dark.
 pub const ModeFrom = enum {
-    /// The theme value is `light` or `dark`.
+    /// The theme value is `light` or `dark`, which fixes the mode.
     pin,
     /// `COLORFGBG` names the terminal's background.
     colorfgbg,
-    /// Nothing says, so fx shows dark colors, as it does at startup when the
-    /// terminal does not answer.
-    assumed,
 };
 
+/// Whether the terminal is light or dark, and how fx knows.
 pub const Mode = struct {
     light: bool,
     from: ModeFrom,
-
-    pub fn text(self: Mode) []const u8 {
-        return if (self.light) "light" else "dark";
-    }
 };
 
-/// The mode of the colors fx shows for `value` on a terminal whose mode is
-/// `terminal`, or null when that is not known.
-pub fn shownMode(value: Value, terminal: ?Mode) Mode {
+pub fn modeText(light: bool) []const u8 {
+    return if (light) "light" else "dark";
+}
+
+/// The mode fx takes the terminal to be in for `value`: the one `light` or
+/// `dark` fixes, or else `detected`. Null when nothing says; fx then shows
+/// dark colors, as it does at startup when the terminal does not answer.
+pub fn terminalMode(value: Value, detected: ?Mode) ?Mode {
     return switch (value) {
         .light => .{ .light = true, .from = .pin },
         .dark => .{ .light = false, .from = .pin },
-        .off, .fx, .named => terminal orelse .{ .light = false, .from = .assumed },
+        .off, .fx, .named => detected,
     };
 }
 
@@ -221,8 +245,8 @@ pub fn terminalModeFromEnv() ?Mode {
 
 /// Writes why fx shows its own colors for `name` on a terminal in `mode`,
 /// when the theme has no file for that mode.
-pub fn writeOtherModeNotice(writer: *std.Io.Writer, name: []const u8, mode: Mode) std.Io.Writer.Error!void {
-    try writer.print("{f} has no {s} theme, so fx uses its own colors", .{ text_utils.terminalSafe(name), mode.text() });
+pub fn writeOtherModeNotice(writer: *std.Io.Writer, name: []const u8, light: bool) std.Io.Writer.Error!void {
+    try writer.print("{f} has no {s} theme, so fx uses its own colors", .{ text_utils.terminalSafe(name), modeText(light) });
 }
 
 /// Writes why fx does not show the theme `origin` names, with how to fix
@@ -278,12 +302,25 @@ pub fn writeBroken(writer: *std.Io.Writer, broken: *const Broken) std.Io.Writer.
         try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
     }
     try fmt_rt.print(writer, " {s}", .{broken.problem.text()});
+    if (broken.detail.text()) |detail| {
+        // Escapes can make a detail four times its length; a notice keeps
+        // it short.
+        var buf: [max_detail_columns]u8 = undefined;
+        // Room for one more escape, the longest `terminalSafe` writes.
+        var wider: [max_detail_columns + 12]u8 = undefined;
+        const shown = text_utils.writeTerminalSafePrefix(&buf, detail);
+        const cut = text_utils.writeTerminalSafePrefix(&wider, detail).len > shown.len;
+        try writer.print(" ({s}{s})", .{ shown, if (cut) "\u{2026}" else "" });
+    }
 }
+
+/// Most bytes of a parser detail a notice shows, after escapes.
+const max_detail_columns = 160;
 
 /// The broken file a catalog entry lists, or null for a theme that loads.
 pub fn brokenOf(entry: *const Entry) ?Broken {
     const problem = entry.problem orelse return null;
-    return Broken.init(problem, entry.name, entry.mod);
+    return Broken.init(problem, entry.name, entry.mod).withDetail(.fromText(entry.detail));
 }
 
 /// `writeFallbackNotice` into memory the caller owns, or null when there is

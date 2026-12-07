@@ -10,6 +10,7 @@ const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
 const json_decode = @import("../../shared/json_decode.zig");
@@ -184,7 +185,7 @@ pub const ParallelHookExecContext = struct {
     session_grants: []const PermissionGrant,
     permission_mode: types.PermissionMode,
     advertised_dynamic_tool_names: []const []const u8,
-    max_tool_result_bytes: usize,
+    agent_settings: AgentTurnSettings,
     toolbox_behind: []const []const u8 = &.{},
     toolbox_mcp_servers: []const []const u8 = &.{},
     classification_complete: []const bool = &.{},
@@ -432,7 +433,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .current_turn_messages = exec_ctx.current_turn_messages,
         .session_grants = exec_ctx.session_grants,
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = exec_ctx.max_tool_result_bytes,
+        .agent_settings = exec_ctx.agent_settings,
         .toolbox_behind = exec_ctx.toolbox_behind,
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = index < exec_ctx.classification_complete.len and
@@ -1148,9 +1149,13 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
     });
 }
 
-test "every saved input of the subagent_parallel_groups fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_parallel_groups);
+test "every saved input of the subagent_parallel_groups fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_parallel_groups, subagent_parallel_groups_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzSubagentGroups` reads. A saved input past it
+/// reads as empty.
+const subagent_parallel_groups_buffer_bytes = 64;
 
 /// Each byte is one call of a step. Its low two bits pick a message (0) or a
 /// stop (1) to agent `a0`..`a3` named by the next two bits, a wait (2) that
@@ -1170,7 +1175,7 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
     var calls: std.ArrayList(ToolCall) = .empty;
     const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown, other };
     var targets: std.ArrayList(Target) = .empty;
-    var bytes: [64]u8 = undefined;
+    var bytes: [subagent_parallel_groups_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&bytes));
     const input = bytes[0..len];
     for (input, 0..) |byte, index| {

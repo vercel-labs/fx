@@ -190,11 +190,11 @@ test {
     _ = @import("core/compactor/model.zig");
     _ = @import("core/compactor/progress.zig");
     _ = @import("core/compactor/records.zig");
-    _ = @import("core/compactor/settings.zig");
     _ = @import("core/compactor/summarize.zig");
     _ = @import("core/compactor/trace.zig");
     _ = @import("core/compactor/window.zig");
     _ = @import("core/config/agent_steps.zig");
+    _ = @import("core/config/auto_compact_percent.zig");
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
@@ -316,6 +316,7 @@ test {
     _ = @import("core/input/kill_ring.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/input/pasted_blocks.zig");
+    _ = @import("core/input/picker_columns.zig");
     _ = @import("core/input/picker_state.zig");
     _ = @import("core/input/registered_entities.zig");
     _ = @import("core/input/runtime.zig");
@@ -345,6 +346,7 @@ test {
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
+    _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/mcp_host/dropped_tools.zig");
     _ = @import("core/mcp_host/host.zig");
     _ = @import("core/mcp_host/idle_control.zig");
@@ -367,6 +369,7 @@ test {
     _ = @import("core/mcp_host/shared_servers.zig");
     _ = @import("core/mcp_host/sign_in_events.zig");
     _ = @import("core/mcp_host/slack.zig");
+    _ = @import("core/mcp_host/status_words.zig");
     _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
     _ = @import("core/modes/mode_registry.zig");

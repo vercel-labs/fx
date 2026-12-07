@@ -502,8 +502,14 @@ pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !
         .files => |files| files,
         .missing, .shipped, .in_two_mods => return null,
     };
+    // A sibling for the other mode that does not load leaves that mode
+    // with fx's own colors.
+    for (files) |*file| {
+        if (file.loads()) continue;
+        return try alloc.print("{s} is saved, but {f} does not load, so a terminal in its mode shows fx's own colors · fx theme check {s} says where", .{ value.named, text_utils.terminalSafe(file.file), value.named });
+    }
     var ignored: usize = 0;
-    for (files) |file| ignored += file.report.findings.items.len - file.report.errorCount() + file.report.left_out;
+    for (files) |file| ignored += file.report.warningCount();
     if (ignored == 0) return null;
     return try alloc.print("{s} loads, but fx ignores {d} of its keys · fx theme check {s} names them", .{ value.named, ignored, value.named });
 }
@@ -759,7 +765,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "status_line.session")) return boolean(state.statusline_session);
     if (eql(u8, key, "status_line.workspace")) return boolean(state.statusline_workspace);
     if (eql(u8, key, "theme")) {
-        if (startup_state.themeEnvOverride()) |value| return string(value);
+        if (themes.envOverride()) |value| return string(value);
         return if (state.theme) |value| string(value) else .none;
     }
     if (eql(u8, key, "ultrafast_mode")) return boolean(state.ultrafast_mode);

@@ -6,18 +6,25 @@ pub fn resolveMaxAgentSteps(configured: ?usize, default_value: usize) usize {
     return configured orelse default_value;
 }
 
-pub fn parseMaxAgentSteps(raw: ?[]const u8) ?usize {
-    const trimmed = std.mem.trim(u8, raw orelse return null, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    return std.fmt.parseUnsigned(usize, trimmed, 10) catch null;
-}
+/// What `FX_MAX_AGENT_STEPS` accepts.
+pub const rule = "a whole number, or 0 for no limit";
 
-pub fn resolveMaxAgentStepsWithOverride(
-    configured: ?usize,
-    default_value: usize,
-    process_override: ?[]const u8,
-) usize {
-    return parseMaxAgentSteps(process_override) orelse resolveMaxAgentSteps(configured, default_value);
+/// A process override of the step limit.
+pub const Override = union(enum) {
+    /// Absent or blank.
+    unset,
+    value: usize,
+    /// Text that `rule` refuses, which startup refuses.
+    invalid,
+};
+
+/// The override `text` names, where `text` is the variable's trimmed text,
+/// or null when it is unset or blank.
+pub fn parseOverride(text: ?[]const u8) Override {
+    const trimmed = std.mem.trim(u8, text orelse return .unset, " \t\r\n");
+    if (trimmed.len == 0) return .unset;
+    const value = std.fmt.parseUnsigned(usize, trimmed, 10) catch return .invalid;
+    return .{ .value = value };
 }
 
 pub fn allowsStep(limit: usize, completed_steps: usize) bool {
@@ -30,21 +37,13 @@ test "resolve max agent steps preserves explicit unbounded zero" {
     try std.testing.expectEqual(@as(usize, 50), resolveMaxAgentSteps(50, 25));
 }
 
-test "parse max agent steps accepts zero and rejects invalid input" {
-    try std.testing.expectEqual(@as(usize, 0), parseMaxAgentSteps("0").?);
-    try std.testing.expectEqual(@as(usize, 24), parseMaxAgentSteps("24").?);
-    try std.testing.expect(parseMaxAgentSteps(null) == null);
-    try std.testing.expect(parseMaxAgentSteps("") == null);
-    try std.testing.expect(parseMaxAgentSteps("abc") == null);
-}
-
-test "process overrides resolve with configured and compiled defaults" {
-    try std.testing.expectEqual(@as(usize, 0), resolveMaxAgentStepsWithOverride(null, default_max_agent_steps, null));
-    try std.testing.expectEqual(@as(usize, 0), resolveMaxAgentStepsWithOverride(0, 24, null));
-    try std.testing.expectEqual(@as(usize, 24), resolveMaxAgentStepsWithOverride(null, 0, "24"));
-    try std.testing.expectEqual(@as(usize, 0), resolveMaxAgentStepsWithOverride(24, 8, "0"));
-    try std.testing.expectEqual(@as(usize, 24), resolveMaxAgentStepsWithOverride(24, 8, "invalid"));
-    try std.testing.expectEqual(@as(usize, 24), resolveMaxAgentStepsWithOverride(24, 8, "  \t\n"));
+test "a step limit override accepts zero, is unset when blank, and is invalid when not a whole number" {
+    try std.testing.expectEqual(Override{ .value = 0 }, parseOverride("0"));
+    try std.testing.expectEqual(Override{ .value = 24 }, parseOverride(" 24\n"));
+    for ([_]?[]const u8{ null, "", "  \t\n" }) |text| try std.testing.expectEqual(Override.unset, parseOverride(text));
+    for ([_][]const u8{ "abc", "many", "-1", "2.5", "1e3", "99999999999999999999999" }) |text| {
+        try std.testing.expectEqual(Override.invalid, parseOverride(text));
+    }
 }
 
 test "agent step policy treats zero as unbounded and positives as exact caps" {

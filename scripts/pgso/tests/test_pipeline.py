@@ -69,6 +69,7 @@ from scripts.pgso.pipeline import (
     zig_build_env,
 )
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 class PgsoPipelineTests(unittest.TestCase):
@@ -1724,6 +1725,109 @@ print('{{}}')""",
         self.assertFalse(any("opt-size" in line for line in mac_lines))
         self.assertFalse(any("no-outline" in line for line in mac_lines))
 
+    def test_apply_profile_refuses_an_opt_size_list_that_is_not_utf_8(self) -> None:
+        # The deep review of #4691: the list was read as UTF-8 with no
+        # handler, so a list that is not ended the run in a traceback.
+        actions = self.root / "optsize-bad-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_bytes(b"startup.cold\n\xff\n")
+
+        with self.assertRaisesRegex(PgsoError, "opt-size function list is not UTF-8: "):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                opt_size_functions=self.paths.startup_exempt,
+            )
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
+    def test_apply_profile_reports_an_opt_size_list_it_cannot_read(self) -> None:
+        # The deep review of #4714: only UnicodeDecodeError was caught, so a
+        # list without read permission ended the run in a traceback.
+        actions = self.root / "optsize-unreadable-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        listed = self.root / "unreadable\n[pgso] fake.txt"
+        listed.write_text("startup.cold\n", encoding="utf-8")
+        denied = PermissionError(13, "Permission denied", str(listed))
+
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=denied):
+            with self.assertRaises(PgsoError) as caught:
+                apply_profile(
+                    toolchain,
+                    self.paths,
+                    sha256_file(self.paths.bitcode),
+                    opt_size_functions=listed,
+                )
+        message = str(caught.exception)
+        self.assertEqual(
+            "could not read opt-size function list: " + display(str(listed)) + ": Permission denied",
+            message,
+        )
+        self.assertNotIn("\n", message)
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
+    def test_apply_profile_reports_an_opt_size_list_in_a_folder_it_cannot_search(self) -> None:
+        # The #4791 gate: before Python 3.14, is_file() raises PermissionError
+        # for a file in a folder without search permission, so the check
+        # before the read ended the run in a traceback.
+        actions = self.root / "optsize-unsearchable-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        listed = self.root / "unsearchable\n[pgso] fake.txt"
+        listed.write_text("startup.cold\n", encoding="utf-8")
+        real_is_file = pathlib.Path.is_file
+
+        def is_file(path, *args, **kwargs):
+            if path == listed:
+                raise PermissionError(13, "Permission denied", str(listed))
+            return real_is_file(path, *args, **kwargs)
+
+        with mock.patch.object(pathlib.Path, "is_file", is_file):
+            with self.assertRaises(PgsoError) as caught:
+                apply_profile(
+                    toolchain,
+                    self.paths,
+                    sha256_file(self.paths.bitcode),
+                    opt_size_functions=listed,
+                )
+        self.assertEqual(
+            "could not read opt-size function list: " + display(str(listed)) + ": Permission denied",
+            str(caught.exception),
+        )
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
+    def test_apply_profile_names_a_bad_opt_size_list_on_one_line(self) -> None:
+        # The #4714 gate: a line feed in the list's path printed a second
+        # stderr line, because display_text keeps line feeds.
+        actions = self.root / "optsize-path-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        listed = self.root / "bad\n[pgso] fake\x1b[2J\u202e.txt"
+        listed.write_bytes(b"startup.cold\n\xff\n")
+        missing = self.root / "gone\n[pgso] fake.txt"
+
+        for path, reason in ((listed, "is not UTF-8"), (missing, "is missing")):
+            with self.subTest(reason=reason):
+                with self.assertRaises(PgsoError) as caught:
+                    apply_profile(
+                        toolchain,
+                        self.paths,
+                        sha256_file(self.paths.bitcode),
+                        opt_size_functions=path,
+                    )
+                message = str(caught.exception)
+                self.assertIn(f"opt-size function list {reason}: ", message)
+                self.assertIn("\\x0a[pgso] fake", message)
+                for raw in ("\n", "\x1b", "\u202e"):
+                    self.assertNotIn(raw, message)
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
     def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
         profdata = self.write_executable(
             "bad-attr-profdata",
@@ -2012,6 +2116,51 @@ print('{{"pass": "merge-similar-cold"}}')""",
         ]
         self.assertEqual(1, len(merge_lines))
         self.assertIn(f"--exclude-functions {no_merge_path}", merge_lines[0])
+
+    def test_rewrite_sparse_constants_reports_a_no_merge_list_it_cannot_read(self) -> None:
+        # The deep review of #4749: the no-merge list read caught no OSError,
+        # so a list without read permission ended the run in a traceback.
+        from scripts.pgso import pipeline
+
+        listed = self.root / "unreadable\n[pgso] no-merge.txt"
+        listed.write_text("bench.executed\n", encoding="utf-8")
+        self.paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde")
+        started: list[tuple[str, ...]] = []
+
+        def run_checked(argv, **_kwargs):
+            started.append(tuple(argv))
+            for argument in argv:
+                path = pathlib.Path(argument)
+                if str(path).startswith(str(self.paths.root)) and not path.exists():
+                    path.write_bytes(b"BC\xc0\xde")
+            return mock.Mock(stdout='{"pass": "ok"}', stderr="")
+
+        # Both the read and, before Python 3.14, is_file() in a folder
+        # without search permission raise PermissionError (the #4791 gate).
+        for method in ("read_text", "is_file"):
+            with self.subTest(method=method):
+                started.clear()
+                real = getattr(pathlib.Path, method)
+
+                def denied(path, *args, _real=real, **kwargs):
+                    if path == listed:
+                        raise PermissionError(13, "Permission denied", str(listed))
+                    return _real(path, *args, **kwargs)
+
+                with (
+                    mock.patch.object(pipeline, "run_checked", side_effect=run_checked),
+                    mock.patch.object(pathlib.Path, method, denied),
+                    self.assertRaises(PgsoError) as caught,
+                ):
+                    pipeline.rewrite_sparse_constants(self.toolchain, self.paths, no_merge_functions=listed)
+                message = str(caught.exception)
+                self.assertEqual(
+                    "could not read no-merge function list: " + display(str(listed)) + ": Permission denied",
+                    message,
+                )
+                self.assertNotIn("\n", message)
+                self.assertTrue(any("sparse-constants" in argv for argv in started))
+                self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
 
     def test_no_merge_functions_fails_closed_for_fx_when_profiles_execute_nothing(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions

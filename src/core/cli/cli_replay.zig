@@ -110,6 +110,10 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
 
     var grid = try vt_emulator.Grid.init(alloc, parser.header.cols, parser.header.rows);
     defer grid.deinit();
+    // A tape holds what fx wrote to a terminal: an older fx, or a program in
+    // a hosted terminal, can write a link longer than the engine reads, which
+    // a terminal draws unlinked, so the replay does too instead of failing.
+    grid.over_limit = .drop;
 
     if (opts.json) {
         try summary.writer.print(
@@ -623,6 +627,32 @@ test "minimal stdout tape replays to final grid snapshot" {
     const exit_code = try runCaptured(alloc, &.{tape_arg}, &capture);
     try testing.expectEqual(@as(u8, 0), exit_code);
     try testing.expectEqualStrings("|hi   |\n|     |\n", capture.stdout.written());
+    try testing.expectEqualStrings("", capture.stderr.written());
+}
+
+test "a tape with a link longer than the engine reads replays its text unlinked" {
+    // From FXC-3395: such a tape, from an older fx or a program in a hosted
+    // terminal, failed to replay.
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tape_path = try testPath(alloc, tmp.dir, "long-link.fxtape");
+    defer alloc.free(tape_path);
+    const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", vt_emulator.max_string_bytes) ++ "\x1b\\";
+    const tape = try buildTape(alloc, 5, 2, "vtest", &.{
+        .{ .delta_ms = 0, .kind = .stdout, .payload = "a" ++ long_link[0..2048] },
+        .{ .delta_ms = 0, .kind = .stdout, .payload = long_link[2048..] ++ "b\x1b]8;;\x1b\\c" },
+    });
+    defer alloc.free(tape);
+    try writeTestFile(tape_path, tape);
+    const tape_arg = try alloc.dupeSentinel(u8, tape_path, 0);
+    defer alloc.free(tape_arg);
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const exit_code = try runCaptured(alloc, &.{tape_arg}, &capture);
+    try testing.expectEqual(@as(u8, 0), exit_code);
+    try testing.expectEqualStrings("|abc  |\n|     |\n", capture.stdout.written());
     try testing.expectEqualStrings("", capture.stderr.written());
 }
 

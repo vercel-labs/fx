@@ -2991,8 +2991,12 @@ test "terminal request projection cleans every partial allocation failure" {
 
 const max_fuzz_request_text_bytes: usize = 16 * 1024;
 
+/// The most bytes of an input that `fuzzRequestWrapperText` reads: one past the
+/// fuzzed text's limit. A saved input past it reads as empty.
+const request_wrapper_text_buffer_bytes = max_fuzz_request_text_bytes + 1;
+
 fn fuzzRequestWrapperText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_fuzz_request_text_bytes + 1]u8 = undefined;
+    var buffer: [request_wrapper_text_buffer_bytes]u8 = undefined;
     const text = buffer[0..smith.slice(&buffer)];
     // Text that is not UTF-8 fails the argument parse before request is read.
     if (!std.unicode.utf8ValidateSlice(text)) return;
@@ -3053,8 +3057,8 @@ test "request wrappers sent as JSON text unwrap as tool_args reads them" {
     });
 }
 
-test "every saved input of the request_wrapper_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").request_wrapper_text);
+test "every saved input of the request_wrapper_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").request_wrapper_text, request_wrapper_text_buffer_bytes);
 }
 
 test "terminal request normalization reads a wrapper written as JSON text" {
@@ -4340,6 +4344,7 @@ fn appendProviderExecutedToolResult(
     stream_ctx: *runtime_assistant_stream.StreamChunkContext,
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     turn_id: u64,
     call: ToolCall,
     advertised_dynamic_tool_names: []const []const u8,
@@ -4354,7 +4359,7 @@ fn appendProviderExecutedToolResult(
     const provider_status = runtime_execution_memory.classifyProviderExecutedResultStatus(
         provider_result,
     );
-    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, call, execution, null);
+    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     const safe_tool_output = prepared.model_output;
     const visible_id = stream_ctx.provisional_statuses.visibleId(call);
     const ProviderVisibleLifecycle = struct {
@@ -4426,6 +4431,7 @@ fn materializeConfirmedProviderTools(
     stream_ctx: *runtime_assistant_stream.StreamChunkContext,
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     turn_id: u64,
     completion: types.ModelCompletion,
     selection: model_provider.ProviderSelection,
@@ -4470,6 +4476,7 @@ fn materializeConfirmedProviderTools(
             stream_ctx,
             arena,
             config,
+            max_tool_result_bytes,
             turn_id,
             call,
             advertised_dynamic_tool_names,
@@ -4559,6 +4566,7 @@ fn finishPendingParallelCancelled(
     provisional_alloc: Allocator,
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     turn_id: u64,
     calls: []const ToolCall,
     results: []const ?ToolExecutionResult,
@@ -4569,7 +4577,7 @@ fn finishPendingParallelCancelled(
     for (calls, results, status_started, status_terminalized) |call, result, started, terminalized| {
         if (terminalized) continue;
         if (result) |execution| {
-            const prepared = try runtime_tool_batch.prepareParallelResult(arena, config, call, execution);
+            const prepared = try runtime_tool_batch.prepareParallelResult(arena, config, max_tool_result_bytes, call, execution);
             _ = try provisional_statuses.finishExecutedCall(
                 deps,
                 provisional_alloc,
@@ -4606,6 +4614,7 @@ fn finishPreparedCallsOnCancellation(
     provisional_alloc: Allocator,
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     turn_id: u64,
     prepared_calls: []const PreparedToolCall,
     preparations: []const ?tool_preparation.Result,
@@ -4659,6 +4668,7 @@ fn finishPreparedCallsOnCancellation(
         provisional_alloc,
         arena,
         config,
+        max_tool_result_bytes,
         turn_id,
         calls,
         results,
@@ -4674,13 +4684,14 @@ fn finishPendingCancelledCalls(
     provisional_alloc: Allocator,
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     turn_id: u64,
     calls: []const ToolCall,
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     for (calls) |call| {
         if (providerExecutedResult(call)) |execution| {
-            const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, call, execution, null);
+            const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
             _ = try provisional_statuses.finishExecutedCall(
                 deps,
                 provisional_alloc,
@@ -7743,7 +7754,7 @@ pub fn processAgentPrompt(
         .subagent_id = traced_subagent_id,
         .session_id = effective_lifecycle.scope.session_id orelse "",
         .model = effective_job.model,
-        .effort = effective_config.effort.label(),
+        .effort = effective_job.agent_settings.effort.label(),
         .prompt = effective_job.prompt,
         .started_at_ms = io_mod.milliTimestamp(),
     });
@@ -8427,9 +8438,7 @@ fn processQueuedPromptInner(
     finalization: *TurnFinalizationGuard,
     agent: *runtime_agent.Agent,
 ) !void {
-    // The turn's own copy: a launch effort that the model does not list
-    // changes its effort when it starts.
-    var config = config_in;
+    const config = config_in;
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     var inner_scope: PromptInnerExitScope = .{
         .deps = deps,
@@ -8560,7 +8569,7 @@ fn processQueuedPromptInner(
     // Its read of the model's capabilities, after one bounded wait for the
     // catalog, is the one the turn's requests use.
     var launch_read: ?model_capabilities.Capabilities = null;
-    if (config.effort_if_unlisted) |if_unlisted| launch_effort: {
+    if (job.agent_settings.effort_if_unlisted) |if_unlisted| launch_effort: {
         const read_fn = deps.read_capabilities_for_launch_effort orelse break :launch_effort;
         const read = read: while (true) {
             break :read read_fn(deps.ctx, job.model) catch |err| {
@@ -8571,38 +8580,38 @@ fn processQueuedPromptInner(
             };
         };
         launch_read = read.capabilities;
-        const verdict = try model_capabilities.effortVerdict(arena, read.capabilities, read.catalog_read, config.effort, job.model);
+        const verdict = try model_capabilities.effortVerdict(arena, read.capabilities, read.catalog_read, job.agent_settings.effort, job.model);
         // The session's effort can be unlisted too, such as one equal to the
         // launch effort, so the notice names the level its requests fit to.
         const turn_effort = if (verdict == .unlisted)
             model_capabilities.effectiveEffort(read.capabilities, if_unlisted)
         else
-            config.effort;
+            job.agent_settings.effort;
         debug_trace.logf("effort", "launch effort checked effort={s} verdict={t} turn_effort={s}", .{
-            config.effort.label(),
+            job.agent_settings.effort.label(),
             std.meta.activeTag(verdict),
             turn_effort.label(),
         });
         if (verdict == .unlisted) {
-            config.effort = if_unlisted;
+            job.agent_settings.effort = if_unlisted;
             if (deps.push_interactive_notice) |push| try push(deps.ctx, .{
                 .topic = "effort",
                 .tone = .warning,
                 .body = try model_capabilities.unlistedEffortNotice(arena, verdict.unlisted, turn_effort),
             });
         }
-        config.effort_if_unlisted = null;
-        if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = config.effort, .refused = verdict == .unlisted });
+        job.agent_settings.effort_if_unlisted = null;
+        if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = job.agent_settings.effort, .refused = verdict == .unlisted });
     }
 
     const vision_fallback_available = config.provider_capabilities.vision_fallback and
         deps.tool_registry.lookup("vision") != null;
     var request_capabilities = launch_read orelse deps.available_model_capabilities(deps.ctx, job.model);
-    if (launch_read == null and (config.ultrafast_mode or requiresResolvedRequestCapabilities(
+    if (launch_read == null and (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
         job.images.len > 0 or job.authorized_image_catalog.len > 0,
         vision_fallback_available,
-        config.effort,
-        config.fast_mode,
+        job.agent_settings.effort,
+        job.agent_settings.fast_mode,
         deps.agent_stream_provider.effortUpdates(job.model),
         request_capabilities,
     ))) {
@@ -8729,8 +8738,8 @@ fn processQueuedPromptInner(
         } else {
             // Against the history this turn's requests send: a resume
             // leaves out the one it replaces.
-            const decision = try effort_anchor_state.decide(arena, resumed_history, request_capabilities.reasoning_efforts.slice(), config.effort);
-            finalization.turn_effort = config.effort;
+            const decision = try effort_anchor_state.decide(arena, resumed_history, request_capabilities.reasoning_efforts.slice(), job.agent_settings.effort);
+            finalization.turn_effort = job.agent_settings.effort;
             finalization.effort_update = decision.update;
         }
     }
@@ -10271,7 +10280,7 @@ fn processQueuedPromptLoop(
     var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = deps };
     var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag);
     // A replacement tool output is cut to the same limit as the tool's own output.
-    user_hooks.max_tool_result_bytes = config.max_tool_result_bytes;
+    user_hooks.max_tool_result_bytes = job.agent_settings.max_tool_result_bytes;
     var terminal_validation_retry: runtime_tool_admission.TerminalValidationRetryState = .{};
     var shell_execution_failure_retry: runtime_tool_admission.ShellExecutionFailureRetryState = .{};
     var identical_failure_escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
@@ -10409,7 +10418,7 @@ fn processQueuedPromptLoop(
     var pending_image_ids: []const usize = initial_pending_image_ids;
     var configured_first_tool_choice_pending = true;
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
-    const selected_fast_mode = model_capabilities.requestsFastMode(config.fast_mode, config.ultrafast_mode);
+    const selected_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
     const selection_changed = if (job.resumed.checkpoint) |checkpoint|
         recoverySelectionChanged(
@@ -10504,7 +10513,7 @@ fn processQueuedPromptLoop(
         current_step_index = step + 1;
         const resend_effort = length_resend_effort;
         length_resend_effort = null;
-        const step_effort = resend_effort orelse config.effort;
+        const step_effort = resend_effort orelse job.agent_settings.effort;
         if (deps.observer) |observer| if (!joined_by_steering) observer.beginStep(current_step_index);
         var step_scope: StepExitScope = .{
             .deps = deps,
@@ -11000,9 +11009,9 @@ fn processQueuedPromptLoop(
                 subagent_request_messages,
             ));
             const materialized_messages = if (image_choice.route == .native) native: {
-                const loaded_messages = try runtime_execution_memory.materializeToolImages(overlay_arena, config, result_request_messages);
+                const loaded_messages = try runtime_execution_memory.materializeToolImages(overlay_arena, config, job.agent_settings.max_tool_result_bytes, result_request_messages);
                 const max_dimension = image_data.requestMaxDimension(image_data.countRequestImages(loaded_messages));
-                const safe_tool_messages = try runtime_execution_memory.withholdRequestToolImages(overlay_arena, loaded_messages, max_dimension, config.max_tool_result_bytes);
+                const safe_tool_messages = try runtime_execution_memory.withholdRequestToolImages(overlay_arena, loaded_messages, max_dimension, job.agent_settings.max_tool_result_bytes);
                 const projection = try image_attachments.withholdOversizedAttachments(
                     overlay_arena,
                     arena,
@@ -11012,7 +11021,7 @@ fn processQueuedPromptLoop(
                 );
                 break :native projection.messages;
             } else result_request_messages;
-            const image_projection = try runtime_gateway_step.projectToolImageMessages(overlay_arena, materialized_messages, image_choice.tool_images, config.max_tool_result_bytes);
+            const image_projection = try runtime_gateway_step.projectToolImageMessages(overlay_arena, materialized_messages, image_choice.tool_images, job.agent_settings.max_tool_result_bytes);
             // Saved turns keep steering without its envelope; the model gets it
             // back as the live update it saw when the turn took it.
             const steering_messages = try runtime_execution_memory.rewrapRestoredSteering(overlay_arena, image_projection.messages);
@@ -11027,7 +11036,7 @@ fn processQueuedPromptLoop(
                 debug_trace.eventf("history", "assistant_tail_continued", step_ctx, "messages={d}", .{noted_messages.len});
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
-            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, config.ultrafast_mode));
+            var provider_opts = config.requestProviderOptions(try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, step_effort, attempt_fast_mode, job.agent_settings.ultrafast_mode), job.agent_settings.gatewayRouting(job.provider));
             runtime_telemetry.traceGatewayProviderOptions(step_ctx, gateway_model, attempt_fast_mode, step_effort, provider_opts);
             // An effort the model does not list runs at the level it fits to
             // (`model_capabilities.effectiveEffort`), or names none when
@@ -11082,7 +11091,7 @@ fn processQueuedPromptLoop(
             const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
-                config.first_call_tool_choice
+                job.agent_settings.first_call_tool_choice
             else
                 .auto;
             var request_data = agent_stream_provider.RequestData{
@@ -11112,7 +11121,7 @@ fn processQueuedPromptLoop(
                 overlay_arena,
                 request_data.messages,
                 request_image_budget.largestRequestBytes(agent.requestByteLimit(gateway_model)),
-                config.max_tool_result_bytes,
+                job.agent_settings.max_tool_result_bytes,
             );
             if (past_limit.withheld > 0) {
                 debug_trace.eventf("images", "request_images_withheld_before_build", step_ctx, "withheld={d}", .{past_limit.withheld});
@@ -11133,7 +11142,7 @@ fn processQueuedPromptLoop(
                 &request_data,
                 request_image_sizes,
                 image_limits,
-                config.max_tool_result_bytes,
+                job.agent_settings.max_tool_result_bytes,
                 step_ctx,
             ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
@@ -11168,7 +11177,7 @@ fn processQueuedPromptLoop(
                     const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
                     break :fixed fixed.estimated_input_tokens;
                 } else null;
-                var size = compactionSize(agent, request_capabilities, config.auto_compact_percent, gateway_model);
+                var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
                 if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
@@ -11191,7 +11200,7 @@ fn processQueuedPromptLoop(
                         if (applicable_calibration) |calibration| calibration.exact_input_tokens else null,
                         usable_tokens,
                         compact_at_tokens,
-                        config.auto_compact_percent,
+                        job.agent_settings.auto_compact_percent,
                         request_data.max_output_tokens,
                     },
                 );
@@ -11870,7 +11879,7 @@ fn processQueuedPromptLoop(
                 }
             }
             if (streamCompletionPtr(&stream_result)) |completion| {
-                if (config.ultrafast_mode) {
+                if (job.agent_settings.ultrafast_mode) {
                     debug_trace.eventf("gateway", "ultrafast_served_tier", step_ctx, "requested=ultrafast served={s}", .{if (completion.service_tier) |tier| @tagName(tier) else "unconfirmed"});
                     if (completion.service_tier != .ultrafast and !ultrafast_unconfirmed_notified) {
                         ultrafast_unconfirmed_notified = true;
@@ -12041,6 +12050,7 @@ fn processQueuedPromptLoop(
                     &stream_ctx,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     response_completion,
                     .{ .provider = job.provider, .model = gateway_model },
@@ -12317,6 +12327,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     attempt_completion.tool_calls,
                     advertised_dynamic_tool_names,
@@ -12622,6 +12633,7 @@ fn processQueuedPromptLoop(
                         stream_ctx.alloc,
                         arena,
                         config,
+                        job.agent_settings.max_tool_result_bytes,
                         turn_id,
                         attempt_completion.tool_calls,
                         advertised_dynamic_tool_names,
@@ -13184,8 +13196,12 @@ fn processQueuedPromptLoop(
                 try outputLimitNotice(arena, sent_output_limit, ran, raised, lowered_effort != null)
             else
                 try outputLimitTextNotice(arena, sent_output_limit, action == .continue_text, raised, lowered_effort != null);
-            // The notice starts a line of its own after the text it cut.
-            if (action == .continue_text) try deps.push_text(deps.ctx, .{ .operational = "\n" });
+            // The notice starts a line of its own when the reply's text came
+            // last and did not end its line: cut text, text before a call the
+            // provider dropped, or text after a cut call's start. A tool
+            // start, or a newline at the text's end, already ended the line,
+            // so no blank line follows them.
+            if (reply_text and stream_ctx.textArrivedLast() and !std.mem.endsWith(u8, partial_assistant, "\n")) try deps.push_text(deps.ctx, .{ .operational = "\n" });
             try deps.push_text(deps.ctx, .{ .operational = notice });
             try deps.push_text(deps.ctx, .{ .operational = "\n" });
             // Tool activity ends an answer the model was continuing: its text
@@ -13639,6 +13655,7 @@ fn processQueuedPromptLoop(
                         stream_ctx.alloc,
                         arena,
                         config,
+                        job.agent_settings.max_tool_result_bytes,
                         turn_id,
                         prepared_tool_calls[0..tool_call_index],
                         &.{},
@@ -13650,6 +13667,7 @@ fn processQueuedPromptLoop(
                         stream_ctx.alloc,
                         arena,
                         config,
+                        job.agent_settings.max_tool_result_bytes,
                         turn_id,
                         completion.tool_calls[tool_call_index..],
                         advertised_dynamic_tool_names,
@@ -13770,6 +13788,7 @@ fn processQueuedPromptLoop(
                             stream_ctx.alloc,
                             arena,
                             config,
+                            job.agent_settings.max_tool_result_bytes,
                             turn_id,
                             prepared_tool_calls,
                             preparation_batch.preparations,
@@ -13910,6 +13929,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     prepared_tool_calls,
                     preparation_batch.preparations,
@@ -14070,6 +14090,7 @@ fn processQueuedPromptLoop(
                             stream_ctx.alloc,
                             arena,
                             config,
+                            job.agent_settings.max_tool_result_bytes,
                             turn_id,
                             parallel_calls,
                             precomputed_results,
@@ -14126,6 +14147,7 @@ fn processQueuedPromptLoop(
                             stream_ctx.alloc,
                             arena,
                             config,
+                            job.agent_settings.max_tool_result_bytes,
                             turn_id,
                             parallel_calls,
                             precomputed_results,
@@ -14186,6 +14208,7 @@ fn processQueuedPromptLoop(
                             stream_ctx.alloc,
                             arena,
                             config,
+                            job.agent_settings.max_tool_result_bytes,
                             turn_id,
                             parallel_calls,
                             precomputed_results,
@@ -14291,6 +14314,7 @@ fn processQueuedPromptLoop(
                             stream_ctx.alloc,
                             arena,
                             config,
+                            job.agent_settings.max_tool_result_bytes,
                             turn_id,
                             parallel_calls,
                             precomputed_results,
@@ -14360,7 +14384,7 @@ fn processQueuedPromptLoop(
                         .session_grants = local_grants.items,
                         .permission_mode = root_action_permission_mode,
                         .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
-                        .max_tool_result_bytes = config.max_tool_result_bytes,
+                        .agent_settings = job.agent_settings,
                         .toolbox_behind = config.toolbox_behind,
                         .toolbox_mcp_servers = config.toolbox_mcp_servers,
                         .classification_complete = executable_classification_complete.items,
@@ -14403,6 +14427,7 @@ fn processQueuedPromptLoop(
                 const admitted_prepared = try runtime_tool_batch.prepareParallelPrecomputed(
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     admitted_parallel_calls,
                     admitted_precomputed_results,
                 );
@@ -14439,6 +14464,7 @@ fn processQueuedPromptLoop(
                     arena,
                     deps,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
@@ -14522,7 +14548,7 @@ fn processQueuedPromptLoop(
                         .status = .failure,
                         .model_output = blocked.model_output.?,
                     };
-                    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, tool_call, execution, null);
+                    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, execution, null);
                     if (blocked.kind != .route_unavailable and
                         blocked.kind != .required_vision)
                     {
@@ -14587,6 +14613,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     effective_tool_calls[tool_call_index..],
                     advertised_dynamic_tool_names,
@@ -14602,6 +14629,7 @@ fn processQueuedPromptLoop(
                     &stream_ctx,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     tool_call,
                     advertised_dynamic_tool_names,
@@ -14646,6 +14674,7 @@ fn processQueuedPromptLoop(
                         const prepared_terminal = try runtime_execution_memory.prepareToolExecutionOutput(
                             arena,
                             config,
+                            job.agent_settings.max_tool_result_bytes,
                             tool_call,
                             .{
                                 .status = if (terminal.status == .success) .success else .failure,
@@ -14875,7 +14904,7 @@ fn processQueuedPromptLoop(
                         tool_call,
                         execution.model_output,
                     );
-                    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, tool_call, execution, null);
+                    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, execution, null);
                     const safe_tool_output = prepared.model_output;
                     _ = try stream_ctx.provisional_statuses.finishExecutedCall(
                         deps,
@@ -14913,7 +14942,7 @@ fn processQueuedPromptLoop(
                     continue;
                 }
                 if (try runtime_tool_admission.toolAvailabilityFailure(deps, arena, tool_call)) |execution| {
-                    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, tool_call, execution, null);
+                    const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, execution, null);
                     const safe_tool_output = prepared.model_output;
                     _ = try stream_ctx.provisional_statuses.finishExecutedCall(
                         deps,
@@ -15279,6 +15308,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     effective_tool_calls[tool_call_index + 1 ..],
                     advertised_dynamic_tool_names,
@@ -15410,6 +15440,7 @@ fn processQueuedPromptLoop(
                 const prepared_failure = try runtime_execution_memory.prepareToolExecutionOutput(
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     tool_call,
                     failure,
                     null,
@@ -15508,7 +15539,7 @@ fn processQueuedPromptLoop(
                 );
                 tool_dispatch.traceDeniedWebSearch(step_ctx, tool_call, reason);
                 debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, @tagName(reason), denied_output.len });
-                const prepared_denial = try runtime_tool_batch.prepareParallelResult(arena, config, tool_call, .{
+                const prepared_denial = try runtime_tool_batch.prepareParallelResult(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, .{
                     .status = .failure,
                     .model_output = denied_output,
                     .tool_result_memory = reviewFeedbackMemory(reason),
@@ -15688,6 +15719,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     effective_tool_calls[tool_call_index + 1 ..],
                     advertised_dynamic_tool_names,
@@ -15744,7 +15776,7 @@ fn processQueuedPromptLoop(
                 .session_grants = execution_grants,
                 .live_authority = if (live_authority) |resolved| resolved.authority else null,
                 .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
-                .max_tool_result_bytes = config.max_tool_result_bytes,
+                .agent_settings = job.agent_settings,
                 .toolbox_behind = config.toolbox_behind,
                 .toolbox_mcp_servers = config.toolbox_mcp_servers,
                 .expected_mcp_runtime_generation = expected_mcp_runtime_generation,
@@ -15809,6 +15841,7 @@ fn processQueuedPromptLoop(
                     stream_ctx.alloc,
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     turn_id,
                     effective_tool_calls[tool_call_index + 1 ..],
                     advertised_dynamic_tool_names,
@@ -15908,6 +15941,7 @@ fn processQueuedPromptLoop(
                 var prepared = try runtime_execution_memory.prepareToolModelOutput(
                     arena,
                     config,
+                    job.agent_settings.max_tool_result_bytes,
                     tool_call,
                     execution.model_output,
                 );
@@ -15968,6 +16002,7 @@ fn processQueuedPromptLoop(
             var prepared = try runtime_execution_memory.prepareToolExecutionOutput(
                 arena,
                 config,
+                job.agent_settings.max_tool_result_bytes,
                 tool_call,
                 execution,
                 execution.command_replay_capture,
@@ -15976,7 +16011,7 @@ fn processQueuedPromptLoop(
                 &prepared.memory,
                 execution.tool_result_memory,
             );
-            try runtime_execution_memory.retainToolImages(arena, config, tool_call, &prepared);
+            try runtime_execution_memory.retainToolImages(arena, config, job.agent_settings.max_tool_result_bytes, tool_call, &prepared);
             runtime_execution_memory.finalizeCommandReplay(
                 arena,
                 tool_call,

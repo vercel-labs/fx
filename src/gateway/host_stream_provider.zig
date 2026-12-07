@@ -177,10 +177,10 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         try context.build_fn(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     const auth = if (request.credential.secret()) |credential|
-        try alloc.print("Bearer {s}", .{credential})
+        try secret.allocPrint(alloc, "Bearer {s}", .{credential})
     else
         null;
-    defer if (auth) |value| alloc.free(value);
+    defer if (auth) |value| secret.zeroAndFree(alloc, value);
 
     var headers: std.ArrayList(std.http.Header) = .empty;
     defer headers.deinit(alloc);
@@ -268,7 +268,9 @@ pub fn openPost(
     headers: []const std.http.Header,
     payload: []const u8,
 ) !OpenedPost {
-    var headers_json: std.Io.Writer.Allocating = .init(alloc);
+    // The headers hold the request's `authorization`.
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer headers_json.deinit();
     try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
@@ -319,7 +321,9 @@ pub fn getBounded(
     deadline: ?std.Io.Clock.Timestamp,
     cooperative_pulse: ?stream_provider.CooperativePulse,
 ) !GetResponse {
-    var headers_json: std.Io.Writer.Allocating = .init(alloc);
+    // The headers hold the request's `authorization`.
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer headers_json.deinit();
     try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
@@ -976,6 +980,43 @@ test "a host GET over its limit reports ResponseTooLarge" {
     var bounded_host: ScriptedGet = .{ .chunks = &.{ "hello ", "world" } };
     try std.testing.expectError(error.ResponseTooLarge, getBounded(std.testing.allocator, bounded_host.transport(), url, &.{}, 5, &cancel_flag, null, null));
     try std.testing.expectEqual(bounded_host.opens, bounded_host.closes);
+}
+
+test "a host request gives back wiped every block that held its authorization header" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const Unbuilt = struct {
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+    };
+    const token = "SECRET_MARK-host-header";
+    {
+        // The refusal does not quote the token, so only the header's copies can hold it.
+        var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 401, .body = "{\"detail\":\"refused\"}" }} };
+        defer fake.deinit();
+        var context = initContext(Unbuilt.build, .{ .fixed = "https://example.invalid" }, fake.transport());
+        var scan: testing_allocator.ReleaseScan = .{ .needle = token };
+        const alloc = scan.allocator();
+        var result = try stream(&context, alloc, fake.request(.{ .direct = .{ .secret_bytes = token } }));
+        result.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, fake.headers[0], "Bearer " ++ token) != null);
+        try scan.expectWiped();
+    }
+    {
+        var host: ScriptedGet = .{ .chunks = &.{"{}"} };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var scan: testing_allocator.ReleaseScan = .{ .needle = token };
+        const alloc = scan.allocator();
+        const response = try getBounded(alloc, host.transport(), "https://usage.example.test/v1/report", &.{
+            .{ .name = "authorization", .value = "Bearer " ++ token },
+            .{ .name = "x-vercel-ai-gateway-team", .value = "team-with-a-long-enough-name-to-grow-the-header-list" },
+        }, 64, &cancel_flag, null, null);
+        alloc.free(response.body);
+        try std.testing.expect(std.mem.find(u8, host.headers, token) != null);
+        try scan.expectWiped();
+    }
 }
 
 test "a key quoted in a gateway error never reaches the failure detail" {
