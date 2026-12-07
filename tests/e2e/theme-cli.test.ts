@@ -413,6 +413,16 @@ describe("fx theme show with a long file name", () => {
     expect(shown.problems[0].file).toBe(`~/.fx/themes/${escaped}.json`);
     expect(shown.problems[0].why).toContain(`~/.fx/themes/${escaped}.json has a name /theme can't take`);
 
+    // The text form keeps the whole name and its reason, for the longest
+    // file name with every byte escaped.
+    expect(fx(r, ["theme", "show"]).stdout).toContain(`~/.fx/themes/${escaped}.json has a name /theme can't take`);
+    const control = "\u0001".repeat(250);
+    writeFileSync(join(r.themes, `${control}.json`), JSON.stringify({ type: "dark" }));
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ theme: control }));
+    const longest = fx(r, ["theme", "show"]);
+    expect(longest.stdout).toContain(`~/.fx/themes/${"\\x01".repeat(250)}.json has a name /theme can't take`);
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({ theme: stem }));
+
     // A path to check is named whole too.
     const long = `${"b".repeat(250)}.json`;
     writeFileSync(join(r.workspace, long), JSON.stringify({ type: "dark", colors: { divider: "red" } }));

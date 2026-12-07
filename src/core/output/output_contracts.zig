@@ -1842,6 +1842,11 @@ pub const ThemeListSnapshot = struct {
     }
 };
 
+/// Most bytes of a theme file path, or of a sentence that names one, in text
+/// output: a path of up to 4096 bytes with each byte escaped in up to 4, and
+/// the words around it, so a long name is never cut before its reason.
+const theme_text_max_bytes = 20 * 1024;
+
 /// One problem with a theme: why its value does not show as set, or a key
 /// or value in its file. `fx theme show` and `fx theme check` list these.
 pub const ThemeProblemSnapshot = struct {
@@ -1869,7 +1874,7 @@ pub const ThemeProblemSnapshot = struct {
     /// `colors.divider "red" is not a color: ...; did you mean ...?`, or
     /// `why` alone when there is no key.
     fn writeSentence(self: ThemeProblemSnapshot, w: *std.Io.Writer, arena: Allocator) !void {
-        const key = self.key orelse return writeSafeInline(w, arena, self.why, 1024);
+        const key = self.key orelse return writeSafeInline(w, arena, self.why, theme_text_max_bytes);
         try writeSafeInline(w, arena, key, 256);
         if (self.value) |value| {
             try w.writeAll(" \"");
@@ -1877,7 +1882,7 @@ pub const ThemeProblemSnapshot = struct {
             try w.writeByte('"');
         }
         try w.writeByte(' ');
-        try writeSafeInline(w, arena, self.why, 1024);
+        try writeSafeInline(w, arena, self.why, theme_text_max_bytes);
         if (self.suggestion) |name| try w.print("; did you mean {s}?", .{name});
     }
 
@@ -1934,7 +1939,7 @@ pub const ThemeCheckSnapshot = struct {
         const arena = arena_state.allocator();
         const w = &out.writer;
         for (self.files) |file| {
-            try writeSafeInline(w, arena, file.file, 1024);
+            try writeSafeInline(w, arena, file.file, theme_text_max_bytes);
             if (file.mode) |mode| try w.print(", {s}", .{mode});
             try w.writeByte('\n');
             for (file.problems) |problem| {
@@ -2040,7 +2045,7 @@ pub const ThemeShowSnapshot = struct {
         try writeSafeInline(w, arena, self.shown, 128);
         if (self.file) |file| {
             try w.writeAll(", ");
-            try writeSafeInline(w, arena, file, 1024);
+            try writeSafeInline(w, arena, file, theme_text_max_bytes);
         } else if (self.mod) |mod| {
             try w.writeAll(", from mod ");
             try writeSafeInline(w, arena, mod, 128);
