@@ -1554,6 +1554,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         emit("transport.error", { attempt, elapsedMs, error: errorName });
         if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         if (attemptIndex === 1) throw error;
+        // A redirect refused a request that carries a credential, such as a
+        // token refresh. A retry would send that credential again.
+        if (error?.code === "LIBFX_REDIRECT_REFUSED") throw error;
         emit("transport.retry", {
           attempt,
           nextAttempt: attempt + 1,
