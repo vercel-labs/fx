@@ -1,5 +1,4 @@
 const std = @import("std");
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("file_picker_path.zig");
 const file_completion_state = @import("file_completion_state.zig");
 const editor_state = @import("editor_state.zig");

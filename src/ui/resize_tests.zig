@@ -12943,7 +12943,7 @@ test "a recovery whose transcript area shrinks after the cut still finishes" {
             errdefer std.debug.print("trigger={t} cut after {d} of {d} bytes\n", .{ trigger, cut.accepted, cut.offered });
             cuts += 1;
             if (draft) {
-                for (0..60) |_| try input.insertionState().insertByte(alloc, 'k', .clear);
+                for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
             } else {
                 _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Read after the cut\n", .tool_status);
             }

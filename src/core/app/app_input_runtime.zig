@@ -18043,7 +18043,8 @@ test "composer shortcut line delete handles decoded and raw mutations" {
         );
         try std.testing.expectEqualStrings("alpha\nright\ngamma", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
-        try std.testing.expectEqual(picker_state.ModelPickerStage.model, modelPickerStageForTest(&app));
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_effort_index);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_picker_fast_index);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.file_completion_index);
         try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
         try std.testing.expectEqualStrings("draft", app.input_runtime.composer_history.draftText().?);
@@ -20857,8 +20858,8 @@ test "app_input_runtime image path paste rejects the complete edit without chang
 
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
-    try std.testing.expect(pendingModelForTest(&app).len > 0);
-    try std.testing.expectEqual(picker_state.ModelPickerStage.fast, modelPickerStageForTest(&app));
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_index);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.model_picker_fast_index);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);
