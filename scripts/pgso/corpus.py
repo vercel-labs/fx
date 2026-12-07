@@ -889,8 +889,16 @@ def _list_line(*fields: str) -> str:
     `display_line`. CI prints this list in its log, and a manifest field,
     such as an exclusion's reason, is text that any change can set: a line
     break or a "##[" in it must not start a workflow command, and a tab in it
-    must not start a column of its own."""
-    return "\t".join(display_line(field) for field in fields)
+    must not start a column of its own. GitHub Actions also reads a line that
+    starts with "::", after leading white space, as a command, and a field
+    such as an E2E file name can start the line with it: its first ":" is
+    written as \\x3a, as display() writes a byte it escapes."""
+    line = "\t".join(display_line(field) for field in fields)
+    command = line.lstrip()
+    if command.startswith("::"):
+        start = len(line) - len(command)
+        line = f"{line[:start]}\\x3a{line[start + 1:]}"
+    return line
 
 
 def main(argv: Sequence[str] | None = None) -> int:

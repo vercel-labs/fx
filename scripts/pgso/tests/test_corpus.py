@@ -1340,6 +1340,21 @@ class PgsoCorpusListOutputTests(unittest.TestCase):
         line = next(line for line in shown.splitlines() if line.startswith("notifications.test.ts\t"))
         self.assertEqual(["notifications.test.ts", "sound ##\\x5badd-mask]secret\\x0a::error::forged\\x09column"], line.split("\t"))
 
+    def test_a_field_at_the_start_of_the_line_cannot_start_a_workflow_command(self) -> None:
+        # The gate of #4813: an exclusion's E2E file name is the first column,
+        # and a file named "::error::x.test.ts" started a "::" command.
+        from scripts.pgso import corpus as corpus_module
+
+        for name, shown in (
+            ("::error::forged.test.ts", "\\x3a:error::forged.test.ts"),
+            ("  ::warning::x.test.ts", "  \\x3a:warning::x.test.ts"),
+            ("\u00a0::notice::y.test.ts", "\u00a0\\x3a:notice::y.test.ts"),
+            ("a::error::z.test.ts", "a::error::z.test.ts"),
+            (":one.test.ts", ":one.test.ts"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(f"{shown}\tharness only", corpus_module._list_line(name, "harness only"))
+
     def test_the_real_list_is_unchanged(self) -> None:
         # Fields without control bytes or "##[" print as they did.
         from scripts.pgso import corpus as corpus_module
