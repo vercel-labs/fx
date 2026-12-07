@@ -860,6 +860,26 @@ test "cutPrefixIgnoringAnsi leaves out the sequences of the unit that does not f
     try std.testing.expectEqualStrings("", cutPrefixIgnoringAnsi("\x1b[31mhello", 0));
 }
 
+test "cutPrefixIgnoringAnsi reads a bare ESC and an unterminated sequence as the width scan does" {
+    // A bare ESC before a character's lead byte is a sequence of its own, and
+    // the character after it is drawn.
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("a\x1b\xc3\xa9b", 1));
+    try std.testing.expectEqualStrings("a\x1b\xc3\xa9", cutPrefixIgnoringAnsi("a\x1b\xc3\xa9b", 2));
+    // A bare ESC at the end stays with a text that fits, and goes with the
+    // unit a cut leaves out.
+    try std.testing.expectEqualStrings("ab\x1b", cutPrefixIgnoringAnsi("ab\x1b", 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("ab\x1b", 1));
+    // A two-byte escape before the unit that does not fit goes with it.
+    try std.testing.expectEqualStrings("ab", cutPrefixIgnoringAnsi("ab\x1bMcd", 2));
+    // An unterminated CSI or OSC runs to the end, so nothing after it draws.
+    try std.testing.expectEqualStrings("ab\x1b[31", cutPrefixIgnoringAnsi("ab\x1b[31", 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi("ab\x1b[31", 1));
+    const open_link = "ab\x1b]8;;file:///x cd";
+    try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(open_link));
+    try std.testing.expectEqualStrings(open_link, cutPrefixIgnoringAnsi(open_link, 2));
+    try std.testing.expectEqualStrings("a", cutPrefixIgnoringAnsi(open_link, 1));
+}
+
 test "withoutTrailingSequences leaves out the sequences after the last drawn unit" {
     try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b[1m"));
     try std.testing.expectEqualStrings("ab", withoutTrailingSequences("ab\x1b]8;;file:///x\x1b\\"));
@@ -1187,6 +1207,11 @@ test "fuzz display unit boundaries" {
             "\u{2600}\u{FE0E}\u{2600}\u{FE0F}",
             "\u{1F44D}\u{1F3FD}\u{1F1FA}\u{1F1F8}",
             "#\u{FE0F}\u{20E3}\u{1F469}\u{200D}\u{1F4BB}",
+            "ab\x1b[1m\u{0301}cd\x1b[0m",
+            "\x1b]8;;file:///x\x1b\\ab\x1b]8;;\x1b\\c",
+            "a\x1b\xc3\xa9b\x1bMc",
+            "ab\x1b[31",
+            "a\x1b]8;;file:///unterminated cd",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
@@ -1226,6 +1251,20 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(isDisplayUnitBoundary(text, text.len - suffix.len));
         try std.testing.expect(visibleWidth(prefix) <= budget);
         try std.testing.expect(visibleWidth(suffix) <= budget);
+    }
+
+    // A cut that a marker follows draws the same columns as the plain prefix
+    // and leaves out only sequences and zero-width marks; a text that fits
+    // stays whole.
+    const ansi_width = visibleWidthIgnoringAnsi(text);
+    const cut_budgets = [_]usize{ 0, 1, ansi_width / 2, ansi_width -| 1, ansi_width, ansi_width +| 1 };
+    for (cut_budgets) |budget| {
+        const cut = cutPrefixIgnoringAnsi(text, budget);
+        const prefix = prefixByWidthIgnoringAnsi(text, budget);
+        try std.testing.expect(cut.len <= prefix.len);
+        try std.testing.expect(visibleWidthIgnoringAnsi(cut) <= budget);
+        try std.testing.expectEqual(visibleWidthIgnoringAnsi(prefix), visibleWidthIgnoringAnsi(cut));
+        if (budget > 0 and ansi_width <= budget) try std.testing.expectEqualStrings(text, cut);
     }
 }
 
