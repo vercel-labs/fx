@@ -14,6 +14,7 @@ const pgso_inflate = @import("core/shared/pgso_inflate.zig");
 comptime {
     if (!build_options.libfx) {
         _ = &pgso_inflate.__pgso_inflate_once;
+        _ = &pgso_inflate.__pgso_inflate_once_ro;
     }
 }
 

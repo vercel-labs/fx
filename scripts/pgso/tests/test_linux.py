@@ -129,7 +129,7 @@ class LinuxPlatformTests(unittest.TestCase):
     def test_every_platform_provides_what_the_pipeline_reads(self) -> None:
         names = (
             "TARGET", "DISPLAY_NAME", "HOST_ARCH", "LIBLLVM_NAME", "SIZE_CEILING_MIB", "CONTROL_BUILD_FLAGS",
-            "STARTUP_SCENARIOS", "ZIG_CC_LINK_FLAGS", "check_host", "discover_tools",
+            "STARTUP_SCENARIOS", "STARTUP_EXCLUDE_SCENARIOS", "ZIG_CC_LINK_FLAGS", "check_host", "discover_tools",
             "os_versions", "record_control_build", "external_control_strip_argv",
             "read_control_identity", "control_identity_from_evidence", "link_instrumented",
             "public_api_flags", "prepare_candidate_bitcode", "candidate_object_flags", "link_candidate_binary",

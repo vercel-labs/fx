@@ -39,6 +39,12 @@ CONTROL_BUILD_FLAGS: tuple[str, ...] = ()
 # Apple ld's dead-code stripping for `zig cc` links.
 ZIG_CC_LINK_FLAGS = ("-Wl,-dead_strip",)
 STARTUP_SCENARIOS: tuple[str, ...] = ()
+STARTUP_EXCLUDE_SCENARIOS: tuple[str, ...] = (
+    "direct-help",
+    "direct-version",
+    "direct-status",
+    "direct-sessions",
+)
 
 
 def external_control_strip_argv(
@@ -936,7 +942,7 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """The symbols the outlined-IR cleanup keeps external."""
-    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once",)
+    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro",)
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:

@@ -19,6 +19,7 @@ from scripts.pgso.pipeline import (
     apply_profile,
     build_control,
     build_instrumented,
+    collect_cold_rodata_exclude_functions,
     collect_no_merge_functions,
     emit_bitcode,
     exempt_cold_startup_functions,
@@ -414,6 +415,11 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         stage = "corpus-training"
         recorder.stage(stage, "running")
         startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
+        startup_exclude_scenarios = getattr(
+            toolchain.platform,
+            "STARTUP_EXCLUDE_SCENARIOS",
+            startup_scenarios,
+        )
         training_result = run_corpus(
             corpus,
             paths.instrumented_binary,
@@ -421,7 +427,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             paths.merged_profile,
             toolchain=toolchain,
             bun=bun,
-            startup_scenarios=startup_scenarios,
+            startup_scenarios=startup_exclude_scenarios,
             startup_profile_dir=paths.startup_profiles,
         )
         merged_raw_profiles += training_result.merged_raw_profiles
@@ -433,10 +439,10 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             "merged_raw_profiles": merged_raw_profiles,
             "summary": profile_summary,
         }
-        if startup_scenarios:
+        if startup_exclude_scenarios:
             training_profile["startup_profiles"] = {
                 name: sha256_file(paths.startup_profiles / f"{name}.profdata")
-                for name in startup_scenarios
+                for name in startup_exclude_scenarios
             }
         recorder.stage(
             stage,
@@ -476,7 +482,14 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             toolchain,
             paths,
             benchmark_profiles=benchmark_profiles,
-            startup_scenarios=startup_scenarios,
+            startup_scenarios=startup_exclude_scenarios,
+        )
+        cold_rodata_exclude = collect_cold_rodata_exclude_functions(
+            toolchain,
+            paths,
+            no_merge_functions=no_merge_functions,
+            instrumented_binary=paths.instrumented_binary,
+            repo_root=REPO_ROOT,
         )
         apply_profile(
             toolchain,
@@ -485,6 +498,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             opt_size_functions=paths.startup_exempt if startup_scenarios else None,
             no_outline_functions=paths.startup_order if startup_scenarios else None,
             no_merge_functions=no_merge_functions,
+            cold_rodata_exclude_functions=cold_rodata_exclude,
         )
         link_candidate(toolchain, paths)
         linked_benchmarks = relink_profile_linked_benchmarks(

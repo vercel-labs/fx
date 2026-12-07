@@ -58,6 +58,7 @@ REQUIRED_PASSES = (
     "tail-merge-strings",
     "cold-memops",
     "merge-similar-cold",
+    "compress-cold-rodata",
 )
 
 # This bounds only the run of the prebuilt test binary, which takes about

@@ -412,10 +412,12 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"pass": "tail-merge-strings"}, passes["tail-merge-strings"])
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
         self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
+        self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
         lines = actions.read_text().splitlines()
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
         self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,
