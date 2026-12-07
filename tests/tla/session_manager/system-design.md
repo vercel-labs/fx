@@ -2735,6 +2735,23 @@ not drop the cached prompt):
   shares, and only a launch reads a folder's settings, instructions,
   skills, hooks, and MCP servers.
 
+  A terminal launch that names a session (`fx --resume <id>`, `fx -r <id>`,
+  `fx session resume <id>`, or `fx -r <folder>` once it names an id) reads
+  the folder the same way, one lockless peek of one session
+  (`resume_folder.planLaunch`). A session of another existing folder that
+  no other fx holds is not resumed at startup: fx opens the picker on every
+  folder's sessions, and the listing that shows its row selects it and
+  starts its open, as Enter does, so the same question shows there. When no
+  listing can show the row, such as when the listing fails, fx opens the
+  session here with the line that says it moved (`SessionOpen.tla`
+  LaunchAsksWhenShown). A session whose folder is gone resumes here at once
+  with the line that says so, and one another fx holds fails busy, as
+  before. The launch's first prompt (`fx -r <id> "<prompt>"`) waits for the
+  answer: it goes in the session the picker opens, the restart passes it on
+  as `fx --resume <id> -- <prompt>`, and a picker that closes without an
+  open leaves it in the composer, unsent. An update's restart
+  (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
+
   **Why:** a resume from another folder ran the conversation against the
   wrong tree, with that folder's instructions, skills, permission
   overrides, and project MCP servers, and moved the session there with no

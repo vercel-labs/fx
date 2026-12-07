@@ -426,12 +426,15 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
-    const folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
+    var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeSessionFolderRelaunch"))
         app.takeSessionFolderRelaunch()
     else
         null;
+    // Frees the restart's launch prompt on every return: a restart that
+    // starts replaces the process and never returns.
+    defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
     const relaunches = relaunch_request != null or folder_relaunch != null;
     // A quit the user chose removes the terminal's resume record. A relaunch
     // keeps it, since the process and its pid continue. A hang-up or a signal
@@ -582,17 +585,44 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     // `std.process.replace` keeps the process folder on Linux whatever its
     // `cwd` says, so the folder changes here.
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
-    const argv = [_][]const u8{ exe_buf[0..exe_len], "--resume", relaunch.sessionId() };
+    var argv_buf: [folder_relaunch_max_args][]const u8 = undefined;
+    const argv = folderRelaunchArgv(&argv_buf, exe_buf[0..exe_len], relaunch);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
         null;
     defer if (relaunch_environ) |*environ| environ.deinit();
     const err = deps.replace_process(deps.replace_ctx, zio, .{
-        .argv = &argv,
+        .argv = argv,
         .environ_map = if (relaunch_environ) |*environ| environ else null,
     });
     writeFolderRelaunchFailure(deps, err, relaunch);
+}
+
+const folder_relaunch_max_args = 5;
+
+/// `fx --resume <id>`, and the launch's first prompt after `--` when it
+/// waited for the answer, so a prompt that starts with `-` stays a prompt.
+fn folderRelaunchArgv(buf: *[folder_relaunch_max_args][]const u8, exe: []const u8, relaunch: *const app_session_runtime.FolderRelaunch) []const []const u8 {
+    buf[0..3].* = .{ exe, "--resume", relaunch.sessionId() };
+    const prompt = relaunch.launch_prompt orelse return buf[0..3];
+    buf[3..5].* = .{ "--", prompt };
+    return buf[0..5];
+}
+
+test "the folder restart passes the launch's waiting first prompt on after --" {
+    var relaunch = try app_session_runtime.FolderRelaunch.init("/a", "abc123");
+    var buf: [folder_relaunch_max_args][]const u8 = undefined;
+    const plain = folderRelaunchArgv(&buf, "/bin/fx", &relaunch);
+    try std.testing.expectEqual(@as(usize, 3), plain.len);
+    try std.testing.expectEqualStrings("abc123", plain[2]);
+    relaunch.launch_prompt = try std.testing.allocator.dupe(u8, "-fix the bug");
+    defer relaunch.deinit(std.testing.allocator);
+    const with_prompt = folderRelaunchArgv(&buf, "/bin/fx", &relaunch);
+    try std.testing.expectEqual(@as(usize, 5), with_prompt.len);
+    try std.testing.expectEqualStrings("--resume", with_prompt[1]);
+    try std.testing.expectEqualStrings("--", with_prompt[3]);
+    try std.testing.expectEqualStrings("-fix the bug", with_prompt[4]);
 }
 
 fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
@@ -601,11 +631,12 @@ fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app
     var words: [128]u8 = undefined;
     const message = std.mem.print(
         &buffer,
-        "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n",
+        "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n{s}",
         .{
             text_utils.terminalSafe(relaunch.folder()),
             types.plainErrorText(@errorName(err), &words),
             relaunch.sessionId(),
+            if (relaunch.launch_prompt != null) "The launch's first prompt was not sent.\n" else "",
         },
     ) catch "fx: couldn't start again in the session's folder; run `fx --resume` there.\n";
     writeStderr(deps, message);

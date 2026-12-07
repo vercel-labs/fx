@@ -100,11 +100,37 @@ test "a prompt waits for its skill refresh only until the limit" {
     try std.testing.expect(waitsForSkillRefresh(1_000, 500));
 }
 
+/// What the launch prompt does on a loop turn after the first frame. Pure.
+pub const LaunchPromptStep = enum {
+    submit,
+    /// The picker asks where the launch's session works (D112): the prompt
+    /// waits for the session the person opens there.
+    wait,
+    /// The picker closed and opened none: the prompt goes to the composer,
+    /// unsent, so nothing runs that the person did not choose.
+    to_composer,
+};
+
+pub fn launchPromptStep(waits_for_pick: bool, picker_open: bool) LaunchPromptStep {
+    if (!waits_for_pick) return .submit;
+    return if (picker_open) .wait else .to_composer;
+}
+
+test "a launch prompt waits for the picker's open, and goes to the composer when it opens none (D112)" {
+    try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, false));
+    try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, true));
+    try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(true, true));
+    try std.testing.expectEqual(LaunchPromptStep.to_composer, launchPromptStep(true, false));
+}
+
 pub const State = struct {
     pending: ?PendingSubmission = null,
     /// The prompt from `fx "<prompt>"`, sent once the first frame is on
     /// screen. Owned by the app allocator.
     launch_prompt: ?[]u8 = null,
+    /// The launch's session works in another folder, so its prompt waits
+    /// for the session the person opens from the picker (D112).
+    launch_prompt_waits: bool = false,
     retry_after_auth: bool = false,
     compaction_pending: bool = false,
     /// Identity only; auth retains its existing pending execution flag.

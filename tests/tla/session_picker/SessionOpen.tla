@@ -39,6 +39,14 @@
 (* in that folder once no other instance is open and no turn runs (until  *)
 (* then the question stays and says why), and Esc or an arrow key drops   *)
 (* the question.                                                          *)
+(*                                                                         *)
+(* A launch that names such a session (`fx --resume <id>`) starts here    *)
+(* with the picker open on every folder's sessions (`launch` "waiting").  *)
+(* The listing that shows the session's row selects it and starts its     *)
+(* open, which is Enter on that row. When no listing can show the row,    *)
+(* such as when the listing fails, the launch opens the session here, with *)
+(* the line that names both folders, and asks nothing: the one move no    *)
+(* answer chose, and never a silent one.                                   *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -66,7 +74,8 @@ CONSTANTS
     BugCheckAfterOpen,      \* the read opens the session here, which moves it, then asks
     BugRestartOverWork,     \* "y" restarts fx while another instance is open or a turn runs
     BugAskKeepsLock,        \* the read takes the lock and keeps it while the question shows
-    BugAskWhileHeld         \* the read skips the busy check and asks about a session another fx holds
+    BugAskWhileHeld,        \* the read skips the busy check and asks about a session another fx holds
+    BugLaunchSkipsQuestion  \* a launch opens its session here though a listing shows its row
 
 ASSUME Elsewhere \subseteq Rows
 
@@ -101,20 +110,25 @@ VARIABLES
     moved,       \* rows whose saved folder an open here changed to this one
     here,        \* requests the person started with "n": open here, no folder check
     restart,     \* "y" chose to restart fx in the asked session's folder
-    refused      \* the row whose question says "y" was refused: close the other
+    refused,     \* the row whose question says "y" was refused: close the other
                  \* agents, or run `fx --resume <id>` in that folder; None if not
+    launch,      \* a launch that names LaunchRow: "none", "waiting" for a listing,
+                 \* or the listing's outcome, "shown" or "unshown"
+    fellBack     \* requests a launch opened here because no listing showed its row
 
 vars == <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
           installed, oldOpen, pickerOpen, quitting, exited, sel, failMark,
           workerRace, oldTold, shellFreed, hidden, card,
-          othersBusy, othersHold, moved, here, restart, refused>>
+          othersBusy, othersHold, moved, here, restart, refused, launch, fellBack>>
 
 \* Variables only the new actions change, for the old actions' UNCHANGED.
 extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
-\* Variables of the folder question, for the actions that leave it alone.
-folder == <<othersBusy, othersHold, moved, here, restart, refused>>
+\* Variables of the folder question and the launch, for the actions that leave them alone.
+folder == <<othersBusy, othersHold, moved, here, restart, refused, launch, fellBack>>
 \* The same but the refusal mark, which dropping a question clears.
-kept == <<othersBusy, othersHold, moved, here, restart>>
+kept == <<othersBusy, othersHold, moved, here, restart, launch, fellBack>>
+\* The session a launch names, which last worked in another folder.
+LaunchRow == CHOOSE row \in Elsewhere : TRUE
 
 Reqs == 1..MaxRequests
 NoTask == [stage |-> "none", req |-> 0, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE, asks |-> FALSE]
@@ -143,6 +157,8 @@ TypeOK ==
     /\ here \subseteq Reqs
     /\ restart \in BOOLEAN
     /\ refused \in Rows \cup {None}
+    /\ launch \in {"none", "waiting", "shown", "unshown"}
+    /\ fellBack \subseteq Reqs
 
 Init ==
     /\ ui = "free"
@@ -173,6 +189,9 @@ Init ==
     /\ here = {}
     /\ restart = FALSE
     /\ refused = None
+    \* Only design-b asks, so only there does a launch open the picker.
+    /\ launch \in IF Mode = "design-b" /\ Elsewhere # {} THEN {"none", "waiting"} ELSE {"none"}
+    /\ fellBack = {}
 
 KeysTaken == ui = "free" /\ ~exited /\ ~quitting /\ ~hidden /\ ~card
 
@@ -233,7 +252,7 @@ CurrentOpen ==
           /\ ui' = "free"
           /\ UNCHANGED <<locks, moved>>
     /\ UNCHANGED <<req, reqRow, nextReq, task, pending, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
-    /\ UNCHANGED <<othersBusy, othersHold, here, restart, refused>>
+    /\ UNCHANGED <<othersBusy, othersHold, here, restart, refused, launch, fellBack>>
     /\ UNCHANGED extra
 
 CurrentInstall ==
@@ -252,8 +271,9 @@ CurrentInstall ==
 
 (* Whether request r's read asks about the session's folder first:       *)
 (* design-b peeks the folder the session saved, without its lock, unless *)
-(* the person already answered "n" for this request.                     *)
-AsksFolder(r) == Mode = "design-b" /\ reqRow[r] \in Elsewhere \ moved /\ r \notin here
+(* the person already answered "n" for this request, or a launch opens it *)
+(* here because no listing showed its row.                                *)
+AsksFolder(r) == Mode = "design-b" /\ reqRow[r] \in Elsewhere \ moved /\ r \notin here \cup fellBack
 
 (* The worker's read: open (and convert), durable state, newest cycle.   *)
 (* It checks the cancel flag before it opens; once open, it finishes.     *)
@@ -303,7 +323,7 @@ WorkerRead ==
                  /\ owner' = [owner EXCEPT ![r] = "failed"]
                  /\ UNCHANGED <<locks, moved>>
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
-    /\ UNCHANGED <<othersBusy, othersHold, here, restart, refused>>
+    /\ UNCHANGED <<othersBusy, othersHold, here, restart, refused, launch, fellBack>>
     /\ UNCHANGED extra
 
 (* A conversion says something as it runs, such as a file it left out, at *)
@@ -534,7 +554,7 @@ AnswerHere ==
        /\ Begin(r)
     /\ refused' = None
     /\ UNCHANGED <<ui, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
-    /\ UNCHANGED <<othersBusy, othersHold, moved, restart>>
+    /\ UNCHANGED <<othersBusy, othersHold, moved, restart, launch, fellBack>>
     /\ UNCHANGED extra
 
 (* "y" or Enter: restart fx in the session's folder. Only while no other *)
@@ -557,7 +577,7 @@ AnswerGo ==
               /\ req' = 0
               /\ refused' = None
     /\ UNCHANGED <<ui, reqRow, nextReq, task, pending, owner, locks, installed, oldOpen, pickerOpen, exited>>
-    /\ UNCHANGED <<othersBusy, othersHold, moved, here>>
+    /\ UNCHANGED <<othersBusy, othersHold, moved, here, launch, fellBack>>
     /\ UNCHANGED extra
 
 (* Another instance of this fx opens or closes, or a turn starts or ends, *)
@@ -567,7 +587,8 @@ BusyChange ==
     /\ pickerOpen
     /\ othersBusy' = ~othersBusy
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, othersHold, moved, here, restart, refused>>
+                   installed, oldOpen, pickerOpen, quitting, exited, othersHold, moved, here, restart, refused,
+                   launch, fellBack>>
     /\ UNCHANGED extra
 
 (* Another fx process opens or closes a session that worked elsewhere,   *)
@@ -583,7 +604,8 @@ OtherFxChange ==
             ELSE /\ locks[row] = 0
                  /\ othersHold' = othersHold \cup {row}
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, othersBusy, moved, here, restart, refused>>
+                   installed, oldOpen, pickerOpen, quitting, exited, othersBusy, moved, here, restart, refused,
+                   launch, fellBack>>
     /\ UNCHANGED extra
 
 (* Ctrl+C twice, or a signal: stop the open, then exit once the worker is *)
@@ -720,8 +742,62 @@ SwitchBack ==
                    installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, card>>
     /\ UNCHANGED folder
 
+(* The launch's listing lands: it shows LaunchRow, or it cannot, such as  *)
+(* when it fails. Polls run while the instance shows, a lent card too.    *)
+LaunchPollable ==
+    /\ Mode = "design-b"
+    /\ ui = "free" /\ ~exited /\ ~quitting /\ ~hidden
+    /\ pickerOpen
+
+ListingLands ==
+    /\ LaunchPollable
+    /\ launch = "waiting"
+    /\ launch' \in {"shown", "unshown"}
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, fellBack>>
+    /\ UNCHANGED extra
+    /\ UNCHANGED <<othersBusy, othersHold, moved, here, restart, refused>>
+
+(* Starts request r's read of LaunchRow, as Enter does. *)
+LaunchBegins(r) ==
+    /\ installed = 0
+    /\ phase = "idle"
+    /\ nextReq <= MaxRequests
+    /\ r = nextReq
+    /\ nextReq' = nextReq + 1
+    /\ reqRow' = [reqRow EXCEPT ![r] = LaunchRow]
+    /\ req' = r
+    /\ phase' = "reading"
+    /\ Begin(r)
+    /\ launch' = "none"
+
+(* The poll whose listing shows the row selects it and starts its open:   *)
+(* Enter on that row, so the folder question shows there. An open the     *)
+(* person started first runs to its end before.                           *)
+LaunchOpensRow ==
+    /\ LaunchPollable
+    /\ launch = "shown"
+    /\ LaunchBegins(nextReq)
+    /\ sel' = LaunchRow
+    /\ failMark' = NoMark
+    /\ UNCHANGED <<ui, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited, fellBack>>
+    /\ UNCHANGED <<workerRace, oldTold, shellFreed, hidden, card>>
+    /\ UNCHANGED <<othersBusy, othersHold, moved, here, restart, refused>>
+
+(* No listing can show the row: the launch opens the session here, with  *)
+(* the line that names both folders, as "n" does, and asks nothing.       *)
+LaunchOpensHere ==
+    /\ LaunchPollable
+    /\ (launch = "unshown" \/ (BugLaunchSkipsQuestion /\ launch = "shown"))
+    /\ LaunchBegins(nextReq)
+    /\ fellBack' = fellBack \cup {nextReq}
+    /\ UNCHANGED <<ui, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED extra
+    /\ UNCHANGED <<othersBusy, othersHold, moved, here, restart, refused>>
+
 Next ==
     \/ Enter \/ Move
+    \/ ListingLands \/ LaunchOpensRow \/ LaunchOpensHere
     \/ SwitchAway \/ SwitchBack
     \/ LendCard \/ AnswerCard \/ OpenFromCard
     \/ FooterTaken
@@ -797,11 +873,13 @@ FailureOnItsRow == failMark[1] = failMark[2]
 (* No thread or lock outlives exit. *)
 ExitClean == exited => (task.stage = "none" /\ LocksOwned)
 
-(* The rows the person answered "n" for: open here. *)
-AnsweredHere == {reqRow[r] : r \in here}
+(* The rows the person answered "n" for, open here, and the row a launch *)
+(* opened here because no listing showed it (LaunchAsksWhenShown).        *)
+AnsweredHere == {reqRow[r] : r \in here \cup fellBack}
 
 (* A session that worked in another folder is never locked by this       *)
-(* process, nor moved here, before the person answers "n" for it.        *)
+(* process, nor moved here, before the person answers "n" for it, or      *)
+(* before a launch that names it finds no listing that shows its row.     *)
 NoMoveBeforeAnswer ==
     \A row \in Elsewhere :
         (locks[row] > 0 \/ row \in moved) => row \in AnsweredHere
@@ -832,6 +910,11 @@ AskHoldsNothing ==
 
 (* A refused "y" marks only the question that shows, for its own row.    *)
 RefusedOnItsQuestion == refused # None => (phase = "asking" /\ refused = reqRow[req])
+
+(* A launch opens its session here without a question only when no      *)
+(* listing showed its row: a row that shows gets the question, as Enter  *)
+(* on it does.                                                             *)
+LaunchAsksWhenShown == [][fellBack' # fellBack => launch = "unshown"]_vars
 
 Rules ==
     /\ TypeOK
