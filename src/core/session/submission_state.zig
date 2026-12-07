@@ -100,33 +100,66 @@ test "a prompt waits for its skill refresh only until the limit" {
     try std.testing.expect(waitsForSkillRefresh(1_000, 500));
 }
 
+/// What the composer sends when Enter is pressed.
+pub const Composer = enum {
+    /// No text and no images.
+    empty,
+    /// A known slash command that needs no prompt credential, so it starts no turn.
+    local_command,
+    /// A known slash command that needs a prompt credential, such as `/credits`.
+    credential_command,
+    /// Text, or images alone.
+    prompt,
+};
+
 /// What Enter does while a prompt waits to start.
 pub const PendingEnter = enum {
     /// A command that starts no turn runs at once, whatever the prompt waits for (R2.1).
     run_local_command,
     /// An empty Enter on a prompt held for a sign-in tries the sign-in again.
     retry_sign_in,
+    /// The worker does not have the waiting prompt yet, so the new prompt waits behind it in `State.held` (R3.8).
+    hold_behind,
+    /// The worker has the waiting prompt, so the new prompt queues behind it there, as during a running turn.
+    queue_behind,
     /// Anything else stays in the composer until the prompt starts.
     keep_waiting,
 };
 
-pub fn pendingEnter(phase: PendingPhase, local_command: bool, composer_empty: bool) PendingEnter {
-    if (local_command) return .run_local_command;
-    if (phase == .awaiting_auth and composer_empty) return .retry_sign_in;
-    return .keep_waiting;
+pub fn pendingEnter(phase: PendingPhase, composer: Composer) PendingEnter {
+    return switch (composer) {
+        .local_command => .run_local_command,
+        .empty => if (phase == .awaiting_auth) .retry_sign_in else .keep_waiting,
+        .credential_command => .keep_waiting,
+        .prompt => if (phase == .queued) .queue_behind else .hold_behind,
+    };
 }
 
 test "a local command runs in every phase of a waiting prompt" {
     for (std.enums.values(PendingPhase)) |phase| {
-        try std.testing.expectEqual(PendingEnter.run_local_command, pendingEnter(phase, true, false));
+        try std.testing.expectEqual(PendingEnter.run_local_command, pendingEnter(phase, .local_command));
         const empty_enter: PendingEnter = if (phase == .awaiting_auth) .retry_sign_in else .keep_waiting;
-        try std.testing.expectEqual(empty_enter, pendingEnter(phase, false, true));
-        try std.testing.expectEqual(PendingEnter.keep_waiting, pendingEnter(phase, false, false));
+        try std.testing.expectEqual(empty_enter, pendingEnter(phase, .empty));
+        try std.testing.expectEqual(PendingEnter.keep_waiting, pendingEnter(phase, .credential_command));
     }
 }
 
+test "a prompt sent while another waits is held behind it until the worker has that one" {
+    for (std.enums.values(PendingPhase)) |phase| {
+        const expected: PendingEnter = if (phase == .queued) .queue_behind else .hold_behind;
+        try std.testing.expectEqual(expected, pendingEnter(phase, .prompt));
+    }
+}
+
+/// How many prompts can wait behind a prompt that has not started. One past it stays in the composer (R3.7).
+pub const held_prompt_cap: usize = 64;
+
 pub const State = struct {
     pending: ?PendingSubmission = null,
+    /// Prompts sent while `pending` waits and the worker does not have it yet, in the order the person sent them.
+    /// Non-empty only then: the flush that queues `pending` sends them after it, so none goes ahead of it
+    /// (`tests/tla/submit_gate/SubmitGate.tla` InOrder). Owned by the app allocator.
+    held: std.ArrayList(PendingPromptDraft) = .empty,
     /// The prompt from `fx "<prompt>"`, sent once the first frame is on
     /// screen. Owned by the app allocator.
     launch_prompt: ?[]u8 = null,
@@ -134,4 +167,57 @@ pub const State = struct {
     compaction_pending: bool = false,
     /// Identity only; auth retains its existing pending execution flag.
     compaction_operation: ?compaction_activity.OperationId = null,
+
+    /// Frees the held prompts' memory and leaves their image snapshot files; the caller decides who owns those.
+    pub fn freeHeld(self: *State, alloc: std.mem.Allocator) void {
+        for (self.held.items) |draft| draft.deinit(alloc);
+        self.held.deinit(alloc);
+        self.held = .empty;
+    }
+
+    /// Adds the held prompts to the worker's steering snapshot, after its own messages and in the order they
+    /// will go. They wait for the prompt in front of them, so they show as waiting `┋` rows, as steering that
+    /// waits for a tool does.
+    pub fn addHeldToSteering(
+        self: *const State,
+        alloc: std.mem.Allocator,
+        snapshot: *worker_runtime.SteeringPresentationSnapshot,
+    ) !void {
+        if (self.held.items.len == 0) return;
+        const first_held = snapshot.messages.len;
+        const messages = try alloc.alloc([]u8, first_held + self.held.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (messages[first_held..][0..copied]) |message| alloc.free(message);
+            alloc.free(messages);
+        }
+        for (self.held.items) |draft| {
+            messages[first_held + copied] = try alloc.dupe(u8, draft.prompt);
+            copied += 1;
+        }
+        @memcpy(messages[0..first_held], snapshot.messages);
+        if (first_held > 0) alloc.free(snapshot.messages);
+        snapshot.messages = messages;
+        snapshot.waits_for_boundary = true;
+    }
 };
+
+test "held prompts show after the worker's steering, as waiting rows" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.freeHeld(alloc);
+    try state.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "second"), .images = &.{}, .skill_display_spans = &.{} });
+    try state.held.append(alloc, .{ .turn_id = 3, .prompt = try alloc.dupe(u8, "third"), .images = &.{}, .skill_display_spans = &.{} });
+
+    var snapshot: worker_runtime.SteeringPresentationSnapshot = .{};
+    defer snapshot.deinit(alloc);
+    snapshot.messages = try alloc.alloc([]u8, 1);
+    snapshot.messages[0] = try alloc.dupe(u8, "from the worker");
+    try state.addHeldToSteering(alloc, &snapshot);
+
+    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 3), snapshot.messages.len);
+    try std.testing.expectEqualStrings("from the worker", snapshot.messages[0]);
+    try std.testing.expectEqualStrings("second", snapshot.messages[1]);
+    try std.testing.expectEqualStrings("third", snapshot.messages[2]);
+}

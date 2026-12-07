@@ -2527,16 +2527,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
-        .max_tool_result_bytes = ctx.turn_settings.max_tool_result_bytes,
-        .auto_compact_percent = ctx.turn_settings.auto_compact_percent,
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("FX_TEST_RECOVERY_RETRY_BUDGET_MS")),
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
-        .fast_mode = ctx.turn_settings.fast_mode,
-        .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
-        .effort = ctx.turn_settings.effort,
-        .gateway_routing = .on(ctx.provider, ctx.turn_settings.provider_order, ctx.turn_settings.provider_strict),
-        .first_call_tool_choice = ctx.turn_settings.first_call_tool_choice,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -5604,9 +5597,7 @@ fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !
 /// named theme records its source so the presentation layer can resolve it
 /// once terminal detection picks the variant.
 fn applyAskThemeChoice(settings_theme: ?[]const u8) void {
-    const configured: ?[]const u8 = themes.envOverride() orelse settings_theme;
-    const value = if (configured) |text| themes.parseValue(text) orelse return else return;
-    switch (value) {
+    switch (themes.configured(settings_theme).value) {
         inline .light, .dark => |_, tag| {
             shared_theme.setSource(null, if (tag == .light) .light else .dark);
             ui_render.initTheme(tag == .light, null);
@@ -9234,20 +9225,12 @@ fn expectRunTurnSettings(settings: worker_runtime.AgentTurnSettings) !void {
     try std.testing.expectEqual(types.ToolChoice.required, settings.first_call_tool_choice);
 }
 
-fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, cfg: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
+fn testProcessQueuedPromptChecksTurnSettings(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
     // The job carries the run's settings, as the terminal's and fx acp's
-    // jobs do, and the turn's config is built from the same value. fx ask
-    // sets no recovery checkpoint, so the loop does not read them here.
+    // jobs do: the loop reads them only there.
     try expectRunTurnSettings(job.agent_settings);
-    try std.testing.expectEqual(job.agent_settings.effort, cfg.effort);
-    try std.testing.expectEqual(job.agent_settings.fast_mode, cfg.fast_mode);
-    try std.testing.expectEqual(job.agent_settings.ultrafast_mode, cfg.ultrafast_mode);
-    try std.testing.expectEqualDeep(job.agent_settings.provider_order, cfg.gateway_routing.order);
-    try std.testing.expectEqual(job.agent_settings.provider_strict, cfg.gateway_routing.strict);
-    try std.testing.expectEqual(job.agent_settings.max_tool_result_bytes, cfg.max_tool_result_bytes);
-    try std.testing.expectEqual(job.agent_settings.auto_compact_percent, cfg.auto_compact_percent);
-    try std.testing.expectEqual(job.agent_settings.first_call_tool_choice, cfg.first_call_tool_choice);
-    // So is the context its tools and its safety review get.
+    // The context its tools and its safety review get is built from the
+    // same value.
     const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
     const tools = ctx.toolContext();
     try std.testing.expectEqualStrings(job.agent_settings.review_model, tools.reviewer_model);
