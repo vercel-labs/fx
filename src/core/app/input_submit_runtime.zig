@@ -522,18 +522,21 @@ pub fn SubmitRuntime(comptime App: type) type {
             clearPendingSubmissionWithSnapshots(app, agent, reason, snapshot_cleanup);
         }
 
-        pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) void {
+        /// Returns whether it dropped a prompt that the worker never had. No
+        /// session log keeps such a prompt, so the caller says it was not sent
+        /// (R3.8).
+        pub fn clearPendingSubmissionForSessionTransition(app: *App, agent: *AppAgent) bool {
             if (comptime agents.hasAgentField(App, "submission")) clear_context_compaction(app, agent, "session_transition");
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "cancelProviderPreparation")) _ = app.auth.cancelProviderPreparation();
             }
             if (comptime !agents.hasAgentField(App, "submission")) {
                 agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
-                return;
+                return false;
             }
             const pending = agent.submission.pending orelse {
                 agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
-                return;
+                return false;
             };
             const history_owns_snapshots =
                 transferPendingImageSnapshotsToComposerHistory(app, agent);
@@ -563,7 +566,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     "session_transition",
                     .preserve,
                 );
-                return;
+                return false;
             }
 
             agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
@@ -573,6 +576,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "session_transition",
                 if (history_owns_snapshots) .preserve else .discard,
             );
+            return true;
         }
 
         fn clearPendingSubmissionWithSnapshots(
@@ -2438,7 +2442,7 @@ test "manual compaction cancellation and transition clearing prevent late enqueu
         try Runtime.request_context_compaction(&app, (&app).agent());
         switch (boundary) {
             0 => try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent())),
-            1 => Runtime.clearPendingSubmissionForSessionTransition(&app, (&app).agent()),
+            1 => try std.testing.expect(!Runtime.clearPendingSubmissionForSessionTransition(&app, (&app).agent())),
             2 => Runtime.clearPendingSubmission(&app, (&app).agent(), "shutdown"),
             else => unreachable,
         }
@@ -2495,6 +2499,10 @@ const PendingLifecycleFake = struct {
 
             pub fn requestCancel(self: *@This()) void {
                 self.cancel_count += 1;
+            }
+
+            pub fn clearQueuedPrompts(self: *@This(), _: std.mem.Allocator, _: []const types.ImageAttachment) void {
+                self.queued_turn_id = null;
             }
         } = .{},
         session: struct {
@@ -2798,6 +2806,36 @@ test "Ctrl+C cancels pending ownership from every pre-worker phase" {
     try std.testing.expectEqual(@as(?u64, null), queued.agent().worker.queued_turn_id);
     try std.testing.expectEqual(@as(usize, 1), queued.agent().worker.delete_count);
     try std.testing.expectEqual(@as(usize, 1), queued.agent().worker.release_count);
+}
+
+test "a session change reports a dropped prompt only when the worker never had it" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+
+    var awaiting_frame = try pendingLifecycleFake(std.testing.allocator, 811);
+    defer awaiting_frame.deinit();
+    try std.testing.expect(Runtime.clearPendingSubmissionForSessionTransition(&awaiting_frame, (&awaiting_frame).agent()));
+    try std.testing.expect(awaiting_frame.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 1), awaiting_frame.agent().worker.release_count);
+
+    var adopted = try pendingLifecycleFake(std.testing.allocator, 812);
+    defer adopted.deinit();
+    Runtime.noteCommittedFrame(&adopted, (&adopted).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, adopted.agent().submission.pending.?.phase);
+    try std.testing.expect(Runtime.clearPendingSubmissionForSessionTransition(&adopted, (&adopted).agent()));
+    try std.testing.expect(adopted.agent().submission.pending == null);
+
+    // The worker has a queued prompt, and the session it leaves keeps it.
+    var queued = try pendingLifecycleFake(std.testing.allocator, 813);
+    defer queued.deinit();
+    Runtime.noteCommittedFrame(&queued, (&queued).agent());
+    Runtime.collectPendingSubmissionFacts(&queued, (&queued).agent());
+    try std.testing.expectEqual(PendingPhase.queued, queued.agent().submission.pending.?.phase);
+    try std.testing.expect(!Runtime.clearPendingSubmissionForSessionTransition(&queued, (&queued).agent()));
+    try std.testing.expect(queued.agent().submission.pending == null);
+
+    var none: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer none.deinit();
+    try std.testing.expect(!Runtime.clearPendingSubmissionForSessionTransition(&none, (&none).agent()));
 }
 
 test "a prompt that waited for a sign-in records that it went on" {
