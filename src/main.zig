@@ -875,7 +875,7 @@ const App = struct {
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
         );
-        app_session_runtime.Persistence.initInto(&app.main_agent.session_persistence);
+        app_session_runtime.initPersistence(&app.main_agent.session_persistence);
         InputRuntime.initInto(&app.input_runtime);
         SessionRuntime.initInto(&app.main_agent.session, max_history_turns);
         app.main_agent.worker.trace_agent = "main";
@@ -1411,7 +1411,8 @@ const App = struct {
         // The Token Pass check never renews a sign-in, so stopping it
         // returns at once.
         self.token_pass_check.deinit();
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
+        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+            AgentsAppRuntime.discardChildSubmissions(self);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -7434,6 +7435,113 @@ test "closing a subagent frees its waiting prompt and the prompts held behind it
 
     // The testing allocator fails the test on any prompt left unfreed.
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "held-snapshot.bin", .{}));
+}
+
+/// An app whose shell has a width, so a notice it writes wraps as on a terminal. Free it with `deinitClosingApp`.
+fn closingAppForTest(alloc: Allocator, sink: std.Io.File) App {
+    return .{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } } };
+}
+
+fn deinitClosingApp(app: *App) void {
+    App.AgentsAppRuntime.deinitChildren(app);
+    app.input_runtime.deinit(app.alloc);
+    app.pacer.deinit(app.alloc);
+    app.shell.deinit(app.alloc);
+}
+
+/// Gives `agent` a prompt waiting for its frame, with `held` prompts held behind it.
+fn giveTestUnsentPrompts(alloc: Allocator, agent: *agents.Agent, held: usize) !void {
+    agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
+    for (0..held) |index| {
+        try agent.submission.held.append(alloc, .{ .turn_id = 2 + index, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
+    }
+}
+
+test "closing an instance says on the agent left on screen how many of its prompts were not sent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestUnsentPrompts(alloc, &second.agent, 2);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    try std.testing.expect(app.screenAgent() == &app.main_agent);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last 3 prompts had not started, so they were not sent.") != null);
+}
+
+test "closing the first instance says on the instance that takes over that its prompt was not sent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestUnsentPrompts(alloc, &app.main_agent, 0);
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last prompt had not started, so it was not sent.") != null);
+}
+
+test "closing an instance whose prompt the worker already has says nothing was dropped" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestUnsentPrompts(alloc, &second.agent, 0);
+    second.agent.submission.pending.?.phase = .queued;
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "had not started") == null);
+}
+
+test "shutdown writes no dropped prompt notice into a transcript for a child's prompts" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestUnsentPrompts(alloc, &second.agent, 1);
+
+    App.AgentsAppRuntime.shutdownChildren(&app);
+
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "had not started") == null);
+}
+
+test "exit counts the prompts that no worker had of every instance and subagent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestUnsentPrompts(alloc, &second.agent, 1);
+    const subagent = try addTestChildAgent(&app, "child-1");
+    try giveTestUnsentPrompts(alloc, &subagent.agent, 0);
+    const queued = try addTestInstanceAgent(&app, "third");
+    try giveTestUnsentPrompts(alloc, &queued.agent, 0);
+    queued.agent.submission.pending.?.phase = .queued;
+
+    try std.testing.expectEqual(@as(usize, 3), App.AgentsAppRuntime.discardChildSubmissions(&app));
+    try std.testing.expect(second.agent.submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 0), second.agent.submission.held.items.len);
+    try std.testing.expect(subagent.agent.submission.pending == null);
 }
 
 /// Hands back a PNG in a temp folder, as osascript leaves one.

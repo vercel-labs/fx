@@ -278,7 +278,8 @@ const libfx_journal = @import("../../session/libfx_journal.zig");
 /// append's params and can refuse a store as a cancel does.
 const JournalHost = struct {
     mutex: std.Io.Mutex = .init,
-    journal: libfx_journal.Journal = undefined,
+    /// The session's sink, which owns the journal.
+    session: SessionSink = .none,
     appended: std.ArrayList(u8) = .empty,
     stores: usize = 0,
     stores_under_lock: usize = 0,
@@ -287,13 +288,18 @@ const JournalHost = struct {
     waits: bool = true,
     ends: usize = 0,
 
-    fn init(self: *JournalHost) void {
-        self.journal = .{ .wire = .{ .context = self, .append_fn = append, .flush_fn = flush } };
+    fn init(self: *JournalHost) !void {
+        try self.session.openJournalForTest(std.testing.allocator, "session", .{ .context = self, .append_fn = append, .flush_fn = flush }, false);
     }
 
     fn deinit(self: *JournalHost) void {
-        self.journal.deinit(std.testing.allocator);
+        self.session.close();
         self.appended.deinit(std.testing.allocator);
+    }
+
+    /// The session's journal, whose state the tests check.
+    fn journal(self: *JournalHost) *libfx_journal.Journal {
+        return @ptrCast(@alignCast(self.session.journalForTest()));
     }
 
     fn append(raw: *anyopaque, _: Allocator, params_json: []const u8) !void {
@@ -320,7 +326,7 @@ const JournalHost = struct {
         }
 
         pub fn sink(host: *JournalHost) SessionSink {
-            return .{ .journal = .{ .log = &host.journal, .alloc = std.testing.allocator, .session_id = "session" } };
+            return host.session;
         }
 
         pub fn intentWaits(host: *JournalHost, _: []const types.ToolCall) bool {
@@ -359,7 +365,7 @@ fn testCheckpoint(alloc: Allocator) !session_codec.RecoveryCheckpoint {
 
 test "a journaled turn's calls reach the host before they run, and only a batch with effects waits for it" {
     var host: JournalHost = .{};
-    host.init();
+    try host.init();
     defer host.deinit();
     var calls = [_]types.ToolCall{.{ .id = @constCast("call-1"), .name = @constCast("lookup"), .arguments_json = @constCast("{}") }};
     // No running call: nothing to keep.
@@ -382,40 +388,40 @@ test "a journaled turn's calls reach the host before they run, and only a batch 
 test "a journaled checkpoint is stored before the request, and a yield stops the turn there with its barrier stored" {
     const alloc = std.testing.allocator;
     var host: JournalHost = .{};
-    host.init();
+    try host.init();
     defer host.deinit();
     var checkpoint = try testCheckpoint(alloc);
     defer checkpoint.deinit(alloc);
     // The turn's first checkpoint carries the prompt: a barrier.
-    host.journal.startTurn();
+    host.journal().startTurn();
     try JournalHost.Callbacks.requestCheckpoint(&host, checkpoint);
     try std.testing.expectEqual(@as(usize, 1), host.count("turn_progress"));
     try std.testing.expectEqual(@as(usize, 1), host.stores);
     try std.testing.expectEqual(@as(usize, 0), host.stores_under_lock);
     // Once a request went out, a host's stop request stops the turn at the
     // save before the next one.
-    host.journal.quiesce.sent = true;
+    host.journal().quiesce.sent = true;
     host.stop_requested = true;
     try std.testing.expectError(error.TurnYielded, JournalHost.Callbacks.requestCheckpoint(&host, checkpoint));
     try std.testing.expectEqual(@as(usize, 1), host.count("turn_yielded"));
     try std.testing.expectEqual(@as(usize, 2), host.stores);
-    try std.testing.expect(host.journal.pending_resume != null);
-    try std.testing.expect(host.journal.pending_resume_yielded);
+    try std.testing.expect(host.journal().pending_resume != null);
+    try std.testing.expect(host.journal().pending_resume_yielded);
 }
 
 test "a cancel that refuses a journaled checkpoint's store keeps it for the interrupted commit, and a clear ends the turn after the host's steers" {
     const alloc = std.testing.allocator;
     var host: JournalHost = .{};
-    host.init();
+    try host.init();
     defer host.deinit();
     var checkpoint = try testCheckpoint(alloc);
     defer checkpoint.deinit(alloc);
-    host.journal.startTurn();
+    host.journal().startTurn();
     host.cancel_stores = true;
     try std.testing.expectError(error.Cancelled, JournalHost.Callbacks.requestCheckpoint(&host, checkpoint));
-    var kept = host.journal.takeCancelledProgress() orelse return error.TestUnexpectedResult;
+    var kept = host.journal().takeCancelledProgress() orelse return error.TestUnexpectedResult;
     kept.deinit(alloc);
-    try std.testing.expect(host.journal.progress_open);
+    try std.testing.expect(host.journal().progress_open);
     try JournalHost.Callbacks.checkpointCleared(&host);
     try std.testing.expectEqual(@as(usize, 1), host.ends);
     try std.testing.expectEqual(@as(usize, 1), host.count("turn_progress_cleared"));

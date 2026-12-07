@@ -5716,11 +5716,22 @@ test "a logout cancelled while it is still queued ends with Cancelled and change
     // handles only the cancel its caller sends, the branch a cancel takes for
     // a logout that has not run.
     const QueueOwner = struct {
+        /// Far past the two posts, which come at once, so a logout that
+        /// ends without posting fails the test instead of hanging it.
+        const queued_wait_ms: i64 = 10_000;
+
         fn run(runtime: *Runtime, failed: *?anyerror) void {
+            const deadline_ms = runtime.nowMs() + queued_wait_ms;
             // Each `post` wakes the engine's wait.
-            while (queuedRequests(runtime) < 2) _ = runtime.engine.next(idle_wait_ms) catch |err| {
-                failed.* = err;
-            };
+            while (queuedRequests(runtime) < 2) {
+                if (runtime.nowMs() >= deadline_ms) {
+                    failed.* = error.TestLogoutNeverQueued;
+                    return;
+                }
+                _ = runtime.engine.next(idle_wait_ms) catch |err| {
+                    failed.* = err;
+                };
+            }
             runtime.mutex.lockUncancelable(runtime.io);
             const cancel = runtime.queue.orderedRemove(1);
             runtime.mutex.unlock(runtime.io);

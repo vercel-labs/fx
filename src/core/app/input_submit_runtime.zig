@@ -733,6 +733,12 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             var pending = agent.submission.pending orelse return;
             agent.submission.pending = null;
+            // A sign-in retry set while this prompt waited is its own, so it goes with it: a held prompt promoted
+            // below starts over and asks for its own at its credential check. Once a prompt is queued, a retry is
+            // the composer's (`preflightQueuedPrompt`), and a waiting compaction keeps its own.
+            if (pending.phase != .queued and !agent.submission.compaction_pending) {
+                agent.submission.retry_after_auth = false;
+            }
             if (snapshot_cleanup == .discard) {
                 image_attachments.discardImageSnapshots(app.alloc, pending.draft.images);
             }
@@ -2770,6 +2776,8 @@ const PendingLifecycleFake = struct {
     held_admission_count: usize = 0,
     /// The held prompt, by its place in the flush, whose admission fails.
     held_admission_fails_at: ?usize = null,
+    /// Prompts sent straight to the worker's queue.
+    enqueued_prompt_count: usize = 0,
     last_notice: [256]u8 = undefined,
     last_notice_len: usize = 0,
 
@@ -2799,7 +2807,8 @@ const PendingLifecycleFake = struct {
         self.held_admission_count += 1;
     }
 
-    pub fn enqueuePrompt(_: *PendingLifecycleFake, _: []const u8) !bool {
+    pub fn enqueuePrompt(self: *PendingLifecycleFake, _: []const u8) !bool {
+        self.enqueued_prompt_count += 1;
         return true;
     }
 
@@ -3278,6 +3287,86 @@ test "a waiting prompt that fails to queue puts the first prompt held behind it 
     try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(second, app.agent().worker.queued_turn_id.?);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+}
+
+test "/sandbox setup while the waiting prompt is queued sends its prompt to the worker behind it" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 641);
+    defer app.deinit();
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+
+    try Runtime.submitUserPrompt(&app, "Help me choose where fx runs remote shell commands.");
+
+    try std.testing.expectEqual(@as(usize, 1), app.enqueued_prompt_count);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+    try std.testing.expectEqual(@as(u64, 641), app.agent().submission.pending.?.draft.turn_id);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+}
+
+/// A fake whose prompt has its frame and waits for a sign-in, with the retry the sign-in owes it.
+fn promptAwaitingSignIn(turn_id: u64) !PendingLifecycleFake {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, turn_id);
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+    Runtime.requestPromptRetryAfterAuth(app.agent());
+    return app;
+}
+
+test "a prompt that waited for a sign-in takes its retry with it when Ctrl+C, a session change, a close, or a failure clears it" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+
+    var cancelled = try promptAwaitingSignIn(651);
+    defer cancelled.deinit();
+    try std.testing.expect(Runtime.cancelPendingSubmission(&cancelled, (&cancelled).agent()));
+    try std.testing.expect(!cancelled.agent().submission.retry_after_auth);
+
+    var switched = try promptAwaitingSignIn(652);
+    defer switched.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Runtime.clearPendingSubmissionForSessionTransition(&switched, (&switched).agent()));
+    try std.testing.expect(!switched.agent().submission.retry_after_auth);
+
+    var closed = try promptAwaitingSignIn(653);
+    defer closed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), Runtime.discardSubmissions(&closed, (&closed).agent(), "agent_closed"));
+    try std.testing.expect(!closed.agent().submission.retry_after_auth);
+
+    var failed = try promptAwaitingSignIn(654);
+    defer failed.deinit();
+    Runtime.clearPendingSubmission(&failed, (&failed).agent(), "finalization_failure");
+    try std.testing.expect(!failed.agent().submission.retry_after_auth);
+}
+
+test "a held prompt that takes the place of one that waited for a sign-in does not take its retry" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptAwaitingSignIn(661);
+    defer app.deinit();
+    const second = try holdPrompt(&app, "second");
+
+    try std.testing.expect(Runtime.cancelPendingSubmission(&app, (&app).agent()));
+
+    // The promoted prompt starts over, so a sign-in it needs asks again at its own credential check.
+    try std.testing.expectEqual(second, app.agent().submission.pending.?.draft.turn_id);
+    try std.testing.expectEqual(PendingPhase.awaiting_frame, app.agent().submission.pending.?.phase);
+    try std.testing.expect(!app.agent().submission.retry_after_auth);
+}
+
+test "a queued prompt that leaves keeps a sign-in retry, which is the composer's" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try pendingLifecycleFake(std.testing.allocator, 671);
+    defer app.deinit();
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    // A prompt sent behind the queued one was refused for its credential and stays in the composer.
+    Runtime.requestPromptRetryAfterAuth(app.agent());
+
+    try Runtime.acceptPresentedPrompt(&app, (&app).agent(), 671);
+
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expect(app.agent().submission.retry_after_auth);
 }
 
 test "past the held prompt cap, /sandbox setup writes one notice that says why and how to try again" {

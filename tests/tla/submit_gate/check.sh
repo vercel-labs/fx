@@ -10,7 +10,8 @@
 # that does nothing while another waits. Each mutant-*.cfg plants one bug in
 # the design that its rule must catch: the held prompts sent after the
 # turn-start hold is let go, or before the pending prompt, are out of order;
-# held prompts dropped on Ctrl+C are lost; and a list with no cap passes it.
+# held prompts dropped on Ctrl+C are lost; a list with no cap passes it; and a
+# close that frees the waiting prompts with no notice drops them silently.
 # current-foreign-credential.cfg shows fx before the change queuing a prompt
 # with the credential another agent's check chose while it was hidden, and
 # mutant-finalize-foreign.cfg plants the same bug in the design.
@@ -20,9 +21,10 @@
 # the prompt was not sent", "a prompt sent while another waits for a skill
 # refresh shows as queued and reaches the model after it", "a prompt that
 # waits for a skill refresh reaches the model while another instance is on
-# screen", and "Ctrl+C on a prompt that waits for a skill refresh lets the
-# prompt held behind it go" in tests/e2e/mods.test.ts run the real binary
-# through the adopted phase.
+# screen", "Ctrl+C on a prompt that waits for a skill refresh lets the prompt
+# held behind it go", and "/close on an instance whose prompts wait for a skill
+# refresh says on the instance left that they were not sent" in
+# tests/e2e/mods.test.ts run the real binary through the adopted phase.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -44,6 +46,7 @@ SubmitGate mutant-flush-after-release InOrder
 SubmitGate mutant-flush-before-finalize InOrder
 SubmitGate mutant-drop-held-on-cancel PromptKept
 SubmitGate mutant-no-cap HeldCapped
+SubmitGate mutant-close-silently NoSilentDrop
 SubmitGate current-foreign-credential NoForeignCredential
 SubmitGate mutant-finalize-foreign NoForeignCredential
 CHECKS

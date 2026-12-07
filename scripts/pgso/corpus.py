@@ -309,9 +309,11 @@ def load_corpus(
     repo_root: pathlib.Path | None = None,
 ) -> Corpus:
     path = path.resolve()
-    if not path.is_file():
-        raise PgsoError(f"corpus manifest does not exist: {path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not path.is_file():
+            raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error
@@ -902,7 +904,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         lines.append("intentional exclusions:")
         lines += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))
-    except PgsoError as error:
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped line, not a traceback.
         show(sys.stderr, f"PGSO corpus failed: {entry_text(str(error))}\n")
         return 1
     return 0
