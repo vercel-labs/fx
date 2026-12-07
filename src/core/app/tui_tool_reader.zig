@@ -129,8 +129,8 @@ const Card = struct {
     /// An outcome whose result text goes on in later updates, and the text so far.
     pending_outcome: ?[]u8 = null,
     result_text: std.ArrayList(u8) = .empty,
-    /// A file change whose review rows go on in later updates: its first part, then each later part's rows, as JSON.
-    diff_parts: std.ArrayList([]u8) = .empty,
+    /// A file change whose review rows go on in later updates.
+    change: ?Change = null,
 
     fn deinit(self: *Card, alloc: Allocator) void {
         alloc.free(self.tool_name);
@@ -138,9 +138,25 @@ const Card = struct {
             if (@field(self, field)) |value| alloc.free(value);
         }
         self.result_text.deinit(alloc);
-        for (self.diff_parts.items) |part| alloc.free(part);
-        self.diff_parts.deinit(alloc);
+        self.dropChange(alloc);
     }
+
+    fn dropChange(self: *Card, alloc: Allocator) void {
+        if (self.change) |*change| {
+            change.review.deinit(alloc);
+            change.arena.deinit();
+        }
+        self.change = null;
+    }
+};
+
+/// A file change's first part's facts and every part's review rows so far, with their strings
+/// in `arena`. Each part's rows are kept as lines when the part comes, not as its JSON.
+const Change = struct {
+    arena: std.heap.ArenaAllocator,
+    view: ?FileChangeView = null,
+    omitted: usize = 0,
+    review: std.ArrayList(diff.ReviewLine) = .empty,
 };
 
 fn replaceOwned(alloc: Allocator, slot: *?[]u8, value: ?[]const u8) !void {
@@ -208,8 +224,8 @@ pub const Reader = struct {
                 if (facts.get("resultTextPart")) |part| return self.outcomePart(alloc, arena, draw, note, call_id, stringOf(part) orelse return error.InvalidMessage, facts);
             },
             .diff => if (meta) |facts| {
-                if (facts.get("diff")) |value| return self.fileChange(alloc, arena, draw, note, call_id, value, facts);
-                if (facts.get("reviewRows")) |rows| return self.fileChange(alloc, arena, draw, note, call_id, rows, facts);
+                if (facts.get("diff")) |value| return self.fileChange(alloc, draw, note, call_id, value, facts);
+                if (facts.get("reviewRows")) |rows| return self.fileChange(alloc, draw, note, call_id, rows, facts);
             },
             .output => if (meta) |facts| if (objectOf(facts.get("output"))) |output| if (stringOf(output.get("stream"))) |stream_name| {
                 const stream = std.meta.stringToEnum(command_output_content.Stream, stream_name) orelse return error.InvalidMessage;
@@ -386,65 +402,28 @@ pub const Reader = struct {
     /// One part of an edit's file change: the first part's `diff`, or a later
     /// part's `reviewRows`. With its last part, the change is drawn as the
     /// edit's diff block, and its counts are kept for the edit's row.
-    fn fileChange(self: *Reader, alloc: Allocator, arena: Allocator, draw: Draw, note: Note, call_id: []const u8, part: Value, facts: ObjectMap) !void {
+    fn fileChange(self: *Reader, alloc: Allocator, draw: Draw, note: Note, call_id: []const u8, part: Value, facts: ObjectMap) !void {
         const card = self.cards.getPtr(call_id) orelse return error.UnknownCard;
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try std.json.Stringify.value(part, .{}, &out.writer);
-        const owned = try out.toOwnedSlice();
-        card.diff_parts.append(alloc, owned) catch |err| {
-            alloc.free(owned);
-            return err;
-        };
+        errdefer card.dropChange(alloc);
+        if (card.change == null) card.change = .{ .arena = .init(alloc) };
+        const change = &card.change.?;
+        const kept = change.arena.allocator();
+        if (change.view == null) {
+            const first = objectOf(part) orelse return error.InvalidMessage;
+            change.view = try changeView(kept, first);
+            change.omitted = std.math.cast(usize, intOf(first.get("reviewOmittedRows")) orelse 0) orelse return error.InvalidMessage;
+            try appendReview(alloc, kept, &change.review, first.get("review") orelse return error.InvalidMessage);
+        } else try appendReview(alloc, kept, &change.review, part);
         if (boolOf(facts.get("reviewContinues"))) return;
-        defer {
-            for (card.diff_parts.items) |kept| alloc.free(kept);
-            card.diff_parts.clearRetainingCapacity();
-        }
-        const first = objectOf(try std.json.parseFromSliceLeaky(Value, arena, card.diff_parts.items[0], .{})) orelse return error.InvalidMessage;
-        var review: std.ArrayList(diff.ReviewLine) = .empty;
-        for (card.diff_parts.items, 0..) |kept, index| {
-            const parsed = try std.json.parseFromSliceLeaky(Value, arena, kept, .{});
-            const rows = if (index == 0) first.get("review") orelse return error.InvalidMessage else parsed;
-            for (try arrayOf(rows)) |row| {
-                const fields = objectOf(row) orelse return error.InvalidMessage;
-                try review.append(arena, .{
-                    .op = try rowOp(fields),
-                    .old_line = try lineOf(fields.get("oldLine")),
-                    .new_line = try lineOf(fields.get("newLine")),
-                    .text = stringOf(fields.get("text")) orelse return error.InvalidMessage,
-                    .elision_count = std.math.cast(usize, intOf(fields.get("count")) orelse 0) orelse return error.InvalidMessage,
-                });
-            }
-        }
-        var preview: std.ArrayList(diff.PreviewLine) = .empty;
-        for (try arrayOf(first.get("preview") orelse return error.InvalidMessage)) |row| {
-            const fields = objectOf(row) orelse return error.InvalidMessage;
-            try preview.append(arena, .{
-                .op = try rowOp(fields),
-                .old_line = try lineOf(fields.get("oldLine")),
-                .new_line = try lineOf(fields.get("newLine")),
-                .text = stringOf(fields.get("text")) orelse return error.InvalidMessage,
-            });
-        }
-        const additions = std.math.cast(usize, intOf(first.get("additions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
-        const deletions = std.math.cast(usize, intOf(first.get("deletions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage;
+        defer card.dropChange(alloc);
+        var view = change.view.?;
         // The host's review notices, which a file change sends only as counts
         // (`diff.captureReviewLines`): no line added or removed, and rows left out at its limit.
-        if (additions == 0 and deletions == 0 and review.items.len == 0) try review.append(arena, .{ .op = .notice, .text = "No content changes" });
-        const omitted = std.math.cast(usize, intOf(first.get("reviewOmittedRows")) orelse 0) orelse return error.InvalidMessage;
-        if (omitted > 0) try review.append(arena, .{ .op = .notice, .text = try arena.print("{d} more rows not saved ⋯", .{omitted}) });
-        card.diff_stats = .{ .additions = additions, .deletions = deletions };
-        try draw.diff_block(draw.ctx, note.id, .{
-            .path = try systemTextOf(arena, first, "path") orelse return error.InvalidMessage,
-            .display_path = try systemTextOf(arena, first, "displayPath"),
-            .created = boolOf(first.get("created")),
-            .additions = additions,
-            .deletions = deletions,
-            .truncated = boolOf(first.get("truncated")),
-            .preview = preview.items,
-            .review = review.items,
-        });
+        if (view.additions == 0 and view.deletions == 0 and change.review.items.len == 0) try change.review.append(alloc, .{ .op = .notice, .text = "No content changes" });
+        if (change.omitted > 0) try change.review.append(alloc, .{ .op = .notice, .text = try kept.print("{d} more rows not saved ⋯", .{change.omitted}) });
+        card.diff_stats = .{ .additions = view.additions, .deletions = view.deletions };
+        view.review = change.review.items;
+        try draw.diff_block(draw.ctx, note.id, view);
     }
 
     /// The first part of a call's outcome; when its result text goes on, the
@@ -531,6 +510,47 @@ pub const Reader = struct {
 
 /// A path as fx resolved it: the bytes of `<name>Base64` when the message has them, because
 /// the bytes are not UTF-8, else the text of `name` (R-S14c2-draw X180).
+/// A file change's facts from its first part, its rows aside, with its strings copied to `kept`.
+fn changeView(kept: Allocator, first: ObjectMap) !FileChangeView {
+    var preview: std.ArrayList(diff.PreviewLine) = .empty;
+    for (try arrayOf(first.get("preview") orelse return error.InvalidMessage)) |row| {
+        const fields = objectOf(row) orelse return error.InvalidMessage;
+        try preview.append(kept, .{
+            .op = try rowOp(fields),
+            .old_line = try lineOf(fields.get("oldLine")),
+            .new_line = try lineOf(fields.get("newLine")),
+            .text = try kept.dupe(u8, stringOf(fields.get("text")) orelse return error.InvalidMessage),
+        });
+    }
+    const display_path = try systemTextOf(kept, first, "displayPath");
+    return .{
+        .path = try kept.dupe(u8, try systemTextOf(kept, first, "path") orelse return error.InvalidMessage),
+        .display_path = if (display_path) |value| try kept.dupe(u8, value) else null,
+        .created = boolOf(first.get("created")),
+        .additions = std.math.cast(usize, intOf(first.get("additions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+        .deletions = std.math.cast(usize, intOf(first.get("deletions")) orelse return error.InvalidMessage) orelse return error.InvalidMessage,
+        .truncated = boolOf(first.get("truncated")),
+        .preview = preview.items,
+        .review = &.{},
+    };
+}
+
+/// Adds a part's review rows to `review`, with their text copied to `kept`.
+fn appendReview(alloc: Allocator, kept: Allocator, review: *std.ArrayList(diff.ReviewLine), rows: Value) !void {
+    const items = try arrayOf(rows);
+    try review.ensureUnusedCapacity(alloc, items.len);
+    for (items) |row| {
+        const fields = objectOf(row) orelse return error.InvalidMessage;
+        review.appendAssumeCapacity(.{
+            .op = try rowOp(fields),
+            .old_line = try lineOf(fields.get("oldLine")),
+            .new_line = try lineOf(fields.get("newLine")),
+            .text = try kept.dupe(u8, stringOf(fields.get("text")) orelse return error.InvalidMessage),
+            .elision_count = std.math.cast(usize, intOf(fields.get("count")) orelse 0) orelse return error.InvalidMessage,
+        });
+    }
+}
+
 fn systemTextOf(arena: Allocator, object: ObjectMap, comptime name: []const u8) !?[]const u8 {
     const encoded = stringOf(object.get(name ++ "Base64")) orelse return stringOf(object.get(name));
     const decoder = std.base64.standard.Decoder;
