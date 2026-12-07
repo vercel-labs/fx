@@ -72,7 +72,8 @@
 //!   `outcome`, `duration_ms`, `source`, `cause`, `call_id`}, from the kept
 //!   failures that later successful calls do not remove; `compaction` {`event`,
 //!   `turn_id`, `detail`}, for the newest 3 failures; `mcp_server` {`issue`
-//!   (`failed`, `retrying`, `missing_env`, `invalid_env`, or `needs_login`),
+//!   (`failed`, `retrying`, `missing_env`, `invalid_env`, or `needs_login`,
+//!   raised only once fx read the saved logins),
 //!   `name`, `variable`, `error` (masked), `reason`, for `needs_login` only:
 //!   the newest reason in the `mcp_sign_in_event` records, left out when none
 //!   is kept}; `model_catalog` {`event`,
@@ -332,11 +333,13 @@
 //!   Every git line, setting key and value, skill name, and path is cut to
 //!   400 bytes; a cut one ends in ` ... (<n> bytes)` with its full size.
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
-//!   unset), `tmux`, `cmux`, `mcp_servers`; then an `mcp_server` per server:
+//!   unset), `tmux`, `cmux`, `mcp_servers`, `mcp_saved_logins` (`read` or
+//!   `not_read`, left out with no MCP host); then an `mcp_server` per server:
 //!   `name`, `state`, `transport`, `tools`, `signed_in`, `needs_login`,
 //!   `error` (masked). A report does not wait for fx to read the saved MCP
-//!   logins, so before it has, `signed_in` is false for every server; the
-//!   `mcp_server` problems read the statuses the same way.
+//!   logins. Until it has, `mcp_saved_logins` is `not_read`, every
+//!   `mcp_server` leaves out `signed_in` and `needs_login`, which are not
+//!   known yet, and no `mcp_server` problem says a server needs a login.
 //! - `mcp_sign_ins`: `retained`, `dropped`, and `capacity`: how MCP sign-ins
 //!   ended in this process, kept in a bounded ring that drops the oldest event
 //!   and counts it. Then an `mcp_sign_in_event` per retained event, oldest
@@ -1529,26 +1532,27 @@ fn writeCompactionProblems(p: *Records) !void {
     }
 }
 
-/// The MCP servers' statuses for the report, or null with no MCP host. It
-/// does not wait for the saved logins to be read, which can wait on the
-/// Keychain, so until they are read every server reads as not signed in
-/// (`RULES.md` R2.1, R2.3).
-fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesNow(alloc)) {
-    return app.mcpHostStatusesNow(alloc);
+/// The MCP servers' statuses for the report, or null with no MCP host, and
+/// whether fx had read the saved logins. It does not wait for that read,
+/// which can wait on the Keychain (`RULES.md` R2.1, R2.3). Until it ends,
+/// every server reads as signed out, so the report says the logins were not
+/// read and states no server's login.
+fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator) @TypeOf(app.mcpHostStatusesForReport(alloc)) {
+    return app.mcpHostStatusesForReport(alloc);
 }
 
 /// The MCP servers that need someone to act: down, retrying, missing a
-/// variable, or waiting for a login.
+/// variable, or, once fx read the saved logins, waiting for a login.
 fn writeMcpHostProblems(p: *Records, app: anytype) !void {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return;
-    const statuses = (try mcpStatusesForReport(app, p.arena)) orelse return;
-    for (statuses) |s| {
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesForReport")) return;
+    const report = (try mcpStatusesForReport(app, p.arena)) orelse return;
+    for (report.statuses) |s| {
         const issue: McpIssue = switch (s.state) {
             .failed => .failed,
             .retrying => .retrying,
             .missing_env => .missing_env,
             .invalid_env => .invalid_env,
-            else => if (s.needs_login) .needs_login else continue,
+            else => if (report.saved_logins_read and s.needs_login) .needs_login else continue,
         };
         try p.writeProblem("mcp_server", .{
             .issue = @tagName(issue),
@@ -3145,30 +3149,45 @@ fn writeSkillRecords(
 }
 
 fn writeRuntimeContext(r: *Records, app: anytype) !void {
-    const statuses = if (comptime @hasDecl(@TypeOf(app.*), "mcpHostStatusesNow"))
-        (try mcpStatusesForReport(app, r.arena)) orelse &.{}
-    else
-        &.{};
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesForReport")) return writeTerminalContext(r, 0, null);
+    const report = (try mcpStatusesForReport(app, r.arena)) orelse return writeTerminalContext(r, 0, null);
+    try writeTerminalContext(r, report.statuses.len, if (report.saved_logins_read) "read" else "not_read");
+    for (report.statuses) |s| {
+        if (report.saved_logins_read) {
+            try r.writeRecord("mcp_server", .{
+                .name = s.name,
+                .state = @tagName(s.state),
+                .transport = @tagName(s.transport),
+                .tools = s.tools,
+                .signed_in = s.signed_in,
+                .needs_login = s.needs_login,
+                .@"error" = maybeMasked(s.last_error),
+            });
+        } else {
+            // Not known until the saved logins are read.
+            try r.writeRecord("mcp_server", .{
+                .name = s.name,
+                .state = @tagName(s.state),
+                .transport = @tagName(s.transport),
+                .tools = s.tools,
+                .@"error" = maybeMasked(s.last_error),
+            });
+        }
+    }
+}
+
+/// The `runtime_context` record: the terminal, the MCP server count, and
+/// `mcp_saved_logins`, left out with no MCP host.
+fn writeTerminalContext(r: *Records, mcp_servers: usize, saved_logins: ?[]const u8) !void {
     try r.writeRecord("runtime_context", .{
         .term = io_mod.getenv("TERM"),
         .term_program = io_mod.getenv("TERM_PROGRAM"),
         .lang = io_mod.getenv("LANG"),
         .tmux = io_mod.getenv("TMUX") != null,
         .cmux = io_mod.getenv("CMUX_WORKSPACE_ID") != null,
-        .mcp_servers = u64Val(statuses.len),
+        .mcp_servers = u64Val(mcp_servers),
+        .mcp_saved_logins = saved_logins,
     });
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return;
-    for (statuses) |s| {
-        try r.writeRecord("mcp_server", .{
-            .name = s.name,
-            .state = @tagName(s.state),
-            .transport = @tagName(s.transport),
-            .tools = s.tools,
-            .signed_in = s.signed_in,
-            .needs_login = s.needs_login,
-            .@"error" = maybeMasked(s.last_error),
-        });
-    }
 }
 
 /// The `mcp_sign_ins` record and its events: how this process's MCP sign-ins
@@ -7804,6 +7823,63 @@ test "trace interrupted web_fetch call carries no URL, as a finished web_fetch c
     }
 }
 
+test "a report does not say an MCP server is signed out before fx has read the saved logins" {
+    const Status = struct {
+        name: []const u8,
+        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
+        transport: enum { http, stdio },
+        tools: usize,
+        signed_in: bool,
+        needs_login: bool,
+        last_error: ?[]const u8 = null,
+        missing: ?[]const u8 = null,
+    };
+    const Statuses = struct { statuses: []const Status, saved_logins_read: bool };
+    const StubApp = struct {
+        statuses: []const Status,
+        logins_read: bool,
+        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) !?Statuses {
+            return .{ .statuses = self.statuses, .saved_logins_read = self.logins_read };
+        }
+        /// The read that does not say whether the logins were read.
+        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            return self.statuses;
+        }
+    };
+    // Before the logins are read, the host knows no login: every server reads as signed out.
+    var stub: StubApp = .{ .logins_read = false, .statuses = &.{
+        .{ .name = "remote", .state = .idle, .transport = .http, .tools = 0, .signed_in = false, .needs_login = true },
+        .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
+    } };
+    const before = try TestWriter.create();
+    defer before.destroy();
+    try writeRuntimeContext(&before.records, &stub);
+    try writeMcpHostProblems(&before.records, &stub);
+    var unread = try before.trace();
+    defer unread.deinit();
+    try std.testing.expectEqualStrings("not_read", try testString(try unread.one("runtime_context"), "mcp_saved_logins"));
+    const remote = try unread.nth("mcp_server", 0);
+    try std.testing.expectEqualStrings("remote", try testString(remote, "name"));
+    try expectAbsent(remote, "signed_in");
+    try expectAbsent(remote, "needs_login");
+    // A server that is down is down whatever its login.
+    try std.testing.expectEqual(@as(usize, 1), unread.count("problem"));
+    try std.testing.expectEqualStrings("failed", try testString(try unread.one("problem"), "issue"));
+
+    stub.logins_read = true;
+    const after = try TestWriter.create();
+    defer after.destroy();
+    try writeRuntimeContext(&after.records, &stub);
+    try writeMcpHostProblems(&after.records, &stub);
+    var read = try after.trace();
+    defer read.deinit();
+    try std.testing.expectEqualStrings("read", try testString(try read.one("runtime_context"), "mcp_saved_logins"));
+    try std.testing.expect(!try testBool(try read.nth("mcp_server", 0), "signed_in"));
+    try std.testing.expect(try testBool(try read.nth("mcp_server", 0), "needs_login"));
+    try std.testing.expectEqual(@as(usize, 2), read.count("problem"));
+    try std.testing.expectEqualStrings("needs_login", try testString(try read.nth("problem", 0), "issue"));
+}
+
 test "trace permissions and MCP servers become records with errors masked" {
     const Status = struct {
         name: []const u8,
@@ -7815,10 +7891,11 @@ test "trace permissions and MCP servers become records with errors masked" {
         last_error: ?[]const u8 = null,
         missing: ?[]const u8 = null,
     };
+    const Statuses = struct { statuses: []const Status, saved_logins_read: bool };
     const StubApp = struct {
         statuses: []const Status,
-        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
-            return self.statuses;
+        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) !?Statuses {
+            return .{ .statuses = self.statuses, .saved_logins_read = true };
         }
     };
     var stub: StubApp = .{ .statuses = &.{
@@ -7848,6 +7925,7 @@ test "trace permissions and MCP servers become records with errors masked" {
 
     const context = try trace.one("runtime_context");
     try std.testing.expectEqual(@as(i64, 4), try testInt(context, "mcp_servers"));
+    try std.testing.expectEqualStrings("read", try testString(context, "mcp_saved_logins"));
     _ = try testBool(context, "tmux");
     _ = try testBool(context, "cmux");
     const ready = try trace.nth("mcp_server", 0);
@@ -7913,11 +7991,12 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
         last_error: ?[]const u8 = null,
         missing: ?[]const u8 = null,
     };
+    const Statuses = struct { statuses: []const Status, saved_logins_read: bool };
     const StubApp = struct {
         statuses: []const Status,
         events: sign_in_events.Snapshot,
-        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
-            return self.statuses;
+        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) !?Statuses {
+            return .{ .statuses = self.statuses, .saved_logins_read = true };
         }
         pub fn mcpHostSignInEvents(self: *@This(), _: std.mem.Allocator) !sign_in_events.Snapshot {
             return self.events;
@@ -8891,9 +8970,11 @@ test "MCP records do not wait for saved logins to be read" {
             return self.statuses;
         }
 
-        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
+        /// Says whether the saved logins were read without waiting for them,
+        /// as `app_mcp_runtime.State.hostStatusesForReport` does.
+        pub fn mcpHostStatusesForReport(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?struct { statuses: []const Status, saved_logins_read: bool } {
             _ = self.immediate_reads.fetchAdd(1, .monotonic);
-            return self.statuses;
+            return .{ .statuses = self.statuses, .saved_logins_read = self.credentials_restored.isSet() };
         }
     };
     var app: FakeApp = .{};
@@ -8931,7 +9012,9 @@ test "MCP records do not wait for saved logins to be read" {
     var trace = try w.trace();
     defer trace.deinit();
     try std.testing.expectEqual(@as(i64, 2), try testInt(try trace.one("runtime_context"), "mcp_servers"));
-    try std.testing.expect(!try testBool(try trace.nth("mcp_server", 0), "signed_in"));
+    // Taken before the logins were read, the report says so and states no login.
+    try std.testing.expectEqualStrings("not_read", try testString(try trace.one("runtime_context"), "mcp_saved_logins"));
+    try expectAbsent(try trace.nth("mcp_server", 0), "signed_in");
     const down = problemOfKind(&trace, "mcp_server") orelse return error.TestExpectedMcpProblem;
     try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
     try std.testing.expectEqualStrings("down", try testString(down, "name"));
@@ -8948,7 +9031,7 @@ test "a report lists no MCP server for an app with only the status read that wai
         last_error: ?[]const u8 = null,
         missing: ?[]const u8 = null,
     };
-    // An app with no `mcpHostStatusesNow`: every report needs the read that never waits.
+    // An app with no `mcpHostStatusesForReport`: every report needs the read that never waits.
     const StubApp = struct {
         statuses: []const Status,
         reads: usize = 0,

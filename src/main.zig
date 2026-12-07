@@ -2613,6 +2613,10 @@ const App = struct {
         return self.mcp.hostStatusesNow(alloc);
     }
 
+    pub fn mcpHostStatusesForReport(self: *App, alloc: Allocator) Allocator.Error!?app_mcp_runtime.ReportStatuses {
+        return self.mcp.hostStatusesForReport(alloc);
+    }
+
     /// How this process's MCP sign-ins ended, for `/trace`.
     pub fn mcpHostSignInEvents(_: *App, alloc: Allocator) Allocator.Error!mcp_host.sign_in_events.Snapshot {
         return mcp_host.sign_in_events.snapshot(alloc);
@@ -11548,7 +11552,61 @@ test "a crash report does not wait for a real MCP host to read the saved logins"
     const records = try reportRecords(arena_state.allocator(), report);
     const context = try reportRecord(records, "runtime_context");
     try std.testing.expectEqual(@as(i64, 1), (context.get("mcp_servers") orelse return error.TestExpectedField).integer);
-    _ = try reportRecordWith(records, "mcp_server", "name", "fake");
+    // The report says the logins were not read, and so says nothing of a login.
+    try std.testing.expectEqualStrings("not_read", try crashReportText(context, "mcp_saved_logins"));
+    const fake = try reportRecordWith(records, "mcp_server", "name", "fake");
+    try std.testing.expect(fake.get("signed_in") == null);
+    try std.testing.expect(fake.get("needs_login") == null);
+}
+
+test "a /trace taken before a real MCP host read the saved logins says so, and not that a server is signed out" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const mcp = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    defer mcp.destroy();
+    // Unset again, it stands for a read of the saved logins that has not
+    // ended, as when the Keychain does not answer.
+    const restored = &mcp.runtime.credentials_restored;
+    restored.waitUncancelable(io_mod.getIo());
+    restored.reset();
+    defer restored.set(io_mod.getIo());
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.mcp.host = mcp;
+    defer app.mcp.host = null;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var unread = try trace_report.snapshot(alloc, app);
+    defer unread.deinit(alloc);
+    const unread_records = try reportRecords(arena, unread.bytes);
+    try std.testing.expectEqualStrings("not_read", try crashReportText(try reportRecord(unread_records, "runtime_context"), "mcp_saved_logins"));
+    const unread_fake = try reportRecordWith(unread_records, "mcp_server", "name", "fake");
+    try std.testing.expect(unread_fake.get("signed_in") == null);
+    try std.testing.expect(unread_fake.get("needs_login") == null);
+
+    restored.set(io_mod.getIo());
+    var read = try trace_report.snapshot(alloc, app);
+    defer read.deinit(alloc);
+    const read_records = try reportRecords(arena, read.bytes);
+    try std.testing.expectEqualStrings("read", try crashReportText(try reportRecord(read_records, "runtime_context"), "mcp_saved_logins"));
+    const read_fake = try reportRecordWith(read_records, "mcp_server", "name", "fake");
+    // A stdio server has no login.
+    try std.testing.expect(!(read_fake.get("signed_in") orelse return error.TestExpectedField).bool);
 }
 
 test "an instance's row keeps its states whatever its turns did" {

@@ -100,6 +100,14 @@ fn stampError(h: *std.hash.Wyhash, err: anyerror) void {
     stampBytes(h, @errorName(err));
 }
 
+/// What a report reads of the MCP servers: their statuses, owned by the
+/// caller's allocator, and whether the host had read the saved logins when it
+/// copied them (`State.hostStatusesForReport`).
+pub const ReportStatuses = struct {
+    statuses: []mcp_host.Status,
+    saved_logins_read: bool,
+};
+
 /// Owns the native profile MCP runtime. All transport work and retirement happen
 /// after releasing this state lock; the lock protects only pointer publication.
 pub const State = struct {
@@ -341,13 +349,26 @@ pub const State = struct {
     }
 
     /// Every configured server's status, copied into `alloc`, without
-    /// waiting for saved logins to be read, for startup and `/trace`, which
-    /// must not wait for the Keychain: until they are, every server reads as
-    /// signed out. Null when there is no host.
+    /// waiting for saved logins to be read, for the startup notice, which
+    /// must not wait for the Keychain and shows no login: until they are,
+    /// every server reads as signed out. Null when there is no host.
     pub fn hostStatusesNow(self: *State, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
         const lease = self.leaseHost() orelse return null;
         defer lease.deinit();
         return try lease.host.runtime.statusesNow(alloc);
+    }
+
+    /// `hostStatusesNow` for `/trace` and the crash report, with whether the
+    /// host had read the saved logins first: until it has, each server reads
+    /// as signed out, which a report must not state as fact. Neither waits
+    /// for the read. Null when there is no host.
+    pub fn hostStatusesForReport(self: *State, alloc: Allocator) Allocator.Error!?ReportStatuses {
+        const lease = self.leaseHost() orelse return null;
+        defer lease.deinit();
+        // Read before the copy, under the same lease: the owner sets it only
+        // after it published the statuses with the saved logins.
+        const saved_logins_read = lease.host.runtime.credentials_restored.isSet();
+        return .{ .statuses = try lease.host.runtime.statusesNow(alloc), .saved_logins_read = saved_logins_read };
     }
 
     fn releaseHost(self: *State, h: *mcp_host.Host) void {
