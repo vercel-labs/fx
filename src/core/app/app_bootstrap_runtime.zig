@@ -752,6 +752,11 @@ pub fn Runtime(comptime App: type) type {
                 defer app.alloc.free(body);
                 try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = body }, true);
             }
+            if (launch_choices.model_not_kept) |not_kept| {
+                const body = try not_kept.text(app.alloc);
+                defer app.alloc.free(body);
+                try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = body }, true);
+            }
             {
                 var detail_writer: std.Io.Writer.Allocating = .init(app.alloc);
                 defer detail_writer.deinit();
@@ -831,11 +836,19 @@ pub fn Runtime(comptime App: type) type {
 /// `overrides`, `startup`, and `active_model`.
 fn launchRunValues(overrides: anytype, startup: *const startup_state.StartupState, active_model: []const u8) session_codec.RunValues {
     var values: session_codec.RunValues = .{ .durable_provider_model = startup.durable_provider_model };
-    if (overrides.provider != null) {
-        values.provider = .{ .value = startup.provider, .source = .flag };
-    } else if (config_runtime.providerEnvOverride() != null) {
-        values.provider = .{ .value = startup.provider, .source = .env };
-    }
+    // The run's provider always goes with its source, as fx ask's does: a
+    // flagged model is kept only with the provider it runs on. A session the
+    // launch resumes runs on its own provider instead (`resumedLaunchChoices`).
+    values.provider = .{
+        .value = startup.provider,
+        .source = if (overrides.provider != null)
+            .flag
+        else if (config_runtime.providerEnvOverride() != null)
+            .env
+        else
+            // The settings files' provider, or fx's default when they name none.
+            .settings,
+    };
     if (overrides.model != null) {
         values.model = .{ .value = active_model, .source = if (overrides.model_from_profile) .profile else .flag };
     } else if (startup.model_source == .process_override) {
@@ -1321,12 +1334,12 @@ test "app_bootstrap_runtime applies interactive launch flag overrides" {
     // The flags are the person's choices for the sessions this launch opens;
     // its --effort waits for a turn's check before a session keeps it.
     const persistence = &app.agent().session_persistence;
-    try std.testing.expectEqualStrings("launch-model", persistence.launch_choices.model.?);
+    try std.testing.expectEqualStrings("launch-model", persistence.launch_choices.pair.?.model);
     try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
     try std.testing.expectEqual(@as(?bool, false), persistence.launch_choices.ultrafast_mode);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), persistence.launch_choices.effort);
     try std.testing.expect(persistence.launch_effort_choice.?.eql(types.ReasoningEffort.literal("low")));
-    try std.testing.expectEqualStrings("launch-model", app.instances.seed.launch_choices.model.?);
+    try std.testing.expectEqualStrings("launch-model", app.instances.seed.launch_choices.pair.?.model);
 }
 
 test "app_bootstrap_runtime applies provider routing launch overrides" {
@@ -1724,6 +1737,6 @@ test "app_bootstrap_runtime keeps launch profile model for main agent while keep
     try std.testing.expectEqualStrings("model-x", app.instances.seed.selected_model);
     try std.testing.expectEqual(@as(?[]const u8, null), app.instances.seed.launchDefaults().model_override);
     // A launch profile's model is a setting, so no session keeps it.
-    try std.testing.expectEqual(@as(?[]const u8, null), app.agent().session_persistence.launch_choices.model);
-    try std.testing.expectEqual(@as(?[]const u8, null), app.instances.seed.launch_choices.model);
+    try std.testing.expect(app.agent().session_persistence.launch_choices.pair == null);
+    try std.testing.expect(app.instances.seed.launch_choices.pair == null);
 }

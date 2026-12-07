@@ -54,7 +54,7 @@ pub const Seed = struct {
     pub fn deinit(self: *Seed, alloc: Allocator) void {
         alloc.free(self.configured_model);
         alloc.free(self.selected_model);
-        if (self.launch_choices.model) |model| alloc.free(model);
+        if (self.launch_choices.pair) |pair| alloc.free(pair.model);
         self.turn_settings.deinit(alloc);
         if (self.profile_name) |name| alloc.free(name);
         self.* = .{};
@@ -100,10 +100,12 @@ pub const Seed = struct {
     /// Keeps a copy of what the launch's flags chose, in place of the one
     /// before.
     pub fn captureLaunchChoices(self: *Seed, alloc: Allocator, choices: session_codec.RunChoices) !void {
-        const model = if (choices.model) |value| try alloc.dupe(u8, value) else null;
-        if (self.launch_choices.model) |old| alloc.free(old);
+        const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try alloc.dupe(u8, value.model) } else null;
+        if (self.launch_choices.pair) |old| alloc.free(old.model);
         self.launch_choices = choices;
-        self.launch_choices.model = model;
+        self.launch_choices.pair = pair;
+        // The note borrows the flag's text and is shown once, at startup.
+        self.launch_choices.model_not_kept = null;
     }
 
     /// The first instance's turn settings, permission mode, and effort once

@@ -2004,7 +2004,7 @@ pub const Persistence = struct {
         if (self.next_session_preferences) |*preferences| preferences.deinit(alloc);
         if (self.js_host_session) |*owner| owner.deinit(alloc);
         if (self.process_model_override) |model| alloc.free(model);
-        if (self.launch_choices.model) |model| alloc.free(model);
+        if (self.launch_choices.pair) |pair| alloc.free(pair.model);
         self.session_picker.deinit(alloc);
         self.session_picker_load.deinit();
         self.session_picker_open.deinit();

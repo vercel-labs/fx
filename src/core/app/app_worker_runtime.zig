@@ -652,13 +652,15 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
             const persistence = &agent.session_persistence;
             const launch = persistence.process_effort_override orelse return;
-            const choice = persistence.launch_effort_choice;
-            persistence.launch_effort_choice = null;
+            // Only an app that saves sessions keeps the launch's choices.
+            const keeps_choices = comptime @hasField(@TypeOf(persistence.*), "launch_choices");
+            const choice: ?types.ReasoningEffort = if (comptime keeps_choices) persistence.launch_effort_choice else null;
+            if (comptime keeps_choices) persistence.launch_effort_choice = null;
             if (settled.refused) persistence.process_effort_override = null;
             if (!agent.effort.eql(launch)) return;
             agent.effort = settled.effort;
             app.shell.render_requests.request(.footer);
-            if (choice) |chosen| if (!settled.refused and chosen.eql(settled.effort)) {
+            if (comptime keeps_choices) if (choice) |chosen| if (!settled.refused and chosen.eql(settled.effort)) {
                 app_session_runtime.Runtime(App).saveLaunchEffort(app, agent, settled.effort);
             };
         }

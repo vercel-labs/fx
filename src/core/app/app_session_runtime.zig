@@ -698,11 +698,13 @@ pub fn Runtime(comptime App: type) type {
         /// accepts it (`saveLaunchEffort`).
         pub fn adoptLaunchChoices(app: *App, agent: *AppAgent, choices: session_codec.RunChoices) !void {
             const persistence = &agent.session_persistence;
-            const model = if (choices.model) |value| try app.alloc.dupe(u8, value) else null;
-            if (persistence.launch_choices.model) |old| app.alloc.free(old);
+            const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try app.alloc.dupe(u8, value.model) } else null;
+            if (persistence.launch_choices.pair) |old| app.alloc.free(old.model);
             persistence.launch_choices = choices;
-            persistence.launch_choices.model = model;
+            persistence.launch_choices.pair = pair;
+            // The startup notes borrow the flags' text and are shown once.
             persistence.launch_choices.provider_not_kept = null;
+            persistence.launch_choices.model_not_kept = null;
             persistence.launch_choices.effort = null;
             persistence.launch_effort_choice = choices.effort;
         }
@@ -2882,7 +2884,7 @@ pub fn Runtime(comptime App: type) type {
             // The launch's flags are the person's choices for the session it
             // resumes too, so they replace what the session saved, and the
             // session keeps them. Borrows the launch's model.
-            const choices = agent.session_persistence.launch_choices;
+            const choices = resumedLaunchChoices(&agent.session_persistence, state.preferences);
             const preferences = state.preferences.withRunChoices(choices);
             try replacePreferences(
                 app.alloc,
@@ -7391,10 +7393,23 @@ fn replacePreferences(
     target.* = replacement;
 }
 
+/// What the launch's flags chose for a session it resumes, which ran on
+/// `saved.provider`. A flagged model runs on the provider the resume runs on:
+/// the launch's `--provider`, else the session's own, so the conversation
+/// stays with its provider unless a flag moves it, as an fx ask resume does
+/// (`session_codec.runChoices`, `.session`). Borrows the launch's model.
+fn resumedLaunchChoices(persistence: *const session_persistence.Persistence, saved: session_codec.DurableSessionPreferences) session_codec.RunChoices {
+    var choices = persistence.launch_choices;
+    if (choices.pair) |*pair| {
+        if (persistence.process_provider_override == null) pair.provider = saved.provider;
+    }
+    return choices;
+}
+
 /// `preferences` with what the launch's flags chose, in place. Owns its
 /// model, as `preferences` does.
 fn takeLaunchChoices(alloc: Allocator, preferences: *session_codec.DurableSessionPreferences, choices: session_codec.RunChoices) !void {
-    const model = if (choices.model) |value| try alloc.dupe(u8, value) else null;
+    const model = if (choices.pair) |pair| try alloc.dupe(u8, pair.model) else null;
     const next = preferences.withRunChoices(choices);
     if (model) |owned| {
         alloc.free(preferences.model);
@@ -8309,6 +8324,24 @@ test "js-host resume restores transcript context preferences and revision" {
     );
 }
 
+test "a launch's flagged model resumes on the session's own provider, unless its --provider moves it" {
+    var persistence: session_persistence.Persistence = .{};
+    persistence.launch_choices = .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false };
+    var saved_model = "saved/model".*;
+    const saved: session_codec.DurableSessionPreferences = .{ .provider = .codex, .model = &saved_model, .effort = .auto, .fast_mode = true };
+    // `fx --resume --model flag/model`: the conversation stays with the
+    // provider it ran on, with the flagged model.
+    const kept = resumedLaunchChoices(&persistence, saved);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, kept.pair.?.provider);
+    try std.testing.expectEqualStrings("flag/model", kept.pair.?.model);
+    try std.testing.expectEqual(@as(?bool, false), kept.fast_mode);
+    // `fx --resume --provider gateway --model flag/model` moves it.
+    persistence.process_provider_override = .gateway;
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, resumedLaunchChoices(&persistence, saved).pair.?.provider);
+    // The launch's own choices stay as they were, for its next session.
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, persistence.launch_choices.pair.?.provider);
+}
+
 test "a launch's flags replace what a resumed session saved, and the session keeps them" {
     const alloc = std.testing.allocator;
     var fake = FakeJsHostSessionStore{
@@ -8336,7 +8369,7 @@ test "a launch's flags replace what a resumed session saved, and the session kee
         false,
         null,
     );
-    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .model = "flag/model", .fast_mode = false });
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false });
     app.agent().session_persistence.js_host_store = fake.store();
     app.requested_resume = .last;
 
