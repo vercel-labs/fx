@@ -7019,6 +7019,7 @@ test "no-save terminal exec publishes one readable ephemeral replay" {
             .cancel_flag = &cancel,
             .ephemeral_command_replay = &store,
         },
+        tool_result_limits.default_max_tool_result_bytes,
         tool_call,
         result.model_output,
         capture,
@@ -7202,6 +7203,7 @@ test "run_command timeout returns model-visible failure" {
     var prepared = try runtime_execution_memory.prepareCapturedToolModelOutput(
         arena,
         config,
+        tool_result_limits.default_max_tool_result_bytes,
         tool_call,
         result.model_output,
         capture,

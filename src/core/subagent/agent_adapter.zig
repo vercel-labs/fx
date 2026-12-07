@@ -361,6 +361,8 @@ pub fn run(
         .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
         .model = try arena.dupe(u8, admission.model),
+        // The child's own provider decides its routing, not its parent's
+        // (`AgentTurnSettings.gatewayRouting`).
         .provider = admission.provider,
         .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
@@ -474,15 +476,7 @@ pub fn run(
             .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
             .cancel_flag = cancel,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            // The child's own provider decides, not its parent's.
-            .gateway_routing = .on(admission.provider, config.tool_context.provider_order, config.tool_context.provider_strict),
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,

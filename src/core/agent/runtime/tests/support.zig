@@ -2316,6 +2316,8 @@ pub const PromptFixture = struct {
     grants: [0]PermissionGrant = .{},
     cancel_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []const u8 = "/tmp/workspace",
+    /// The turn settings each `job` carries.
+    settings: worker_runtime.AgentTurnSettings = .{},
 
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
@@ -2328,6 +2330,7 @@ pub const PromptFixture = struct {
             .permission_mode = .ask,
             .history = self.history[0..],
             .grants = self.grants[0..],
+            .agent_settings = self.settings,
         };
     }
 

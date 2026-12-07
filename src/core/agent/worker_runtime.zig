@@ -105,6 +105,13 @@ pub const AgentTurnSettings = struct {
         return owned;
     }
 
+    /// The AI Gateway routing a request of these settings sends to
+    /// `provider`: none off AI Gateway (`GatewayRouting.on`). It borrows
+    /// `provider_order`, so it lives no longer than these settings.
+    pub fn gatewayRouting(self: *const AgentTurnSettings, provider: model_provider.ProviderId) model_capabilities.GatewayRouting {
+        return .on(provider, self.provider_order, self.provider_strict);
+    }
+
     /// Frees the lists of a copy from `clone` or `forChild`.
     pub fn deinit(self: *AgentTurnSettings, alloc: std.mem.Allocator) void {
         provider_order.free(alloc, self.provider_order);

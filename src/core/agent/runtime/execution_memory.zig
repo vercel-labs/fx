@@ -1028,18 +1028,19 @@ fn hasToolResultForCall(
 pub fn prepareToolExecutionOutput(
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     tool_call: ToolCall,
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
     var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
-        try prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture)
+        try prepareCapturedToolModelOutput(arena, config, max_tool_result_bytes, tool_call, execution.model_output, capture)
     else blk: {
         if (capture != null) return error.InvalidSkillContentResult;
         const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
         errdefer arena.free(full);
-        if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
-        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
+        if (full.len > max_tool_result_bytes) return error.SkillContentLimitExceeded;
+        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, max_tool_result_bytes, tool_call, full, null);
         arena.free(skill_prepared.model_output);
         skill_prepared.model_output = full;
         skill_prepared.memory.truncated = false;
@@ -1061,12 +1062,14 @@ pub fn prepareToolExecutionOutput(
 pub fn prepareToolModelOutput(
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     tool_call: ToolCall,
     raw_output: []const u8,
 ) !result_store.PreparedResult {
     return prepareCapturedToolModelOutput(
         arena,
         config,
+        max_tool_result_bytes,
         tool_call,
         raw_output,
         null,
@@ -1076,6 +1079,7 @@ pub fn prepareToolModelOutput(
 pub fn prepareCapturedToolModelOutput(
     arena: Allocator,
     config: Config,
+    max_tool_result_bytes: usize,
     tool_call: ToolCall,
     raw_output: []const u8,
     capture: ?*command_replay_store.Capture,
@@ -1085,7 +1089,7 @@ pub fn prepareCapturedToolModelOutput(
             arena,
             tool_call.name,
             raw_output,
-            config.max_tool_result_bytes,
+            max_tool_result_bytes,
         );
         errdefer arena.free(prepared.model_output);
         var memory: types.ToolResultMemory = .{
@@ -1122,7 +1126,7 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.name,
                 raw_output.len,
                 try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
-                config.max_tool_result_bytes,
+                max_tool_result_bytes,
             );
         }
         if (config.tool_result_dir) |dir| {
@@ -1133,14 +1137,14 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.name,
                 raw_output.len,
                 try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
-                config.max_tool_result_bytes,
+                max_tool_result_bytes,
             );
         }
     }
     const model_output_budget = if (required_command_replay)
-        config.max_tool_result_bytes -| command_replay_store.model_handle_notice_reserve_bytes
+        max_tool_result_bytes -| command_replay_store.model_handle_notice_reserve_bytes
     else
-        config.max_tool_result_bytes;
+        max_tool_result_bytes;
     const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
         arena,
         tool_call.name,
@@ -1158,7 +1162,7 @@ pub fn prepareCapturedToolModelOutput(
 }
 
 /// Retains the original tool images so later requests can project a safe view.
-pub fn retainToolImages(arena: Allocator, config: Config, call: ToolCall, prepared: *result_store.PreparedResult) !void {
+pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
     const capability = config.session_child_capability orelse return;
@@ -1169,7 +1173,7 @@ pub fn retainToolImages(arena: Allocator, config: Config, call: ToolCall, prepar
     };
     memory.tool_image_handle = handle;
     const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
-    const limit = config.max_tool_result_bytes -| notice.len;
+    const limit = max_tool_result_bytes -| notice.len;
     const keep = @import("../../config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
     if (keep < prepared.model_output.len) memory.truncated = true;
     prepared.model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
@@ -1184,7 +1188,7 @@ fn needsImageMaterialization(messages: []const ChatMessage) bool {
 }
 
 /// Loads stored tool images for a request without changing session history.
-pub fn materializeToolImages(arena: Allocator, config: Config, messages: []const ChatMessage) ![]const ChatMessage {
+pub fn materializeToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, messages: []const ChatMessage) ![]const ChatMessage {
     if (!needsImageMaterialization(messages)) return messages;
     const materialized = try arena.dupe(ChatMessage, messages);
     for (materialized) |*message| {
@@ -1192,13 +1196,13 @@ pub fn materializeToolImages(arena: Allocator, config: Config, messages: []const
             if (memory.tool_images.len == 0) {
                 const handle = memory.tool_image_handle orelse continue;
                 const capability = config.session_child_capability orelse {
-                    message.content = try prependImageNotice(arena, "[Stored tool image is unavailable in this session.]\n", message.content orelse "", config.max_tool_result_bytes);
+                    message.content = try prependImageNotice(arena, "[Stored tool image is unavailable in this session.]\n", message.content orelse "", max_tool_result_bytes);
                     continue;
                 };
                 memory.tool_images = result_store.loadToolImages(arena, capability, handle) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     const notice = try arena.print("[Stored tool image unavailable: {s}]\n", .{@errorName(err)});
-                    message.content = try prependImageNotice(arena, notice, message.content orelse "", config.max_tool_result_bytes);
+                    message.content = try prependImageNotice(arena, notice, message.content orelse "", max_tool_result_bytes);
                     continue;
                 };
             }
@@ -1280,7 +1284,6 @@ fn testImageConfig(cancel: *std.atomic.Value(bool)) Config {
         .gateway_retry_count = 0,
         .gateway_chat_url = "",
         .agent_step_limit = 1,
-        .max_tool_result_bytes = tool_result_limits.min_configured_tool_result_bytes,
         .cancel_flag = cancel,
     };
 }
@@ -1310,7 +1313,7 @@ test "retaining tool results leaves original images in history" {
     var cancel = std.atomic.Value(bool).init(false);
     const images = [_]types.ToolImage{try testPngHeaderToolImage(arena, 3420, 2224)};
     var prepared = result_store.PreparedResult{ .model_output = "source <path>frame.png</path>", .memory = .{ .tool_images = &images } };
-    try retainToolImages(arena, testImageConfig(&cancel), toolCall("call_frame", "read_file", "{}"), &prepared);
+    try retainToolImages(arena, testImageConfig(&cancel), tool_result_limits.min_configured_tool_result_bytes, toolCall("call_frame", "read_file", "{}"), &prepared);
     try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_images.len);
     try std.testing.expectEqualStrings(images[0].data, prepared.memory.tool_images[0].data);
     try std.testing.expectEqualStrings("source <path>frame.png</path>", prepared.model_output);
@@ -1846,6 +1849,7 @@ test "exact command sources delete replay and missing handles retain it" {
             .cancel_flag = &cancel_flag,
             .session_child_capability = &capability,
         },
+        tool_result_limits.default_max_tool_result_bytes,
         toolCall("command_stored_exact", "run_command", "{}"),
         stored_source,
         stored_capture,
@@ -2080,10 +2084,9 @@ test "required terminal exec stores large output only as replay" {
         .gateway_retry_count = 0,
         .gateway_chat_url = "",
         .agent_step_limit = 1,
-        .max_tool_result_bytes = tool_result_limits.min_configured_tool_result_bytes,
         .cancel_flag = &cancel,
         .session_child_capability = &capability,
-    }, tool_call, raw_output, capture);
+    }, tool_result_limits.min_configured_tool_result_bytes, tool_call, raw_output, capture);
     try std.testing.expect(prepared.memory.output_handle == null);
     try finalizeCommandReplay(
         arena,
@@ -2126,10 +2129,10 @@ test "saved preparation stores complete output verbatim on cap loss" {
             .gateway_retry_count = 0,
             .gateway_chat_url = "",
             .agent_step_limit = 1,
-            .max_tool_result_bytes = tool_result_limits.min_configured_tool_result_bytes,
             .cancel_flag = &cancel,
             .tool_result_dir = result_dir,
         },
+        tool_result_limits.min_configured_tool_result_bytes,
         toolCall("call_expanded_output", "read_file", "{}"),
         raw,
     );
@@ -2164,9 +2167,9 @@ test "no-save preparation preserves capped output verbatim without a result hand
             .gateway_retry_count = 0,
             .gateway_chat_url = "",
             .agent_step_limit = 1,
-            .max_tool_result_bytes = tool_result_limits.min_configured_tool_result_bytes,
             .cancel_flag = &cancel,
         },
+        tool_result_limits.min_configured_tool_result_bytes,
         toolCall("call_no_save_output", "read_file", "{}"),
         raw,
     );
@@ -2201,10 +2204,10 @@ test "saved read_tool_result preparation preserves exact secret-like output" {
             .gateway_retry_count = 0,
             .gateway_chat_url = "",
             .agent_step_limit = 1,
-            .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
             .cancel_flag = &cancel,
             .tool_result_dir = result_dir,
         },
+        tool_result_limits.default_max_tool_result_bytes,
         toolCall("read_exact_output", "read_tool_result", "{}"),
         raw,
     );
@@ -2247,10 +2250,9 @@ test "retrieved output remains backed across the inline cap" {
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
-            .max_tool_result_bytes = case.cap,
             .tool_result_dir = if (storage == .legacy) dir else null,
             .session_child_capability = if (storage == .managed) &capability else null,
-        }, toolCall("retrieval-cap", "read_tool_result", "{}"), raw);
+        }, case.cap, toolCall("retrieval-cap", "read_tool_result", "{}"), raw);
         try std.testing.expectEqual(case.bytes > case.cap, prepared.memory.truncated);
         try std.testing.expectEqual(@min(case.bytes, case.cap), prepared.model_output.len);
         try std.testing.expect(std.mem.startsWith(u8, prepared.model_output, head));
@@ -2284,9 +2286,8 @@ test "retrieved output storage failure does not publish an unbacked result" {
         .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
-        .max_tool_result_bytes = 1024,
         .session_child_capability = &readonly,
-    }, toolCall("retrieval-store-error", "read_tool_result", "{}"), text_utils.repeat("x", 1025)));
+    }, 1024, toolCall("retrieval-store-error", "read_tool_result", "{}"), text_utils.repeat("x", 1025)));
 }
 
 test "saved tool output preparation keeps builtins and dynamic tools compactable" {
@@ -2309,9 +2310,8 @@ test "saved tool output preparation keeps builtins and dynamic tools compactable
             .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
-            .max_tool_result_bytes = 1024,
             .tool_result_dir = dir,
-        }, toolCall("tool-preparation", name, "{}"), raw);
+        }, 1024, toolCall("tool-preparation", name, "{}"), raw);
         const handle = prepared.memory.output_handle orelse return error.TestExpectedStoredOutput;
         try std.testing.expectEqual(raw.len, prepared.memory.stored_output_bytes);
         const stored = try result_store.readByRange(arena, dir, handle, 1, 16384);
@@ -2338,10 +2338,10 @@ test "saved preparation externalizes complete output verbatim without cap loss" 
             .gateway_retry_count = 0,
             .gateway_chat_url = "",
             .agent_step_limit = 1,
-            .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
             .cancel_flag = &cancel,
             .tool_result_dir = result_dir,
         },
+        tool_result_limits.default_max_tool_result_bytes,
         toolCall("call_external_output", "read_file", "{}"),
         raw,
     );
@@ -2370,7 +2370,7 @@ test "saved inline read retains full file evidence with its external copy" {
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
         .tool_result_dir = result_dir,
-    }, call, "all file contents");
+    }, tool_result_limits.default_max_tool_result_bytes, call, "all file contents");
     applyToolResultMemory(&prepared.memory, .{ .model_view_covers_full_file = true });
     try std.testing.expect(prepared.memory.output_handle != null);
     try std.testing.expectEqualStrings("all file contents", prepared.model_output);
@@ -2418,6 +2418,7 @@ test "common execution memory does not mark stored read previews as full" {
             .cancel_flag = &cancel_flag,
             .tool_result_dir = result_dir,
         },
+        tool_result_limits.default_max_tool_result_bytes,
         toolCall(
             "call_large_read",
             "read_file",
@@ -2523,10 +2524,9 @@ test "large result storage persists secret-bearing output verbatim in preview an
         .gateway_retry_count = 0,
         .gateway_chat_url = "",
         .agent_step_limit = 1,
-        .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
         .cancel_flag = &cancel_flag,
         .tool_result_dir = dir,
-    }, toolCall("call_secret_large", "run_command", "{}"), raw.items);
+    }, tool_result_limits.default_max_tool_result_bytes, toolCall("call_secret_large", "run_command", "{}"), raw.items);
 
     try std.testing.expect(prepared.memory.output_handle != null);
     try std.testing.expect(std.mem.find(u8, prepared.model_output, "api_key=super-secret-value") != null);
