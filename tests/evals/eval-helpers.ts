@@ -849,7 +849,7 @@ export async function runFx(
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
-  refuseCopiedEnv("runFx", opts.env ?? {});
+  refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
   if (!existsSync(FX_BIN)) {
     throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
   }

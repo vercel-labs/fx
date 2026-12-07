@@ -25,6 +25,9 @@ from scripts.pgso.corpus import (
 from scripts.pgso.model import (
     BuildIdentity,
     PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    path_error,
     sha256_file,
     verify_identity,
 )
@@ -55,6 +58,7 @@ from scripts.pgso.qualify import (
 from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -404,9 +408,9 @@ def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
     try:
-        # is_file() is inside: before Python 3.14 it raises PermissionError
-        # for a file in a folder without search permission.
-        if not path.is_file():
+        # A file in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(path):
             raise PgsoError(f"{label} does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -416,13 +420,33 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
 
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
-    if path.exists():
-        if not path.is_dir():
-            raise PgsoError(f"output is not a directory: {path}")
-        if any(path.iterdir()):
-            raise PgsoError(f"output directory is not empty: {path}")
-    path.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.exists():
+            if not path.is_dir():
+                raise PgsoError(f"output is not a directory: {path}")
+            if any(path.iterdir()):
+                raise PgsoError(f"output directory is not empty: {path}")
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        # A folder that cannot be listed or made, or a path in a folder
+        # without search permission, is an error that names it, as
+        # __main__.ensure_fresh_output gives, not only the command's net.
+        raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
+
+
+def _copy_seed_control_link(seed_logs: pathlib.Path, logs: pathlib.Path) -> None:
+    """Linux links the candidate by replaying the seed control's link, which
+    names the seed's C runtime and libc by path and checks their hashes. A
+    seed with no record has none to copy; a record that cannot be checked is
+    an error that names it."""
+    control_link = seed_logs / "control-link.json"
+    try:
+        recorded = checked_is_file(control_link)
+    except OSError as error:
+        raise PgsoError(f"could not read seed control link record: {path_error(control_link, error)}") from error
+    if recorded:
+        shutil.copy2(control_link, logs / control_link.name)
 
 
 def _parse_names(value: str) -> tuple[str, ...]:
@@ -450,9 +474,15 @@ def _manifest_evidence(
 def _require_hash(path: pathlib.Path, expected: object, label: str) -> str:
     if not isinstance(expected, str) or len(expected) != 64:
         raise PgsoError(f"{label} has an invalid expected hash")
-    if not path.is_file() or path.stat().st_size == 0:
+    try:
+        # A file in a folder without search permission, or one that cannot
+        # be read for its hash, is an error that names it.
+        missing = not checked_is_file(path) or path.stat().st_size == 0
+        actual = "" if missing else sha256_file(path)
+    except OSError as error:
+        raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
+    if missing:
         raise PgsoError(f"{label} is missing or empty: {path}")
-    actual = sha256_file(path)
     if actual != expected:
         raise PgsoError(f"{label} hash mismatch: expected {expected}, got {actual}")
     return actual
@@ -760,7 +790,36 @@ def _artifact_document_paths(
     root: pathlib.Path,
     filename: str = "manifest.json",
 ) -> tuple[pathlib.Path, ...]:
-    if not root.is_dir():
+    try:
+        return _artifact_documents_under(root, filename)
+    except OSError as error:
+        # A shard folder that cannot be listed, or one in a folder without
+        # search permission, is an error that names the artifacts' root and
+        # the folder that failed.
+        raise PgsoError(f"could not read shard artifacts under {path_error(root, error)}") from error
+
+
+def _documents_in(directory: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
+    """Every entry named `filename` in `directory` and the folders under it,
+    as `directory.glob(f"**/{filename}")` finds them: hidden folders count,
+    and a symlinked folder is not entered. Path.glob skips a folder that it
+    cannot list without a word, so a locked shard was dropped and failed
+    later as a missing scenario; this walk raises that folder's OSError."""
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    found = []
+    for folder, folders, files in os.walk(directory, onerror=stop):
+        if filename in files or filename in folders:
+            found.append(pathlib.Path(folder) / filename)
+    return tuple(found)
+
+
+def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
+    # Every check here raises for a folder it cannot search (`checked_is_dir`),
+    # so a shard is not called missing or dropped for it on Python 3.14.
+    if not checked_is_dir(root):
         raise PgsoError(f"no shard manifests found under {root}")
     selected: dict[str, tuple[int, pathlib.Path]] = {}
     for entry in sorted(root.iterdir()):
@@ -769,7 +828,7 @@ def _artifact_document_paths(
             name, attempt = version.group(1), int(version.group(2))
             if attempt < 1:
                 raise PgsoError(f"invalid artifact attempt: {entry.name}")
-        elif entry.is_dir() and not entry.is_symlink():
+        elif checked_is_dir(entry) and not entry.is_symlink():
             name, attempt = entry.name, 0
         else:
             continue
@@ -780,11 +839,11 @@ def _artifact_document_paths(
             selected[name] = attempt, entry
 
     direct = root / filename
-    paths = [direct] if direct.is_file() else []
+    paths = [direct] if checked_is_file(direct) else []
     for attempt, directory in selected.values():
-        if attempt and (directory.is_symlink() or not directory.is_dir()):
+        if attempt and (directory.is_symlink() or not checked_is_dir(directory)):
             raise PgsoError(f"unsafe artifact directory: {directory}")
-        documents = tuple(directory.glob(f"**/{filename}"))
+        documents = _documents_in(directory, filename)
         if attempt and not documents:
             raise PgsoError(f"latest artifact has no {filename}: {directory}")
         paths.extend(documents)
@@ -947,11 +1006,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         paths.startup_profiles,
     )
 
-    # Linux links the candidate by replaying the seed control's link, which
-    # names the seed's C runtime and libc by path and checks their hashes.
-    control_link = seed_paths.logs / "control-link.json"
-    if control_link.is_file():
-        shutil.copy2(control_link, paths.logs / control_link.name)
+    _copy_seed_control_link(seed_paths.logs, paths.logs)
 
     linked_benchmarks = build_profile_linked_benchmarks(
         toolchain,

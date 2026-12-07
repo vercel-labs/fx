@@ -215,6 +215,14 @@ pub fn snapshotDoorForTest(commit: TestCommit) *const SnapshotDoor {
     return snapshotDoor(&test_snapshot_wire);
 }
 
+/// Whether this host's sessions read their history back a page at a time
+/// (`SessionSink.readsHistoryPages`): only the native session log does, and
+/// a host with no session logs has none. The build target is chosen here, as
+/// in the sink's case types.
+pub fn hostReadsHistoryPages() bool {
+    return runtime_profile.host.durable_sessions;
+}
+
 /// The native session log store, in `home` or the environment's fx home, or
 /// null when it does not open. A host with no session logs has none: the
 /// build target is chosen here, as in the sink's case types.
@@ -1246,6 +1254,60 @@ pub const SessionSink = union(enum) {
             .none, .snapshot_store, .journal => return error.SessionPersistenceUnavailable,
             .v2 => |log| try log.visitHistory(alloc, visitor),
         }
+    }
+
+    // -- history pages (`src/acp/history_pages.zig`) ------------------------
+
+    /// Whether the store reads its history back a page at a time.
+    pub fn readsHistoryPages(self: SessionSink) bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => false,
+            .v2 => true,
+        };
+    }
+
+    /// Where the history page that ends before `before`, or at the newest
+    /// line when null, begins.
+    pub fn historyPageStart(self: SessionSink, alloc: Allocator, before: ?session_adapter.LogCursor) !Session.PageStart {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.historyPageStart(alloc, before),
+        };
+    }
+
+    /// Whether `at` is a line a history page can begin at.
+    pub fn isHistoryPageStart(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.isHistoryPageStart(alloc, at),
+        };
+    }
+
+    /// Visits the saved history from `from`, or from the start when null, up
+    /// to the line at `stop_offset`. Returns whether a damaged line stopped
+    /// it first.
+    pub fn visitHistoryRange(self: SessionSink, alloc: Allocator, from: ?session_adapter.LogCursor, stop_offset: ?u64, visitor: anytype) !bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.visitHistoryRange(alloc, from, stop_offset, visitor),
+        };
+    }
+
+    /// The newest line, where a paged load's pages end; null when it can't
+    /// be read.
+    pub fn historyEnd(self: SessionSink, alloc: Allocator) !?session_adapter.LogCursor {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.historyEnd(alloc),
+        };
+    }
+
+    /// Whether the line `at` names is still there, with its seq.
+    pub fn hasHistoryLine(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+        return switch (self) {
+            .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.hasHistoryLine(alloc, at),
+        };
     }
 
     /// What the store says of the session, or null when nothing keeps it.
