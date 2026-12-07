@@ -1361,10 +1361,8 @@ const App = struct {
         const was_interactive = self.terminal.raw_enabled or self.terminal.signal_handler_installed;
         // Hand the terminal back first; nothing below renders. Keep close
         // handlers installed until persistence finishes (`TuiClose.tla` CloseSavesRequest).
-        shutdown_trace.begin("terminal_release");
-        self.releaseTerminalForProcessExit();
+        self.releaseTerminalTraced(&shutdown_trace);
         defer app_lifecycle.uninstallAbnormalExitHandlers();
-        shutdown_trace.mark("terminal_released");
 
         shutdown_trace.begin("background_stops");
         // Exit never waits, not even for a sign-in refresh, which is never cut
@@ -1628,6 +1626,13 @@ const App = struct {
             &self.metrics,
             self.terminalTitle(),
         );
+    }
+
+    /// Process exit's first step: hands the terminal back, and names the step in the trace before it can wait.
+    fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) void {
+        shutdown_trace.begin("terminal_release");
+        self.releaseTerminalForProcessExit();
+        shutdown_trace.mark("terminal_released");
     }
 
     pub fn releaseTerminalForProcessExit(self: *App) void {
@@ -5728,7 +5733,7 @@ test "session reset traces and clears active paste state" {
 }
 
 /// The `shutdown` trace that `run` writes for an app with no terminal and no session. Caller owns the text.
-fn shutdownTraceOf(alloc: Allocator, app_alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
+fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -5742,7 +5747,7 @@ fn shutdownTraceOf(alloc: Allocator, app_alloc: Allocator, comptime run: fn (*Ap
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
     var app = App{
-        .alloc = app_alloc,
+        .alloc = alloc,
         .shell = .{ .stdout_file = sink, .layout = .{
             .rows = 24,
             .cols = 80,
@@ -5780,7 +5785,7 @@ fn expectEachStageBegins(trace: []const u8, stages: []const [2][]const u8) !void
 
 test "app teardown names each step that can wait when it starts" {
     const alloc = std.testing.allocator;
-    const trace = try shutdownTraceOf(alloc, alloc, App.deinit);
+    const trace = try shutdownTraceOf(alloc, App.deinit);
     defer alloc.free(trace);
 
     try expectEachStageBegins(trace, &.{
@@ -5794,23 +5799,20 @@ test "app teardown names each step that can wait when it starts" {
     });
 }
 
-test "process exit names the terminal release first, before it waits" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const trace = try shutdownTraceOf(std.testing.allocator, arena.allocator(), struct {
-        // Process exit leaves the app's memory for the process to free, so the arena frees it.
+// The step alone, not the whole exit: `shutdownForProcessExit` sets process-wide state, such as the MCP servers'
+// exit flag, that would stop later tests from starting a server. tests/e2e/tui-hooks.test.ts checks that exit
+// begins this step first.
+test "process exit's terminal release is named before it waits" {
+    const alloc = std.testing.allocator;
+    const trace = try shutdownTraceOf(alloc, struct {
         fn run(app: *App) void {
-            _ = app.shutdownForProcessExit();
+            var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+            app.releaseTerminalTraced(&shutdown_trace);
         }
     }.run);
-    defer std.testing.allocator.free(trace);
+    defer alloc.free(trace);
 
-    const first_begin = std.mem.find(u8, trace, "[shutdown] stage_begin ") orelse return error.TestExpectedStageBegin;
-    try std.testing.expect(std.mem.startsWith(u8, trace[first_begin..], "[shutdown] stage_begin name=terminal_release "));
-    try expectEachStageBegins(trace, &.{
-        .{ "terminal_release", "terminal_released" },
-        .{ "background_stops", "background_stops_requested" },
-    });
+    try expectEachStageBegins(trace, &.{.{ "terminal_release", "terminal_released" }});
 }
 
 test "fresh session resize preflight keeps a pending draft until geometry settles" {
