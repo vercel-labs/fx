@@ -403,9 +403,11 @@ def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
 
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
-    if not path.is_file():
-        raise PgsoError(f"{label} does not exist: {path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not path.is_file():
+            raise PgsoError(f"{label} does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read {label}: {error}") from error

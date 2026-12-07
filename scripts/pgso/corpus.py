@@ -309,9 +309,11 @@ def load_corpus(
     repo_root: pathlib.Path | None = None,
 ) -> Corpus:
     path = path.resolve()
-    if not path.is_file():
-        raise PgsoError(f"corpus manifest does not exist: {path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not path.is_file():
+            raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error

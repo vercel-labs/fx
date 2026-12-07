@@ -41,6 +41,7 @@ from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -52,19 +53,26 @@ REQUIRED_HYPERFINE_VERSION = "1.20.0"
 
 def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
-    if path.exists():
-        if not path.is_dir():
-            raise PgsoError(f"PGSO output is not a directory: {path}")
-        if any(path.iterdir()):
-            raise PgsoError(f"PGSO output directory is not empty: {path}")
+    try:
+        if path.exists():
+            if not path.is_dir():
+                raise PgsoError(f"PGSO output is not a directory: {path}")
+            if any(path.iterdir()):
+                raise PgsoError(f"PGSO output directory is not empty: {path}")
+    except OSError as error:
+        # A folder that cannot be listed, or a path in a folder without
+        # search permission, is an error that names it, not a traceback.
+        raise PgsoError(f"could not read PGSO output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
 
 
 def load_read_only_manifest(path: pathlib.Path) -> Mapping[str, object]:
     manifest_path = path.resolve() / "manifest.json"
-    if not manifest_path.is_file():
-        raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
     try:
+        # is_file() is inside: before Python 3.14 it raises PermissionError
+        # for a file in a folder without search permission.
+        if not manifest_path.is_file():
+            raise PgsoError(f"PGSO manifest does not exist: {manifest_path}")
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read PGSO manifest: {error}") from error
