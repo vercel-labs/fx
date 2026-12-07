@@ -515,7 +515,7 @@
       "id": "C31",
       "breaks": "A command's end lets its work go but keeps its token in force.",
       "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
-      "replace": "    abandonWhere(state, &out, owner);",
+      "replace": "    _ = index;\n    abandonWhere(state, &out, owner);",
       "expect": "CommandEndRevokes"
     }
   ]
