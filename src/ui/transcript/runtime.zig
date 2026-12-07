@@ -9657,8 +9657,9 @@ pub const TranscriptRuntime = struct {
 
     /// Moves the reset a settled resize queued, which has not committed
     /// yet, to the current layout and `history_row_delta`. It stays the one
-    /// reset that resize requested, so it commits once, and the start of a
-    /// cut paint it kept stays (FXC-3360).
+    /// reset that resize requested, so it commits once (FXC-3360). The resize
+    /// signal that led here already dropped any kept paint
+    /// (`resize_runtime.admitResizeSignal`).
     pub fn rebaseTerminalResetAfterResize(
         self: *TranscriptRuntime,
         metrics: *Metrics,
@@ -13436,6 +13437,10 @@ pub const TranscriptRuntime = struct {
         alternate_screen_owner_change,
         /// The terminal was reset.
         terminal_reset,
+        /// The terminal was resized: it reflowed or cut what the kept bytes
+        /// painted, even when it is back at the size they were painted at
+        /// (`tests/tla/resize_runtime/ResizeLifecycle.tla` CutValid).
+        resize,
     };
 
     /// Ends the kept start of a cut screen paint. Every end but a whole paint

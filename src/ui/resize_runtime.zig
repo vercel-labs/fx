@@ -280,7 +280,9 @@ pub fn collectResizeFacts(
         return;
     }
 
+    // Without resize signals, a new or unreadable size reaches fx here.
     const next_layout = terminal.queryLayout(footer_rows) catch |err| {
+        shell.forgetScreenPaintCut(.resize);
         try handleInvalidResize(shell, err);
         return;
     };
@@ -288,6 +290,7 @@ pub fn collectResizeFacts(
         return;
     }
 
+    shell.forgetScreenPaintCut(.resize);
     shell.layout = next_layout;
     shell.terminal_dimensions_invalid = false;
     try recordOwnedBandInvalidation(shell, .resize);
@@ -303,6 +306,12 @@ pub fn admitResizeSignal(
     source: []const u8,
 ) bool {
     if (!supports_resize_signal or !resize_interlock.takeResizePending()) return false;
+    // Every resize reaches fx here. fx cannot tell a signal at the same size
+    // from a bounce to another size and back that it reads once, so each
+    // signal drops the kept start of a cut paint, and the paint starts again:
+    // once per signal, never per loop pass
+    // (`tests/tla/resize_runtime/ResizeLifecycle.tla` CutValid, SettlesAfterBurst).
+    shell.forgetScreenPaintCut(.resize);
     shell.render_requests.observeResizeSignal(now_ms, debounce_ms);
     debug_trace.logf(
         "frame_schedule",
@@ -418,12 +427,18 @@ fn observeDirtyResize(
     const recovering_invalid_dimensions = shell.terminal_dimensions_invalid;
     const size_changed = next_layout.rows != shell.layout.rows or
         next_layout.cols != shell.layout.cols;
+    if (!size_changed and recovering_invalid_dimensions) {
+        // The recovery settles the resize, and the read ends here.
+        try applyResizeWithLayoutResolved(shell, metrics, next_layout, true, null);
+        shell.render_requests.completeResizeGeometry(false);
+        logResizeBlockEnd(shell);
+        return;
+    }
+    // Read where it decides, after nothing above changed it
+    // (`tests/tla/resize_runtime/ResizeLifecycle.tla` NoStuck).
     const queued_reset = settledResetQueued(shell);
 
     if (!size_changed) {
-        if (recovering_invalid_dimensions) {
-            try applyResizeWithLayoutResolved(shell, metrics, next_layout, true, null);
-        }
         if (settledReflowOutstanding(shell)) {
             const phase: ResizeObservationPhase = if (queued_reset)
                 .reset_queued
@@ -1014,6 +1029,7 @@ test "committed light phase blocks intervening frames until reset is queued" {
 
     shell.pending_resize_observation.?.phase = .reset_queued;
     shell.terminal_reset_pending = true;
+    shell.render_requests.handSettledReflowToReset();
     try std.testing.expect(!blocksFrameCommit(&shell));
 }
 
@@ -1215,13 +1231,22 @@ const QueuedResetTest = struct {
         try std.testing.expect(pendingFrameCommit(&self.shell, true) != .light);
     }
 
+    /// A resize signal, and the loop pass that reads it. The signal drops
+    /// the kept start of the cut paint, whatever size it brings.
     fn signal(self: *QueuedResetTest, terminal: anytype) !void {
         self.interlock.noteResizeSignal();
         try self.pass(terminal);
+        try std.testing.expectEqual(@as(usize, 0), self.shell.screen_paint_cut.items.len);
     }
 
-    /// The reset queued first is still the only one: the start of the cut
-    /// paint it kept is whole, and one commit ends the resize.
+    /// The paint starts again after the signal, and the busy terminal cuts
+    /// it again: the reset it waits behind must not drop this start.
+    fn cutAgain(self: *QueuedResetTest, alloc: std.mem.Allocator) !void {
+        try self.shell.screen_paint_cut.appendSlice(alloc, kept);
+    }
+
+    /// The reset queued first is still the only one: the start of the paint
+    /// cut since the last signal is whole, and one commit ends the resize.
     fn expectOneQueuedReset(self: *QueuedResetTest) !void {
         try std.testing.expectEqualStrings(kept, self.shell.screen_paint_cut.items);
         try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&self.shell, true));
@@ -1242,6 +1267,7 @@ test "a duplicate same-size resize signal keeps the queued reset, and a later re
 
     try t.signal(LiveResizeTerminal{ .layout = QueuedResetTest.other_layout });
     try std.testing.expectEqual(QueuedResetTest.queued_layout, t.shell.layout);
+    try t.cutAgain(alloc);
     try t.pass(LiveResizeTerminal{ .layout = QueuedResetTest.other_layout });
     try std.testing.expectEqual(QueuedResetTest.other_layout, t.shell.layout);
     try t.expectOneQueuedReset();
@@ -1257,8 +1283,11 @@ test "a terminal size that cannot be read while a reset is queued keeps that res
     try std.testing.expect(settledResetQueued(&t.shell));
 
     try t.signal(LiveResizeTerminal{ .layout = QueuedResetTest.queued_layout });
-    try t.pass(LiveResizeTerminal{ .layout = QueuedResetTest.queued_layout });
     try std.testing.expect(!t.shell.terminal_dimensions_invalid);
+    // The recovery settled the resize: nothing is left to read.
+    try std.testing.expect(!t.shell.render_requests.resize_dirty);
+    try t.cutAgain(alloc);
+    try t.pass(LiveResizeTerminal{ .layout = QueuedResetTest.queued_layout });
     try t.expectOneQueuedReset();
 }
 
@@ -1271,6 +1300,7 @@ test "a resize out and back while a reset is queued rebases it, with no stale hi
     try t.signal(LiveResizeTerminal{ .layout = QueuedResetTest.other_layout });
     try std.testing.expectEqual(QueuedResetTest.queued_layout, t.shell.layout);
     try t.signal(LiveResizeTerminal{ .layout = QueuedResetTest.queued_layout });
+    try t.cutAgain(alloc);
     try t.pass(LiveResizeTerminal{ .layout = QueuedResetTest.queued_layout });
 
     try std.testing.expectEqual(QueuedResetTest.queued_layout, t.shell.layout);
@@ -1287,12 +1317,61 @@ test "a new size while a reset is queued moves that reset to it, and requests no
     defer t.shell.deinit(alloc);
 
     try t.signal(LiveResizeTerminal{ .layout = QueuedResetTest.other_layout });
+    try t.cutAgain(alloc);
     try t.pass(LiveResizeTerminal{ .layout = QueuedResetTest.other_layout });
 
     try std.testing.expectEqual(QueuedResetTest.other_layout, t.shell.layout);
     try std.testing.expect(t.shell.terminal_reset_pending);
     try std.testing.expect(!t.shell.render_requests.pending_settled_width_reflow);
     try t.expectOneQueuedReset();
+}
+
+test "a live resize that recovers from an unreadable size at the same size commits its one reset, and the lifecycle ends" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    var interlock = ResizeApprovalInterlock{};
+    const resized = QueuedResetTest.queued_layout;
+
+    interlock.noteResizeSignal();
+    try collectResizeFacts(LiveResizeTerminal{ .layout = resized }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expect(shell.render_requests.pending_settled_width_reflow);
+    interlock.noteResizeSignal();
+    try collectResizeFacts(InvalidLayoutTerminal{}, &shell, &metrics, &probe, &interlock, 4, 0, true);
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    interlock.noteResizeSignal();
+    try collectResizeFacts(LiveResizeTerminal{ .layout = resized }, &shell, &metrics, &probe, &interlock, 4, 0, true);
+
+    // The recovery settled the resize and queued its reset; its commit ends
+    // the lifecycle, so an approval can be answered again.
+    try std.testing.expect(settledResetQueued(&shell));
+    try std.testing.expectEqual(FrameCommit.reset, pendingFrameCommit(&shell, true));
+    acknowledgeFrameCommit(&shell, .reset);
+    try std.testing.expect(lifecycleIdle(&shell));
+}
+
+test "every resize signal drops the kept start of a cut paint, even one that brings the size it was painted at back" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var interlock = ResizeApprovalInterlock{};
+    const kept = QueuedResetTest.kept;
+
+    // A signal at the size the paint was cut at: fx cannot tell it from a
+    // bounce to another size and back that it reads once.
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    interlock.noteResizeSignal();
+    try std.testing.expect(admitResizeSignal(&shell, &interlock, 0, 0, "test"));
+    try std.testing.expectEqual(@as(usize, 0), shell.screen_paint_cut.items.len);
+
+    // Loop passes with no signal keep it (FXC-3360).
+    try shell.screen_paint_cut.appendSlice(alloc, kept);
+    try std.testing.expect(!admitResizeSignal(&shell, &interlock, 0, 0, "test"));
+    try std.testing.expectEqualStrings(kept, shell.screen_paint_cut.items);
 }
 
 test "new signal rebases a queued reset without committing an intermediate light frame" {
