@@ -13,8 +13,11 @@
 # held prompts dropped on Ctrl+C are lost; a list with no cap passes it; and a
 # close that frees the waiting prompts with no notice drops them silently.
 # current-foreign-credential.cfg shows fx before the change queuing a prompt
-# with the credential another agent's check chose while it was hidden, and
-# mutant-finalize-foreign.cfg plants the same bug in the design.
+# with the credential another agent's check chose while it was hidden. Three
+# mutants send a prompt with such a credential: one never clears a passed
+# check, one clears it only in a hidden tick and not at the switch, and one is
+# fx before this fix, which also clears it only after the return of a prompt
+# that waits for a hook check.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
@@ -48,5 +51,7 @@ SubmitGate mutant-drop-held-on-cancel PromptKept
 SubmitGate mutant-no-cap HeldCapped
 SubmitGate mutant-close-silently NoSilentDrop
 SubmitGate current-foreign-credential NoForeignCredential
-SubmitGate mutant-finalize-foreign NoForeignCredential
+SubmitGate mutant-no-clear NoForeignCredential
+SubmitGate mutant-clear-after-hook-return NoForeignCredential
+SubmitGate mutant-clear-only-on-tick NoForeignCredential
 CHECKS
