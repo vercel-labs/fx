@@ -1045,6 +1045,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             app.harvestDirectoryCompletion(filePickerEligible(app, agent));
             const picker = &app.input_runtime.picker;
             const state = &picker.file_completion;
+            // A lookup that found no folder goes to the index now, so this
+            // frame paints the index rows and not a loading row.
+            if (state.folder_missing and state.lookup_dirty) prepareFilePicker(app, agent);
             if (!state.active) {
                 picker.file_listing_wait = .{};
                 return false;
@@ -1089,7 +1092,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 }
             }
             var source: file_index.ReadableRevision = .{ .scope_epoch = fileScopeEpoch(app), .state = .ready };
-            if (state.indexed) {
+            if (state.searchesIndex()) {
                 if (comptime @hasDecl(App, "fileCompletionRevision")) {
                     source = app.fileCompletionRevision();
                 } else {
@@ -1112,7 +1115,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 state.stage(app.alloc, source, .unavailable, null);
                 return;
             }
-            if (!state.indexed) {
+            if (!state.searchesIndex()) {
                 app.prepareDirectoryCompletion();
                 return;
             }
@@ -1200,10 +1203,8 @@ pub fn CompletionRuntime(comptime App: type) type {
                 app.input_runtime.picker.resetFilePickerIndex();
                 return .inactive;
             }
-            var query_storage: [file_index.max_path_len]u8 = undefined;
-            const decoded_query = try selection.query.decoded_query(&query_storage);
-            const indexed = fileCompletionsDependOnIndex(app, decoded_query);
-            if (!isCurrentFileCompletion(app, decoded_query, selection.choice.path, selection.choice.kind)) {
+            const indexed = app.input_runtime.picker.file_completion.searchesIndex();
+            if (!isCurrentFileCompletion(app, indexed, selection.choice.path, selection.choice.kind)) {
                 debug_trace.logf("input", "file picker rejected stale selection bytes={d} kind={s}", .{ selection.choice.path.len, @tagName(selection.choice.kind) });
                 app.input_runtime.picker.file_completion.rejectSelection();
                 return .inactive;
@@ -1280,9 +1281,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             return filePickerEligible(app, agent) and hasFileQuery(app);
         }
 
-        fn isCurrentFileCompletion(app: *App, query: []const u8, path: []const u8, kind: file_index.CandidateKind) bool {
+        fn isCurrentFileCompletion(app: *App, indexed: bool, path: []const u8, kind: file_index.CandidateKind) bool {
             if (comptime @hasDecl(App, "isCurrentFileCompletion")) {
-                return app.isCurrentFileCompletion(query, path, kind);
+                return app.isCurrentFileCompletion(indexed, path, kind);
             }
             return true;
         }
@@ -2221,7 +2222,7 @@ const FilePickerTestApp = struct {
         return count;
     }
 
-    pub fn isCurrentFileCompletion(_: *const FilePickerTestApp, _: []const u8, _: []const u8, _: file_index.CandidateKind) bool {
+    pub fn isCurrentFileCompletion(_: *const FilePickerTestApp, _: bool, _: []const u8, _: file_index.CandidateKind) bool {
         return true;
     }
 
@@ -2282,13 +2283,13 @@ const FilesystemFilePickerTestApp = struct {
 
     pub fn isCurrentFileCompletion(
         self: *const FilesystemFilePickerTestApp,
-        query: []const u8,
+        indexed: bool,
         path: []const u8,
         kind: file_index.CandidateKind,
     ) bool {
         return app_workspace_runtime.Runtime(FilesystemFilePickerTestApp).isCurrentFileCompletion(
             self,
-            query,
+            indexed,
             path,
             kind,
         );
@@ -3120,6 +3121,8 @@ fn presentFilePickerForTest(app: anytype) !void {
             rt.collectFilePickerFacts(app, agents.screenAgentOf(app));
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
+        // As in the event loop, each frame prepares the picker again before it paints.
+        rt.prepareFilePicker(app, agents.screenAgentOf(app));
     }
     if (rt.filePickerView(app).receipt) |receipt| rt.acknowledgeFilePicker(app, agents.screenAgentOf(app), receipt);
 }
@@ -3294,6 +3297,147 @@ test "filesystem file picker releases a held folder frame only with its rows" {
     try std.testing.expectEqualStrings("./tree", view.items[0].path);
     try std.testing.expectEqualStrings("./tree/leaf.txt", view.items[1].path);
     try std.testing.expect(!rt.fileListingHoldPending(&app, now_ms));
+}
+
+fn indexedTestWorkspace(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, candidates: []const file_index.Candidate) ![]u8 {
+    for (candidates) |candidate| {
+        const path = try std.mem.concat(alloc, u8, &.{ "workspace/", candidate.path });
+        defer alloc.free(path);
+        switch (candidate.kind) {
+            .directory => try tmp.dir.createDirPath(std.testing.io, path),
+            .file => {
+                try tmp.dir.createDirPath(std.testing.io, std.Io.Dir.path.dirname(path).?);
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = "x" });
+            },
+        }
+    }
+    return @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "workspace");
+}
+
+/// Indexes `candidates` with the workspace as the index's only root, as a scope would.
+fn indexTestCandidates(app: *FilesystemFilePickerTestApp, candidates: []const file_index.Candidate) !void {
+    try app.file_index.buildFromCandidates(app.alloc, candidates);
+    const roots = try app.alloc.alloc([]u8, 1);
+    errdefer app.alloc.free(roots);
+    roots[0] = try app.alloc.dupe(u8, app.workspace_root);
+    app.file_index.roots = roots;
+}
+
+fn submittedFilePickerText(app: *FilesystemFilePickerTestApp, text: []const u8) ![]const u8 {
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    try app.input_runtime.textReplacementState().replace(app.alloc, text);
+    try presentFilePickerForTest(app);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(app, app.agent(), 4096)).?);
+    return app.input_runtime.edit_state.input.items;
+}
+
+test "filesystem file picker searches the index when a relative folder does not exist" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{
+        .{ .path = "src", .kind = .directory },
+        .{ .path = "src/core", .kind = .directory },
+        .{ .path = "src/core/workspace", .kind = .directory },
+        .{ .path = "src/core/workspace/file_index.zig", .kind = .file },
+    };
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@core/workspace/file");
+    try presentFilePickerForTest(&app);
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
+    try std.testing.expectEqualStrings("src/core/workspace/file_index.zig", view.items[0].path);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@src/core/workspace/file_index.zig ", app.input_runtime.edit_state.input.items);
+
+    // A folder named from the workspace root, home, or `/` stays exact.
+    try app.input_runtime.textReplacementState().replace(alloc, "@./core/workspace/file");
+    try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(file_completion_state.Status.unavailable, rt.filePickerView(&app).status);
+}
+
+test "filesystem file picker inserts an index row for a missing folder as an index query does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{
+        .{ .path = "docs dir/core/notes.txt", .kind = .file },
+        .{ .path = "~notes/core/plan.txt", .kind = .file },
+    };
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    for ([_][2][]const u8{ .{ "@core/notes", "@notes.txt" }, .{ "@core/plan", "@plan.txt" } }) |queries| {
+        const from_missing_folder = try alloc.dupe(u8, try submittedFilePickerText(&app, queries[0]));
+        defer alloc.free(from_missing_folder);
+        try std.testing.expectEqualStrings(try submittedFilePickerText(&app, queries[1]), from_missing_folder);
+    }
+    try std.testing.expectEqualStrings("@./~notes/core/plan.txt ", app.input_runtime.edit_state.input.items);
+}
+
+test "filesystem file picker releases a held missing-folder frame with index rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{.{ .path = "src/core/workspace/file_index.zig", .kind = .file }};
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@core/workspace/file");
+    rt.prepareFilePicker(&app, (&app).agent());
+    // The clock stands still, so the wait can end only because the rows arrived.
+    const now_ms: i64 = 1_000;
+    var polls: usize = 0;
+    while (rt.holdFrameForFileListing(&app, (&app).agent(), now_ms)) : (polls += 1) {
+        if (polls == 5_000) return error.TestUnexpectedResult;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch unreachable;
+    }
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
+    try std.testing.expectEqualStrings("src/core/workspace/file_index.zig", view.items[0].path);
+}
+
+test "filesystem file picker drops a missing-folder index search when the query names a real folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{
+        .{ .path = "src", .kind = .directory },
+        .{ .path = "src/core", .kind = .directory },
+        .{ .path = "src/core/x.txt", .kind = .file },
+    };
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@core/x");
+    try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, rt.filePickerView(&app).status);
+    try std.testing.expectEqualStrings("src/core/x.txt", rt.filePickerView(&app).items[0].path);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@src/");
+    try presentFilePickerForTest(&app);
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
+    try std.testing.expectEqual(@as(usize, 2), view.items.len);
+    try std.testing.expectEqualStrings("src", view.items[0].path);
+    try std.testing.expectEqualStrings("src/core", view.items[1].path);
 }
 
 test "file picker keeps watching a listing after a slow folder so waiting can turn back on" {

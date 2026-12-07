@@ -100,6 +100,9 @@ pub const State = struct {
     source: ?file_index.ReadableRevision = null,
     lookup_dirty: bool = true,
     directory_request: ?u64 = null,
+    /// The folder lookup found no folder for this exact lookup, so the file
+    /// index answers it. Any other lookup or scope starts without it.
+    folder_missing: bool = false,
     refresh_requested: bool = false,
     trusted: bool = false,
     selection_missing: bool = false,
@@ -134,8 +137,20 @@ pub const State = struct {
         self.source = null;
         self.lookup_dirty = true;
         self.directory_request = null;
+        self.folder_missing = false;
         self.refresh_requested = false;
         self.selection_missing = false;
+    }
+
+    pub fn searchesIndex(self: *const State) bool {
+        return self.indexed or self.folder_missing;
+    }
+
+    /// The pending folder lookup ended with no folder: search the index instead.
+    pub fn markFolderMissing(self: *State) void {
+        self.directory_request = null;
+        self.folder_missing = true;
+        self.lookup_dirty = true;
     }
 
     pub fn distrust(self: *State) void {
@@ -190,6 +205,7 @@ pub const State = struct {
             }
         } else {
             self.lookup_dirty = true;
+            self.folder_missing = false;
             self.source = null;
         }
         return true;
@@ -314,6 +330,33 @@ test "file completion deinit restores every defined field for reuse" {
         try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(state, field_name));
     }
     state.deinit(std.testing.allocator);
+}
+
+test "file completion searches the index for a missing folder only within that lookup" {
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    const missing = file_picker_path.query_at("@core/x", "@core/x".len).?;
+    _ = state.reconcile(missing, 1, false);
+    try std.testing.expect(!state.searchesIndex());
+    state.directory_request = 4;
+    state.markFolderMissing();
+    try std.testing.expect(state.searchesIndex());
+    try std.testing.expectEqual(@as(?u64, null), state.directory_request);
+    try std.testing.expect(state.lookup_dirty);
+    try std.testing.expect(!state.reconcile(missing, 1, false));
+    try std.testing.expect(state.searchesIndex());
+
+    _ = state.reconcile(file_picker_path.query_at("@src/", "@src/".len).?, 1, false);
+    try std.testing.expect(!state.searchesIndex());
+
+    _ = state.reconcile(missing, 1, false);
+    state.markFolderMissing();
+    _ = state.reconcile(missing, 2, false);
+    try std.testing.expect(!state.searchesIndex());
+
+    state.markFolderMissing();
+    state.invalidate();
+    try std.testing.expect(!state.searchesIndex());
 }
 
 test "file picker navigation scrolls within the rows the last frame painted" {

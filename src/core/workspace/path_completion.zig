@@ -14,6 +14,9 @@ pub const QueryMode = enum {
 pub const Error = error{
     NoSpaceLeft,
     PathUnavailable,
+    /// A relative query names no folder, so it is a search of the whole
+    /// workspace (`@core/workspace/file`), which the file index answers.
+    FolderMissing,
 };
 
 const ParsedQuery = struct {
@@ -68,12 +71,16 @@ pub fn completeCancellable(
         home_dir,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.NoSpaceLeft,
+        error.FileNotFound, error.NotDir => return missingFolderError(query),
         else => return error.PathUnavailable,
     };
 
     const io = io_mod.getIo();
     try checkCancellation(cancel);
-    var dir = std.Io.Dir.openDirAbsolute(io, resolved, .{ .iterate = true }) catch return error.PathUnavailable;
+    var dir = std.Io.Dir.openDirAbsolute(io, resolved, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return missingFolderError(query),
+        else => return error.PathUnavailable,
+    };
     defer dir.close(io);
 
     // Listing a folder's contents: the folder itself is the first row, so it
@@ -166,6 +173,19 @@ pub fn isCurrentCandidateKind(
         .{ .follow_symlinks = true },
     ) catch return false;
     return kindMatchesStat(expected_kind, stat.kind);
+}
+
+/// A query from `/`, home, or the current or parent folder names its folder
+/// exactly; any other relative query may be a search of the workspace.
+fn isAnchored(query: []const u8) bool {
+    for ([_][]const u8{ "/", "~", "./", "../" }) |anchor| {
+        if (std.mem.startsWith(u8, query, anchor)) return true;
+    }
+    return std.mem.eql(u8, query, ".") or std.mem.eql(u8, query, "..");
+}
+
+fn missingFolderError(query: []const u8) Error {
+    return if (isAnchored(query)) error.PathUnavailable else error.FolderMissing;
 }
 
 fn parseExplicitQuery(query: []const u8) ?ParsedQuery {
@@ -465,6 +485,25 @@ test "path completion reports bounded storage and unavailable parents" {
 
     var paths: [file_index.max_path_len]u8 = undefined;
     try std.testing.expectError(error.PathUnavailable, complete("/", "/definitely/missing/fx-path/", &results, &spans, &paths));
+}
+
+test "path completion reports a missing relative folder apart from an anchored one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "README.md");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var results: [1]file_index.SearchResult = undefined;
+    var spans: [1]file_index.MatchSpan = undefined;
+    var paths: [file_index.max_path_len]u8 = undefined;
+
+    for ([_][]const u8{ "core/workspace/fi", "core/", "README.md/x" }) |query| {
+        try std.testing.expectError(error.FolderMissing, complete(root, query, &results, &spans, &paths));
+    }
+    for ([_][]const u8{ "./core/fi", "../fx-missing-folder/fi", "~/fx-missing-folder/fi", "/fx-missing-folder/fi", "./README.md/x" }) |query| {
+        try std.testing.expectError(error.PathUnavailable, complete(root, query, &results, &spans, &paths));
+    }
 }
 
 test "path completion fuzzy names stay within the exact parent and highlight suffixes" {

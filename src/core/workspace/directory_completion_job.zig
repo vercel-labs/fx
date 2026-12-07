@@ -193,8 +193,12 @@ pub const Job = struct {
         const task = self.task orelse return false;
         if (!task.done.load(.acquire)) return false;
         if (!task.abandoned and task.request.matches(state)) {
-            if (task.failure) |err| {
-                fail(state_alloc, state, task.request.id, err);
+            if (task.failure) |err| switch (err) {
+                error.FolderMissing => {
+                    state.markFolderMissing();
+                    debug_trace.logf("input", "directory completion found no folder request={d}; searching the index", .{task.request.id});
+                },
+                else => fail(state_alloc, state, task.request.id, err),
             } else {
                 const rows = completion.Rows.copy(state_alloc, task.rows.?.results) catch |err| blk: {
                     fail(state_alloc, state, task.request.id, err);

@@ -591,6 +591,79 @@ describe("@ file picker", () => {
   );
 
   tmuxTest(
+    "searches the index for a relative folder that does not exist and still lists real folders",
+    async () => {
+      const current = createFixture("fx-file-picker-missing-folder-");
+      initGit(current.workspace);
+      mkdirSync(join(current.workspace, "src", "core", "workspace"), { recursive: true });
+      mkdirSync(join(current.workspace, "zig-out", "bin"), { recursive: true });
+      writeFileSync(join(current.workspace, ".gitignore"), "zig-out/\n");
+      writeFileSync(join(current.workspace, "src", "main.zig"), "main");
+      writeFileSync(join(current.workspace, "src", "core", "workspace", "file_index.zig"), "index");
+      writeFileSync(join(current.workspace, "zig-out", "bin", "fx"), "binary");
+      const active = await startMockFx(current, [], 1000);
+
+      // No folder `core/workspace` exists at the root, so the index answers.
+      await active.sendLiteral("@core/workspace/file");
+      await active.waitForPane((pane) => pickerChoices(pane)[0] === "src/core/workspace/file_index.zig", TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.sendLiteral("x");
+      await active.waitForPane((pane) => composerTextFromPane(pane) === "@src/core/workspace/file_index.zig x", TIMEOUT);
+
+      // Folders that exist still list, ignored ones too.
+      for (const [query, rows] of [
+        ["@src/", ["src/", "src/core/", "src/main.zig"]],
+        ["@./src/", ["./src/", "./src/core/", "./src/main.zig"]],
+        ["@zig-out/bin/", ["zig-out/bin/", "zig-out/bin/fx"]],
+      ] as const) {
+        await clearComposer(active);
+        await active.sendLiteral(query);
+        await active.waitForPane((pane) => pickerChoices(pane).join("|") === rows.join("|"), TIMEOUT);
+      }
+      expect(gateway?.requests ?? []).toHaveLength(0);
+      expectCleanRuntime(current, active);
+      await clearComposer(active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      const framesDir = join(current.root, "frames");
+      const replay = await runFx(["replay", current.tapePath, "--frames-dir", framesDir], {
+        cwd: current.workspace, env: { HOME: current.home }, timeoutMs: TIMEOUT,
+      });
+      expect(replay.code).toBe(0);
+      const frames = readdirSync(join(framesDir, "frames"))
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => JSON.parse(readFileSync(join(framesDir, "frames", name), "utf8")) as {
+          index: number;
+          elapsed_ms: number;
+          kind: string;
+        })
+        .sort((a, b) => a.index - b.index);
+      let lastInputMs = Number.NEGATIVE_INFINITY;
+      for (const frame of frames) {
+        if (frame.kind === "stdin") {
+          lastInputMs = frame.elapsed_ms;
+          continue;
+        }
+        if (frame.kind !== "stdout") continue;
+        const grid = readFileSync(
+          join(framesDir, "frames", `${String(frame.index).padStart(4, "0")}.grid.txt`),
+          "utf8",
+        ).split("\n").map((line) => line.replace(/^\|(.*)\|$/, "$1"));
+        if (!composerTextFromPane(grid.join("\n")).startsWith("@core/")) continue;
+        expect(grid.some((line) => line.includes("Directory unavailable"))).toBe(false);
+        // As for a folder listing, a loading frame is allowed only once the
+        // 8 ms wait has run out; 7 allows for millisecond rounding.
+        if (grid.some((line) => line.includes("indexing files..."))) {
+          expect(frame.elapsed_ms - lastInputMs).toBeGreaterThanOrEqual(7);
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
     "opens and selects a file while a turn is in flight",
     async () => {
       const current = createFixture("fx-file-picker-in-flight-");
