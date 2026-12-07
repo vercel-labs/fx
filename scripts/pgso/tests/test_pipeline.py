@@ -1742,6 +1742,33 @@ print('{{}}')""",
             )
         self.assertFalse(actions.exists() and actions.read_text().strip())
 
+    def test_apply_profile_names_a_bad_opt_size_list_on_one_line(self) -> None:
+        # The #4714 gate: a line feed in the list's path printed a second
+        # stderr line, because display_text keeps line feeds.
+        actions = self.root / "optsize-path-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        listed = self.root / "bad\n[pgso] fake\x1b[2J\u202e.txt"
+        listed.write_bytes(b"startup.cold\n\xff\n")
+        missing = self.root / "gone\n[pgso] fake.txt"
+
+        for path, reason in ((listed, "is not UTF-8"), (missing, "is missing")):
+            with self.subTest(reason=reason):
+                with self.assertRaises(PgsoError) as caught:
+                    apply_profile(
+                        toolchain,
+                        self.paths,
+                        sha256_file(self.paths.bitcode),
+                        opt_size_functions=path,
+                    )
+                message = str(caught.exception)
+                self.assertIn(f"opt-size function list {reason}: ", message)
+                self.assertIn("\\x0a[pgso] fake", message)
+                for raw in ("\n", "\x1b", "\u202e"):
+                    self.assertNotIn(raw, message)
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
     def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
         profdata = self.write_executable(
             "bad-attr-profdata",

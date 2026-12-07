@@ -21,6 +21,7 @@ from scripts.pgso.model import (
 )
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import DEFAULT_TARGET, IR_MERGE_SIMILAR_SCRIPT, Toolchain
+from scripts.zig_imports import display
 
 
 # Zig 0.17 emits array bitcasts as per-element loops that the optimizer later
@@ -1456,13 +1457,16 @@ def apply_profile(
     staged_opt_size: pathlib.Path | None = None
     if opt_size_functions is not None:
         if not opt_size_functions.is_file():
-            raise PgsoError(f"opt-size function list is missing: {opt_size_functions}")
+            raise PgsoError(f"opt-size function list is missing: {display(str(opt_size_functions))}")
         try:
             listed = opt_size_functions.read_text(encoding="utf-8")
         except UnicodeDecodeError as error:
             # The same rule as ir_size.py's opt-size: a list that is not UTF-8
-            # is an error that names the file, not a traceback.
-            raise PgsoError(f"opt-size function list is not UTF-8: {opt_size_functions}: {error}") from error
+            # is an error that names the file, not a traceback. display()
+            # escapes a line feed in the path too, so the error stays one line.
+            raise PgsoError(
+                f"opt-size function list is not UTF-8: {display(str(opt_size_functions))}: {error}"
+            ) from error
         if listed.strip():
             staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
             run_checked(
