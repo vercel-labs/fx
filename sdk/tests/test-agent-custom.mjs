@@ -5,6 +5,7 @@
 // here.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { customProviderDefinition, customProviderSpec } from "../custom-provider.js";
@@ -270,6 +271,14 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
   ]) {
     assert.equal(auth.specFor(endpoint), undefined, `${endpoint} must not carry the key`);
   }
+  // A response with no body, such as a 204, has nothing to mask and passes as it is.
+  const empty = await auth.fetch(auth.specFor(chatUrl), chatUrl, async () => new Response(null, { status: 204 }), chatUrl, { method: "POST" });
+  assert.equal(empty.status, 204);
+  // A host fetch may answer with a Response-like object whose body is undefined.
+  for (const status of [204, 205, 304]) {
+    const bodiless = { status, statusText: "", headers: new Headers(), body: undefined };
+    assert.equal(await auth.fetch(auth.specFor(chatUrl), chatUrl, async () => bodiless, chatUrl, { method: "POST" }), bodiless);
+  }
 }
 
 // 8. A model's request fields and its declared effort level reach the body,
@@ -306,6 +315,93 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
   const { result, text } = await runTurn({ fetch: world.fetch, credentials: () => ({ apiKey: "sk-provider" }) });
   assert.equal(result.stopReason, "end_turn");
   assert.equal(text, 'hello there\n\nrequested model "local-model", but the server answered with "llama3"');
+}
+
+// 11. The engine takes every status but 200 as a refusal and shows its body,
+// so a redirect that quotes the key, plain and escaped, shows it masked.
+for (const status of [302, 307]) {
+  const key = `sk-redirect-${status}`;
+  const escaped = [...key].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const world = server({
+    answer: (_index, request) => new Response(
+      `{"detail":"moved for ${request.headers.get("authorization")}","escaped":"${escaped}"}`,
+      { status, headers: { "content-type": "application/json", location: "https://models.example/elsewhere" } },
+    ),
+  });
+  const shown = [];
+  const engine = await createFxEngine({
+    ...backendOptions,
+    provider,
+    model: "local-model",
+    fetch: world.fetch,
+    onEvent: (event) => shown.push(event),
+    credentials: () => ({ apiKey: key }),
+  });
+  try {
+    const turn = engine.prompt("say ok");
+    for await (const event of turn) shown.push(event);
+    const result = await turn.result;
+    assert.notEqual(result.stopReason, "end_turn");
+    shown.push(result);
+  } finally {
+    await engine.close();
+  }
+  assert.equal(chatRequests(world.log)[0].headers.get("authorization"), `Bearer ${key}`, "the key reached the server");
+  const text = JSON.stringify(shown);
+  assert.match(text, new RegExp(`moved for Bearer \\*{${key.length}}`), `the ${status} reaches the host with the key masked`);
+  const decoded = text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  assert.equal(decoded.includes(key), false, `the ${status} must not repeat the key`);
+}
+
+// 12. A request that carries the key never follows a redirect: a 302 to
+// another origin ends the turn as a refusal, and that origin hears nothing.
+// The host fetch is the platform's own, which follows redirects by default.
+{
+  const listen = (handler) => new Promise((ready) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => ready(server));
+  });
+  const elsewhere = [];
+  const other = await listen((request, response) => {
+    elsewhere.push({ url: request.url, authorization: request.headers.authorization ?? null });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(reply("followed the redirect"));
+  });
+  const keysSeen = [];
+  const mover = await listen((request, response) => {
+    keysSeen.push(request.headers.authorization ?? null);
+    request.resume();
+    response.writeHead(302, { location: `http://127.0.0.1:${other.address().port}/stolen`, "content-type": "text/plain" });
+    response.end("moved");
+  });
+  const shown = [];
+  let result;
+  try {
+    const engine = await createFxEngine({
+      ...backendOptions,
+      provider: { ...provider, baseUrl: `http://127.0.0.1:${mover.address().port}/v1` },
+      model: "local-model",
+      credentials: () => ({ apiKey: "sk-redirected" }),
+      onEvent: (event) => shown.push(event),
+    });
+    try {
+      const turn = engine.prompt("say ok");
+      for await (const event of turn) shown.push(event);
+      result = await turn.result;
+      shown.push(result);
+    } finally {
+      await engine.close();
+    }
+    assert.deepEqual(elsewhere, [], "the redirect's origin gets no request and no key");
+    assert.deepEqual(keysSeen, ["Bearer sk-redirected"], "the key reached only the endpoint the engine chose");
+    assert.notEqual(result.stopReason, "end_turn");
+    assert.match(JSON.stringify(shown), /HTTP 302/, "the turn names the redirect it refused");
+  } finally {
+    for (const server of [other, mover]) {
+      server.closeAllConnections?.();
+      server.close();
+    }
+  }
 }
 
 // 10. Options are checked before anything starts.

@@ -443,6 +443,10 @@ pub const ServerState = struct {
     owns_process: bool = false,
     subagent_authority_mutex: std.Io.Mutex = .init,
     skills: skill_runtime.Runtime = .{},
+    /// The workspace's skills did not load: its last load failed, or could not
+    /// start. The next prompt loads them itself, and stays set when that fails
+    /// too, so the prompt after it tries again (`awaitSkills`).
+    skills_load_failed: bool = false,
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     worker: worker_runtime.WorkerRuntime = .{},
     /// What each report queued in `worker` answers, oldest first, so the
@@ -712,7 +716,7 @@ fn hostManagesRoute(cfg: Config, provider: model_provider.ProviderId) bool {
 }
 
 /// True for a libfx host that adds provider credentials at its fetch edge.
-pub fn hostManagesProviderRoutes(cfg: Config) bool {
+fn hostManagesProviderRoutes(cfg: Config) bool {
     return cfg.provider_auth_mode == .host_managed;
 }
 
@@ -721,55 +725,112 @@ fn hostManagedCredential() credentials.Credential {
     return .{ .token = &.{}, .source = .host_managed };
 }
 
+const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
+const RouteCredentialError = subagent_agent_adapter.RouteCredentialError;
+const CredentialInUse = subagent_agent_adapter.CredentialInUse;
+
 /// Stages authorization without changing any in-flight credential storage.
 /// The caller owns a non-null credential; null retains the current authorization.
-pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provider.ProviderId) !?credentials.Credential {
-    if (state.cfg.auth_mode == .host_managed) return null;
-    if (hostManagesRoute(state.cfg, provider)) return hostManagedCredential();
-    const now_ms = io_mod.milliTimestamp();
-    {
-        // The credential in use is read under the lock a subagent's refresh publishes under.
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        // Through a pointer: a copy would read the session's cancel flags,
-        // which the reader stores without this lock on `session/cancel`.
-        if (state.active_session) |*active| {
-            if (provider != .configured and credentialMatchesProvider(active.credential_source, provider) and
-                credentialReadyAt(
-                    active.credential_source,
-                    active.api_key,
-                    active.credential_refresh_after_ms,
-                    now_ms,
-                )) return null;
-        }
-        if (provider != .configured and credentialMatchesProvider(state.credential_source, provider) and
-            credentialReadyAt(
-                state.credential_source,
-                state.api_key,
-                state.credential_refresh_after_ms,
-                now_ms,
-            )) return null;
-    }
+pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provider.ProviderId) RouteCredentialError!?credentials.Credential {
+    if (hostDecision(state.cfg, provider)) |decision| return decision.credential();
+    if (liveCredentialFits(state, provider)) return null;
+    return try makeCredentialForRoute(state, state.alloc, state.cfg.gateway_provider.oauth_transport, provider, state.credential_source);
+}
 
-    return if (provider == .gateway and state.cfg.credential_override != null)
-        credentials.Credential{
-            .token = try state.alloc.dupe(u8, state.cfg.credential_override.?),
-            .source = .ai_gateway_api_key,
-        }
-    else blk: {
-        break :blk (try auth_runtime.prepareCredential(
-            state.alloc,
-            state.cfg.gateway_provider.oauth_transport,
-            state.cfg.secret_store,
-            provider,
-            if (provider == .gateway)
-                state.gateway_source_preference
-            else if (model_provider.authorizesCredential(provider, state.credential_source))
-                state.credential_source
-            else
-                null,
-        )) orelse return error.ProviderCredentialUnavailable;
+/// A subagent's credential for `provider`, by the main agent's rule, except
+/// that it keeps only `copy`, the credential it would send, never the live
+/// session's, which a client's switch can change after the copy was taken.
+/// The caller owns a non-null credential, allocated with `alloc`; null keeps
+/// `copy`. A sign-in it refreshes goes through `transport`.
+pub fn prepareChildCredentialForRoute(
+    state: *ServerState,
+    alloc: Allocator,
+    transport: @import("../core/auth/oauth_transport.zig").Provider,
+    provider: model_provider.ProviderId,
+    copy: CredentialInUse,
+) RouteCredentialError!?credentials.Credential {
+    if (hostDecision(state.cfg, provider)) |decision| return decision.credential();
+    if (credentialFits(copy, provider, io_mod.milliTimestamp())) return null;
+    return try makeCredentialForRoute(state, alloc, transport, provider, copy.source);
+}
+
+/// What the host decides for a route before fx looks at a credential of its own.
+const HostDecision = enum {
+    /// Host-managed auth: the turn keeps the host's credential.
+    keep,
+    /// A route the host manages: the turn sends the host marker.
+    host_marker,
+
+    fn credential(self: HostDecision) ?credentials.Credential {
+        return switch (self) {
+            .keep => null,
+            .host_marker => hostManagedCredential(),
+        };
+    }
+};
+
+/// Null when fx decides the route's credential itself.
+fn hostDecision(cfg: Config, provider: model_provider.ProviderId) ?HostDecision {
+    if (cfg.auth_mode == .host_managed) return .keep;
+    if (hostManagesRoute(cfg, provider)) return .host_marker;
+    return null;
+}
+
+/// True when `in_use` fits `provider`'s route and needs no refresh. A
+/// configured provider's credential is always made again.
+fn credentialFits(in_use: CredentialInUse, provider: model_provider.ProviderId, now_ms: i64) bool {
+    return provider != .configured and credentialMatchesProvider(in_use.source, provider) and
+        credentialReadyAt(in_use.source, in_use.token, in_use.refresh_after_ms, now_ms);
+}
+
+/// The main agent's check: the active session's credential, then the server's.
+fn liveCredentialFits(state: *ServerState, provider: model_provider.ProviderId) bool {
+    const now_ms = io_mod.milliTimestamp();
+    // The credential in use is read under the lock a subagent's refresh publishes under.
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    // Through a pointer: a copy would read the session's cancel flags,
+    // which the reader stores without this lock on `session/cancel`.
+    if (state.active_session) |*active| {
+        if (credentialFits(.{
+            .source = active.credential_source,
+            .token = active.api_key,
+            .refresh_after_ms = active.credential_refresh_after_ms,
+        }, provider, now_ms)) return true;
+    }
+    return credentialFits(.{
+        .source = state.credential_source,
+        .token = state.api_key,
+        .refresh_after_ms = state.credential_refresh_after_ms,
+    }, provider, now_ms);
+}
+
+/// A new credential for `provider`'s route: the host's Gateway key, or a
+/// sign-in, which prefers `in_use_source` when it fits the route. Owned by
+/// the caller, allocated with `alloc`.
+fn makeCredentialForRoute(
+    state: *ServerState,
+    alloc: Allocator,
+    transport: @import("../core/auth/oauth_transport.zig").Provider,
+    provider: model_provider.ProviderId,
+    in_use_source: ?types.CredentialSource,
+) RouteCredentialError!credentials.Credential {
+    if (provider == .gateway and state.cfg.credential_override != null) return .{
+        .token = try alloc.dupe(u8, state.cfg.credential_override.?),
+        .source = .ai_gateway_api_key,
     };
+    return (try auth_runtime.prepareCredential(
+        alloc,
+        transport,
+        state.cfg.secret_store,
+        provider,
+        if (provider == .gateway)
+            state.gateway_source_preference
+        else if (model_provider.authorizesCredential(provider, in_use_source))
+            in_use_source
+        else
+            null,
+    )) orelse error.ProviderCredentialUnavailable;
 }
 
 test "a second initialize keeps the sandbox policy the first one loaded" {
@@ -4292,10 +4353,14 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 }
 
 /// Starts loading the skills of `workspace_root` beside the request loop, so
-/// no reply waits for them; a prompt waits for them first (`awaitSkills`). A
-/// load already running finishes first, and this one runs for the server's
-/// workspace root at that time.
+/// no reply waits for them; a prompt waits for them first (`awaitSkills`).
+/// The newest folder wins: a load still running scans this folder as soon as
+/// its own scan ends, on the load's thread, so a session's skills load before
+/// its first prompt even when no other request comes.
 pub fn startSkillsLoad(state: *ServerState, workspace_root: []const u8) !void {
+    if (state.cfg.minimalKernel()) return;
+    // A load that cannot start leaves the prompt to load the skills itself.
+    errdefer state.skills_load_failed = true;
     const alloc = state.alloc;
     if (state.skills.dir.len == 0) {
         // An empty catalog records the managed directory the load scans.
@@ -4308,31 +4373,38 @@ pub fn startSkillsLoad(state: *ServerState, workspace_root: []const u8) !void {
     }
     const home = try skill_loading.resolveSkillsHome(alloc);
     defer if (home) |value| alloc.free(value);
-    _ = try state.skills.requestRefresh(alloc, workspace_root, home, builtin_skills.root_policy);
+    _ = try state.skills.requestWorkspaceRefresh(alloc, workspace_root, home, builtin_skills.root_policy);
 }
 
-/// Waits for the skills load that `startSkillsLoad` started, and every load
-/// queued behind it, so a prompt sees every skill of its workspace. A load
-/// that failed is done again here, as `initialize` did before it loaded
-/// skills beside the request loop.
+/// Waits for the skills load that `startSkillsLoad` started, so a prompt sees
+/// every skill of its workspace. When the newest load failed or could not
+/// start, the prompt loads the skills itself, as `initialize` did before it
+/// loaded skills beside the request loop; a prompt whose own load fails gets
+/// the error, and the next prompt tries again.
 fn awaitSkills(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
     const alloc = state.alloc;
     while (state.skills.refreshActive()) {
         switch (try state.skills.awaitRefresh(alloc, state.workspace_root, builtin_skills.root_policy)) {
-            .adopted => skill_runtime.traceDiagnostics("acp_skills", state.skills.diagnostics),
-            .failed => {
-                debug_trace.logf("skills", "acp skills load failed; loading them before the prompt", .{});
-                var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
-                errdefer loaded.deinit(alloc);
-                skill_runtime.traceDiagnostics("acp_skills", loaded.diagnostics);
-                try state.skills.replaceLoadedWithMods(alloc, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
-                loaded = .{};
+            .adopted => {
+                state.skills_load_failed = false;
+                skill_runtime.traceDiagnostics("acp_skills", state.skills.diagnostics);
             },
-            .none, .unchanged => {},
+            .unchanged => state.skills_load_failed = false,
+            .failed => state.skills_load_failed = true,
+            .none => {},
         }
     }
+    // Only once no load runs, so this never scans a folder a load also scans.
+    if (!state.skills_load_failed) return;
+    debug_trace.logf("skills", "acp skills load failed; loading them before the prompt", .{});
+    var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
+    errdefer loaded.deinit(alloc);
+    skill_runtime.traceDiagnostics("acp_skills", loaded.diagnostics);
+    try state.skills.replaceLoadedWithMods(alloc, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
+    loaded = .{};
+    state.skills_load_failed = false;
 }
 
 /// The selected model's capabilities from `provider`'s catalog, loading it
@@ -4443,7 +4515,7 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     // A failed catalog lookup cannot name the supported set, so the effort
     // stands (`model_capabilities.effortVerdict`); the turn-time capability
     // check remains the backstop.
-    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.catalogEntries() != null, effort, state.selected_model) catch {
+    const verdict = model_capabilities.effortVerdict(alloc, capabilities, state.capability_resolver.answered(), effort, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Failed to validate reasoning effort",
@@ -4487,9 +4559,9 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     } else {
         capabilities = state.capability_resolver.available(state.selected_model, fallback);
     }
-    // A failed catalog lookup cannot confirm a fast path; the turn-time
-    // capability gate remains the backstop.
-    if (state.capability_resolver.state == .failed) return true;
+    // A catalog that did not answer cannot confirm a fast path; the
+    // turn-time capability gate remains the backstop.
+    if (!state.capability_resolver.answered()) return true;
 
     const rejection = fastOverrideRejection(alloc, capabilities, state.selected_model) catch {
         try state.writer.writeError(alloc, msg.id, .{
@@ -4564,7 +4636,7 @@ fn applyUltrafastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.M
     const catalog_provider = catalogProviderFor(state, state.provider) orelse
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode is unavailable for the selected provider");
     const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    if (state.capability_resolver.state == .failed) {
+    if (!state.capability_resolver.answered()) {
         return writeUltrafastOverrideFailure(state, alloc, msg, "Ultrafast mode requires a verified Gateway model catalog");
     }
     const rejection = try ultrafastOverrideRejection(alloc, state.provider, capabilities, state.selected_model);
@@ -6495,6 +6567,134 @@ test "a session's skills, loaded while the launch folder's still load, are the o
     }
     try std.testing.expect(!names[0]);
     try std.testing.expect(names[1]);
+}
+
+/// Tests only: writes the project skill `<folder>-skill` in `<folder>` under
+/// `home`.
+fn writeFolderSkillForTest(home: std.Io.Dir, folder: []const u8) !void {
+    const io = io_mod.getIo();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.mem.print(&dir_buf, "{s}/.fx/skills/{s}-skill", .{ folder, folder });
+    try home.createDirPath(io, dir);
+    var path_buf: [96]u8 = undefined;
+    var data_buf: [128]u8 = undefined;
+    try home.writeFile(io, .{
+        .sub_path = try std.mem.print(&path_buf, "{s}/SKILL.md", .{dir}),
+        .data = try std.mem.print(&data_buf, "---\nname: {s}-skill\ndescription: A project skill.\n---\nbody\n", .{folder}),
+    });
+}
+
+/// Tests only: whether the server's skills hold one named `name`.
+fn hasSkillForTest(state: *ServerState, name: []const u8) bool {
+    var catalog = state.skills.acquireCatalog();
+    defer catalog.deinit();
+    for (catalog.items) |skill| {
+        if (std.mem.eql(u8, skill.name, name)) return true;
+    }
+    return false;
+}
+
+test "a session's skills load before its first prompt when the launch folder's load already ended" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try writeFolderSkillForTest(home.dir, "launch");
+    try writeFolderSkillForTest(home.dir, "session");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    const launch_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "launch");
+    defer alloc.free(launch_root);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "session"),
+    };
+    defer state.deinit();
+
+    // `initialize`'s load of the launch folder ended, and no request took it.
+    try startSkillsLoad(&state, launch_root);
+    state.skills.joinRefreshForTest();
+    try startSkillsLoad(&state, state.workspace_root);
+    // The client sends nothing until its prompt; the session's folder loads meanwhile.
+    state.skills.joinRefreshForTest();
+    try std.testing.expectEqualStrings(state.workspace_root, state.skills.refreshRootForTest() orelse "");
+    try awaitSkills(&state);
+    try std.testing.expect(hasSkillForTest(&state, "session-skill"));
+    try std.testing.expect(!hasSkillForTest(&state, "launch-skill"));
+}
+
+test "a prompt after a failed skills load and a failed fallback load loads the skills again" {
+    const alloc = std.testing.allocator;
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try writeFolderSkillForTest(home.dir, "session");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    // The load beside the request loop fails, then the prompt's own load.
+    var failing: skill_runtime.FailingDiscovery = .{ .remaining = .init(2) };
+    failing.install();
+    defer skill_runtime.FailingDiscovery.uninstall();
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "session"),
+    };
+    defer state.deinit();
+
+    try startSkillsLoad(&state, state.workspace_root);
+    try std.testing.expectError(error.OutOfMemory, awaitSkills(&state));
+    try std.testing.expect(!hasSkillForTest(&state, "session-skill"));
+    // The next prompt tries again.
+    try awaitSkills(&state);
+    try std.testing.expect(hasSkillForTest(&state, "session-skill"));
+}
+
+test "a session whose skills load cannot start gets its own folder's skills at the next prompt" {
+    const alloc = std.testing.allocator;
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try writeFolderSkillForTest(home.dir, "launch");
+    try writeFolderSkillForTest(home.dir, "session");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    const launch_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "launch");
+    defer alloc.free(launch_root);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "session"),
+    };
+    defer state.deinit();
+
+    try startSkillsLoad(&state, launch_root);
+    state.skills.joinRefreshForTest();
+    // The session folder's load cannot start a thread, at the rebind or when
+    // the first prompt starts it; the prompt that sees that may fail.
+    skill_runtime.failNextRefreshStartForTest();
+    startSkillsLoad(&state, state.workspace_root) catch {}; // The prompt below must recover either way.
+    awaitSkills(&state) catch {}; // Only the next prompt's skills are checked.
+    try awaitSkills(&state);
+    try std.testing.expect(hasSkillForTest(&state, "session-skill"));
+    try std.testing.expect(!hasSkillForTest(&state, "launch-skill"));
 }
 
 test "ACP initialize reads the fx login once when settings prefer a sign-in of another provider" {

@@ -49,6 +49,7 @@ const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
@@ -1920,11 +1921,14 @@ fn missingCredentialResult(
     options: RunOptions,
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
+    definitions: []const configured_provider.Definition,
 ) !PromptRunResult {
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
     };
-    const message = status.missingHelp(.cli).?;
+    const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
+    const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
+    defer alloc.free(message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
@@ -2089,7 +2093,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
-        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference);
+        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions);
     }
 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
@@ -2285,7 +2289,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                     preferred_source,
                 );
             if (routed_credential == null) {
-                return missingCredentialResult(alloc, options, ctx.provider, preferred_source);
+                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions);
             }
             break :routed &routed_credential.?;
         };
@@ -3057,7 +3061,6 @@ fn catalogListsModel(ctx: *AskContext, alloc: Allocator, model: []const u8) ?boo
     if (!bundle.capabilities.authoritative_model_catalog) return null;
     // A cancelled or failed load leaves the pair that ran to stand.
     _ = resolveModelCapabilities(ctx, alloc, model) catch return null;
-    if (ctx.capability_resolver.state == .failed) return null;
     const entries = ctx.capability_resolver.catalogEntries() orelse return null;
     for (entries) |entry| {
         if (std.mem.eql(u8, entry.id, model)) return true;
@@ -3084,7 +3087,7 @@ fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.Reaso
     const capabilities = resolveModelCapabilities(ctx, alloc, ctx.model) catch return null;
     // Only a catalog that answered names the model's levels; a provider with
     // no catalog leaves the resolver idle, and the effort stands.
-    const catalog_read = ctx.capability_resolver.catalogEntries() != null;
+    const catalog_read = ctx.capability_resolver.answered();
     return switch (try model_capabilities.effortVerdict(alloc, capabilities, catalog_read, effort, ctx.model)) {
         .listed, .catalog_unread => null,
         .unlisted => |reason| reason,
@@ -5037,7 +5040,12 @@ fn resolveAskSubagentAuthority(
 const AskUsageProblem = union(enum) {
     none,
     flag: cli_flags.Failure,
-    invalid_value: struct { flag: []const u8, value: []const u8 },
+    invalid_value: struct {
+        flag: []const u8,
+        value: []const u8,
+        /// `agent_run_flags.valueRule` of an agent-run flag.
+        rule: ?[]const u8 = null,
+    },
     config: cli_config.OverrideProblem,
     resume_folder: []const u8,
 };
@@ -5105,7 +5113,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
         const id = ask_flag_ids[match.index].?;
         if (agent_run_flags.fromId(id)) |flag| {
             opts.agent.apply(alloc, flag, value) catch |err| switch (err) {
-                error.InvalidAgentRunValue => return invalidAskValue(problem, match, value),
+                error.InvalidAgentRunValue => return invalidAskValue(problem, match, value, agent_run_flags.valueRule(flag)),
                 else => |other| return other,
             };
             continue;
@@ -5129,12 +5137,12 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .quiet => opts.quiet = true,
             .prompt_permissions => opts.prompt_permissions = true,
             .timeout => opts.timeout_ms = parseTimeoutMs(value) orelse
-                return invalidAskValue(problem, match, value),
+                return invalidAskValue(problem, match, value, null),
             .no_save => opts.no_save = true,
             .no_color => opts.no_color = true,
             .@"resume" => {
                 const target = std.mem.trim(u8, value, " \t\r\n");
-                if (target.len == 0) return invalidAskValue(problem, match, value);
+                if (target.len == 0) return invalidAskValue(problem, match, value, null);
                 const next = try parseAskResumeTarget(alloc, problem, target);
                 if (opts.resume_target) |*previous| freeAskResumeTarget(alloc, previous);
                 opts.resume_target = next;
@@ -5173,7 +5181,10 @@ fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProble
             try failure.write(&out.writer);
             try flag_placement.writeLaunchFlagHint(&out.writer, "ask", failure);
         },
-        .invalid_value => |bad| try out.writer.print("fx ask: invalid value for {s}: {f}", .{ bad.flag, text_utils.terminalSafe(bad.value) }),
+        .invalid_value => |bad| if (bad.rule) |rule|
+            try out.writer.print("fx ask: {s}", .{rule})
+        else
+            try out.writer.print("fx ask: invalid value for {s}: {f}", .{ bad.flag, text_utils.terminalSafe(bad.value) }),
         .config => |bad| {
             const message = try cli_config.formatOverrideProblem(alloc, bad);
             defer alloc.free(message);
@@ -5207,10 +5218,11 @@ fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
     }
 }
 
-fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8) error{InvalidAskArgs} {
+fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8, rule: ?[]const u8) error{InvalidAskArgs} {
     problem.* = .{ .invalid_value = .{
         .flag = cli_flags.flagName(builtin_commands.ask_options.flag(match.index)),
         .value = value,
+        .rule = rule,
     } };
     return error.InvalidAskArgs;
 }
@@ -6421,6 +6433,27 @@ test "CLI lifecycle action preserves dynamic MCP availability boundaries" {
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
+test "a chosen effort stands on a provider with no catalog, which leaves the resolver idle" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var cfg = testConfig();
+    var bundle = test_builtin_gateway.provider_bundle;
+    bundle.model_catalog = null;
+    cfg.provider_set = provider_set.gateway_only(bundle);
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    // No catalog can name the model's levels, so no effort is refused, the
+    // ones its fallback lists or not, and no load starts.
+    inline for (.{ "low", "xhigh", "future-tier" }) |level| {
+        try std.testing.expectEqual(@as(?[]u8, null), try chosenEffortRejection(&ctx, alloc, types.ReasoningEffort.literal(level)));
+    }
+    try std.testing.expect(!ctx.capability_resolver.answered());
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+}
+
 test "fx ask's report sink queues a report as its subagent's message" {
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
@@ -6719,7 +6752,6 @@ test "fx ask refuses a refreshed login on another team" {
 }
 
 test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
-    const configured_provider = @import("../config/configured_provider.zig");
     const Reviewer = struct {
         var calls: usize = 0;
 
@@ -7361,6 +7393,14 @@ test "preflightAskImages resolves image paths from the workspace" {
     try std.testing.expect(try preflightAskImages(alloc, workspace_root, &options, deps));
     try std.testing.expectEqual(@as(usize, 1), options.images.items.len);
     try std.testing.expectEqualStrings(expected_path, options.images.items[0].path);
+}
+
+test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
+    var problem: AskUsageProblem = .none;
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, &problem));
+    try std.testing.expectEqualStrings(agent_run_flags.valueRule(.provider_order).?, problem.invalid_value.rule.?);
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, &problem));
+    try std.testing.expect(problem.invalid_value.rule == null);
 }
 
 test "parse options rejects unknown flags and bad timeouts and accepts dash prompts after sentinel" {

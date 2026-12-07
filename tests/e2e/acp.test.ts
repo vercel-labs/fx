@@ -25298,6 +25298,14 @@ test(
       { id: "call_path_key", url: `https://example.com/hooks/sk-tok_test_${"b".repeat(24)}?q=zig`, shown: "https://example.com/hooks/[redacted]?q=zig" },
       // The whole tail after a credential value still shows (FXC-2944).
       { id: "call_tail", url: "https://example.com/p?a&token=tok_test_U5&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+      // A URL inside a query or fragment value shows by the same rule (FXC-3349).
+      { id: "call_nest_https", url: "https://example.com/p?next=https://user:tok_test_N1@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
+      { id: "call_nest_frag", url: "https://example.com/p#https://user:tok_test_N2@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
+      { id: "call_nest_http", url: "https://example.com/p?cb=http://user:tok_test_N3@other.com/x", shown: "https://example.com/p?cb=http://[redacted]@other.com/x" },
+      { id: "call_nest_upper", url: "https://example.com/p?next=HTTPS://user:tok_test_N4@other.com/x&q=zig", shown: "https://example.com/p?next=HTTPS://[redacted]@other.com/x&q=zig" },
+      { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
+      { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
+      { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
       // Normal URLs show as written.
       { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
       { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },

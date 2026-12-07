@@ -571,7 +571,19 @@ pub fn buildSessionStatusLine(
     const status_limit = @min(@as(usize, width), out.len);
     appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, false, statusline);
     if (width == 0) return "";
-    return display_width.prefixByWidthIgnoringAnsi(out[0..end], width);
+    // A cut leaves out the sequences of the first character it leaves out,
+    // so the Ultrafast marker's color does not open with nothing after it.
+    // A cut right after the marker leaves out the status style that the
+    // marker ends with, too, so the line ends with it again.
+    const kept = display_width.cutPrefixIgnoringAnsi(out[0..end], width);
+    if (kept.len == end or statusline_style.len == 0) return kept;
+    const last_escape = std.mem.findScalarLast(u8, kept, 0x1b) orelse return kept;
+    if (std.mem.findLast(u8, kept, statusline_style)) |at| {
+        if (last_escape >= at and last_escape < at + statusline_style.len) return kept;
+    }
+    if (kept.len + statusline_style.len > out.len) return kept;
+    @memcpy(out[kept.len..][0..statusline_style.len], statusline_style);
+    return out[0 .. kept.len + statusline_style.len];
 }
 
 /// Builds the hint line from the segments that suit `width` columns. It is not
@@ -1426,4 +1438,45 @@ test "buildSessionStatusLine reuses model effort and context formatting" {
         &buf,
     );
     try std.testing.expectEqualStrings("gemini-3.8-flash · high · 12k/100k 12%", line);
+}
+
+test "buildSessionStatusLine cuts at the Ultrafast marker without leaving its color open" {
+    const terminal_engine = @import("../core/terminal/engine.zig");
+    defer initTheme(false, null);
+    defer setTruecolorSupport(true);
+    initTheme(false, null);
+    setTruecolorSupport(false);
+    const yellow = "\x1b[38;5;220m";
+    const status_fg: terminal_engine.Color = .{ .indexed = 245 };
+    const items: StatuslineItems = .{ .ultrafast_indicator_active = true, .monitor_count = 1 };
+
+    var want_buf: [128]u8 = undefined;
+    const Case = struct { width: u16, want: []const u8, fg: terminal_engine.Color };
+    const cases = [_]Case{
+        // The cut comes right before the marker: its color stays out.
+        .{ .width = 22, .want = "gpt-6-astra · xhigh · ", .fg = .default },
+        .{ .width = 23, .want = "gpt-6-astra · xhigh · ", .fg = .default },
+        // The cut comes right after the marker: the status style comes back.
+        .{
+            .width = 24,
+            .want = try std.mem.print(want_buf[0..64], "gpt-6-astra · xhigh · {s}⚡︎{s}", .{ yellow, statusline_style }),
+            .fg = status_fg,
+        },
+        // Past the marker, the status style it ends with is there once.
+        .{
+            .width = 26,
+            .want = try std.mem.print(want_buf[64..], "gpt-6-astra · xhigh · {s}⚡︎{s} ·", .{ yellow, statusline_style }),
+            .fg = status_fg,
+        },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        const line = buildSessionStatusLine("openai/gpt-6-astra", types.ReasoningEffort.literal("xhigh"), true, items, case.width, &buf);
+        try std.testing.expectEqualStrings(case.want, line);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= case.width);
+        var grid = try terminal_engine.Grid.init(std.testing.allocator, 80, 1);
+        defer grid.deinit();
+        try grid.feed(line);
+        try std.testing.expect(grid.current_style.fg.eql(case.fg));
+    }
 }

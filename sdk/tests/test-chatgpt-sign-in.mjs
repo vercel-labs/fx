@@ -11,6 +11,7 @@ import {
   startDeviceSignIn,
   startSignIn,
 } from "../chatgpt-sign-in.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const clientId = "app_EMoamEEZ73f0CkXaXp7hrann";
 const accountId = "acct-fixture";
@@ -155,6 +156,25 @@ await assert.rejects(
   assert.equal(refreshed.accountId, accountId);
   assert.deepEqual(JSON.parse(server.log[0].body), { client_id: clientId, grant_type: "refresh_token", refresh_token: "rt-1" });
   await rejectsWith(refreshCredentials({ accessToken: jwt("old"), refreshToken: "rt-1" }, { fetch: openai({ tokenStatus: 401 }).fetch }), "LIBFX_CHATGPT_REFRESH_FAILED");
+}
+
+// A code exchange carries the code and its verifier, and a refresh the refresh
+// token, in a body a 307 keeps. Neither follows a redirect: each fails with an
+// error that says so, and the redirect's target hears nothing.
+{
+  const issuer = await redirectingIssuer({ access_token: jwt("redirected"), refresh_token: "rt-redirected", expires_in: 864000 });
+  try {
+    const exchange = await finishSignIn(signIn, callback, { fetch: issuer.send }).then(() => null, (error) => error);
+    const refresh = await refreshCredentials({ accessToken: jwt("old"), refreshToken: "rt-1" }, { fetch: issuer.send }).then(() => null, (error) => error);
+    assert.deepEqual(issuer.reached, [], "no secret may reach the redirect's target");
+    for (const error of [exchange, refresh]) {
+      assert.equal(error?.code, "LIBFX_REDIRECT_REFUSED");
+      assert.equal(error.status, 307);
+      assert.match(error.message, /redirected/);
+    }
+  } finally {
+    await issuer.close();
+  }
 }
 
 console.log("ChatGPT sign-in passed");

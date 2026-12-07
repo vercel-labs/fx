@@ -87,10 +87,41 @@ pub const Config = struct {
     user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
     /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
     hooks_trust_required: bool = true,
-    /// Set by a libfx host that adds provider credentials at its fetch edge
-    /// (`provider_auth_mode == .host_managed`): a child on a route the host
-    /// manages sends no credential of fx's, as the main agent does.
-    host_manages_provider_routes: bool = false,
+    /// The surface's rule for the credential of a child's route, the one its
+    /// main agent uses. Without one, a child whose parent's credential does
+    /// not authorize its route reads that route's own sign-in.
+    route_credential: ?RouteCredential = null,
+    /// When the parent's credential in `tool_context` is due for a refresh;
+    /// null when never. Only `route_credential` reads it.
+    credential_refresh_after_ms: ?i64 = null,
+};
+
+pub const RouteCredentialError = auth_runtime.CredentialPreparationError || error{ProviderCredentialUnavailable};
+
+/// A credential a turn would send as it is.
+pub const CredentialInUse = struct {
+    source: ?types.CredentialSource,
+    token: []const u8,
+    refresh_after_ms: ?i64,
+};
+
+/// The credential for a child's route. ACP gives its main agent's rule
+/// (`server.prepareChildCredentialForRoute`), so a libfx child sends the host
+/// marker on a route its host manages and the host's key on Gateway.
+pub const RouteCredential = struct {
+    context: *anyopaque,
+    /// `copy` is the parent's credential as the child holds it, the one it
+    /// sends unless its route needs another; null keeps it. A value is the
+    /// caller's, allocated with `alloc`. A sign-in refresh goes through
+    /// `transport`, which the child's cancel stops.
+    /// `error.ProviderCredentialUnavailable` means the route has no credential.
+    prepare_fn: *const fn (
+        context: *anyopaque,
+        alloc: Allocator,
+        transport: oauth_transport.Provider,
+        provider: model_provider.ProviderId,
+        copy: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential,
 };
 
 const Context = struct {
@@ -263,22 +294,34 @@ pub fn run(
     routed_config.tool_context.agent_stream_provider = provider.agent_stream_or_unavailable();
     routed_config.tool_context.permission_reviewer_provider = provider.permission_reviewer;
     routed_config.tool_context.auto_classifier = auto_classifier.Classifier.disabled();
-    if (model_provider.hostManagesRoute(admission.provider, config.host_manages_provider_routes)) {
-        // The host adds the credential at its fetch edge, so the child reads no login of its own.
-        routed_config.tool_context.api_key = &.{};
-        routed_config.tool_context.gateway_team = null;
-        routed_config.tool_context.credential_source = .host_managed;
-        routed_config.tool_context.account_id = null;
+    // The child's cancel ends its refresh before the refresh sends.
+    var transport: oauth_transport.Cancellable = .{
+        .inner = config.tool_context.oauth_transport,
+        .cancel_flag = cancel,
+        .cancel_until_sent = true,
+    };
+    if (config.route_credential) |rule| {
+        const copy: CredentialInUse = .{
+            .source = config.tool_context.credential_source,
+            .token = config.tool_context.api_key,
+            .refresh_after_ms = config.credential_refresh_after_ms,
+        };
+        routed_credential = rule.prepare_fn(rule.context, turn.alloc, transport.provider(), admission.provider, copy) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return error.Cancelled,
+            error.ProviderCredentialUnavailable => {
+                turn.setFailureDiagnostic("model_credential_missing", admission.model);
+                return error.ProviderFailed;
+            },
+            else => {
+                turn.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
+                return error.ProviderFailed;
+            },
+        };
     } else if (admission.provider == .configured or !model_provider.authorizesCredential(
         admission.provider,
         config.tool_context.credential_source,
     )) {
-        // The child's cancel ends its refresh before the refresh sends.
-        var transport: oauth_transport.Cancellable = .{
-            .inner = config.tool_context.oauth_transport,
-            .cancel_flag = cancel,
-            .cancel_until_sent = true,
-        };
         routed_credential = auth_runtime.prepareCredential(
             turn.alloc,
             transport.provider(),
@@ -291,10 +334,12 @@ pub fn run(
             turn.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
             return error.ProviderFailed;
         };
-        const credential = if (routed_credential) |*value| value else {
+        if (routed_credential == null) {
             turn.setFailureDiagnostic("model_credential_missing", admission.model);
             return error.ProviderFailed;
-        };
+        }
+    }
+    if (routed_credential) |*credential| {
         routed_config.tool_context.api_key = credential.token;
         routed_config.tool_context.gateway_team = credential.gatewayTeam();
         routed_config.tool_context.credential_source = credential.source;
@@ -1750,6 +1795,10 @@ const RoutedChildForTest = struct {
     requests: usize = 0,
     transport_calls: usize = 0,
     store_calls: usize = 0,
+    /// Why the run failed, when it did.
+    failure: ?types.ModelFailureDiagnostic = null,
+    rule_calls: usize = 0,
+    rule_saw_raw_transport: bool = false,
 
     fn secret(self: *const RoutedChildForTest) []const u8 {
         return self.secret_buf[0..self.secret_len];
@@ -1806,11 +1855,71 @@ const RoutedChildForTest = struct {
     }
 
     fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+
+    const configured_provider = @import("../config/configured_provider.zig");
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local-llama",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+
+    fn configuredBundle(raw: ?*anyopaque, _: *const configured_provider.Definition) provider_set.Bundle {
+        return .{ .agent_stream = .{ .context = raw, .stream_fn = stream } };
+    }
 };
 
-/// Runs one child turn on `provider` whose parent holds a Gateway key, with a
-/// stored Grok and Codex login in HOME that `prepareCredential` would read.
-fn runRoutedChildForTest(provider: model_provider.ProviderId, model: []const u8, host_manages_provider_routes: bool) !RoutedChildForTest {
+/// One routed child's turn: its route and the parent it runs under.
+const RoutedChildCase = struct {
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    /// A libfx parent on a route its host manages holds the host marker
+    /// instead of a Gateway key.
+    parent_holds_host_marker: bool = false,
+    /// Gives the child a libfx host's route rule, as ACP's does; without it,
+    /// the child takes the CLI's.
+    host_rule: bool = false,
+    /// The Gateway key the libfx host hands fx, if any.
+    host_gateway_key: ?[]const u8 = "host-gateway-key",
+};
+
+/// A libfx host's rule for a child's route, in the shape of ACP's
+/// `server.prepareChildCredentialForRoute`: the host marker on a route the
+/// host manages, the child's copy when it is ready for the route, and the
+/// host's Gateway key on Gateway.
+const HostRouteRuleForTest = struct {
+    gateway_key: ?[]const u8,
+    /// The transport the parent's tool context holds, which the rule must not get raw.
+    raw_transport: *anyopaque,
+    calls: usize = 0,
+    raw_transport_seen: bool = false,
+
+    fn rule(self: *HostRouteRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        alloc: Allocator,
+        transport: oauth_transport.Provider,
+        provider: model_provider.ProviderId,
+        copy: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *HostRouteRuleForTest = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        if (transport.context == self.raw_transport) self.raw_transport_seen = true;
+        if (model_provider.hostManagesRoute(provider, true)) return .{ .token = &.{}, .source = .host_managed };
+        if (model_provider.authorizesCredential(provider, copy.source) and copy.token.len > 0) return null;
+        const key = self.gateway_key orelse return error.ProviderCredentialUnavailable;
+        return .{ .token = try alloc.dupe(u8, key), .source = .ai_gateway_api_key };
+    }
+};
+
+/// Runs one child turn as `case` says, with a stored Grok and Codex login in
+/// HOME that `prepareCredential` would read.
+fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
+    const provider = case.provider;
+    const model = case.model;
     const profile_paths = @import("../shared/profile_paths.zig");
     const stored_login_testing = @import("../auth/stored_login_testing.zig");
     const alloc = std.testing.allocator;
@@ -1868,6 +1977,12 @@ fn runRoutedChildForTest(provider: model_provider.ProviderId, model: []const u8,
     const fake_stream: @import("../gateway/provider_set.zig").Bundle = .{
         .agent_stream = .{ .context = &observed, .stream_fn = RoutedChildForTest.stream },
     };
+    const parent_key: []const u8 = if (case.parent_holds_host_marker) "" else "gateway-key";
+    const parent_source: types.CredentialSource = if (case.parent_holds_host_marker) .host_managed else .ai_gateway_api_key;
+    var host_rule: HostRouteRuleForTest = .{
+        .gateway_key = case.host_gateway_key,
+        .raw_transport = &observed,
+    };
     var cancel = std.atomic.Value(bool).init(false);
     var parent_cancel = std.atomic.Value(bool).init(false);
     const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
@@ -1881,10 +1996,10 @@ fn runRoutedChildForTest(provider: model_provider.ProviderId, model: []const u8,
             .max_read_file_lines = 400,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = 65536,
-            .api_key = "gateway-key",
+            .api_key = parent_key,
             .model = "parent-model",
-            .provider = .gateway,
-            .credential_source = .ai_gateway_api_key,
+            .provider = if (case.parent_holds_host_marker) .grok else .gateway,
+            .credential_source = parent_source,
             .gateway_retry_count = 1,
             .gateway_chat_url = "",
             .agent_step_limit = 8,
@@ -1908,11 +2023,19 @@ fn runRoutedChildForTest(provider: model_provider.ProviderId, model: []const u8,
                 .store_interactive_fn = RoutedChildForTest.storeInteractive,
             },
         },
-        .provider_set = .{ .gateway = fake_stream, .codex = fake_stream, .grok = fake_stream, .google = fake_stream },
+        .provider_set = .{
+            .gateway = fake_stream,
+            .codex = fake_stream,
+            .grok = fake_stream,
+            .google = fake_stream,
+            .definitions = &RoutedChildForTest.definitions,
+            .configured_fn = RoutedChildForTest.configuredBundle,
+            .configured_context = &observed,
+        },
         .system_prompt = "",
         .context_registry = registry,
         .context_enabled = false,
-        .host_manages_provider_routes = host_manages_provider_routes,
+        .route_credential = if (case.host_rule) host_rule.rule() else null,
     };
     const message: domain.QueuedMessage = .{
         .id = @constCast("routed-message"),
@@ -1920,32 +2043,69 @@ fn runRoutedChildForTest(provider: model_provider.ProviderId, model: []const u8,
         .content = @constCast("hello"),
         .created_at_ms = 0,
     };
-    const outcome = try run(config, &turn, message, admission, &cancel);
+    const outcome = run(config, &turn, message, admission, &cancel) catch |err| {
+        if (err != error.ProviderFailed) return err;
+        observed.failure = turn.failureDiagnostic();
+        return observed;
+    };
     try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
+    observed.rule_calls = host_rule.calls;
+    observed.rule_saw_raw_transport = host_rule.raw_transport_seen;
     return observed;
 }
 
-test "a child on a Grok or Codex route the host manages sends the host-managed credential and reads no login" {
+test "a child on a route the host manages sends the host-managed credential and reads no login" {
     for ([_]struct { provider: model_provider.ProviderId, model: []const u8 }{
         .{ .provider = .grok, .model = "grok-4.5" },
         .{ .provider = .codex, .model = "gpt-5.4-mini" },
+        .{ .provider = .google, .model = "gemini-3-pro" },
+        .{ .provider = model_provider.parse("local-llama").?, .model = "llama" },
     }) |case| {
-        const observed = try runRoutedChildForTest(case.provider, case.model, true);
+        const observed = try runRoutedChildForTest(.{ .provider = case.provider, .model = case.model, .host_rule = true });
         try std.testing.expectEqual(@as(usize, 1), observed.requests);
         try std.testing.expectEqual(types.CredentialSource.host_managed, observed.source.?);
         try std.testing.expectEqualStrings("", observed.secret());
         try std.testing.expectEqual(@as(usize, 0), observed.transport_calls);
         try std.testing.expectEqual(@as(usize, 0), observed.store_calls);
+        try std.testing.expectEqual(@as(usize, 1), observed.rule_calls);
     }
 }
 
 test "a child's Gateway route in a host-managed host and its Grok route elsewhere keep their own credentials" {
-    const gateway = try runRoutedChildForTest(.gateway, "parent-model", true);
+    const gateway = try runRoutedChildForTest(.{ .provider = .gateway, .model = "parent-model", .host_rule = true });
     try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, gateway.source.?);
     try std.testing.expectEqualStrings("gateway-key", gateway.secret());
     try std.testing.expectEqual(@as(usize, 0), gateway.transport_calls);
 
-    const grok = try runRoutedChildForTest(.grok, "grok-4.5", false);
+    const grok = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5" });
     try std.testing.expectEqual(types.CredentialSource.grok_subscription, grok.source.?);
     try std.testing.expectEqualStrings("stored-access", grok.secret());
+}
+
+test "a Gateway child under a parent that holds the host marker sends the host's Gateway key" {
+    const gateway = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .parent_holds_host_marker = true,
+        .host_rule = true,
+    });
+    try std.testing.expectEqual(@as(usize, 1), gateway.requests);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, gateway.source.?);
+    try std.testing.expectEqualStrings("host-gateway-key", gateway.secret());
+    try std.testing.expectEqual(@as(usize, 0), gateway.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), gateway.store_calls);
+    // The rule's refresh goes through the child's cancel, not the parent's raw transport.
+    try std.testing.expect(!gateway.rule_saw_raw_transport);
+}
+
+test "a child whose route rule finds no credential fails as a missing credential and sends nothing" {
+    const gateway = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .parent_holds_host_marker = true,
+        .host_rule = true,
+        .host_gateway_key = null,
+    });
+    try std.testing.expectEqual(@as(usize, 0), gateway.requests);
+    try std.testing.expectEqualStrings("model_credential_missing: parent-model", gateway.failure.?.view());
 }

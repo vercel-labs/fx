@@ -9,18 +9,30 @@
 
 import { readFileSync } from "node:fs";
 
-// tmux's commands and their aliases, longest first, from the list that
-// scripts/check_boundaries.py reads too (scripts/tmux_commands.json).
-const TMUX_COMMANDS: string[] = (
-  JSON.parse(readFileSync(new URL("../../scripts/tmux_commands.json", import.meta.url), "utf8")).commands as string[]
-).toSorted((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
-
-// The first words of the commands with a dash: tmux also takes a unique
-// prefix of such a name, such as kill-ser.
-const COMMAND_HEADS = [...new Set(TMUX_COMMANDS.filter((name) => name.includes("-")).map((name) => name.split("-")[0]))];
+// tmux's commands and their aliases, longest first, and the parts of the
+// shell-text and argv patterns, from the file scripts/check_boundaries.py
+// reads too (scripts/tmux_commands.json), so the two scans catch the same
+// text (scripts/tmux_scan_cases.json, which both test suites run).
+const TMUX = JSON.parse(readFileSync(new URL("../../scripts/tmux_commands.json", import.meta.url), "utf8")) as {
+  commands: string[];
+  shell_text: { tmux: string; after: string; argv_next: string; command: string };
+};
+// Each name and alias, and each prefix tmux takes of a name with a dash that
+// keeps its first word and the dash, such as kill-ser, longest first.
+function prefixesAfterDash(name: string): string[] {
+  const dash = name.indexOf("-");
+  const prefixes: string[] = [];
+  if (dash < 0) return prefixes;
+  for (let end = dash + 1; end < name.length; end++) prefixes.push(name.slice(0, end));
+  return prefixes;
+}
+const TMUX_NAMES: string[] = [...new Set(TMUX.commands.flatMap((name) => [name, ...prefixesAfterDash(name)]))].toSorted(
+  (a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0),
+);
 
 // A command's whole name, or a prefix of one with a dash.
-const COMMAND = String.raw`(?:${TMUX_COMMANDS.join("|")}|(?:${COMMAND_HEADS.join("|")})-[a-z]*)(?=[^\w-]|$)`;
+// A function replacement keeps a "$" in the text as it is.
+const COMMAND = TMUX.shell_text.command.replace("{commands}", () => TMUX_NAMES.join("|"));
 
 // tmux as a quoted program, by name or by path, such as "/usr/bin/tmux".
 const PROGRAM = String.raw`["'\x60](?:[\w.-]*\/)*tmux["'\x60]`;
@@ -29,8 +41,9 @@ const PROGRAM = String.raw`["'\x60](?:[\w.-]*\/)*tmux["'\x60]`;
 const NOT_VERSION_ARGV = String.raw`(?!\s*["'\x60]-V["'\x60]\s*\])`;
 const NOT_VERSION_ARGS = String.raw`(?!\s*,\s*\[\s*["'\x60]-V["'\x60]\s*\])`;
 
-// A quoted word that is a tmux command or a tmux option, other than -V.
-const QUOTED_COMMAND = String.raw`["'\x60](?:-(?!V["'\x60])[A-Za-z0-9]|${COMMAND})`;
+// After a quoted tmux in an argv, a quoted tmux option other than -V or one
+// of its commands.
+const ARGV_NEXT = TMUX.shell_text.argv_next.replace("{command}", () => COMMAND).replaceAll("{quote}", () => String.raw`["'\x60]`);
 
 // The scan finds tmux wherever it starts as a word, whatever comes before it,
 // so a wrapper such as env, nohup, timeout, or a VAR=value prefix needs no
@@ -42,12 +55,12 @@ const PATTERNS = [
   new RegExp(String.raw`\[\s*${PROGRAM}\s*(?:\]|,${NOT_VERSION_ARGV})`, "g"),
   // tmux as any word of an argv before a tmux command or option, such as
   // ["env", "-u", "TMUX", "tmux", "kill-server"].
-  new RegExp(String.raw`${PROGRAM}\s*,\s*${QUOTED_COMMAND}`, "g"),
+  new RegExp(`${PROGRAM}${ARGV_NEXT}`, "g"),
   // tmux in a shell command's text, by name or path, before an option other
-  // than -V, alone or in a cluster, or one of its commands, such as
-  // "tmux -2 ls", "tmux -Ldefault ls", "env -u TMUX tmux kill-server", or
-  // "TMUX_TMPDIR=/tmp/x tmux kill-server".
-  new RegExp(String.raw`(?<![\w.-])(?:[\w.-]*\/)*tmux[ \t]+(?:-(?!V\b)[A-Za-z0-9]|${COMMAND})`, "gm"),
+  // than -V, alone or in a cluster, one of its commands, or a shell
+  // variable, such as "tmux -2 ls", "tmux -Ldefault ls", "env -u TMUX tmux
+  // kill-server", or "TMUX_TMPDIR=/tmp/x tmux kill-server".
+  new RegExp(TMUX.shell_text.tmux + TMUX.shell_text.after.replace("{command}", () => COMMAND), "gm"),
 ];
 
 // A line that starts a comment, in TypeScript or in a shell script.

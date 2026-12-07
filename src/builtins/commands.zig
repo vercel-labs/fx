@@ -67,10 +67,15 @@ const logout_providers = inCatalogOrder(&.{
     .{ .usage = "grok", .description = "Grok subscription" },
 });
 
+/// The most sessions one page of `fx sessions` returns. Its help, its parser,
+/// and the session store's page check read it from here.
+pub const sessions_limit_max = 100;
+const sessions_limit_flag = std.fmt.comptimePrint("--limit <1-{d}>", .{sessions_limit_max});
+
 const sessions_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--live", .description = "List only the sessions an fx process has open now, with their subagents" },
     .{ .flag = "--all", .description = "List saved sessions across every workspace in this profile" },
-    .{ .flag = "--limit <1-100>", .description = "Set the maximum sessions returned per page" },
+    .{ .flag = sessions_limit_flag, .description = "Set the maximum sessions returned per page" },
     .{ .flag = "--cursor <cursor>", .description = "Continue from a prior sessions result" },
     json_option,
 };
@@ -507,7 +512,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .sessions,
         .token = "sessions",
-        .usage = "sessions [ls] [--all] [--limit <1-100>] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]",
+        .usage = "sessions [ls] [--all] [" ++ sessions_limit_flag ++ "] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]",
         .summary = "List saved sessions for the current workspace",
         .subcommands = &sessions_subcommands,
         .options = &sessions_option_docs,
