@@ -528,18 +528,39 @@ def keyword_items(call: ast.Call) -> list[tuple[str | None, ast.AST]]:
     return items
 
 
+UNKNOWN = object()
+
+
+def last_keyword(call: ast.Call, name: str) -> object:
+    """The value the keyword `name` takes in `call`. Python keeps the last
+    entry, so in `**{"mode": "rb", "mode": "r"}` it is the second. An entry
+    with no written name after it, such as `**options`, can replace it, and
+    then the value is UNKNOWN; so is a call with no entry of that name but
+    one with no written name. None when no entry can give it."""
+    value: object = None
+    for item_name, item in keyword_items(call):
+        if item_name == name:
+            value = item
+        elif item_name is None:
+            value = UNKNOWN
+    return value
+
+
 def split_separator(call: ast.Call) -> object:
     """The separator a `.split(...)` call gives, its first argument or its
     `sep=` keyword, also in a dict written after `**`, when it is written as
-    a constant; else None."""
-    written = call.args[0] if call.args else next((value for name, value in keyword_items(call) if name == "sep"), None)
+    a constant; UNKNOWN when a `**` can set it; else None."""
+    written = call.args[0] if call.args else last_keyword(call, "sep")
+    if written is UNKNOWN:
+        return UNKNOWN
     return written.value if isinstance(written, ast.Constant) else None
 
 
 def open_mode(call: ast.Call, at: int) -> str | None:
     """The mode a call to an open function gives, from its argument at `at`
-    or its `mode=` keyword, when it is written as a string."""
-    written = call.args[at] if len(call.args) > at else next((value for name, value in keyword_items(call) if name == "mode"), None)
+    or its `mode=` keyword, when it is written as a string. None when it is
+    not written, or when a `**` can set it, which the caller counts as text."""
+    written = call.args[at] if len(call.args) > at else last_keyword(call, "mode")
     return written.value if isinstance(written, ast.Constant) and isinstance(written.value, str) else None
 
 
@@ -576,7 +597,7 @@ def zig_text_reads(source: bytes, shown: str) -> list[str]:
                 if mode is None or not set(mode) & set("bwax"):
                     found.add((node.lineno, "open"))
             elif isinstance(call, ast.Attribute) and zig_code(call.value, text_names, facts_names, map_names):
-                if name == "splitlines" or (name == "split" and split_separator(node) == "\n"):
+                if name == "splitlines" or (name == "split" and split_separator(node) in ("\n", UNKNOWN)):
                     found.add((node.lineno, name))
     return [f"{shown}:{line}: {call}" for line, call in sorted(found)]
 
@@ -706,6 +727,32 @@ class ZigTextTests(unittest.TestCase):
             """
         ).encode()
         self.assertEqual(["s.py:4: open", "s.py:6: split"], zig_text_reads(source, "s.py"))
+
+    def test_a_later_double_star_entry_decides_the_mode_or_separator(self) -> None:
+        # The #4915 gate: the check took the first `mode` or `sep` in a dict
+        # written after `**`, but Python keeps the last one, and a later
+        # `**other` can replace it, so these opened text or cut lines unseen.
+        source = textwrap.dedent(
+            """
+            def f(src, other, o):
+                for path in src.rglob("*.zig"):
+                    open(path, **{"mode": "rb", **other}).read()
+                    open(path, **{"mode": "rb", "mode": "r"}).read()
+                    path.open(**{"mode": "rb", **o})
+                    open(file=path, **{"mode": "wb", **o})
+                    open(path, **{"mode": "r", "mode": "rb"}).read()
+                    open(path, **{**o, "mode": "rb"}).read()
+                    open(path, **o, mode="rb").read()
+                zig_text.read(src).split(**{"sep": " ", "sep": "\\n"})
+                zig_text.read(src).split(**{**{"sep": "\\n"}})
+                zig_text.read(src).split(**{"sep": "\\n", "sep": " "})
+                zig_text.read(src).split(**{**o, "sep": " "})
+            """
+        ).encode()
+        self.assertEqual(
+            ["d.py:4: open", "d.py:5: open", "d.py:6: open", "d.py:7: open", "d.py:11: split", "d.py:12: split"],
+            zig_text_reads(source, "d.py"),
+        )
 
     def test_the_check_finds_zig_text_read_with_its_path_by_keyword(self) -> None:
         # The deep review of #4831: `.text(path)` counted as Zig text only
