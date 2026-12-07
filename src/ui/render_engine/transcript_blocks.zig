@@ -119,6 +119,10 @@ pub const ToolDetailRecord = struct {
     mcp_tool: ?[]u8 = null,
     failure_reason: ?[]u8 = null,
     command_session_id: ?[]u8 = null,
+    /// The words a live call's row reads if a cancel stops it
+    /// (`ToolLifecycleEvent.authoritative_started.cancelled_summary`). Null
+    /// for a call that has not started or a restored row.
+    cancelled_summary: ?[]u8 = null,
     stopped_question: bool = false,
     toolbox_opened_skill: bool = false,
     invalid_field_count: u16 = 0,
@@ -148,6 +152,7 @@ pub const ToolDetailRecord = struct {
         types.freeOpenedRecord(alloc, self.opened_record);
         if (self.failure_reason) |value| alloc.free(value);
         if (self.command_session_id) |value| alloc.free(value);
+        if (self.cancelled_summary) |value| alloc.free(value);
         self.* = undefined;
     }
 };
