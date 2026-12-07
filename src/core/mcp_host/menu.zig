@@ -554,6 +554,7 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
         needs += 1;
     }
     if (needs == 1) {
+        // `w` writes into the fixed `buf`: a full buffer only cuts the line, and `whole` ends it at a whole character.
         writeSafe(&w, first.?.name);
         w.writeByte(' ') catch {};
         writeAttention(&w, first.?);
@@ -578,6 +579,7 @@ pub fn needsAttention(s: runtime.Status) bool {
 fn writeAttention(w: *std.Io.Writer, s: runtime.Status) void {
     var buf: [max_attention_bytes]u8 = undefined;
     var words: std.Io.Writer = .fixed(&buf);
+    // A name longer than `buf` only cuts the words; `whole` ends them at a whole character.
     words.print("{f}", .{status_words.attention(s).?}) catch {};
     writeSafe(w, whole(words.buffered()));
 }
