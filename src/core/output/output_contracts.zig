@@ -23,6 +23,7 @@ const session_list_text = @import("session_list_text.zig");
 const usage = @import("../../usage/usage.zig");
 const local_time = @import("../shared/local_time.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
@@ -4461,7 +4462,7 @@ fn displayGrantTarget(alloc: Allocator, workspace_root: []const u8, grant: types
     }
 
     if (std.Io.Dir.path.isAbsolute(grant.target_path)) {
-        return std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, grant.target_path) catch alloc.dupe(u8, grant.target_path);
+        return std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, grant.target_path);
     }
 
     return alloc.dupe(u8, grant.target_path);
@@ -5514,6 +5515,17 @@ test "permissions snapshot text draws escapes in rules and grants as text" {
         "[permissions] mode=auto\n[permissions] configured rules:\n - allow mcp_\\u{009b}x -> src/\\x1b[2J*\n[permissions] session grants:\n - mcp_\\x1b[1mwrite -> src/\\x1b]0;t\\x07.zig\n - run_command -> /tmp/workspace::make \\u{009b}31m\\u{202e}x\n",
         text,
     );
+}
+
+fn checkGrantTargetAllocationFailures(alloc: Allocator) !void {
+    const grant: types.PermissionGrant = .{ .tool_name = @constCast("edit"), .target_path = @constCast("/tmp/workspace/src/main.zig"), .shell_epoch = 0 };
+    const shown = try displayGrantTarget(alloc, "/tmp/workspace", grant);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("src/main.zig", shown);
+}
+
+test "out of memory while showing a grant relative to the workspace is returned, never the absolute path" {
+    try testing_allocator.expectEachAllocationFailureReturned(checkGrantTargetAllocationFailures, .{});
 }
 
 test "model list explains public-only and rejected-credential catalogs" {

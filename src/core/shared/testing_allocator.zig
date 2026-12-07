@@ -94,6 +94,46 @@ pub const OneShotFailure = struct {
     }
 };
 
+/// Runs `check`, which takes an allocator first and then `extra_args`, once
+/// for each allocation it makes, with that one allocation refused, and
+/// expects `error.OutOfMemory` from each run. A run that succeeds after its
+/// allocation was refused swallowed the error, so this returns
+/// `error.SwallowedOutOfMemoryError`. `std.testing.checkAllAllocationFailures`
+/// runs first, for the leaks on each error path.
+pub fn expectEachAllocationFailureReturned(comptime check: anytype, extra_args: anytype) !void {
+    try std.testing.checkAllAllocationFailures(no_resize, check, extra_args);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: OneShotFailure = .{ .child = no_resize, .fail_index = fail_index };
+        if (@call(.auto, check, .{once.allocator()} ++ extra_args)) |_| {
+            if (once.induced) return error.SwallowedOutOfMemoryError;
+            return;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+}
+
+fn copyOrFallBack(gpa: std.mem.Allocator, text: []const u8) !void {
+    const first = gpa.dupe(u8, text) catch null;
+    defer if (first) |copy| gpa.free(copy);
+    const second = try gpa.dupe(u8, text);
+    gpa.free(second);
+}
+
+fn copyTwice(gpa: std.mem.Allocator, text: []const u8) !void {
+    const first = try gpa.dupe(u8, text);
+    defer gpa.free(first);
+    const second = try gpa.dupe(u8, text);
+    gpa.free(second);
+}
+
+test "expectEachAllocationFailureReturned finds an out of memory that a later allocation would hide" {
+    try expectEachAllocationFailureReturned(copyTwice, .{"text"});
+    try std.testing.expectError(
+        error.SwallowedOutOfMemoryError,
+        expectEachAllocationFailureReturned(copyOrFallBack, .{"text"}),
+    );
+}
+
 test "OneShotFailure refuses its one allocation and forwards the rest" {
     var once: OneShotFailure = .{ .child = std.testing.allocator, .fail_index = 1 };
     const a = once.allocator();
