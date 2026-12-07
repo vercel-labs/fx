@@ -6200,6 +6200,27 @@ describe("cli: fx ask --resume works in the session's folder", () => {
     TIMEOUT,
   );
 
+  test(
+    "a session moved out of its removed folder still lists that folder as its origin (D113)",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          await ask(other, ["--resume", created.session_id, "Go on."]);
+          type Listed = { id: string; workspace_root: string; origin_workspace_root: string };
+          const listed = JSON.parse((await fx(other, ["sessions", "--all", "--json"])).stdout) as { sessions: Listed[] };
+          expect(listed.sessions.map((session) => [session.id, session.workspace_root, session.origin_workspace_root])).toEqual([
+            [created.session_id, other, first],
+          ]);
+          const last = JSON.parse((await fx(other, ["session", "last", "--json"])).stdout) as Listed;
+          expect([last.id, last.workspace_root, last.origin_workspace_root]).toEqual([created.session_id, other, first]);
+        },
+        [replyText("started"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
   /// `fx ask --json --full-access` with `args`, started in `folder` after
   /// another process removed it: the shell keeps its folder, gone.
   async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
