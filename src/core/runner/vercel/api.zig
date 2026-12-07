@@ -1235,13 +1235,17 @@ fn refusedOnly(err: ParseError) !void {
     };
 }
 
+/// The most bytes of an input that `fuzzSetupReply` reads. A saved input past it
+/// reads as empty.
+const vercel_setup_reply_buffer_bytes = transport.max_response_bytes + 1;
+
 /// The first byte picks the parser (A user, B teams page, C projects page,
 /// D project, E team, by the byte's value mod 5). The rest is the reply.
 fn fuzzSetupReply(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, transport.max_response_bytes + 1);
+    const raw = try arena.alloc(u8, vercel_setup_reply_buffer_bytes);
     const len = smith.slice(raw);
     if (len == 0) return;
     const body = raw[1..len];
@@ -1290,6 +1294,6 @@ test "a setup API reply parses or is refused, and a parsed id is non-empty and b
     });
 }
 
-test "every saved input of the vercel_setup_reply fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_setup_reply);
+test "every saved input of the vercel_setup_reply fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_setup_reply, vercel_setup_reply_buffer_bytes);
 }

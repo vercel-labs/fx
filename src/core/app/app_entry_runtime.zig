@@ -705,6 +705,9 @@ fn terminalWriteMessage(err: anyerror) ?[]const u8 {
         // `terminal_diff.recoverPartialFrame`: fx could not follow what a
         // busy terminal took of a frame.
         error.TerminalCutShadowLost => "a busy terminal took part of a frame that fx could not follow, so fx stopped",
+        // `frame_surface.FrameSurface.feedAnsiBand`: a row fx drew held bytes
+        // its own terminal engine could not read.
+        error.AnsiBandUnreadable => "a row fx drew held bytes that fx could not read back, so fx stopped",
         else => null,
     };
 }
@@ -2054,6 +2057,16 @@ test "app entry says fx could not follow what a busy terminal took" {
 
     try std.testing.expectError(error.TerminalCutShadowLost, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: a busy terminal took part of a frame that fx could not follow, so fx stopped\n", capture.stderr.written());
+}
+
+test "app entry says fx could not read back a row it drew, not that it ran out of memory" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.AnsiBandUnreadable;
+
+    try std.testing.expectError(error.AnsiBandUnreadable, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: a row fx drew held bytes that fx could not read back, so fx stopped\n", capture.stderr.written());
 }
 
 test "app entry preserves run errors when fatal formatting fails" {
