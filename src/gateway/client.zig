@@ -377,8 +377,9 @@ pub fn fetchUsageGet(
 /// The same GET as `fetchUsageGet`, through a host transport instead of
 /// fx's own HTTP client: the JS host in WebAssembly, which cannot open
 /// sockets. Pulses `cooperative_pulse` while the host has nothing ready.
-/// Redirects are the host's: `fetch` follows them and drops `authorization`
-/// when one leaves the origin.
+/// Redirects are refused here too: the JS host sends the GET with
+/// `redirect: "manual"` and reports a redirect as its 3xx or as status 0,
+/// never as the answer (`sdk/wasm-runtime.js` `streamOpen`).
 pub fn fetchUsageGetThroughHost(
     alloc: std.mem.Allocator,
     transport: host_stream_provider.Transport,

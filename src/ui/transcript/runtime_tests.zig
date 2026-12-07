@@ -148,6 +148,7 @@ fn installStableAnchorWithOriginForTest(
     try target_cache.appendSlice(alloc, flow);
     var transition = transcript_runtime.TranscriptTransition{
         .history_settle_pending = false,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
@@ -14277,60 +14278,76 @@ test "active tool cancellation is presented immediately without closing lifecycl
     try std.testing.expectEqual(@as(usize, 1), runtime.activeToolActivityCount());
 }
 
-test "late successful settlement preserves its result and one turn cancellation" {
+test "a row the cancel key showed cancelled names its call and never changes" {
     const alloc = std.testing.allocator;
-    for ([_]bool{ false, true }) |finish_before_terminal| {
-        var runtime = lifecycleTestRuntime();
-        defer runtime.deinit(alloc);
+    const Late = enum { cancelled, completed, failed, none };
+    for ([_]Late{ .cancelled, .completed, .failed, .none }) |late| {
+        for ([_]bool{ false, true }) |finish_before_terminal| {
+            var runtime = lifecycleTestRuntime();
+            defer runtime.deinit(alloc);
 
-        const id = lifecycleId(1, "late-success");
-        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
-            .id = id,
-            .reconciles_provisional_call_id = null,
-            .tool_name = "read_file",
-            .activity_kind = .read,
-        } });
-
-        try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
-        if (finish_before_terminal) {
-            _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
-                .turn_id = id.turn_id,
-                .outcome = .interrupted,
+            const id = lifecycleId(1, "hold");
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"./hold.sh\"}}",
+                .cancelled_summary = "Cancelled ./hold.sh",
             } });
-        }
-        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
-            .id = id,
-            .outcome = .{ .kind = .completed, .summary = "Read the file" },
-            .result = "late result",
-        } });
-        if (!finish_before_terminal) {
-            _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
-                .turn_id = id.turn_id,
-                .outcome = .interrupted,
-            } });
-        }
+            try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+            const entry_id = runtime.toolActivityRecord(id).?.entry_id;
+            const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+            defer alloc.free(shown);
+            try std.testing.expect(std.mem.find(u8, shown, "Cancelled ./hold.sh") != null);
+            const entry_count = runtime.notebook.entries.items.len;
 
-        var rendered = try runtime.prepareTranscriptSource(alloc, null);
-        defer rendered.deinit(alloc);
-        try std.testing.expectEqual(
-            @as(usize, 1),
-            std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
-        );
-        try std.testing.expectEqual(
-            @as(usize, 1),
-            std.mem.count(u8, rendered.bytes, "Read the file"),
-        );
-        try std.testing.expectEqual(
-            RawEntryClass.turn_cancellation,
-            runtime.notebook.entries.last().?.raw_bytes.class,
-        );
-        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?;
-        try std.testing.expectEqualStrings("late result", detail.result.?);
-        try std.testing.expectEqual(types.ToolOutcomeKind.completed, detail.outcome.?);
+            if (finish_before_terminal) {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = id.turn_id, .outcome = .interrupted } });
+            }
+            switch (late) {
+                .cancelled => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .cancelled, .summary = "Cancelled ./hold.sh" },
+                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 143 }, .output_handle = "hold-output" },
+                } }),
+                .completed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .completed, .summary = "Ran ./hold.sh" },
+                    .result = "exit_code=0\n",
+                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+                } }),
+                .failed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .failed, .summary = "./hold.sh failed" },
+                } }),
+                .none => {},
+            }
+            if (!finish_before_terminal) {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = id.turn_id, .outcome = .interrupted } });
+            }
+
+            errdefer std.debug.print("late={s} finish_first={}\n", .{ @tagName(late), finish_before_terminal });
+            try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+            try std.testing.expectEqual(entry_count, runtime.notebook.entries.items.len);
+            const detail = runtime.toolDetailForEntry(entry_id).?;
+            try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+            try std.testing.expectEqual(@as(usize, 0), runtime.activeToolActivityCount());
+            // Ctrl+O still opens the output the call's own end stored.
+            if (late == .cancelled) try std.testing.expectEqualStrings("hold-output", detail.result_handle.?);
+            if (late == .completed) try std.testing.expect(detail.result == null);
+        }
     }
 }
 
-test "post-cancel sibling settlement preserves one turn cancellation" {
+fn rawEntryBytesForTest(runtime: *const TranscriptRuntime, entry_id: u32) []const u8 {
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return entry.raw_bytes.bytes;
+    }
+    unreachable;
+}
+
+test "post-cancel sibling settlement keeps the cancelled row and closes the sibling once" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |sibling_reports_terminal| {
         var runtime = lifecycleTestRuntime();
@@ -14367,20 +14384,23 @@ test "post-cancel sibling settlement preserves one turn cancellation" {
             .outcome = .interrupted,
         } });
 
+        // The first row keeps the cancelled end it showed; the sibling,
+        // started after the cancel, shows its own cancelled end.
         var rendered = try runtime.prepareTranscriptSource(alloc, null);
         defer rendered.deinit(alloc);
         try std.testing.expectEqual(
-            @as(usize, 1),
+            @as(usize, 2),
             std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
         );
         try std.testing.expectEqual(
-            @as(usize, 1),
+            @as(usize, 0),
             std.mem.count(u8, rendered.bytes, "Read first"),
         );
+        try std.testing.expect(runtime.notebook.entries.last().?.raw_bytes.class != RawEntryClass.turn_cancellation);
     }
 }
 
-test "late zero-output command settlement reserves distinct presentation entries" {
+test "late zero-output command settlement adds no entry under its cancelled row" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |finish_before_terminal| {
         var runtime = lifecycleTestRuntime();
@@ -14423,19 +14443,13 @@ test "late zero-output command settlement reserves distinct presentation entries
             std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
         );
         try std.testing.expectEqual(
-            @as(usize, 1),
-            std.mem.count(u8, rendered.bytes, "Ran \x1b[38;5;245m\x1b[38;5;252mtrue\x1b[39m"),
+            @as(usize, 0),
+            std.mem.count(u8, rendered.bytes, "Ran "),
         );
         const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?;
-        try std.testing.expectEqual(types.ToolOutcomeKind.completed, detail.outcome.?);
-        try std.testing.expectEqual(
-            types.CommandProcessPresentation{ .exit_code = 0 },
-            detail.command_process_presentation.?,
-        );
-        try std.testing.expectEqual(
-            RawEntryClass.command_output,
-            runtime.rawEntryClass(detail.command_output_entry_id.?).?,
-        );
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+        try std.testing.expect(detail.command_process_presentation == null);
+        try std.testing.expect(detail.command_output_entry_id == null);
         for (runtime.notebook.entries.items, 0..) |entry, entry_index| {
             for (runtime.notebook.entries.items[entry_index + 1 ..]) |other| {
                 try std.testing.expect(entry.id() != other.id());
@@ -14471,11 +14485,8 @@ fn checkLateZeroOutputCommandCancellationAllocationFailuresImpl(alloc: Allocator
     } });
 
     const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(id).?.entry_id).?;
-    try std.testing.expectEqual(types.ToolOutcomeKind.completed, detail.outcome.?);
-    try std.testing.expectEqual(
-        RawEntryClass.command_output,
-        runtime.rawEntryClass(detail.command_output_entry_id.?).?,
-    );
+    try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, detail.outcome.?);
+    try std.testing.expect(detail.command_output_entry_id == null);
     var rendered = try runtime.prepareTranscriptSource(alloc, null);
     defer rendered.deinit(alloc);
     try std.testing.expectEqual(
@@ -15696,6 +15707,58 @@ test "recovered frame that leaves history behind the viewport flags the debt" {
     try std.testing.expect(anchor.history_catchup_pending);
 }
 
+test "a rewrite over a recovery whose scrollback reached its view owes the rows the view passes" {
+    // A cut took every row its frame planned, so the receipt's scrollback is
+    // at its view and it owes nothing. The reply then rewrites its last row
+    // (its paragraph was still growing) and lands four more: the source is
+    // not the receipt's flow with rows added, so the frame rebases its
+    // projection, and the view moves past four rows no scroll wrote. They
+    // are fx's rows, so the stable anchor owes them
+    // (`tests/tla/flow_ledger/FlowLedger.tla` mutant_rebase_drops_passed).
+    const alloc = std.testing.allocator;
+    const receipt_flow = "row-00\nrow-01\nrow-02\nrow-03\n" ++
+        "row-04\nrow-05\nrow-06\nrow-07\n" ++
+        "row-08\nrow-09\nrow-10\nrow-11 grow";
+    for ([_]bool{ false, true }) |tracks| {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(20, 8, 4),
+            .owned_top_row = 1,
+            .transcript_commit_state = .{ .recovering = .{
+                .normal_buffer_recovery_pending = false,
+                .accepted_visual_offset = 8,
+                .accepted_history_visual_offset = 8,
+                .attempt_visual_offset = 8,
+                .attempt_total_visual_rows = 12,
+                .materialized_visual_offset = 8,
+                .materialized_visual_rows = 4,
+                .materialized_flow_len = receipt_flow.len,
+                .attempt_cols = 20,
+                .remaining_resize_reflow_rows = 0,
+                .remaining_semantic_rows = 0,
+                .remaining_semantic_progress_rows = 0,
+                .dropped_semantic_rows = 0,
+                .remaining_unplanned_scroll_rows = 0,
+                .projection_rebase_pending = false,
+                .tracks_semantic_progress = tracks,
+                .flow = try alloc.dupe(u8, receipt_flow),
+                .cursor_row = 4,
+                .cursor_col = 1,
+                .history_catchup_pending = false,
+                .history_behind_live_view = false,
+                .view_painted_past_progress = false,
+            } },
+        };
+        defer runtime.deinit(alloc);
+
+        try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+        const anchor = runtime.transcript_commit_state.stable;
+        errdefer std.debug.print("tracks={} anchor history={d} view={d} catchup={}\n", .{ tracks, anchor.history_visual_offset, anchor.visual_offset, anchor.history_catchup_pending });
+        try std.testing.expectEqual(@as(u32, 8), anchor.history_visual_offset);
+        try std.testing.expectEqual(@as(u32, 12), anchor.visual_offset);
+        try std.testing.expect(anchor.history_catchup_pending);
+    }
+}
+
 test "compatible growth after a recovered frame replays the rows it never wrote" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
@@ -16359,12 +16422,19 @@ test "recovery growth does not release rows past the finality floor" {
             .materialized_visual_rows = 4,
             .materialized_flow_len = attempt_flow.len,
             .attempt_cols = 20,
+            .remaining_resize_reflow_rows = 0,
+            .remaining_semantic_rows = 0,
+            .remaining_semantic_progress_rows = 0,
+            .dropped_semantic_rows = 0,
+            .remaining_unplanned_scroll_rows = 0,
+            .projection_rebase_pending = false,
             .tracks_semantic_progress = true,
             .flow = try alloc.dupe(u8, attempt_flow),
             .cursor_row = 4,
             .cursor_col = 1,
             .history_catchup_pending = false,
             .history_behind_live_view = false,
+            .view_painted_past_progress = false,
         } },
     };
     defer runtime.deinit(alloc);
@@ -16410,6 +16480,9 @@ fn installRetainedRowsReceiptForTest(
             .remaining_semantic_progress_rows = if (rebase_pending) 0 else 4,
             .attempt_cols = 20,
             .projection_rebase_pending = rebase_pending,
+            .remaining_resize_reflow_rows = 0,
+            .dropped_semantic_rows = 0,
+            .remaining_unplanned_scroll_rows = 0,
             .tracks_semantic_progress = !rebase_pending,
             .flow = try alloc.dupe(u8, rebase_retained_attempt_flow),
             .cursor_row = 4,
@@ -16418,6 +16491,7 @@ fn installRetainedRowsReceiptForTest(
             .normal_buffer_recovery_pending = rebase_pending,
             .history_catchup_pending = false,
             .history_behind_live_view = false,
+            .view_painted_past_progress = false,
         },
     };
 }

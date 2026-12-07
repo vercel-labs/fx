@@ -1533,7 +1533,7 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login vercel with stdin hung up and stdout captured prints no address and makes no request").
     try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
@@ -2163,8 +2163,8 @@ const BrowserOpenPrompt = struct {
         return initFromStdin(url, std.Io.File.stdin());
     }
 
-    /// A stdin that hung up ends the sign-in quietly before a browser can open
-    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    /// A stdin that hung up ends the sign-in before a browser can open (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts`
+    /// "fx login vercel with stdin hung up and stdout captured prints no address and makes no request", which asserts that no browser opens).
     fn initFromStdin(url: []const u8, stdin: std.Io.File) !BrowserOpenPrompt {
         if (terminal_hangup.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
         const stdin_is_tty = try stdin.isTty(io_mod.getIo());
@@ -3135,9 +3135,13 @@ test "a teams page keeps what the list says about access to each team, and its n
     try std.testing.expectEqual(@as(?i64, 1), try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":1.5}}", &teams));
 }
 
+/// The most bytes of an input that `fuzzParseTeamsPage` reads. A saved input past it
+/// reads as empty.
+const teams_page_buffer_bytes = 2048;
+
 fn fuzzParseTeamsPage(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [2048]u8 = undefined;
+    var buffer: [teams_page_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     var teams: std.ArrayList(Team) = .empty;
     defer freeTeams(alloc, &teams);
@@ -3165,8 +3169,8 @@ test "a teams page gives teams with valid names and a positive cursor, or an err
     });
 }
 
-test "every saved input of the teams_page fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").teams_page);
+test "every saved input of the teams_page fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").teams_page, teams_page_buffer_bytes);
 }
 
 fn check_parse_teams_allocation_failures(alloc: Allocator) !void {

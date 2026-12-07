@@ -988,7 +988,7 @@ fn fetchRows(run: *Run, range: [2]i64) error{Stop}![]const report.ModelRow {
         .bearer = job.bearer,
         .team = if (job.scope == .member) job.team else null,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     var rows = report.parseModelRows(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.parts.append(gpa, rows) catch {
         rows.deinit();
@@ -1009,7 +1009,7 @@ fn fetchCodex(run: *Run) error{Stop}!codex.Usage {
         .team = null,
         .account_id = job.account_id,
     });
-    defer dashboard.gpa.free(body);
+    defer secret.zeroAndFree(dashboard.gpa, body);
     const owned = codex.parse(dashboard.gpa, body, dashboard.host.now_fn(dashboard.host.ctx)) catch return run.fail(.{ .failed = .bad_response });
     run.codex_part = owned;
     var value = owned.usage;
@@ -1039,7 +1039,7 @@ fn fetchBreakdown(run: *Run) error{Stop}!codex.Breakdown {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = codex.parseBreakdown(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.breakdown_part = owned;
     return owned.breakdown;
@@ -1055,7 +1055,7 @@ fn fetchProfile(run: *Run) error{Stop}!codex.Profile {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = codex.parseProfile(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.profile_part = owned;
     return owned.profile;
@@ -1073,7 +1073,7 @@ fn fetchGrok(run: *Run) error{Stop}!grok.Usage {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = grok.parseBilling(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.grok_part = owned;
     var value = owned.usage;
@@ -1094,7 +1094,7 @@ fn fetchGrokSettings(run: *Run) error{Stop}!grok.Settings {
         .team = null,
         .account_id = job.account_id,
     });
-    defer gpa.free(body);
+    defer secret.zeroAndFree(gpa, body);
     const owned = grok.parseSettings(gpa, body) catch return run.fail(.{ .failed = .bad_response });
     run.settings_part = owned;
     return owned.settings;
@@ -1106,11 +1106,13 @@ fn fetchBudget(run: *Run) error{Stop}!?report.Budget {
     var path_buf: [256]u8 = undefined;
     const path = report.budgetPath(&path_buf, team, job.plan.day) catch return null;
     const body = try get(run, .{ .service = .vercel_api, .path = path, .bearer = job.bearer, .team = null });
-    defer run.dashboard.gpa.free(body);
+    defer secret.zeroAndFree(run.dashboard.gpa, body);
     return report.parseBudget(run.dashboard.gpa, body) catch run.fail(.{ .failed = .bad_response });
 }
 
 /// One GET; returns the body of a 200, or stops with the failure it maps to.
+/// The caller frees the body with `secret.zeroAndFree`: a 200 can be a
+/// proxy's error page that quotes the bearer.
 fn get(run: *Run, request: Request) error{Stop}![]u8 {
     const dashboard = run.dashboard;
     const response = dashboard.host.fetch_fn(dashboard.host.ctx, dashboard.gpa, request, &dashboard.cancel) catch |err| return run.fail(switch (err) {
@@ -1148,6 +1150,52 @@ test "a refused usage answer that quotes the key is wiped before it is freed" {
     try testing.expectError(error.Stop, get(&run, .{ .service = .gateway, .path = "/v1/report", .bearer = canary, .team = null }));
     try testing.expect(run.stop == .failed and run.stop.failed == .refused);
     try scan.expectWiped();
+}
+
+test "a 200 usage answer that quotes the key is wiped before it is freed, by every part's fetch" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-3406";
+    const Quoting = struct {
+        // A proxy's page, not JSON, so the parse stops before it copies the canary.
+        fn fetch(_: ?*anyopaque, alloc: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return .{ .status = 200, .body = try alloc.dupe(u8, "upstream refused token " ++ canary) };
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    var bearer = canary.*;
+    var team = "team_1".*;
+    var job: Job = undefined;
+    job.scope = .member;
+    job.bearer = &bearer;
+    job.team = &team;
+    job.account_id = null;
+    job.rejected = null;
+    job.plan = .{ .day = 20737, .finished = false, .budget = true };
+    job.started_ms = 20737 * std.time.ms_per_day;
+    const Fetch = enum { rows, codex, breakdown, profile, grok, grok_settings, budget };
+    for (std.enums.values(Fetch)) |part| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+        var dashboard = Dashboard.init(scan.allocator(), .{ .fetch_fn = Quoting.fetch, .now_fn = Quoting.now, .io_fn = Quoting.io, .home = "" });
+        var run: Run = .{ .dashboard = &dashboard, .job = &job };
+        defer run.deinit();
+        const stopped = switch (part) {
+            .rows => if (fetchRows(&run, .{ 20737, 20737 })) |_| false else |_| true,
+            .codex => if (fetchCodex(&run)) |_| false else |_| true,
+            .breakdown => if (fetchBreakdown(&run)) |_| false else |_| true,
+            .profile => if (fetchProfile(&run)) |_| false else |_| true,
+            .grok => if (fetchGrok(&run)) |_| false else |_| true,
+            .grok_settings => if (fetchGrokSettings(&run)) |_| false else |_| true,
+            .budget => if (fetchBudget(&run)) |_| false else |_| true,
+        };
+        try testing.expect(stopped and run.stop == .failed and run.stop.failed == .bad_response);
+        try scan.expectWiped();
+    }
 }
 
 fn statusFailure(status: u16) Failure {

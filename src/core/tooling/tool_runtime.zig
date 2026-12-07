@@ -1124,6 +1124,13 @@ pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_ca
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
+    // The agent's end stops the check's review and prompt; a call reads its
+    // own cancel (`runBridgeCall`). A review the agent set up holds the
+    // turn's cancel, which no request follows.
+    if (opening.cancel) |cancel| {
+        state.runtime.cancel_flag = cancel;
+        state.runtime.auto_classifier.provider_input.cancel_flag = cancel;
+    }
     return state.capability();
 }
 
@@ -1474,6 +1481,7 @@ const BridgeCallRow = struct {
             .tool_name = self.tool,
             .activity_kind = .mcp,
             .arguments_json = if (arguments_json.len <= max_argument_bytes) try execution_memory.redactToolArgumentsJson(arena, self.tool, arguments_json) else null,
+            .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.tool, .cancelled),
         } });
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
@@ -1849,6 +1857,38 @@ test "a bridge call's row ends, then keeps its shell call, tool, and outcome for
     var rowless_state = McpCallBridgeState{ .runtime = ok_runtime.context() };
     _ = try runBridgeCall(@ptrCast(&rowless_state), arena, "fx-mcp-call-10", "mcp_fs_read", secret_arguments, .{}, &cancel);
     try std.testing.expectEqual(@as(usize, 2), rows.saved.items.len);
+}
+
+test "a bridge call's row starts with the words its cancelled end writes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        arena: Allocator,
+        started: ?[]const u8 = null,
+        ended: ?[]const u8 = null,
+
+        fn push(raw: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .authoritative_started => |started| self.started = try self.arena.dupe(u8, started.cancelled_summary.?),
+                .terminal => |terminal| self.ended = try self.arena.dupe(u8, terminal.outcome.summary),
+                else => {},
+            }
+        }
+
+        fn save(_: *anyopaque, _: types.BridgeCallRecord) anyerror!void {}
+    };
+    var rows: Rows = .{ .arena = arena };
+    var marker: u8 = 0;
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&marker), .mcp_call_tool = McpFixture.callOk };
+    defer runtime.deinit(std.testing.allocator);
+    var ctx = runtime.context();
+    ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 4, .call_id = "shell-call-1" };
+    const row = BridgeCallRow.start(ctx, arena, "fx-mcp-call-7", "mcp_fs_read", "{}").?;
+    row.finish(arena, .cancelled);
+    try std.testing.expectEqualStrings(rows.ended.?, rows.started.?);
 }
 
 test "a bridge call's row gets its arguments masked by their JSON strings, so a host can still read them" {
