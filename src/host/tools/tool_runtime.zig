@@ -71,6 +71,7 @@ const sort_utils = @import("shared").sort_utils;
 const lexical_relevance = @import("shared").lexical_relevance;
 const mcp_tool_lookup = @import("../../libfx/mcp/mcp.zig").tool_lookup;
 const tool_presentation = @import("../../libfx/tools/tools.zig").tool_presentation;
+const tool_row_style = @import("tool_row_style.zig");
 const shell_impl = @import("../../tools/shell/shell.zig");
 const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
@@ -1417,13 +1418,13 @@ const BridgeCallRow = struct {
         } });
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
-            .text = try tool_presentation.formatToolActionValue(arena, tool_presentation.mcp_running_label, self.tool),
+            .text = try tool_row_style.formatToolActionValue(arena, tool_presentation.mcp_running_label, self.tool),
         } });
     }
 
     fn finish(self: BridgeCallRow, arena: Allocator, outcome: types.BridgeCallOutcome) void {
         const kind = outcome.toolOutcome();
-        const summary = tool_presentation.bridgeCallRowSummary(arena, self.tool, outcome) catch
+        const summary = tool_row_style.bridgeCallRowSummary(arena, self.tool, outcome) catch
             tool_presentation.bridgeCallRowLabel(outcome);
         self.publisher.push(.{ .terminal = .{ .id = self.id, .outcome = .{ .kind = kind, .summary = summary } } }) catch |err| {
             // The worker's turn end closes a row whose end was lost.

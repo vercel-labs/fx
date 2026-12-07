@@ -6,7 +6,6 @@ const call_permission = @import("../../permissions/permissions.zig").call_permis
 const managed_execution = @import("../../../core/execution/managed_execution.zig");
 const review_contract = @import("review_contract.zig");
 const types = @import("shared").types;
-const shared_theme = @import("shared").theme;
 const text_utils = @import("shared").text_utils;
 const tool_dispatch = @import("../../tools/tools.zig").tool_dispatch;
 const tool_args = @import("../../tools/tools.zig").tool_args;
@@ -104,11 +103,13 @@ pub const StreamedCall = struct {
     previous_label: ?[]const u8 = null,
 };
 
-/// A streamed call's row: its text, the tool and activity it shows, and the
-/// label it names, which the call's next streamed row keeps. The text is
-/// null while a toolbox call names nothing yet, and its row stays hidden.
+/// A streamed call's row: its text with no style and the words a front end
+/// styles, the tool and activity it shows, and the label it names, which the
+/// call's next streamed row keeps. The text and the words are null while a
+/// toolbox call names nothing yet, and its row stays hidden.
 pub const StreamedRow = struct {
     text: ?[]const u8,
+    words: ?types.ToolRowWords,
     tool_name: []const u8,
     activity_kind: types.ToolActivityKind,
     label: ?[]const u8,
@@ -124,12 +125,14 @@ pub fn provisionalRow(arena: Allocator, registry: tool_dispatch.Registry, call: 
     var observed_label = if (is_toolbox) null else call.label_value;
     var observed_kind = call.activity_kind;
     var shown_tool_name = call.tool_name;
+    var argument_words: ?types.ToolRowWords = null;
     const argument_label: ?[]const u8 = if (is_toolbox) resource: {
         const json = call.arguments_json orelse break :resource null;
         if (try toolboxBuiltinRunRow(arena, registry, json, buf)) |row| {
             observed_label = row.label_value;
             observed_kind = row.activity_kind;
             shown_tool_name = row.tool_name;
+            argument_words = row.words;
             break :resource row.label;
         }
         // While the arguments stream in they do not parse yet, but the
@@ -147,6 +150,7 @@ pub fn provisionalRow(arena: Allocator, registry: tool_dispatch.Registry, call: 
         const formatted = formatProvisionalProgressLabel(buf, presentation.action_label, encoded.bytes) catch break :resource null;
         observed_label = value;
         observed_kind = presentation.activity_kind;
+        argument_words = .{ .label = presentation.action_label, .value = encoded.bytes };
         break :resource formatted;
     } else null;
     // A subagent call's row names its subagent once its arguments hold
@@ -171,8 +175,11 @@ pub fn provisionalRow(arena: Allocator, registry: tool_dispatch.Registry, call: 
     else
         observed_label;
     const label = argument_label orelse try formatProvisionalProgressLabel(buf, call.action_label, shown_label);
+    const words: types.ToolRowWords = if (argument_label != null) argument_words.? else .{ .label = call.action_label, .value = shown_label };
+    const hidden = is_toolbox and argument_label == null;
     return .{
-        .text = if (is_toolbox and argument_label == null) null else label,
+        .text = if (hidden) null else label,
+        .words = if (hidden) null else words,
         .tool_name = shown_tool_name,
         .activity_kind = observed_kind,
         .label = observed_label,
@@ -318,6 +325,7 @@ pub const ProvisionalToolStatuses = struct {
             .progress = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
                 .text = label,
+                .words = row.words,
             },
         } } }) catch {};
     }
@@ -1035,8 +1043,10 @@ const BuiltinRunRow = struct {
     /// The tool it runs, which the row is for.
     tool_name: []const u8,
     activity_kind: types.ToolActivityKind,
-    /// The row's text, or null while the row stays hidden.
+    /// The row's text with no style, or null while the row stays hidden.
     label: ?[]const u8,
+    /// The row's words a front end styles, null with `label`.
+    words: ?types.ToolRowWords = null,
     /// What the row names, so it is not named again as more arguments
     /// arrive. Null while the row waits for the tool's target.
     label_value: ?[]const u8,
@@ -1091,20 +1101,32 @@ fn toolboxBuiltinRunRow(
         .tool_name = shown.name,
         .activity_kind = activity_kind,
         .label = try formatProvisionalProgressLabel(buf, action_label, encoded.bytes),
+        .words = .{ .label = action_label, .value = encoded.bytes },
         .label_value = value,
     };
 }
 
+/// A streaming row's text with no style: the bullet, the action label and,
+/// once the call names one, its value. A front end styles the same words,
+/// which the row's event carries (`types.ToolRowWords`); the engine reads
+/// no theme (plan row L18g-7).
 fn formatProvisionalProgressLabel(
     buf: []u8,
     action_label: []const u8,
     label_value: ?[]const u8,
 ) ![]const u8 {
     if (label_value) |value| {
-        return std.mem.print(buf, "● {s}\x1b[0m {s}{s}\x1b[0m", .{ action_label, shared_theme.current().tool_stdout_style, value });
+        if (buf.len < row_style_bytes) return error.NoSpaceLeft;
+        return std.mem.print(buf[0 .. buf.len - row_style_bytes], "● {s} {s}", .{ action_label, value });
     }
-    return std.mem.print(buf, "● {s}\x1b[0m", .{action_label});
+    return std.mem.print(buf, "● {s}", .{action_label});
 }
+
+/// The bytes fx's terminals add when they style a streaming row that names a
+/// value: a reset after the label, the value's color, and a reset after the
+/// value (19 with fx's themes). A row's words leave room for them, so the row
+/// a terminal draws fits the same 512 bytes as the words do.
+const row_style_bytes = 19;
 
 pub fn fileMutationDisplayPath(
     arena: Allocator,
@@ -3423,11 +3445,13 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
         },
         else => return error.TestExpectedEqual,
     }
+    // The row's text has no style; a front end styles its words.
     switch (capture.events.items[1]) {
-        .progress => |event| try std.testing.expectEqualStrings(
-            "● Reading\x1b[0m \x1b[38;5;245msrc/main.zig\x1b[0m",
-            event.text,
-        ),
+        .progress => |event| {
+            try std.testing.expectEqualStrings("● Reading src/main.zig", event.text);
+            try std.testing.expectEqualStrings("Reading", event.words.?.label);
+            try std.testing.expectEqualStrings("src/main.zig", event.words.?.value.?);
+        },
         else => return error.TestExpectedEqual,
     }
     switch (capture.events.items[2]) {
@@ -3435,7 +3459,11 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
         else => return error.TestExpectedEqual,
     }
     switch (capture.events.items[3]) {
-        .progress => |event| try std.testing.expectEqualStrings("● Matching\x1b[0m", event.text),
+        .progress => |event| {
+            try std.testing.expectEqualStrings("● Matching", event.text);
+            try std.testing.expectEqualStrings("Matching", event.words.?.label);
+            try std.testing.expect(event.words.?.value == null);
+        },
         else => return error.TestExpectedEqual,
     }
 }
@@ -3708,7 +3736,7 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
 
     try statuses.publish(&hooks, alloc, 7, "sub_1", "subagent", kind, action, null, null);
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
-    try std.testing.expectEqualStrings("● Managing\x1b[0m", capture.events.items[1].progress.text);
+    try std.testing.expectEqualStrings("● Managing", capture.events.items[1].progress.text);
     // Part of the name is not yet a name.
     try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"revi");
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
@@ -3750,7 +3778,7 @@ test "provisional toolbox labels decode escaped UTF-8 and encode terminal contro
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), "skill:opaque/location", json);
     }
     try std.testing.expectEqualStrings(
-        "● Reading skill resource\x1b[0m \x1b[38;5;245mr/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md\x1b[0m",
+        "● Reading skill resource r/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md",
         capture.events.items[1].progress.text,
     );
     try std.testing.expectEqualStrings("r/é中\"\x1b[31m\n\r\t\x00\u{0080}.md", statuses.tracked.items[0].label_value.?);
@@ -3758,7 +3786,8 @@ test "provisional toolbox labels decode escaped UTF-8 and encode terminal contro
 
 test "provisional toolbox labels wait for the call when an encoded resource exceeds the progress buffer" {
     const alloc = std.testing.allocator;
-    const max_detail = 512 - "● Reading skill resource\x1b[0m \x1b[38;5;245m\x1b[0m".len;
+    // The words leave room for the styles a terminal adds, so its row fits 512 bytes.
+    const max_detail = 512 - row_style_bytes - "● Reading skill resource ".len;
     for ([_]usize{ max_detail, max_detail + 1, 512, 513, 4096 }) |len| {
         var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
         defer capture.deinit();
@@ -3773,7 +3802,7 @@ test "provisional toolbox labels wait for the call when an encoded resource exce
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), "skill:opaque/location", json);
         if (len == max_detail) {
             const text = capture.events.items[1].progress.text;
-            try std.testing.expectEqual(@as(usize, 512), text.len);
+            try std.testing.expectEqual(@as(usize, 512 - row_style_bytes), text.len);
             try std.testing.expectEqualStrings(resource, statuses.tracked.items[0].label_value.?);
         } else {
             // A label too long for the row names nothing, so the call shows
@@ -3794,7 +3823,7 @@ test "provisional non-skill labels retain hints regardless of completed argument
         var statuses = ProvisionalToolStatuses{};
         defer statuses.deinit(alloc);
         try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", .read, eligibleActionLabel("read_file"), "original.txt", json);
-        try std.testing.expectEqualStrings("● Reading\x1b[0m \x1b[38;5;245moriginal.txt\x1b[0m", capture.events.items[1].progress.text);
+        try std.testing.expectEqualStrings("● Reading original.txt", capture.events.items[1].progress.text);
         try std.testing.expectEqualStrings("original.txt", statuses.tracked.items[0].label_value.?);
     }
 }

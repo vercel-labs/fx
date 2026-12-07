@@ -6,7 +6,6 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("shared").mem_utils;
 const testing_allocator = @import("shared").testing_allocator;
 const text_utils = @import("shared").text_utils;
-const shared_theme = @import("shared").theme;
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const toolbox = @import("toolbox.zig");
@@ -1273,27 +1272,14 @@ fn formatTerminalDisplayTarget(
 pub const mcp_running_label = "Running MCP";
 pub const mcp_ran_label = "Ran MCP";
 
-/// A tool row's status line: a bold label, then the value in tool text.
-/// The label is fx's own words. The value comes from outside fx, such as a
-/// path, a query, or a tool name, so its control bytes are written as
-/// visible escapes; text already escaped stays the same.
-pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
-    return alloc.print("● {s}\x1b[0m {s}{f}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, text_utils.terminalSafe(value) });
-}
-
-/// The label of the row a call made through `fx mcp call` ends with.
+/// The label of the row a call made through `fx mcp call` ends with; the
+/// host styles its row (`src/host/tools/tool_row_style.zig`).
 pub fn bridgeCallRowLabel(outcome: types.BridgeCallOutcome) []const u8 {
     return switch (outcome) {
         .completed => mcp_ran_label,
         .cancelled => "Cancelled",
         .failed => "Failed",
     };
-}
-
-/// The status line of a call made through `fx mcp call` once it ended, the
-/// same live and when a resume shows the row again.
-pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.BridgeCallOutcome) Allocator.Error![]u8 {
-    return formatToolActionValue(alloc, bridgeCallRowLabel(outcome), tool);
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.

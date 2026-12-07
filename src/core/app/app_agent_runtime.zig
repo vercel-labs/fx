@@ -67,6 +67,7 @@ const test_builtin_tools = if (@import("builtin").is_test)
 else
     struct {};
 const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const toolbox = @import("../../libfx/lib.zig").toolbox;
 const skill_invocation = @import("../../libfx/lib.zig").skill_invocation;
@@ -2005,7 +2006,7 @@ fn formatToolAction(
     const spec = ctx.tool_registry.lookup(call.name) orelse {
         if (dynamicMcpActionLabel(state)) |label| {
             if (mcp_tool_available) {
-                return formatToolActionValue(arena, label, call.name);
+                return tool_row_style.formatToolActionValue(arena, label, call.name);
             }
         }
         return formatMissingSpecToolAction(arena, state, denied_label, call.name);
@@ -2034,7 +2035,7 @@ fn formatToolAction(
     if (std.mem.eql(u8, call.name, "write_file") or
         std.mem.eql(u8, call.name, "edit_file"))
     {
-        return formatToolActionValue(
+        return tool_row_style.formatToolActionValue(
             arena,
             specLabel(spec, state, denied_label),
             display_target orelse try mutationPathFromArgs(arena, ctx.workspace_root, call) orelse spec.label_arg_default,
@@ -2050,7 +2051,7 @@ fn formatToolAction(
         .denied => .{ .stopped = denied_label.? },
     })) |action| {
         defer action.deinit(arena);
-        return formatToolActionValue(arena, action.label, action.detail);
+        return tool_row_style.formatToolActionValue(arena, action.label, action.detail);
     }
     const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch {
         return formatInvalidArgsToolAction(arena, state, denied_label);
@@ -2061,7 +2062,7 @@ fn formatToolAction(
         call.resolved_display_target orelse
         tool_dispatch.presentationLabelValue(presentation, args) orelse
         presentation.label_arg_default;
-    return formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
+    return tool_row_style.formatToolActionValue(arena, presentationLabel(presentation, state, denied_label), value);
 }
 
 /// The path a write or edit call names, as its live row names it: relative
@@ -2085,27 +2086,23 @@ fn formatWebSearchAction(arena: Allocator, call: ToolCall, state: ToolActionStat
         .completed => "Searched",
         .denied => denied_label.?,
     };
-    return formatToolActionValue(arena, label, try tool_presentation.formatWebSearchActionDetail(arena, args));
+    return tool_row_style.formatToolActionValue(arena, label, try tool_presentation.formatWebSearchActionDetail(arena, args));
 }
 
 fn formatMissingSpecToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8, name: []const u8) ![]const u8 {
     return switch (state) {
-        .active => formatToolActionValue(arena, "Working", name),
-        .completed => formatToolActionValue(arena, "Completed", name),
-        .denied => formatToolActionValue(arena, denied_label.?, name),
+        .active => tool_row_style.formatToolActionValue(arena, "Working", name),
+        .completed => tool_row_style.formatToolActionValue(arena, "Completed", name),
+        .denied => tool_row_style.formatToolActionValue(arena, denied_label.?, name),
     };
 }
 
 fn formatInvalidArgsToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8) ![]const u8 {
     return switch (state) {
         .active => arena.print("● Working…\x1b[0m", .{}),
-        .completed => formatToolActionValue(arena, "Completed", "tool call"),
-        .denied => formatToolActionValue(arena, denied_label.?, "tool call"),
+        .completed => tool_row_style.formatToolActionValue(arena, "Completed", "tool call"),
+        .denied => tool_row_style.formatToolActionValue(arena, denied_label.?, "tool call"),
     };
-}
-
-fn formatToolActionValue(arena: Allocator, label: []const u8, value: []const u8) ![]const u8 {
-    return tool_presentation.formatToolActionValue(arena, label, value);
 }
 
 /// Command rows keep the muted tool-text base and add shell syntax colors for
@@ -2113,7 +2110,7 @@ fn formatToolActionValue(arena: Allocator, label: []const u8, value: []const u8)
 fn formatCommandActionValue(arena: Allocator, label: []const u8, command: []const u8) ![]const u8 {
     const theme = shared_theme.current();
     const profile = code_highlight_languages.resolve("sh") orelse
-        return formatToolActionValue(arena, label, command);
+        return tool_row_style.formatToolActionValue(arena, label, command);
     const highlighted = try code_highlight.highlight(
         arena,
         command,

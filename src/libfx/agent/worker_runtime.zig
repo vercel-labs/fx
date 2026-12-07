@@ -5851,6 +5851,11 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
     }
 }
 
+fn freeToolRowWords(alloc: std.mem.Allocator, words: types.ToolRowWords) void {
+    alloc.free(@constCast(words.label));
+    if (words.value) |value| alloc.free(@constCast(value));
+}
+
 pub fn dupeToolLifecycleEvent(
     alloc: std.mem.Allocator,
     event: types.ToolLifecycleEvent,
@@ -5939,6 +5944,12 @@ pub fn dupeToolLifecycleEvent(
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, progress.text);
             errdefer alloc.free(text);
+            const words: ?types.ToolRowWords = if (progress.words) |source| copy: {
+                const label = try alloc.dupe(u8, source.label);
+                errdefer alloc.free(label);
+                break :copy .{ .label = label, .value = if (source.value) |value| try alloc.dupe(u8, value) else null };
+            } else null;
+            errdefer if (words) |value| freeToolRowWords(alloc, value);
             const preview: ?types.SubagentPreview = if (progress.subagent_preview) |source| copy: {
                 const error_code = if (source.error_code) |code| try alloc.dupe(u8, code) else null;
                 errdefer if (error_code) |code| alloc.free(code);
@@ -5947,6 +5958,7 @@ pub fn dupeToolLifecycleEvent(
             break :blk .{ .progress = .{
                 .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
                 .text = text,
+                .words = words,
                 .subagent_preview = preview,
             } };
         },
@@ -6027,6 +6039,7 @@ pub fn freeToolLifecycleEvent(
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
             alloc.free(@constCast(progress.text));
+            if (progress.words) |words| freeToolRowWords(alloc, words);
             if (progress.subagent_preview) |preview| {
                 if (preview.error_code) |code| alloc.free(@constCast(code));
                 freeSubagentFacts(alloc, preview.subagent);

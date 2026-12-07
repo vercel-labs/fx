@@ -12,6 +12,7 @@ const runtime_user_hooks = @import("../../libfx/lib.zig").user_hooks;
 const agent_stream_provider = @import("../../libfx/lib.zig").stream_provider;
 const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("shared").theme;
+const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const ui_render = @import("../../ui/render.zig");
 const terminal_hangup = @import("shared").terminal_hangup;
 const skill_loading = @import("../../libfx/lib.zig").skill_loading;
@@ -4021,8 +4022,12 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
         @intCast(@min(trailing, 2));
 }
 
-fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
+fn pushToolLifecycle(raw_ctx: *anyopaque, worded: types.ToolLifecycleEvent) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    // A row the engine worded gets fx's styles here, on the terminal and on stderr alike.
+    var row_arena = std.heap.ArenaAllocator.init(ctx.alloc);
+    defer row_arena.deinit();
+    const event = try tool_row_style.styledLifecycle(row_arena.allocator(), worded);
     if (ctx.output_mode.isTerminal()) {
         try ctx.presenter.?.pushToolLifecycle(event);
     }

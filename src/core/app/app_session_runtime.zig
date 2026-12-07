@@ -44,6 +44,7 @@ const result_store = @import("../../libfx/lib.zig").result_store;
 const command_replay_store = @import("../../libfx/lib.zig").command_replay_store;
 const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tooling_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const tool_args = @import("../../libfx/lib.zig").tool_args;
 const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 const toolbox = @import("../../libfx/lib.zig").toolbox;
@@ -6614,7 +6615,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             for (records) |record| {
                 if (!std.mem.eql(u8, record.call_id, call_id)) continue;
-                const status = try tooling_presentation.bridgeCallRowSummary(app.alloc, record.tool, record.outcome);
+                const status = try tool_row_style.bridgeCallRowSummary(app.alloc, record.tool, record.outcome);
                 defer app.alloc.free(status);
                 const kind = record.outcome.toolOutcome();
                 const entry_id = try writeCompletedToolStatus(sink, kind, status);
@@ -9394,7 +9395,7 @@ test "a resume shows each saved fx mcp call row right after its shell call's row
     // The test app names every command row the same way.
     try std.testing.expectEqualStrings("● Ran pwd\n", statuses[0]);
     for (statuses[1..4], [_][]const u8{ "Ran MCP", "Ran MCP", "Failed" }) |status, label| {
-        const want = try tooling_presentation.formatToolActionValue(alloc, label, "mcp_fixture_echo");
+        const want = try tool_row_style.formatToolActionValue(alloc, label, "mcp_fixture_echo");
         defer alloc.free(want);
         try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, status, "\n"));
     }

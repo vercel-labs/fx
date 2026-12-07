@@ -20,6 +20,7 @@ const io_mod = @import("shared").io;
 const permission_request = @import("../../libfx/lib.zig").permission_request;
 const text_utils = @import("shared").text_utils;
 const shared_theme = @import("shared").theme;
+const tool_row_style = @import("../../host/tools/tool_row_style.zig");
 const types = @import("shared").types;
 const route_recovery_status = @import("../../libfx/lib.zig").route_recovery_status;
 const tui_messages = @import("tui_messages.zig");
@@ -1564,7 +1565,12 @@ pub fn Runtime(comptime App: type) type {
                             try handlers.context_compaction(handlers.ctx, value);
                         }
                     },
-                    .tool_lifecycle => |lifecycle| {
+                    .tool_lifecycle => |worded| {
+                        // A row the engine worded gets the TUI's styles here,
+                        // before its text is recorded or drawn.
+                        var row_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                        defer row_arena.deinit();
+                        const lifecycle = try tool_row_style.styledLifecycle(row_arena.allocator(), worded);
                         switch (lifecycle) {
                             .provisional, .authoritative_started => {
                                 if (!try requireAssistantTextDrain(handlers)) {
