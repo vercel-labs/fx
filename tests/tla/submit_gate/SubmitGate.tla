@@ -15,7 +15,8 @@
 (*   - a command that changes the session, such as /new, which clears the  *)
 (*     waiting prompt (`clearPendingSubmissionForSessionTransition`).      *)
 (* Ctrl+C, or a failure before the worker has it, takes the pending prompt *)
-(* away (`cancelPendingSubmission`, `finishPendingSubmissionFailure`).     *)
+(* away (`cancelPendingSubmission`, `finishPendingSubmissionFailure`), and *)
+(* so does a cancelled sign-in (`cancelPromptRetryAfterAuth`).             *)
 (*                                                                         *)
 (* Each prompt gets the number of its Enter, so the order the worker gets  *)
 (* them in can be checked against the order the person sent them.         *)
@@ -30,7 +31,9 @@
 (* and sends the held prompts to the worker right after the pending one,   *)
 (* before the turn-start hold is let go (`admitHeldPrompts`). When the     *)
 (* pending prompt leaves before the worker has it, the first held prompt   *)
-(* takes its place with the hold (`promoteHeldPrompt`). It runs a local    *)
+(* takes its place with the hold (`promoteHeldPrompt`), except when the   *)
+(* person cancels the sign-in it waits for: then the held prompts, which   *)
+(* need the same sign-in, leave with it, with a notice. It runs a local    *)
 (* command in every phase and says when a session change drops prompts.   *)
 (* Mutant plants one bug in the design.                                    *)
 (*                                                                         *)
@@ -51,6 +54,9 @@
 (*   HeldCapped: no more than HeldCap prompts are held (R3.7).             *)
 (*   HeldOnlyBeforeWorker: prompts are held only while the pending prompt  *)
 (*     waits and the worker does not have it.                              *)
+(*   NoWaitOnCancelledSignIn: no prompt that waited when the person        *)
+(*     cancelled its sign-in waits on as pending or held, where it would   *)
+(*     only ask for that sign-in again.                                    *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, TLC
 
@@ -60,7 +66,7 @@ CONSTANTS
 
 Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "flush_after_release", "flush_before_finalize",
-            "drop_held_on_cancel", "no_cap"}
+            "drop_held_on_cancel", "no_cap", "promote_on_sign_in_cancel"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -88,10 +94,11 @@ VARIABLES
   pendingId,      \* the pending prompt, or 0
   heldPrompts,    \* the prompts held behind the pending one, in order
   arrived,        \* the prompts in the order the worker got them
-  accounted       \* prompts that left with a notice or by the person's Ctrl+C
+  accounted,      \* prompts that left with a notice or by the person's Ctrl+C
+  cancelledSignIn \* prompts that waited when the person cancelled their sign-in
 
 vars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-          arrived, accounted>>
+          arrived, accounted, cancelledSignIn>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -105,6 +112,7 @@ Init ==
   /\ heldPrompts = <<>>
   /\ arrived = <<>>
   /\ accounted = {}
+  /\ cancelledSignIn = {}
 
 (* ------------------------------ The prompt ------------------------------ *)
 
@@ -114,7 +122,7 @@ Advance ==
      \/ phase = "adopted" /\ phase' \in {"awaiting_auth", "awaiting_hook_check"}
      \/ phase = "awaiting_auth" /\ phase' = "adopted"
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-                 arrived, accounted>>
+                 arrived, accounted, cancelledSignIn>>
 
 (* `collectPendingSubmissionFacts`: the pending prompt is queued in the    *)
 (* worker, the held prompts go after it, and then the turn-start hold is   *)
@@ -130,7 +138,7 @@ Finalize ==
             /\ UNCHANGED heldPrompts
      ELSE /\ arrived' = Append(arrived, pendingId) \o heldPrompts
           /\ heldPrompts' = <<>>
-  /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, accounted>>
+  /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, accounted, cancelledSignIn>>
 
 (* The planted bug's flush, a step after the hold was let go.              *)
 LateFlush ==
@@ -139,20 +147,21 @@ LateFlush ==
   /\ phase \notin BeforeWorker
   /\ arrived' = arrived \o heldPrompts
   /\ heldPrompts' = <<>>
-  /\ UNCHANGED <<phase, pendingCount, held, silentDrop, sent, pendingId, accounted>>
+  /\ UNCHANGED <<phase, pendingCount, held, silentDrop, sent, pendingId, accounted,
+                 cancelledSignIn>>
 
 WorkerBegins ==
   /\ phase = "queued"
   /\ phase' = "running"
   /\ pendingCount' = 0
   /\ pendingId' = 0
-  /\ UNCHANGED <<held, silentDrop, sent, heldPrompts, arrived, accounted>>
+  /\ UNCHANGED <<held, silentDrop, sent, heldPrompts, arrived, accounted, cancelledSignIn>>
 
 TurnEnds ==
   /\ phase = "running"
   /\ phase' = "idle"
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-                 arrived, accounted>>
+                 arrived, accounted, cancelledSignIn>>
 
 (* Ctrl+C, or a failure with its notice, takes the pending prompt away.    *)
 (* Before the worker has it, the first held prompt takes its place and     *)
@@ -166,6 +175,27 @@ PendingLeaves ==
             /\ heldPrompts' = Tail(heldPrompts)
             /\ UNCHANGED pendingCount
        ELSE /\ phase' = "idle"
+            /\ pendingId' = 0
+            /\ heldPrompts' = <<>>
+            /\ pendingCount' = 0
+  /\ UNCHANGED <<held, silentDrop, sent, arrived, cancelledSignIn>>
+
+(* The person cancels the sign-in the pending prompt waits for: Esc in the *)
+(* sign-in picker, typing to dismiss it, or an OAuth cancel or failure     *)
+(* (`cancelPromptRetryAfterAuth`). The held prompts need the same sign-in, *)
+(* so none takes the pending one's place: each would only ask for it       *)
+(* again. They all leave together, and fx says how many.                   *)
+SignInCancelled ==
+  /\ phase = "awaiting_auth"
+  /\ cancelledSignIn' = cancelledSignIn \cup {pendingId} \cup Range(heldPrompts)
+  /\ IF Mutant = "promote_on_sign_in_cancel" /\ heldPrompts # <<>>
+       THEN /\ accounted' = accounted \cup {pendingId}
+            /\ phase' = "awaiting_frame"
+            /\ pendingId' = Head(heldPrompts)
+            /\ heldPrompts' = Tail(heldPrompts)
+            /\ UNCHANGED pendingCount
+       ELSE /\ accounted' = accounted \cup {pendingId} \cup Range(heldPrompts)
+            /\ phase' = "idle"
             /\ pendingId' = 0
             /\ heldPrompts' = <<>>
             /\ pendingCount' = 0
@@ -205,7 +235,7 @@ EnterPrompt ==
   /\ IF Design = "current" /\ phase \in Waiting
        THEN UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived, accounted>>
        ELSE Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop>>
+  /\ UNCHANGED <<held, silentDrop, cancelledSignIn>>
 
 (* Whether submit lets a local command through in this phase.             *)
 Routes(p) ==
@@ -217,7 +247,7 @@ Routes(p) ==
 EnterLocalCommand ==
   /\ held' = (held \/ ~Routes(phase))
   /\ UNCHANGED <<phase, pendingCount, silentDrop, sent, pendingId, heldPrompts,
-                 arrived, accounted>>
+                 arrived, accounted, cancelledSignIn>>
 
 (* The command runs only when it is routed; its prompt then reaches        *)
 (* installPendingSubmission.                                               *)
@@ -226,7 +256,7 @@ EnterPromptCommand ==
   /\ sent < MaxSent
   /\ sent' = sent + 1
   /\ Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop>>
+  /\ UNCHANGED <<held, silentDrop, cancelledSignIn>>
 
 (* A session change, such as /new, runs only when it is routed. It clears  *)
 (* the waiting prompt and the ones held behind it; one the worker has      *)
@@ -243,7 +273,7 @@ EnterSessionChange ==
   /\ accounted' = IF phase \in BeforeWorker /\ SaysDrop
                     THEN accounted \cup {pendingId} \cup Range(heldPrompts)
                     ELSE accounted
-  /\ UNCHANGED <<held, sent, arrived>>
+  /\ UNCHANGED <<held, sent, arrived, cancelledSignIn>>
 
 Next ==
   \/ Advance
@@ -252,6 +282,7 @@ Next ==
   \/ WorkerBegins
   \/ TurnEnds
   \/ PendingLeaves
+  \/ SignInCancelled
   \/ EnterPrompt
   \/ EnterLocalCommand
   \/ EnterPromptCommand
@@ -279,6 +310,10 @@ HeldCapped == Len(heldPrompts) <= HeldCap
 
 HeldOnlyBeforeWorker == heldPrompts # <<>> => phase \in BeforeWorker
 
+NoWaitOnCancelledSignIn ==
+  /\ pendingId \notin cancelledSignIn
+  /\ Range(heldPrompts) \cap cancelledSignIn = {}
+
 TypeOK ==
   /\ phase \in Phases
   /\ pendingCount \in 0..2
@@ -289,4 +324,5 @@ TypeOK ==
   /\ Len(heldPrompts) <= MaxSent
   /\ Len(arrived) <= MaxSent
   /\ accounted \subseteq 1..MaxSent
+  /\ cancelledSignIn \subseteq 1..MaxSent
 =============================================================================
