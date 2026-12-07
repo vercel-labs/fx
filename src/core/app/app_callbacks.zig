@@ -3430,10 +3430,9 @@ test "worker bridge binds model picker callback to current completion selection"
 
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     var projected: [32][]const u8 = undefined;
-    const projected_count = input_completion_runtime.CompletionRuntime(FakeApp).modelPickerCompletions(&app, "", &projected);
     try std.testing.expectEqual(
         @as(usize, 1),
-        input_completion_runtime.CompletionRuntime(FakeApp).modelPickerIndex(&app, projected[0..projected_count]),
+        input_completion_runtime.CompletionRuntime(FakeApp).modelColumn(&app, "", &projected).index,
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }

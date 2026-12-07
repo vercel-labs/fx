@@ -37,8 +37,6 @@ pub const State = struct {
         self.edit.clearRetainingCapacity();
         self.entities.clearImageAndSkillTokens(alloc);
         self.picker.resetInlinePickerEpisode();
-        self.picker.model_completion_index = 0;
-        self.picker.model_completion_window_start = 0;
         self.picker.resetFilePickerIndex();
         self.picker.clearModelPickerFlow();
         self.picker.clearProviderPickerFlow();
@@ -148,11 +146,12 @@ test "session input reset clears transient state and preserves prompt history" {
         ),
     );
     picker.dismissInlinePicker(.slash);
-    picker.model_completion_index = 3;
+    try picker.highlightModel(alloc, "a/model");
     picker.model_completion_window_start = 2;
     picker.file_completion_index = 4;
     picker.file_completion_window_start = 1;
-    picker.beginModelPickerColumns(2, true, false);
+    picker.effort_highlight = .auto;
+    picker.speed_highlight = "fast";
     try std.testing.expect(vertical.applyTarget(&edit, &entities, edit.input.items.len, 4));
     _ = edit.beginSelection(0);
     _ = edit.extendSelection(edit.input.items.len);
@@ -210,9 +209,9 @@ test "session input reset clears transient state and preserves prompt history" {
     try std.testing.expectEqualStrings("one", history.entryText(0).?);
     try std.testing.expectEqualStrings("two", history.entryText(1).?);
     try std.testing.expect(!picker.isInlinePickerDismissed(.slash));
-    try std.testing.expectEqual(@as(usize, 0), picker.model_completion_index);
+    try std.testing.expect(picker.modelHighlight() == null);
     try std.testing.expectEqual(@as(usize, 0), picker.model_completion_window_start);
     try std.testing.expectEqual(@as(usize, 0), picker.file_completion_index);
     try std.testing.expectEqual(@as(usize, 0), picker.file_completion_window_start);
-    try std.testing.expectEqual(@as(usize, 0), picker.model_picker_effort_index);
+    try std.testing.expect(picker.effort_highlight == null);
 }

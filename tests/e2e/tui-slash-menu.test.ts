@@ -4669,8 +4669,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
-      // A Token Pass model starts its speed stage on Fast, as any model
-      // that offers Fast mode does, with no warning.
+      // A Token Pass model offers Fast mode in its speed column, as any
+      // model that offers it does, with no warning. The column starts on
+      // the session's normal speed, so Down picks Fast.
       await session.sendKeys("C-p");
       await waitForModelsMenu(session, 4);
       await session.sendLiteralText("glm");
@@ -4679,6 +4680,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForPane((pane) => composerContains(pane, "/model zai/glm-5.3") && pane.includes("high"), 5_000);
       await session.sendKeys("Enter");
       await session.waitForPane((pane) => pane.includes("normal") && pane.includes("fast"), 5_000);
+      await session.sendKeys("Down");
       await session.sendKeys("Enter");
       await session.waitForText("Switched to zai/glm-5.3 (effort: default, speed: fast)", 5_000);
 
@@ -7092,9 +7094,35 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
   const hasRow = (pane: string, label: string) => pane.split("\n").some((line) => line.trim() === label);
   const statusRow = (pane: string) =>
     pane.split("\n").find((line) => line.startsWith("auto · ")) ?? "";
+  const levelRows = ["default", "low", "medium", "high", "xhigh"];
+  const speedRows = ["normal", "fast"];
 
-  async function openColumns(): Promise<{ fixture: ReturnType<typeof createModelsMenuFixture>; session: TmuxSession }> {
+  /// The row of `labels` that the picker draws highlighted, or "" for none.
+  function highlightedRow(escapes: string, labels: readonly string[]): string {
+    for (const line of escapes.split("\n")) {
+      if (!line.includes(SELECTED_COMPLETION_SGR)) continue;
+      const label = labels.find((candidate) => stripAnsi(line).trim() === candidate);
+      if (label) return label;
+    }
+    return "";
+  }
+
+  async function waitForHighlight(open: TmuxSession, labels: readonly string[], expected: string) {
+    const deadline = Date.now() + 5_000;
+    let last = "";
+    while (Date.now() < deadline) {
+      last = highlightedRow(await open.capturePaneEscapes(), labels);
+      if (last === expected) return;
+      await Bun.sleep(25);
+    }
+    throw new Error(`expected the highlight on "${expected}", found "${last}"\n${await open.capturePane()}`);
+  }
+
+  async function startColumns(
+    profile: Record<string, unknown> = {},
+  ): Promise<{ fixture: ReturnType<typeof createModelsMenuFixture>; session: TmuxSession }> {
     const fixture = createModelsMenuFixture();
+    writeFileSync(fixture.settingsPath, `${JSON.stringify(profile)}\n`);
     gateway = startFakeGateway([], { models: columnModels });
     session = await TmuxSession.create({
       cwd: fixture.workspace,
@@ -7110,8 +7138,16 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       },
       width: 110,
       height: 30,
+      stderrPath: fixture.stderrPath,
     });
     await session.waitForComposer(10_000);
+    return { fixture, session };
+  }
+
+  async function openColumns(
+    profile: Record<string, unknown> = {},
+  ): Promise<{ fixture: ReturnType<typeof createModelsMenuFixture>; session: TmuxSession }> {
+    const { fixture, session } = await startColumns(profile);
     await session.sendLiteralText("/model opus");
     await session.waitForPane((pane) => hasRow(pane, pickedModel), 5_000);
     await session.sendKeys("Enter");
@@ -7192,6 +7228,83 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       await open.sendKeys("Escape");
       const pane = await open.waitForPane((current) => !hasRow(current, "xhigh"), 5_000);
       expect(statusRow(pane)).not.toContain("⚡");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the effort highlight stays on its level while a filter shows it and goes back to the session's level",
+    async () => {
+      const { fixture, session: open } = await openColumns({ effort: "medium" });
+      await waitForHighlight(open, levelRows, "medium");
+
+      // A filter that hides the level, then erased, shows the session's level again.
+      await open.sendLiteralText("x");
+      await open.waitForPane((pane) => hasRow(pane, "xhigh") && !hasRow(pane, "medium"), 5_000);
+      await open.sendKeys("BSpace");
+      await open.waitForPane((pane) => hasRow(pane, "medium") && hasRow(pane, "low"), 5_000);
+      await waitForHighlight(open, levelRows, "medium");
+
+      // A level the arrows chose stays highlighted while the filter shows it.
+      await open.sendKeys("Down");
+      await waitForHighlight(open, levelRows, "high");
+      await open.sendKeys("Down");
+      await waitForHighlight(open, levelRows, "xhigh");
+      await open.sendLiteralText("h");
+      await open.waitForPane((pane) => hasRow(pane, "high") && !hasRow(pane, "low"), 5_000);
+      await waitForHighlight(open, levelRows, "xhigh");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  for (const fast of [false, true]) {
+    test(
+      `Enter on every column keeps the session's level and ${fast ? "fast" : "normal"} speed`,
+      async () => {
+        const { fixture, session: open } = await openColumns({ effort: "medium", fast_mode: fast });
+        await waitForHighlight(open, levelRows, "medium");
+        await open.sendKeys("Enter");
+        await open.waitForPane(
+          (pane) => composerContains(pane, `/model ${pickedModel} medium`) && hasRow(pane, "normal"),
+          5_000,
+        );
+        await waitForHighlight(open, speedRows, fast ? "fast" : "normal");
+
+        await open.sendKeys("Enter");
+        const pane = await open.waitForPane(
+          (current) => hasEmptyComposer(current) && statusRow(current).includes("medium"),
+          5_000,
+        );
+        expect(statusRow(pane).includes("⚡")).toBe(fast);
+        await quit(open, fixture);
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "Tab after a typed level highlights the level it wrote",
+    async () => {
+      const { fixture, session: open } = await openColumns();
+      await open.sendLiteralText("hi");
+      await open.waitForPane((pane) => hasRow(pane, "xhigh") && hasRow(pane, "high") && !hasRow(pane, "low"), 5_000);
+      await open.sendKeys("Tab");
+      await open.waitForPane((pane) => composerContains(pane, `/model ${pickedModel} high`), 5_000);
+      await waitForHighlight(open, levelRows, "high");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a typed /effort starts on the session's level, as Tab on /effort does",
+    async () => {
+      const { fixture, session: open } = await startColumns({ effort: "medium" });
+      await open.sendLiteralText("/effort ");
+      await open.waitForPane((pane) => hasRow(pane, "xhigh"), 5_000);
+      await waitForHighlight(open, levelRows, "medium");
       await quit(open, fixture);
     },
     TEST_TIMEOUT,
