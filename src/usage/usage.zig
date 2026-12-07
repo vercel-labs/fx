@@ -12,6 +12,7 @@ pub const cache = @import("cache.zig");
 pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
+const secret = @import("../core/auth/secret.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1118,8 +1119,35 @@ fn get(run: *Run, request: Request) error{Stop}![]u8 {
         error.Unavailable, error.OutOfMemory => .{ .failed = .network },
     });
     if (response.status == 200) return response.body;
-    dashboard.gpa.free(response.body);
+    // A refusal can quote the bearer it refused.
+    secret.zeroAndFree(dashboard.gpa, response.body);
     return run.fail(.{ .failed = statusFailure(response.status) });
+}
+
+test "a refused usage answer that quotes the key is wiped before it is freed" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const canary = "usage-canary-3276";
+    const Refusing = struct {
+        // `dupe`, not `print`, so the fake itself gives back no block that holds the canary.
+        fn fetch(_: ?*anyopaque, alloc: Allocator, _: Request, _: *std.atomic.Value(bool)) FetchError!Response {
+            return .{ .status = 401, .body = try alloc.dupe(u8, "{\"error\":{\"message\":\"invalid token " ++ canary ++ "\"}}") };
+        }
+        fn now(_: ?*anyopaque) i64 {
+            return 0;
+        }
+        fn io(_: ?*anyopaque) Io {
+            return testing.io;
+        }
+    };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
+    var dashboard = Dashboard.init(scan.allocator(), .{ .fetch_fn = Refusing.fetch, .now_fn = Refusing.now, .io_fn = Refusing.io, .home = "" });
+    // `get` reads only the dashboard's host, allocator and cancel flag.
+    const job: Job = undefined;
+    var run: Run = .{ .dashboard = &dashboard, .job = &job };
+    try testing.expectError(error.Stop, get(&run, .{ .service = .gateway, .path = "/v1/report", .bearer = canary, .team = null }));
+    try testing.expect(run.stop == .failed and run.stop.failed == .refused);
+    try scan.expectWiped();
 }
 
 fn statusFailure(status: u16) Failure {
