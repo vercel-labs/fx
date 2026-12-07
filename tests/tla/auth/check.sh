@@ -77,8 +77,8 @@
 #   signout-keeps-memory    keeps the process's copy after a sign-out SignOutSticks
 #   clear-on-offline        deletes the login when the issuer is down ClearOnlyWithCause
 #
-# The two simulate configs run 20,000 random behaviors of design A, with and
-# without environment events. No driver walks it yet.
+# The two simulate configs run random behaviors of design A, up to 40 steps
+# each, with and without environment events. No driver walks it yet.
 #
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.

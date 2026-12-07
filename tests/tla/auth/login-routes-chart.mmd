@@ -22,7 +22,7 @@ stateDiagram-v2
     Acquire --> Failed : this turn already refreshed twice
     Await --> Acquire : the other turn ends its refresh
     Lock --> Decide : the lock is free
-    Decide --> Sending : another process saved a newer live login, use it
+    Decide --> Sending : the saved login is live and not the refused one, use it
     Decide --> Save : the issuer gives a new token for the saved one
     Decide --> Failed : the issuer can't be reached
     Decide --> NeedsSignIn : signed out, revoked, or a spent refresh token
@@ -32,7 +32,7 @@ stateDiagram-v2
     Sending --> Failed : the provider answers 401 again
     Sending --> NeedsSignIn : the process signed out of this login meanwhile
 
-%% Rule breaks (check.sh shows each one):
+%% Rule breaks (check.sh shows each one; paths from TLC with one worker):
 %% LoginRoutes-current.cfg (fx today) breaks ExactBinding. Shortest path
 %%   (5 steps): the subagent, routed to c2, starts a turn and takes the
 %%   process's one credential c1, takes the lock, reads the saved c1 login,
@@ -43,7 +43,7 @@ stateDiagram-v2
 %% mutant-decide-outside-lock breaks SignOutSticks. Shortest path (7 steps):
 %%   the turn reads the saved login before the lock, the person signs out,
 %%   the turn takes the lock, uses its old read, and sends the signed-out login.
-%% mutant-signout-keeps-memory breaks SignOutSticks. Shortest path (7 steps):
+%% mutant-signout-keeps-memory breaks SignOutSticks. Shortest path (6 steps):
 %%   a turn reads the saved login and keeps a copy, the person signs out, the
 %%   process keeps its copy, and the turn sends it.
 %% mutant-clear-on-offline breaks ClearOnlyWithCause. Shortest path (6 steps):
