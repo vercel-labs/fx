@@ -1190,13 +1190,20 @@ fn shadowAfterCut(
     authoritative.deinit();
     authoritative.* = fed;
     const first_off = firstRowOffFrame(authoritative.*, target.*);
+    const painted = if (unpainted) |grid|
+        first_off <= target.rows and !vt_emulator.Grid.rowsMatch(grid, authoritative.*, first_off)
+    else
+        false;
+    // The paint goes down the screen, so a paint that has not changed the
+    // first row off the frame has changed no row below it either.
+    if (builtin.optimize == .debug and !painted) if (unpainted) |grid| {
+        var row = first_off + 1;
+        while (row <= target.rows) : (row += 1) std.debug.assert(vt_emulator.Grid.rowsMatch(grid, authoritative.*, row));
+    };
     return .{
         .cursor_row = cut_row,
         .first_row_off_frame = first_off,
-        .first_row_off_frame_painted = if (unpainted) |grid|
-            first_off <= target.rows and !vt_emulator.Grid.rowsMatch(grid, authoritative.*, first_off)
-        else
-            false,
+        .first_row_off_frame_painted = painted,
     };
 }
 

@@ -13434,7 +13434,7 @@ const TornTopSink = struct {
             taken = @min(self.take, bytes.len);
             if (self.torn) {
                 var move_buf: [16]u8 = undefined;
-                const move = std.fmt.bufPrint(&move_buf, "\x1b[{d};", .{self.top}) catch unreachable;
+                const move = std.mem.print(&move_buf, "\x1b[{d};", .{self.top}) catch unreachable;
                 // The paint's move to the row is the frame's last one there.
                 if (std.mem.findLast(u8, bytes, move)) |at| {
                     if (std.mem.findScalarPos(u8, bytes, at, 'H')) |end| taken = @min(end + 2, bytes.len);
