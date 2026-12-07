@@ -1417,6 +1417,65 @@ test "a load that a cancelled request leaves on a host's fetch does not answer t
     try std.testing.expectEqual(@as(usize, 2), host.calls.load(.seq_cst));
 }
 
+test "a joiner of a load whose thread could not start waits for its starter's fetch and does not fetch it again" {
+    const alloc = std.testing.allocator;
+    test_load_spawn_fails = true;
+    defer test_load_spawn_fails = false;
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    const Request = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), r: *CapabilityResolver, m: *std.Io.Mutex, g: *GatedCatalog) void {
+            defer self.done.store(true, .seq_cst);
+            r.refreshWithinLocked(std.testing.allocator, m, g.provider(), .{ .endpoint = "/v1/models" }, 60_000) catch self.failed.store(true, .seq_cst);
+        }
+    };
+    const Wait = struct {
+        /// Polls `ready` for up to 5 s; a test that never sees it fails by name.
+        fn until(ready: anytype, args: anytype) bool {
+            const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+            while (!@call(.auto, ready, args)) {
+                if (started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() >= 5_000) return false;
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            return true;
+        }
+        fn fetched(g: *GatedCatalog) bool {
+            return g.calls.load(.seq_cst) > 0;
+        }
+        fn joined(r: *CapabilityResolver, m: *std.Io.Mutex) bool {
+            m.lockUncancelable(io_mod.getIo());
+            defer m.unlock(io_mod.getIo());
+            const load = r.pending_load orelse return false;
+            return load.waiters == 2;
+        }
+    };
+
+    // The first request makes the load, whose thread cannot start, and fetches it itself.
+    var first: Request = .{};
+    const first_thread = try std.Thread.spawn(.{}, Request.run, .{ &first, &resolver, &mutex, &gated });
+    const first_fetching = Wait.until(Wait.fetched, .{&gated});
+    // A second request for the same key joins that cold load while its fetch waits.
+    var second: Request = .{};
+    const second_thread = if (first_fetching) try std.Thread.spawn(.{}, Request.run, .{ &second, &resolver, &mutex, &gated }) else null;
+    const second_joined = first_fetching and Wait.until(Wait.joined, .{ &resolver, &mutex });
+    // A joiner that fetches the load too reaches the fetch whatever the timing, so
+    // the count at the end shows it.
+    gated.released.store(true, .seq_cst);
+    first_thread.join();
+    if (second_thread) |thread| thread.join();
+    if (!first_fetching) return error.FirstRequestNeverFetched;
+    if (!second_joined) return error.SecondRequestNeverJoined;
+    try std.testing.expect(!first.failed.load(.seq_cst));
+    try std.testing.expect(!second.failed.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+}
+
 test "a first catalog load that never connects answers from the fallback after its wait and is never adopted" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
