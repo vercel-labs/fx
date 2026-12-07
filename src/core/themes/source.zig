@@ -718,6 +718,7 @@ fn readThemeFile(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u
 /// `readThemeFile` for the file `file_name` in `dir_path`, loaded as the
 /// theme `name`.
 fn readThemeFileNamed(alloc: std.mem.Allocator, dir_path: []const u8, file_name: []const u8, name: []const u8, options: shared_theme.ParseOptions, links: io_mod.FinalSymlinkPolicy) LoadError!FileRead {
+    if (options.report) |report| report.file = try profileDisplayPath(report.arena, dir_path, file_name);
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch return .absent;
     defer dir.close(io_mod.getIo());
     var file = io_mod.openExistingReadOnlyRegularFile(dir, file_name, links) catch |err| return switch (err) {

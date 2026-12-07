@@ -9,6 +9,7 @@ const settings_messages = @import("settings_messages.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const themes = @import("../themes/themes.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -115,17 +116,21 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
         .in_two_mods => {
             snapshot.outcome = "in_two_mods";
             snapshot.summary = try arena.print("more than one enabled mod has {s}, so neither loads · disable or remove one of those mods", .{target});
-            return snapshot;
+            return withValueError(arena, snapshot, "in_two_mods");
         },
         .missing => {
             snapshot.outcome = "missing";
+            if (io_mod.homeDir() == null) {
+                snapshot.summary = try arena.print("{s}, so fx can't look for {s} in its themes folder", .{ io_mod.no_home_dir_reason, target });
+                return withValueError(arena, snapshot, "missing");
+            }
             var text: std.Io.Writer.Allocating = .init(arena);
             try text.writer.print("no theme is named {s} · themes: ", .{target});
             var catalog = try themes.scanProfile(arena);
             defer catalog.deinit();
             try themes.writeChoices(&text.writer, &catalog);
             snapshot.summary = text.written();
-            return snapshot;
+            return withValueError(arena, snapshot, "missing");
         },
     }
     const files = try arena.alloc(output_contracts.ThemeFileCheckSnapshot, file_checks.len);
@@ -148,6 +153,15 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
     return snapshot;
 }
 
+/// `snapshot` with its summary as its one error, for a check that found no
+/// file to read.
+fn withValueError(arena: Allocator, snapshot: output_contracts.ThemeCheckSnapshot, issue: []const u8) !output_contracts.ThemeCheckSnapshot {
+    var with = snapshot;
+    with.errors = 1;
+    with.problems = try arena.dupe(output_contracts.ThemeProblemSnapshot, &.{.{ .level = "error", .why = snapshot.summary, .issue = issue }});
+    return with;
+}
+
 /// Every problem the check of one file found: why fx cannot read it at all,
 /// or each key and value the parser reported.
 fn fileProblems(arena: Allocator, checked: *const themes.FileCheck) ![]const output_contracts.ThemeProblemSnapshot {
@@ -161,19 +175,21 @@ fn fileProblems(arena: Allocator, checked: *const themes.FileCheck) ![]const out
             .issue = @tagName(problem),
         });
     }
-    for (checked.report.findings.items) |finding| {
-        const whole_file = finding.path.len == 0;
-        try problems.append(arena, .{
-            .file = file,
-            .key = if (whole_file) null else try safeValue(arena, finding.path),
-            .level = if (finding.issue.isError()) "error" else "warning",
-            .why = if (whole_file) try arena.print("the file {s}", .{finding.issue.text()}) else finding.issue.text(),
-            .issue = @tagName(finding.issue),
-            .value = if (finding.value) |value| try safeValue(arena, value) else null,
-            .suggestion = nearestKey(finding),
-        });
-    }
+    for (checked.report.findings.items) |finding| try problems.append(arena, try findingProblem(arena, finding, file));
     return problems.toOwnedSlice(arena);
+}
+
+fn findingProblem(arena: Allocator, finding: themes.Finding, file: []const u8) !output_contracts.ThemeProblemSnapshot {
+    const whole_file = finding.path.len == 0;
+    return .{
+        .file = file,
+        .key = if (whole_file) null else try safeValue(arena, finding.path),
+        .level = if (finding.issue.isError()) "error" else "warning",
+        .why = if (whole_file) try arena.print("the file {s}", .{finding.issue.text()}) else finding.issue.text(),
+        .issue = @tagName(finding.issue),
+        .value = if (finding.value) |value| try safeValue(arena, value) else null,
+        .suggestion = nearestKey(finding),
+    };
 }
 
 /// The known key closest to an unknown one, among the keys its place takes.
@@ -247,7 +263,9 @@ fn showSnapshot(
         .named => |name| name,
         .off, .fx, .light, .dark => return snapshot,
     };
-    var resolved = themes.resolveNamed(arena, name, light, .{}) catch |err| switch (err) {
+    // The load's own parse fills the report, so each file is read once.
+    var report: themes.Report = .{ .arena = arena };
+    var resolved = themes.resolveNamed(arena, name, light, .{ .report = &report }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => themes.Resolved.missing,
     };
@@ -272,16 +290,9 @@ fn showSnapshot(
             };
             snapshot.source = @tagName(entry.kind);
             snapshot.mod = entry.mod;
-            const files = switch (try themes.checkName(arena, name)) {
-                .files => |files| files,
-                .missing, .shipped, .in_two_mods => &.{},
-            };
-            const shown_stem = try shownFile(arena, entry, light);
-            for (files) |*checked| {
-                if (fileStemIs(checked.file, shown_stem)) snapshot.file = try safeValue(arena, checked.file);
-            }
-            if (entry.kind == .file and snapshot.file == null) snapshot.file = try filePath(arena, shown_stem);
-            snapshot.problems = try themeProblems(arena, files);
+            // The loader reads the file whose colors show last.
+            if (report.file.len > 0) snapshot.file = try safeValue(arena, report.file);
+            snapshot.problems = try reportProblems(arena, &report);
         },
         .other_mode => {
             snapshot.shown = "fx";
@@ -310,18 +321,12 @@ fn showSnapshot(
     return snapshot;
 }
 
-/// Whether `file` is the file `<stem>.json`.
-fn fileStemIs(file: []const u8, stem: []const u8) bool {
-    const base = std.Io.Dir.path.basename(file);
-    return base.len == stem.len + ".json".len and std.mem.startsWith(u8, base, stem) and std.mem.endsWith(u8, base, ".json");
-}
-
-/// The problems in the files of a theme that loads, such as keys fx ignores,
-/// as `fx theme check` lists them.
-fn themeProblems(arena: Allocator, files: []const themes.FileCheck) ![]const output_contracts.ThemeProblemSnapshot {
-    var problems: std.ArrayList(output_contracts.ThemeProblemSnapshot) = .empty;
-    for (files) |*checked| try problems.appendSlice(arena, try fileProblems(arena, checked));
-    return problems.toOwnedSlice(arena);
+/// The problems a load's report found in a theme that loads, such as keys
+/// fx ignores, as `fx theme check` lists them.
+fn reportProblems(arena: Allocator, report: *const themes.Report) ![]const output_contracts.ThemeProblemSnapshot {
+    const problems = try arena.alloc(output_contracts.ThemeProblemSnapshot, report.findings.items.len);
+    for (report.findings.items, problems) |finding, *problem| problem.* = try findingProblem(arena, finding, try safeValue(arena, finding.file));
+    return problems;
 }
 
 fn originText(origin: ?themes.Origin, setting_origin: SettingOrigin) []const u8 {
@@ -338,14 +343,6 @@ fn safeValue(arena: Allocator, text: []const u8) ![]const u8 {
     if (whole.len <= max_value_bytes) return whole;
     const buf = try arena.alloc(u8, max_value_bytes);
     return arena.print("{s}\u{2026}", .{text_utils.writeTerminalSafePrefix(buf, text)});
-}
-
-/// The file whose colors show for `entry` on a terminal in `light` mode:
-/// its own, or its sibling for the other mode, as the loader picks it.
-fn shownFile(arena: Allocator, entry: *const themes.Entry, light: bool) ![]const u8 {
-    const entry_light = entry.light orelse return entry.name;
-    if (entry_light == light) return entry.name;
-    return try themes.siblingName(arena, entry.name, light) orelse entry.name;
 }
 
 fn filePath(arena: Allocator, stem: []const u8) ![]const u8 {

@@ -943,6 +943,8 @@ pub const Finding = struct {
     issue: Issue,
     /// The string the key holds, when it holds one.
     value: ?[]const u8 = null,
+    /// The file the parse read, as `Report.file` named it then.
+    file: []const u8 = "",
 };
 
 /// The problems that parses found, in memory from `arena`. Keeps at most
@@ -956,6 +958,9 @@ pub const Report = struct {
     left_out: usize = 0,
     /// The errors among `left_out`.
     left_out_errors: usize = 0,
+    /// The file the next parse reads, which each finding keeps. A report
+    /// that one load fills for a theme and its sibling says which is which.
+    file: []const u8 = "",
 
     pub const max_findings = 200;
 
@@ -985,7 +990,7 @@ pub const Report = struct {
         }
         const path = try where.join(self.arena);
         const kept_value = if (value) |text| try self.arena.dupe(u8, text) else null;
-        try self.findings.append(self.arena, .{ .path = path, .issue = issue, .value = kept_value });
+        try self.findings.append(self.arena, .{ .path = path, .issue = issue, .value = kept_value, .file = self.file });
     }
 
     fn lastWarning(self: *const Report) ?usize {

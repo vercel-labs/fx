@@ -1914,6 +1914,8 @@ pub const ThemeCheckSnapshot = struct {
     /// The last line of text output, which says the outcome.
     summary: []const u8,
     files: []const ThemeFileCheckSnapshot = &.{},
+    /// Problems with the name itself, in no file, such as no theme by it.
+    problems: []const ThemeProblemSnapshot = &.{},
     errors: usize = 0,
     warnings: usize = 0,
 
@@ -1968,6 +1970,11 @@ pub const ThemeCheckSnapshot = struct {
         try j.endArray();
         try j.beginArrayField("problems");
         var first = true;
+        for (self.problems) |problem| {
+            if (!first) try j.w.writeByte(',');
+            first = false;
+            try problem.writeJson(&j);
+        }
         for (self.files) |file| {
             for (file.problems) |problem| {
                 if (!first) try j.w.writeByte(',');
