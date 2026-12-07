@@ -2268,6 +2268,14 @@ test "makeDirRecursive: threads that create one deep folder at once all succeed"
     }
 }
 
+/// Whether absolute `path` names a folder this process can open now.
+pub fn isDirectory(path: []const u8) bool {
+    if (!std.Io.Dir.path.isAbsolute(path)) return false;
+    var dir = std.Io.Dir.openDirAbsolute(getIo(), path, .{}) catch return false;
+    dir.close(getIo());
+    return true;
+}
+
 pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;

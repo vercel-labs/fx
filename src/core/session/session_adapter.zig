@@ -658,6 +658,36 @@ pub fn readSession(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
     return detailOf(store, alloc, id, peeked);
 }
 
+/// The folder root session `id` last worked in, in the profile at `home`,
+/// so a resume can go back there (`resume_folder.zig`). It reads without the
+/// session's lock (D37), writes nothing, and traces no store of its own, for
+/// a launch that opens no store yet. Null when no v2 root session has that
+/// id, such as one only v1 holds. Caller owns the result.
+pub fn sessionFolderInProfile(alloc: Allocator, home: []const u8, id: []const u8) !?[]u8 {
+    const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
+    defer alloc.free(root);
+    const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
+        .root = root,
+        .message_types = &message_item_types,
+        .continuation_types = &continuation_item_types,
+        .diagnostics = .{ .context = null, .emit = traceDiagnostic },
+    });
+    defer manager.deinit();
+    return sessionFolderIn(manager, alloc, id);
+}
+
+fn sessionFolderIn(manager: *sm.Manager, alloc: Allocator, id: []const u8) !?[]u8 {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    const peeked = manager.peek(sa, id) catch |err| return switch (err) {
+        error.NotFound, error.InvalidArgument => null,
+        else => err,
+    };
+    if (peeked.role != .root) return null;
+    return try alloc.dupe(u8, try resolveSessionWorkspace(sa, peeked.workspace, peeked.state.workspace));
+}
+
 /// A subagent's session, by its own id, as `readSession` reads a root's:
 /// without its lock (D37). `resolveAgent` finds the id from the names its
 /// parents gave it. Anything but a v2 child is `error.SessionNotFound`.
@@ -10041,6 +10071,29 @@ const TestHome = struct {
         t.tmp.cleanup();
     }
 };
+
+test "a session's folder is the one it last worked in" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const first = (try sessionFolderInProfile(testing.allocator, t.home, id)).?;
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("/w", first);
+
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .ask)).close();
+    const moved = (try sessionFolderInProfile(testing.allocator, t.home, id)).?;
+    defer testing.allocator.free(moved);
+    try testing.expectEqualStrings("/x", moved);
+
+    try testing.expect((try sessionFolderInProfile(testing.allocator, t.home, "no-such-session")) == null);
+}
 
 test "the store refuses a sessions folder that is a file or a symlink, and opens a missing one (D67)" {
     var tmp = testing.tmpDir(.{ .iterate = true });
