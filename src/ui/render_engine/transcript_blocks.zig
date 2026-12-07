@@ -2308,7 +2308,16 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
             // An end starts no run, so one right after the text stays with
             // it; after an opener it is part of that opener's run. A close
             // with no link open ends nothing, and stays too.
-            if (!sequenceEndsStyles(sequence) and sequences_start == null) sequences_start = index;
+            if (sequences_start == null) {
+                if (!sequenceEndsStyles(sequence)) {
+                    sequences_start = index;
+                } else if (last_wrap_end == index and last_wrap_next == index) {
+                    // An end right after a `/` or `\` break ends the text
+                    // before it, so a row that breaks there keeps it.
+                    last_wrap_end = sequence_end;
+                    last_wrap_next = sequence_end;
+                }
+            }
             index = sequence_end;
             continue;
         }
@@ -4371,6 +4380,19 @@ test "a labeled notice link shows its URL only in the full transcript" {
     const full_row = try gridFirstRowText(alloc, &full_grid);
     defer alloc.free(full_row);
     try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+}
+
+test "a notice row that breaks after a slash keeps the end right after it" {
+    // From #4748's review: an end right after a `/` break point went to the
+    // next row, where a reset undid the style that row starts with.
+    const text = "aaaa/\x1b[0mbbbbbbbb";
+    const line = scanNoticeLine(text, 0, 8, false);
+    try std.testing.expectEqualStrings("aaaa/\x1b[0m", text[0..line.end]);
+    try std.testing.expectEqualStrings("bbbbbbbb", text[line.next..]);
+    // An opener there still goes to the next row with its word.
+    const opened = "aaaa/\x1b[1mbbbbbbbb";
+    const opened_line = scanNoticeLine(opened, 0, 8, false);
+    try std.testing.expectEqualStrings("aaaa/", opened[0..opened_line.end]);
 }
 
 test "a notice row that breaks at a space leaves an opener before it to the next row" {
