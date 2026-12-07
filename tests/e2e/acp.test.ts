@@ -1238,6 +1238,78 @@ test("configured provider ACP shows the served-model notice once per session, ac
   } finally { fixture.close(); }
 }, 45000);
 
+test("ACP keeps no FX_MODEL in a new session's log or after an effort change, and keeps a model the client picks", async () => {
+  const root = createIsolatedRoot("fx-acp-env-model-");
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ model: "openai/settings-model" }) + "\n");
+  const models = [FAKE_GATEWAY_MODEL, "openai/settings-model", "openai/picked-model"].map((id) => ({
+    id,
+    type: "language",
+    owned_by: "openai",
+    tags: ["tool-use"],
+    reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+  }));
+  const gateway = startFakeGateway([finalText("ACP_ENV_MODEL_OK")], { models } as any);
+  let client: AcpClient | null = null;
+  try {
+    // fakeGatewayEnv sets FX_MODEL, the environment's model for every run of the process.
+    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+    expect(created.error).toBeUndefined();
+    const sessionId = created.result.sessionId as string;
+    const savedPrefs = () => (logLines(root.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any)?.value;
+    expect(savedPrefs()?.model).toBe("openai/settings-model");
+    const effort = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "high" }, 3) as any;
+    expect(effort.error).toBeUndefined();
+    expect(savedPrefs()?.model).toBe("openai/settings-model");
+    expect(JSON.stringify(savedPrefs()?.effort)).toContain("high");
+    // A model the client picks is the session's own choice.
+    const picked = await client.request("session/set_config_option", { sessionId, configId: "model", value: "openai/picked-model" }, 4) as any;
+    expect(picked.error).toBeUndefined();
+    expect(savedPrefs()?.model).toBe("openai/picked-model");
+    const low = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "low" }, 5) as any;
+    expect(low.error).toBeUndefined();
+    expect(savedPrefs()?.model).toBe("openai/picked-model");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("ACP keeps no FX_PROVIDER in a new session's log or after an effort change, and the session runs on it", async () => {
+  const fixture = createConfiguredProviderFixture();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: { ...fixture.env, FX_PROVIDER: "remote" } });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sessionId = created.result.sessionId as string;
+      const savedPrefs = () => {
+        const prefs = logLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+        return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+      };
+      // FX_PROVIDER is this run's: the session keeps the settings' pair.
+      expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
+      const sent = fixture.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      const turn = fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions");
+      expect(turn.length).toBeGreaterThan(0);
+      for (const request of turn) {
+        expect({ model: request.body?.model, authorization: request.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      }
+      const effort = await client.request("session/set_config_option", { sessionId, configId: "effort", value: "high" }) as any;
+      if (effort.error) throw new Error(JSON.stringify(effort));
+      expect(savedPrefs()).toEqual({ provider: "local", model: "local-model" });
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+  } finally { fixture.close(); }
+}, 45000);
+
 test("configured provider ACP loads a session that saved no model on its own provider, with the model the settings name for it", async () => {
   const fixture = createConfiguredProviderFixture();
   fixture.settings.provider = "remote";
