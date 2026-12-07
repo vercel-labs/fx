@@ -54,6 +54,13 @@ pub fn main(init: std.process.Init) !void {
         providers.configured_fn = host_chat_completions.bundle;
         providers.configured_context = &custom_context.?;
     }
+    // The CLI's reader, which startup refuses an invalid value of, as it
+    // refuses an FX_PROVIDER this core does not know.
+    const ultrafast_override: ?bool = switch (config_runtime.ultrafastModeEnvOverride()) {
+        .value => |enabled| enabled,
+        .unset => null,
+        .invalid => return types.RefusedEnvOverride.ultrafast_mode.startupError(),
+    };
     try acp_server.run(alloc, .{
         .default_model = builtin_gateway.default_model,
         .default_agent_step_limit = agent_steps.default_max_agent_steps,
@@ -83,11 +90,7 @@ pub fn main(init: std.process.Init) !void {
         .model_override = config_runtime.modelEnvOverride(),
         .effort_override = io_mod.getenv("FX_EFFORT"),
         .fast_override = fastOverrideFromEnv(io_mod.getenv("FX_FAST")),
-        // initialize refuses an invalid value with its rule, as the CLI's startup does.
-        .ultrafast_override = switch (config_runtime.ultrafastModeEnvOverride()) {
-            .value => |enabled| enabled,
-            .unset, .invalid => null,
-        },
+        .ultrafast_override = ultrafast_override,
         .workspace_root_override = "/",
         .host_attachments = js_host_attachments.store,
     });
@@ -193,10 +196,9 @@ fn fetchCredits(
     return .{};
 }
 
-/// Reads an FX_FAST or FX_ULTRAFAST host toggle with the CLI's words
-/// (`types.parseEnvBool`). Blank text and any other text leave the default in
-/// place: the SDK writes only "true" or "false", and the settings loader,
-/// which reads FX_ULTRAFAST as well, refuses other text at ACP initialize.
+/// Reads the FX_FAST host toggle with the CLI's words (`types.parseEnvBool`).
+/// Blank text and any other text leave the default in place: the SDK writes
+/// only "true" or "false".
 fn fastOverrideFromEnv(value: ?[]const u8) ?bool {
     const raw = value orelse return null;
     return types.parseEnvBool(std.mem.trim(u8, raw, " \t\r\n"));

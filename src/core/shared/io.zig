@@ -1263,9 +1263,6 @@ pub fn getenv(key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The value of `key` when it is an absolute path, else null. A test control
-/// reads its file path with this: the absolute file calls take no other kind,
-/// and a relative path would crash fx or put a file in the workspace.
 /// The text of an `FX_*` override, by `overrideText`, or null when it is
 /// unset. Every reader of an override's text goes through it. Borrows
 /// process environment storage.
@@ -1282,6 +1279,9 @@ pub fn overrideText(raw: []const u8) ?[]const u8 {
     return if (trimmed.len > 0) trimmed else null;
 }
 
+/// The value of `key` when it is an absolute path, else null. A test control
+/// reads its file path with this: the absolute file calls take no other kind,
+/// and a relative path would crash fx or put a file in the workspace.
 pub fn getenvAbsolutePath(key: []const u8) ?[]const u8 {
     return absolutePath(getenv(key));
 }

@@ -62,6 +62,14 @@ const maxSteeringQueueBytes = 1024 * 1024;
 // are marked truncated instead of dropped or sent whole.
 const maxToolStartInputBytes = 64 * 1024;
 
+// A model id as the core reads it, as the fx CLI reads FX_MODEL: the spaces
+// around it cut, and an id of only spaces names no model.
+function modelIdText(model) {
+  if (typeof model !== "string") return undefined;
+  const text = model.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  return text === "" ? undefined : text;
+}
+
 function boundedString(value, name, maxBytes, required) {
   if (value === undefined && !required) return undefined;
   if (typeof value !== "string" || value.length === 0) {
@@ -218,8 +226,8 @@ export function normalizeAgentOptions(value) {
   Object.assign(options, normalizeModelChoice(options));
   // fx's default model is a Gateway id. Google, Codex, Grok, and a custom provider
   // name their own models, so each needs one, as the fx CLI asks for.
-  if (custom && options.model === undefined) throw new TypeError("a custom provider needs a model");
-  if ((subscription || hostKeyProvider) && options.model === undefined) {
+  if (custom && modelIdText(options.model) === undefined) throw new TypeError("a custom provider needs a model");
+  if ((subscription || hostKeyProvider) && modelIdText(options.model) === undefined) {
     throw new TypeError(`provider "${options.provider}" needs a model; fx's default model is an AI Gateway id`);
   }
   validateGatewayChatUrl(options.gatewayChatUrl);
@@ -1186,7 +1194,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const checkpointMeta = {
     libfxVersion: String(fxSdkApiVersion),
     toolSchemaHash: toolSchemaHash(hostTools.descriptors),
-    model: options.model ?? "",
+    model: modelIdText(options.model) ?? "",
   };
   const initialCheckpoint = checkpointBytes(options.checkpoint);
   // Checked before the core starts, and with the core's message, so both

@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, supportsJspi } from "../node.js";
+import { instantiate } from "../wasm-runtime.js";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const backend = process.argv[2] || "native";
@@ -67,4 +68,30 @@ const fallback = await requestedModels({});
 assert.equal(fallback.size, 1);
 assert.notEqual([...fallback][0], "");
 assert.deepEqual(await requestedModels({ model: " \t " }), fallback);
+// A provider that needs a model refuses one of only spaces, as it refuses none.
+const credentials = () => ({ apiKey: "model-text-provider-key" });
+for (const provider of ["google", "codex", "grok"]) {
+  await assert.rejects(createFxEngine({ backend, ...runtime, provider, credentials, model: " \t " }), /needs a model/);
+}
+const custom = { name: "local", baseUrl: "http://127.0.0.1:9/v1", models: { "local-model": { contextWindow: 32768, maxOutputTokens: 4096, supportsToolUse: true } } };
+await assert.rejects(createFxEngine({ backend, ...runtime, provider: custom, model: "  " }), /a custom provider needs a model/);
+await assert.rejects(createFxEngine({ backend, ...runtime, provider: custom, model: { id: " " } }), /a custom provider needs a model/);
+
+// The WebAssembly core reads FX_ULTRAFAST with the CLI's reader and stops at
+// start on a value it cannot read. The SDK writes only "true" or "false", so
+// a host that sets the variable itself shows it.
+if (backend === "wasm") {
+  const wasm = runtime.wasm;
+  const started = createFxEngine({
+    backend,
+    apiKey: "model-text-test-key",
+    runtimeFactory: (options) => instantiate({ ...options, wasm, env: { ...options.env, FX_ULTRAFAST: "maybe" } }),
+    fetch: () => Response.json({ object: "list", data: catalog.data }),
+  });
+  const outcome = await Promise.race([
+    started.then((agent) => agent.close().then(() => "started"), () => "refused"),
+    new Promise((resolve) => setTimeout(() => resolve("timed out"), 30_000)),
+  ]);
+  assert.equal(outcome, "refused");
+}
 console.log(`${backend} reads a padded model trimmed and a blank one as the default`);
