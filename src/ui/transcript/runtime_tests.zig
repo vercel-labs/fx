@@ -148,6 +148,9 @@ fn installStableAnchorWithOriginForTest(
     try target_cache.appendSlice(alloc, flow);
     var transition = transcript_runtime.TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
