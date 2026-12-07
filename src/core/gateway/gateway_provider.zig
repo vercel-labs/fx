@@ -428,6 +428,10 @@ pub const CapabilityResolver = struct {
         /// The caller's request, borrowed until `completeRefresh` returns. It is
         /// set only when no load object exists, so the caller runs the fetch itself.
         input: ?model_catalog.FetchInput = null,
+        /// True for the request that made a load whose thread could not start: it
+        /// runs the load's fetch, and the requests that join the load wait for it
+        /// (`tests/tla/acp/AcpCatalogLoad.tla` AtMostOneFetch).
+        runs_fetch: bool = false,
     };
 
     /// Starts the due refresh, or joins the first load in flight for the same
@@ -457,9 +461,11 @@ pub const CapabilityResolver = struct {
         self.freeEndedAbandonedLoads(alloc);
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
         if (self.pending_load) |load| {
-            // A refresh in flight answers a request that finds its list loaded
-            // at once. Only a cold load is joined: its list does not exist yet.
-            if (self.state != .idle) return null;
+            // A refresh in flight answers at once a request that finds its own
+            // key's list loaded. A load for a key whose list the catalog does not
+            // hold, even while it holds another key's, is joined: that key's list
+            // does not exist yet (`tests/tla/acp/AcpCatalogLoad.tla` NoEarlyCold).
+            if (self.holdsCatalogFor(provider, input.access)) return null;
             load.waiters += 1;
             return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation };
         }
@@ -476,13 +482,14 @@ pub const CapabilityResolver = struct {
         const load = started catch return .{ .load = null, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = self.generation, .input = input };
         load.waiters = 1;
         self.pending_load = load;
-        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation };
+        return .{ .load = load, .provider = provider, .requested = requested, .wait_ms = wait_ms, .cancel_flag = input.cancel_flag, .kind = kind, .generation = load.generation, .runs_fetch = load.thread == null };
     }
 
     /// Waits for the ticket's load with no lock held, then installs its result
     /// under `lock`, unless a newer generation has started since the ticket was
-    /// made. A load whose thread could not start is run here, on the caller's
-    /// thread, as the requester's own fetch. A cancelled wait leaves the load
+    /// made. A load whose thread could not start is run here, on the thread of
+    /// the request that made it, as that request's own fetch; a request that
+    /// joined it waits for that fetch. A cancelled wait leaves the load
     /// running for the next call, unless its provider does not report its
     /// connection and no other request waits on it: then the load is left
     /// (`tests/tla/acp/AcpCatalogLoad.tla` NoInheritedCancel).
@@ -492,17 +499,43 @@ pub const CapabilityResolver = struct {
         lock: ?*std.Io.Mutex,
         ticket: *RefreshTicket,
     ) model_capabilities.ResolveError!void {
+        var left: LeftLoad = undefined;
+        if (try self.completeTicket(alloc, lock, ticket, &left) == .done) return;
+        defer left.deinit(alloc);
+        // Another request's cancel ended the load this request waited on, so
+        // it starts or joins a fresh load for its key, once; a fresh load that
+        // ends the same way leaves the request with the catalog as it stands.
+        var fresh = (try self.beginRefresh(alloc, lock, ticket.provider, left.input(ticket.cancel_flag), ticket.wait_ms, true)) orelse return;
+        var again: LeftLoad = undefined;
+        if (try self.completeTicket(alloc, lock, &fresh, &again) == .left) again.deinit(alloc);
+    }
+
+    /// How `completeTicket` ended: done, or it left a load that another
+    /// request's cancel ended, with its own copy of that load's key in `left`.
+    const Completion = enum { done, left };
+
+    fn completeTicket(
+        self: *CapabilityResolver,
+        alloc: Allocator,
+        lock: ?*std.Io.Mutex,
+        ticket: *RefreshTicket,
+        left: *LeftLoad,
+    ) model_capabilities.ResolveError!Completion {
         const load = ticket.load orelse {
             const result = model_catalog.fetchWithPublicFallback(ticket.provider, alloc, ticket.input.?);
             lockOptional(lock);
             defer unlockOptional(lock);
             if (ticket.generation != self.generation) {
                 discardFetchResult(alloc, result);
-                return;
+                return .done;
             }
-            return self.adopt(alloc, ticket.provider, ticket.requested, model_catalog.clockMs(), result);
+            try self.adopt(alloc, ticket.provider, ticket.requested, model_catalog.clockMs(), result);
+            return .done;
         };
-        if (load.thread == null) load.fetch(alloc, ticket.cancel_flag orelse &load.cancel_requested);
+        if (load.thread == null and ticket.runs_fetch) {
+            load.fetch(alloc, ticket.cancel_flag orelse &load.cancel_requested);
+            if (builtin.is_test) if (test_hold_after_inline_fetch) |hold| hold.waitUncancelable(io_mod.getIo());
+        }
         var cancelled = false;
         var timed_out = false;
         if (!load.finished.load(.acquire)) debug_trace.logf("gateway", "model catalog {s} wait started", .{ticket.kind});
@@ -523,6 +556,10 @@ pub const CapabilityResolver = struct {
         lockOptional(lock);
         defer unlockOptional(lock);
         load.waiters -= 1;
+        // A request whose own cancel ended the fetch it ran is cancelled too.
+        if (!cancelled and !timed_out) if (ticket.cancel_flag) |flag| {
+            if (flag.load(.seq_cst) and fetchEndedCancelled(load.result)) cancelled = true;
+        };
         if (cancelled) {
             // A provider that does not report its connection, such as a host's
             // fetch, has its request aborted along with the cancelled turn, so the
@@ -533,18 +570,35 @@ pub const CapabilityResolver = struct {
             return error.Cancelled;
         }
         if (timed_out) {
-            if (load.generation != self.generation) return;
+            if (load.generation != self.generation) return .done;
             const waited_ms = model_catalog.clockMs() - load.started_ms;
             self.abandonPendingLoad();
             debug_trace.logf("gateway", "model catalog {s} abandoned before it connected waited_ms={d}", .{ ticket.kind, waited_ms });
-            return self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, failedTransport(ticket.requested));
+            try self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, failedTransport(ticket.requested));
+            return .done;
         }
-        if (load.generation != self.generation) return;
+        // The fetch ended cancelled, but not by this request: another waiter's
+        // cancel ended it, the starter's of a load whose thread did not start or
+        // the turn that a host aborted its fetch with. Only a request that was
+        // itself cancelled ends cancelled, so this one leaves the load and loads
+        // its key again (`tests/tla/acp/AcpCatalogLoad.tla` NoInheritedCancel).
+        // A load fx left itself has its cancel requested, and is not marked.
+        if (load.cancelled_by_waiter or (!load.cancel_requested.load(.seq_cst) and fetchEndedCancelled(load.result))) {
+            load.cancelled_by_waiter = true;
+            if (self.pending_load == load) self.abandonPendingLoad();
+            debug_trace.logf("gateway", "model catalog {s} left: another request's cancel ended it", .{ticket.kind});
+            // With no memory to copy its key, the request answers from the
+            // catalog as it stands, which is not a cancellation either.
+            left.* = LeftLoad.copy(alloc, load.input) catch return .done;
+            return .left;
+        }
+        if (load.generation != self.generation) return .done;
         self.pending_load = null;
         load.next = self.abandoned_loads;
         self.abandoned_loads = load;
         const result = load.takeResult(ticket.requested);
-        return self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, result);
+        try self.adopt(alloc, ticket.provider, ticket.requested, load.started_ms, result);
+        return .done;
     }
 
     /// Gives up a ticket without waiting. The caller holds the catalog lock.
@@ -730,6 +784,10 @@ const load_poll_ns = 2 * std.time.ns_per_ms;
 var test_load_poll_ns: ?u64 = null;
 /// Makes `CatalogLoad.start` fail as a thread that cannot start does (tests only).
 pub var test_load_spawn_fails: bool = false;
+/// Test seam: a request that ran the fetch of a load whose thread could not
+/// start waits on this event before it reads the load's end, so a test can let
+/// the load's other waiters read it first.
+pub var test_hold_after_inline_fetch: ?*std.Io.Event = null;
 /// Makes `CatalogLoad.start` fail as an allocation does (tests only).
 var test_load_start_fails: bool = false;
 /// Waits `CapabilityResolver.completeRefresh` began while its load still ran.
@@ -812,6 +870,9 @@ const CatalogLoad = struct {
     /// Callers waiting on this load, counted under the catalog lock. A load is
     /// not freed while one waits.
     waiters: u32 = 0,
+    /// Set under the catalog lock by the first waiter that finds the fetch
+    /// ended by another request's cancel, so every waiter leaves it.
+    cancelled_by_waiter: bool = false,
 
     /// Makes a load for `input` and starts its thread. A thread that cannot start
     /// leaves the load unstarted, with `spawn_failure` set; only a failed
@@ -887,6 +948,37 @@ const CatalogLoad = struct {
         freeCatalogAccess(alloc, self.input.access);
         alloc.free(self.input.endpoint);
         alloc.destroy(self);
+    }
+};
+
+/// Whether a fetch ended cancelled.
+fn fetchEndedCancelled(result: model_catalog.FetchResult) bool {
+    return switch (result) {
+        .failed => |failed| failed.failure.category == .cancellation,
+        else => false,
+    };
+}
+
+/// A request's own copy of the key of a load it left, so it can load that key
+/// again after the load is freed.
+const LeftLoad = struct {
+    access: credentials.CatalogAccess,
+    endpoint: []u8,
+    view: @FieldType(model_catalog.FetchInput, "view"),
+
+    fn copy(alloc: Allocator, of: model_catalog.FetchInput) Allocator.Error!LeftLoad {
+        const endpoint = try alloc.dupe(u8, of.endpoint);
+        errdefer alloc.free(endpoint);
+        return .{ .access = try dupeCatalogAccess(alloc, of.access), .endpoint = endpoint, .view = of.view };
+    }
+
+    fn input(self: *const LeftLoad, cancel_flag: ?*std.atomic.Value(bool)) model_catalog.FetchInput {
+        return .{ .access = self.access, .endpoint = self.endpoint, .cancel_flag = cancel_flag, .view = self.view };
+    }
+
+    fn deinit(self: *LeftLoad, alloc: Allocator) void {
+        freeCatalogAccess(alloc, self.access);
+        alloc.free(self.endpoint);
     }
 };
 
@@ -1357,6 +1449,9 @@ fn reportingProvider(fake: *FakeCatalog) model_catalog.Provider {
 /// request's turn is cancelled, and answers a catalog once released.
 const HostAbortedCatalog = struct {
     aborted: std.atomic.Value(bool) = .init(false),
+    /// The abort ends only the request in flight, as a host's abort does: the
+    /// fetch that sees it clears it.
+    abort_once: bool = false,
     released: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(usize) = .init(0),
 
@@ -1370,7 +1465,10 @@ const HostAbortedCatalog = struct {
         const zio = io_mod.getIo();
         const started = std.Io.Clock.Timestamp.now(zio, .awake);
         while (!self.released.load(.seq_cst)) {
-            if (self.aborted.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
+            if (self.aborted.load(.seq_cst)) {
+                if (self.abort_once) self.aborted.store(false, .seq_cst);
+                return .{ .failure = .{ .category = .cancellation } };
+            }
             if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= gated_catalog_hold_limit_ms) {
                 return .{ .failure = .{ .category = .runtime } };
             }
@@ -1415,6 +1513,250 @@ test "a load that a cancelled request leaves on a host's fetch does not answer t
     try resolver.refreshWithin(alloc, host.provider(), .{ .endpoint = "/v1/models", .cancel_flag = &second_cancel }, 60_000);
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
     try std.testing.expectEqual(@as(usize, 2), host.calls.load(.seq_cst));
+}
+
+/// One request for a catalog, on its own thread, with its own cancel flag.
+const CatalogRequestForTest = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+    err: ?anyerror = null,
+
+    fn run(self: *CatalogRequestForTest, r: *CapabilityResolver, m: *std.Io.Mutex, provider: model_catalog.Provider) void {
+        defer self.done.store(true, .seq_cst);
+        r.refreshWithinLocked(std.testing.allocator, m, provider, .{ .endpoint = "/v1/models", .cancel_flag = &self.cancel }, 60_000) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Polls `ready` for up to 5 s, so a test that never sees it fails by name.
+fn awaitForTest(ready: anytype, args: anytype) bool {
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    while (!@call(.auto, ready, args)) {
+        if (started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() >= 5_000) return false;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Whether the pending load has `count` waiters, read under the catalog lock.
+fn pendingWaitersForTest(r: *CapabilityResolver, m: *std.Io.Mutex, count: u32) bool {
+    m.lockUncancelable(io_mod.getIo());
+    defer m.unlock(io_mod.getIo());
+    const load = r.pending_load orelse return false;
+    return load.waiters == count;
+}
+
+fn callsAtLeastForTest(calls: *const std.atomic.Value(usize), count: usize) bool {
+    return calls.load(.seq_cst) >= count;
+}
+
+fn calledOrDoneForTest(calls: *const std.atomic.Value(usize), count: usize, done: *const std.atomic.Value(bool)) bool {
+    return calls.load(.seq_cst) >= count or done.load(.seq_cst);
+}
+
+test "a request that nobody cancelled does not end cancelled when its starter's cancel ends a load whose thread could not start" {
+    const alloc = std.testing.allocator;
+    test_load_spawn_fails = true;
+    defer test_load_spawn_fails = false;
+    var hold: std.Io.Event = .unset;
+    test_hold_after_inline_fetch = &hold;
+    defer test_hold_after_inline_fetch = null;
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+
+    // The starter makes the load, whose thread cannot start, and runs its fetch.
+    var starter: CatalogRequestForTest = .{};
+    const starter_thread = try std.Thread.spawn(.{}, CatalogRequestForTest.run, .{ &starter, &resolver, &mutex, gated.provider() });
+    const fetching = awaitForTest(callsAtLeastForTest, .{ &gated.calls, 1 });
+    // A request for the same key, which nobody cancels, joins that cold load.
+    var waiter: CatalogRequestForTest = .{};
+    const waiter_thread = if (fetching) try std.Thread.spawn(.{}, CatalogRequestForTest.run, .{ &waiter, &resolver, &mutex, gated.provider() }) else null;
+    const joined = fetching and awaitForTest(pendingWaitersForTest, .{ &resolver, &mutex, 2 });
+
+    // The starter's turn is cancelled: its flag ends the fetch it runs. The seam
+    // holds the starter after its fetch, so the waiter reads the load's end first.
+    starter.cancel.store(true, .seq_cst);
+    // The waiter loads its key again: the gate opens once its own fetch runs.
+    const refetched = joined and awaitForTest(calledOrDoneForTest, .{ &gated.calls, 2, &waiter.done });
+    gated.released.store(true, .seq_cst);
+    hold.set(io_mod.getIo());
+    starter_thread.join();
+    if (waiter_thread) |thread| thread.join();
+    if (!fetching) return error.StarterNeverFetched;
+    if (!joined) return error.WaiterNeverJoined;
+    if (waiter.err) |err| return if (err == error.Cancelled) error.WaiterEndedCancelled else err;
+    try std.testing.expect(refetched);
+    try std.testing.expectEqual(@as(?anyerror, error.Cancelled), starter.err);
+    try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+}
+
+test "a request that nobody cancelled does not end cancelled when the host aborts the fetch it waits on with another request's turn" {
+    const alloc = std.testing.allocator;
+    var host: HostAbortedCatalog = .{ .abort_once = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+
+    // The first request starts the host's load, and a second request for the same
+    // key, which nobody cancels, joins it.
+    var first: CatalogRequestForTest = .{};
+    const first_thread = try std.Thread.spawn(.{}, CatalogRequestForTest.run, .{ &first, &resolver, &mutex, host.provider() });
+    const fetching = awaitForTest(callsAtLeastForTest, .{ &host.calls, 1 });
+    var second: CatalogRequestForTest = .{};
+    const second_thread = if (fetching) try std.Thread.spawn(.{}, CatalogRequestForTest.run, .{ &second, &resolver, &mutex, host.provider() }) else null;
+    const joined = fetching and awaitForTest(pendingWaitersForTest, .{ &resolver, &mutex, 2 });
+
+    // The first request's turn is cancelled, and it ends; then the host aborts the
+    // fetch in flight with that turn, so the load ends cancelled while the second waits.
+    first.cancel.store(true, .seq_cst);
+    first_thread.join();
+    host.aborted.store(true, .seq_cst);
+    // The second request loads its key again: the host answers once its own fetch runs.
+    const refetched = joined and awaitForTest(calledOrDoneForTest, .{ &host.calls, 2, &second.done });
+    host.released.store(true, .seq_cst);
+    if (second_thread) |thread| thread.join();
+    if (!fetching) return error.FirstRequestNeverFetched;
+    if (!joined) return error.SecondRequestNeverJoined;
+    try std.testing.expectEqual(@as(?anyerror, error.Cancelled), first.err);
+    if (second.err) |err| return if (err == error.Cancelled) error.WaiterEndedCancelled else err;
+    try std.testing.expect(refetched);
+    try std.testing.expectEqual(@as(usize, 2), host.calls.load(.seq_cst));
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+}
+
+test "a joiner of a load whose thread could not start waits for its starter's fetch and does not fetch it again" {
+    const alloc = std.testing.allocator;
+    test_load_spawn_fails = true;
+    defer test_load_spawn_fails = false;
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    const Request = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), r: *CapabilityResolver, m: *std.Io.Mutex, g: *GatedCatalog) void {
+            defer self.done.store(true, .seq_cst);
+            r.refreshWithinLocked(std.testing.allocator, m, g.provider(), .{ .endpoint = "/v1/models" }, 60_000) catch self.failed.store(true, .seq_cst);
+        }
+    };
+    const Wait = struct {
+        /// Polls `ready` for up to 5 s; a test that never sees it fails by name.
+        fn until(ready: anytype, args: anytype) bool {
+            const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+            while (!@call(.auto, ready, args)) {
+                if (started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() >= 5_000) return false;
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            return true;
+        }
+        fn fetched(g: *GatedCatalog) bool {
+            return g.calls.load(.seq_cst) > 0;
+        }
+        fn joined(r: *CapabilityResolver, m: *std.Io.Mutex) bool {
+            m.lockUncancelable(io_mod.getIo());
+            defer m.unlock(io_mod.getIo());
+            const load = r.pending_load orelse return false;
+            return load.waiters == 2;
+        }
+    };
+
+    // The first request makes the load, whose thread cannot start, and fetches it itself.
+    var first: Request = .{};
+    const first_thread = try std.Thread.spawn(.{}, Request.run, .{ &first, &resolver, &mutex, &gated });
+    const first_fetching = Wait.until(Wait.fetched, .{&gated});
+    // A second request for the same key joins that cold load while its fetch waits.
+    var second: Request = .{};
+    const second_thread = if (first_fetching) try std.Thread.spawn(.{}, Request.run, .{ &second, &resolver, &mutex, &gated }) else null;
+    const second_joined = first_fetching and Wait.until(Wait.joined, .{ &resolver, &mutex });
+    // A joiner that fetches the load too reaches the fetch whatever the timing, so
+    // the count at the end shows it.
+    gated.released.store(true, .seq_cst);
+    first_thread.join();
+    if (second_thread) |thread| thread.join();
+    if (!first_fetching) return error.FirstRequestNeverFetched;
+    if (!second_joined) return error.SecondRequestNeverJoined;
+    try std.testing.expect(!first.failed.load(.seq_cst));
+    try std.testing.expect(!second.failed.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+}
+
+test "a request for a key whose list the resolver does not hold joins that key's load in flight, not the list it holds" {
+    const alloc = std.testing.allocator;
+    var held = FakeCatalog{ .outcome = .ready };
+    const held_provider = otherInlineProvider(&held);
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    // The resolver holds another provider's list, as after a session switches to it.
+    try resolver.refreshWithinLocked(alloc, &mutex, held_provider, input, 60_000);
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, resolver.provider_id);
+
+    // A request for the Gateway's key starts that key's load, which waits on the gate.
+    const First = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), r: *CapabilityResolver, m: *std.Io.Mutex, g: *GatedCatalog) void {
+            defer self.done.store(true, .seq_cst);
+            r.refreshWithinLocked(std.testing.allocator, m, g.provider(), .{ .endpoint = "/v1/models" }, 60_000) catch self.failed.store(true, .seq_cst);
+        }
+    };
+    var first: First = .{};
+    const first_thread = try std.Thread.spawn(.{}, First.run, .{ &first, &resolver, &mutex, &gated });
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    while (gated.calls.load(.seq_cst) == 0 and started.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds() < 5_000) {
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    const first_fetching = gated.calls.load(.seq_cst) > 0;
+
+    // A second request for the Gateway's key, while that load runs, has no list
+    // of its key to answer from: it joins the load.
+    var ticket = if (first_fetching) try resolver.beginRefresh(alloc, &mutex, gated.provider(), input, 60_000, true) else null;
+    const joined = ticket != null and ticket.?.load == resolver.pending_load and ticket.?.load != null;
+    gated.released.store(true, .seq_cst);
+    if (ticket) |*joined_ticket| try resolver.completeRefresh(alloc, &mutex, joined_ticket);
+    first_thread.join();
+    if (!first_fetching) return error.FirstRequestNeverFetched;
+    if (!joined) return error.AnsweredFromAnotherKeysList;
+    try std.testing.expect(!first.failed.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+    try std.testing.expectEqual(model_provider.ProviderId.gateway, resolver.provider_id);
+}
+
+test "a request for another key during a load leaves that load and starts its own" {
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true };
+    var other = FakeCatalog{ .outcome = .ready };
+    const other_provider = otherInlineProvider(&other);
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var mutex: std.Io.Mutex = .init;
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    // A load for the Gateway's key is in flight, and nothing is loaded yet.
+    resolver.startLoad(alloc, gated.provider(), input);
+    try std.testing.expect(resolver.pending_load != null);
+    try std.testing.expectEqual(CapabilityResolverState.idle, resolver.state);
+
+    // A request for another provider's key does not take that load, or answer
+    // from a list: it starts and runs its own load.
+    var ticket = (try resolver.beginRefresh(alloc, &mutex, other_provider, input, 60_000, true)) orelse return error.AnsweredWithoutItsOwnLoad;
+    try std.testing.expect(ticket.load == null or ticket.load.?.serves(other_provider, input.access));
+    try resolver.completeRefresh(alloc, &mutex, &ticket);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, resolver.provider_id);
+    try std.testing.expectEqual(@as(usize, 1), other.calls);
+    gated.released.store(true, .seq_cst);
 }
 
 test "a first catalog load that never connects answers from the fallback after its wait and is never adopted" {

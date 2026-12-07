@@ -890,6 +890,7 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             // The main agent's progress is drawn from its turn's messages.
             if (messageReads(agent) != null) return tui_messages.mcpProgress(lifecycle_id, text);
+            if (messageReads(agent) != null) tui_messages.testSource(.{ .progress = .{ .id = lifecycle_id, .text = text } }, "engine");
             var label_buf: [512]u8 = undefined;
             const label = std.mem.print(
                 &label_buf,
@@ -974,6 +975,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (messageReads(agent) != null) return tui_messages.webSearchProgress(call_id, progress);
+            if (messageReads(agent) != null) tui_messages.testSourceProgress(call_id, "engine");
             app_worker_runtime.Runtime(App).pushWebSearchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -981,6 +983,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (messageReads(agent) != null) return tui_messages.webFetchProgress(call_id, progress);
+            if (messageReads(agent) != null) tui_messages.testSourceProgress(call_id, "engine");
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
@@ -1765,6 +1768,8 @@ pub fn Bindings(comptime App: type) type {
                 .command_output_complete => return,
                 else => {},
             };
+            // A main-agent card event past this point is the engine's own; the test file says so.
+            if (event == .tool_lifecycle and messageReads(agent) != null) tui_messages.testSource(event.tool_lifecycle, "engine");
             if (event == .finish_prompt) {
                 var finished = event.finish_prompt;
                 // The turn's end capture runs here, on the agent's worker,
