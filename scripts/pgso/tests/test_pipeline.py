@@ -1724,6 +1724,24 @@ print('{{}}')""",
         self.assertFalse(any("opt-size" in line for line in mac_lines))
         self.assertFalse(any("no-outline" in line for line in mac_lines))
 
+    def test_apply_profile_refuses_an_opt_size_list_that_is_not_utf_8(self) -> None:
+        # The deep review of #4691: the list was read as UTF-8 with no
+        # handler, so a list that is not ended the run in a traceback.
+        actions = self.root / "optsize-bad-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_bytes(b"startup.cold\n\xff\n")
+
+        with self.assertRaisesRegex(PgsoError, "opt-size function list is not UTF-8: "):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                opt_size_functions=self.paths.startup_exempt,
+            )
+        self.assertFalse(actions.exists() and actions.read_text().strip())
+
     def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
         profdata = self.write_executable(
             "bad-attr-profdata",

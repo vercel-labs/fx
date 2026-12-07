@@ -1457,7 +1457,13 @@ def apply_profile(
     if opt_size_functions is not None:
         if not opt_size_functions.is_file():
             raise PgsoError(f"opt-size function list is missing: {opt_size_functions}")
-        if opt_size_functions.read_text(encoding="utf-8").strip():
+        try:
+            listed = opt_size_functions.read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            # The same rule as ir_size.py's opt-size: a list that is not UTF-8
+            # is an error that names the file, not a traceback.
+            raise PgsoError(f"opt-size function list is not UTF-8: {opt_size_functions}: {error}") from error
+        if listed.strip():
             staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
             run_checked(
                 ir_size_argv(
