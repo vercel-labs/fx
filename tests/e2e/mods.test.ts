@@ -1961,7 +1961,7 @@ describe("mods change a running fx", () => {
 
   // `respond`, but the keep turn of `launchWithHeldSkillRefresh` gets KEPT_REPLY, so the test's own replies count
   // only its own prompts.
-  function answerKeepTurn(respond: (body: any) => Response): (body: any) => Response {
+  function answerKeepTurn(respond: (body: any) => Response | Promise<Response>): (body: any) => Response | Promise<Response> {
     return body => {
       const users = (Array.isArray(body.messages) ? body.messages : []).filter((m: any) => m.role === "user");
       return JSON.stringify(users.at(-1) ?? "").includes(KEEP_PROMPT) ? completion(body.model, KEPT_REPLY) : respond(body);
@@ -2079,10 +2079,10 @@ describe("mods change a running fx", () => {
     // wait_grace_ms); no model runs yet, so it never says Thinking.
     let release: () => void = () => {};
     const held_reply = new Promise<void>(resolve => { release = resolve; });
-    const f = fixture(async body => {
+    const f = fixture(answerKeepTurn(async body => {
       await held_reply;
       return completion(body.model, "locked reply 1");
-    });
+    }));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
@@ -2123,7 +2123,7 @@ describe("mods change a running fx", () => {
   test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
     // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
-    const f = fixture(body => completion(body.model, "never sent"));
+    const f = fixture(answerKeepTurn(body => completion(body.model, "never sent")));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
     try {
