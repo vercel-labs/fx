@@ -3637,6 +3637,32 @@ test "a prompt hidden while it waits for a hook check checks its credential agai
     }
 }
 
+test "a hidden prompt held for a sign-in clears its stale check, and a cancelled sign-in drops it with the prompts behind it" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try promptWaitingForSkillRefresh(793);
+    defer app.deinit();
+    _ = try holdPrompt(&app, "held behind it");
+    // A failed provider preparation holds an admitted prompt for a sign-in (`holdPromptAfterPreparationFailure`).
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+    Runtime.requestPromptRetryAfterAuth(app.agent());
+    app.credential_holds = false;
+
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expect(!app.agent().submission.pending.?.credential_admitted);
+    try std.testing.expectEqual(PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
+
+    Runtime.cancelPromptRetryAfterAuth(&app, (&app).agent());
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+    try std.testing.expect(!app.agent().submission.retry_after_auth);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("Your last 2 prompts had not started, so they were not sent.", app.lastNotice());
+
+    Runtime.collectHiddenPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(?u64, null), app.agent().worker.queued_turn_id);
+}
+
 test "a configured prompt's passed check is cleared when its agent leaves the screen, before any hidden tick" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try promptWaitingForSkillRefresh(791);
