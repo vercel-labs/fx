@@ -2878,6 +2878,34 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
+    "an unlisted launch --model under --instances 2 runs in each instance, and each says once, on its own screen, that it is not kept",
+    async () => {
+      const requests: Array<{ body: string; headers: Headers }> = [];
+      const note = "--model openai/unlisted is not kept for this session";
+      const notes = async (session: TmuxSession) => (await session.captureFullScrollback()).split(note).length - 1;
+      await withHost(echoMarker, {
+        args: "--instances 2 --model openai/unlisted",
+        env: { FX_MODEL: undefined },
+        models: PREFERENCE_MODELS,
+        requests,
+      }, async ({ session }) => {
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_FIRST");
+        expect(await notes(session)).toBe(1);
+        await switchAgent(session, "next");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.waitForText(note, 15_000);
+        await promptMarker(session, "UNLISTED_SECOND");
+        expect(await notes(session)).toBe(1);
+      });
+      expect(preferencesOf(requests, "UNLISTED_FIRST")?.model).toBe("openai/unlisted");
+      expect(preferencesOf(requests, "UNLISTED_SECOND")?.model).toBe("openai/unlisted");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "/launch <profile> uses the profile's model unless the process chose one",
     async () => {
       for (const [fxModel, expected] of [[undefined, "profile/model"], ["openai/gpt-5", "openai/gpt-5"]] as const) {

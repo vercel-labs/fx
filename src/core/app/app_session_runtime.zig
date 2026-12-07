@@ -746,13 +746,19 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             const persistence = &agent.session_persistence;
             const pair = persistence.launch_pair_choice orelse return false;
+            const has_catalog = comptime @hasDecl(App, "providerSet") and @hasDecl(App, "snapshotCachedModelIds") and
+                @hasDecl(App, "isModelCacheFailed") and @hasField(App, "model_cache");
+            // An app with no model catalog has nothing that can refuse it.
+            if (comptime !has_catalog) {
+                keepLaunchPair(app, agent, pair);
+                return true;
+            }
             var ids: ?std.ArrayList([]u8) = null;
             defer if (ids) |*list| {
                 for (list.items) |id| app.alloc.free(id);
                 list.deinit(app.alloc);
             };
             const catalog: LaunchCatalog = catalog: {
-                if (comptime !@hasDecl(App, "providerSet") or !@hasDecl(App, "snapshotCachedModelIds") or !@hasDecl(App, "isModelCacheFailed") or !@hasField(App, "model_cache")) break :catalog .none;
                 if (!pair.provider.eql(provider_runtime.providerOf(app, agent))) break :catalog .none;
                 if (!app.providerSet().select(pair.provider).capabilities.authoritative_model_catalog) break :catalog .none;
                 if (app.isModelCacheFailed()) break :catalog .failed;
@@ -762,20 +768,26 @@ pub fn Runtime(comptime App: type) type {
             };
             switch (launchPairVerdict(catalog, pair.model)) {
                 .wait => return false,
-                .keep => {
-                    persistence.launch_pair_choice = null;
-                    persistence.launch_choices.pair = pair;
-                    saveLaunchPair(app, agent, pair);
-                },
+                .keep => keepLaunchPair(app, agent, pair),
                 .drop => {
                     persistence.launch_pair_choice = null;
                     defer app.alloc.free(pair.model);
                     const body = try (session_codec.ModelNotKept{ .model = pair.model, .provider = pair.provider, .why = .not_served }).text(app.alloc);
                     defer app.alloc.free(body);
-                    try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = body }, true);
+                    // Into this agent's own transcript: an instance that is
+                    // not on screen settles too.
+                    try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{ .topic = "session", .tone = .warning, .body = body });
                 },
             }
             return true;
+        }
+
+        /// Makes the launch's waiting provider and model the session's
+        /// choice, and saves them into `agent`'s open session.
+        fn keepLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
+            agent.session_persistence.launch_pair_choice = null;
+            agent.session_persistence.launch_choices.pair = pair;
+            saveLaunchPair(app, agent, pair);
         }
 
         /// Saves the launch's provider and model into `agent`'s open session,
