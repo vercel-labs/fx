@@ -7390,6 +7390,28 @@ test "the hidden pass visits each hidden agent's waiting prompt and leaves the o
     try std.testing.expect(app.main_agent.submission.pending.?.credential_admitted);
 }
 
+test "a switch away and back with no hidden tick between clears a waiting prompt's check that no longer holds" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &app.main_agent, "test_cleanup");
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestAdmittedPrompt(alloc, &app.main_agent, 1);
+
+    // The app holds no credential, so the check holds off screen for no provider; the switch clears it at once,
+    // and the prompt checks its credential again on screen (R4.8).
+    try App.AgentsAppRuntime.show(&app, second);
+    try App.AgentsAppRuntime.show(&app, null);
+
+    try std.testing.expect(app.screenAgent() == &app.main_agent);
+    try std.testing.expect(!app.main_agent.submission.pending.?.credential_admitted);
+}
+
 test "closing a subagent frees its waiting prompt and the prompts held behind it, and drops their image snapshots" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
