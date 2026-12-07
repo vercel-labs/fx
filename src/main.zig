@@ -2004,8 +2004,8 @@ const App = struct {
         InputSubmitRuntime.clearPendingSubmission(self, agent, reason);
     }
 
-    pub fn clearPendingSubmissionForSessionTransition(self: *App, agent: *agents.Agent) void {
-        InputSubmitRuntime.clearPendingSubmissionForSessionTransition(self, agent);
+    pub fn clearPendingSubmissionForSessionTransition(self: *App, agent: *agents.Agent) bool {
+        return InputSubmitRuntime.clearPendingSubmissionForSessionTransition(self, agent);
     }
 
     pub fn writeUserPromptCard(self: *App, agent: *agents.Agent, user: types.UserTurn) !void {

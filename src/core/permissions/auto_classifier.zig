@@ -4808,8 +4808,8 @@ test "stored answer reads stay inside their limits and their text on fuzzed revi
     });
 }
 
-test "every saved input of the stored_answer_reads fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stored_answer_reads);
+test "every saved input of the stored_answer_reads fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stored_answer_reads, fuzz_max_script_bytes);
 }
 
 const fuzz_answers_json = "[{\"question\":\"Which branch?\",\"answer\":\"main\"},{\"question\":\"Delete fixtures?\",\"answer\":\"No, keep them\"}]";
@@ -6581,15 +6581,19 @@ fn expectCommandEnvironmentEvidence(
     }
 }
 
+/// The most bytes of an input that `fuzzCommandEnvironmentEvidence` reads. A saved input past it
+/// reads as empty.
+const command_environment_evidence_buffer_bytes = 1024;
+
 fn fuzzCommandEnvironmentEvidence(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [1024]u8 = undefined;
+    var input_buffer: [command_environment_evidence_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const environment = fuzzedCommandEnvironment(input_buffer[0..input_len]);
     try expectCommandEnvironmentEvidence(std.testing.allocator, environment);
 }
 
-test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_environment_evidence);
+test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").command_environment_evidence, command_environment_evidence_buffer_bytes);
 }
 
 test "command environment evidence keeps its lines on fuzzed shells" {

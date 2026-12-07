@@ -751,15 +751,23 @@ def is_status(node: ast.AST) -> bool:
 def stderr_texts(call: ast.Call) -> list[ast.AST] | None:
     """The texts that `call` writes to stderr: `print(..., file=sys.stderr)`,
     `sys.stderr.write(...)`, a call that takes `sys.stderr` as its sink,
-    such as pgso's `show`, or the message of `SystemExit(...)` or
-    `sys.exit(...)`, which Python writes there; else None."""
+    by position or by keyword, such as pgso's `show`, or the message of
+    `SystemExit(...)` or `sys.exit(...)`, which Python writes there; else
+    None. `scripts/pgso/runner.py` emit_progress writes no raw text: it
+    shows its message through entry_text itself, whatever its sink."""
     function = call.func
     if isinstance(function, ast.Name) and function.id == "print" and any(keyword.arg == "file" and is_stderr(keyword.value) for keyword in call.keywords):
         return list(call.args)
     if isinstance(function, ast.Attribute) and function.attr == "write" and is_stderr(function.value):
         return list(call.args)
-    if any(is_stderr(argument) for argument in call.args):
-        return [argument for argument in call.args if not is_stderr(argument)]
+    sink_keyword = any(keyword.arg is not None and is_stderr(keyword.value) for keyword in call.keywords)
+    if sink_keyword or any(is_stderr(argument) for argument in call.args):
+        if isinstance(function, ast.Name) and function.id == "emit_progress":
+            return []
+        texts = [argument for argument in call.args if not is_stderr(argument)]
+        # A keyword's value is text too, but for `show`'s `give_up`, which is
+        # a callable, not text.
+        return texts + [keyword.value for keyword in call.keywords if not is_stderr(keyword.value) and keyword.arg != "give_up"]
     if (isinstance(function, ast.Name) and function.id == "SystemExit") or ast.unparse(function) == "sys.exit":
         return [argument for argument in call.args if not is_status(argument)]
     return None
@@ -911,6 +919,28 @@ class StderrTests(unittest.TestCase):
                 continue
             found += [(relative.as_posix(), *call) for call in raw_stderr_calls(path.read_bytes(), relative.as_posix())]
         self.assertEqual([], stderr_problems(found, RAW_STDERR), "show outside text on stderr through zig_imports.show_error or display()")
+
+    def test_a_sink_given_by_keyword_is_a_stderr_write_too(self) -> None:
+        # The deep review of #4730: a call such as `show(sink=sys.stderr,
+        # text=raw)` passed the check, which looked for sys.stderr only among
+        # the positional arguments.
+        raw = {
+            "show(sink=sys.stderr, text=raw)": 'import sys\ndef f(raw):\n    show(sink=sys.stderr, text=raw)\n',
+            "show(raw, sink=sys.stderr)": 'import sys\ndef f(raw):\n    show(raw, sink=sys.stderr)\n',
+            "show(text=f'{raw}', sink=sys.stderr, give_up=stop)": 'import sys\ndef f(raw, stop):\n    show(text=f"{raw}", sink=sys.stderr, give_up=stop)\n',
+        }
+        for name, source in raw.items():
+            with self.subTest(raw=name):
+                self.assertEqual(1, len(raw_stderr_calls(source.encode(), "a.py")))
+        safe = {
+            "show(sink=sys.stderr, text='plain')": 'import sys\ndef f():\n    show(sink=sys.stderr, text="plain")\n',
+            "show(sink=sys.stderr, text=display(raw), give_up=stop)": 'import sys\ndef f(raw, stop):\n    show(sink=sys.stderr, text=display(raw), give_up=stop)\n',
+            "emit_progress(f'{raw}', sink=sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(f"{raw}", sink=sys.stderr)\n',
+            "emit_progress(raw, None, sys.stderr)": 'import sys\ndef f(raw):\n    emit_progress(raw, None, sys.stderr)\n',
+        }
+        for name, source in safe.items():
+            with self.subTest(safe=name):
+                self.assertEqual([], raw_stderr_calls(source.encode(), "a.py"))
 
     def test_an_allowed_function_keeps_its_raw_writes_as_listed(self) -> None:
         # The #4586 gate: the list allowed a function, so one more raw write
