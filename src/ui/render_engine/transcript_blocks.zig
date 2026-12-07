@@ -933,8 +933,11 @@ fn reflowDiffRow(
     var index = prefix.text_start;
     // Where the sequences right before the next character start. They go to
     // the row that character lands on, so a style or a link that opens for
-    // it does not end the row above. A zero-width mark after them marks the
-    // character before them, so it keeps them on its row.
+    // it does not end the row above. A link close or an SGR that only ends
+    // styles, with no opener before it in the run, ends what the row above
+    // drew, so it stays there, as a notice row's does (`scanNoticeLine`). A
+    // zero-width mark after them marks the character before them, so it
+    // keeps them on its row.
     var sequences_start: ?usize = null;
     while (index < line.len) {
         if (line[index] == 0x1b) {
@@ -943,7 +946,18 @@ fn reflowDiffRow(
                 try out.appendSlice(alloc, line[sequences_start orelse index ..]);
                 return;
             }
-            if (sequences_start == null) sequences_start = index;
+            const sequence = line[index..end];
+            if (sequences_start == null) {
+                var link_after = link;
+                updateNoticeHyperlinkState(sequence, &link_after);
+                if ((link != null and link_after == null) or sgrEndsStyles(sequence)) {
+                    try out.appendSlice(alloc, sequence);
+                    try appendSgrTransitions(alloc, &sgr_transitions, sequence);
+                    link = link_after;
+                } else {
+                    sequences_start = index;
+                }
+            }
             index = end;
             continue;
         }
@@ -5822,12 +5836,18 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
     const alloc = std.testing.allocator;
     const gutter = "\x1b[38;5;252m  │ \x1b[38;5;77m3 +\x1b[38;5;252m ";
     const opener = "\x1b]8;;https://x.example\x1b\\";
-    const Case = struct { row: []const u8, linked: usize };
+    const Case = struct { row: []const u8, linked: usize, own_opener_reset: bool = false };
     const cases = [_]Case{
         // A background and a link that open on the first row and cross the wrap.
         .{ .row = gutter ++ "\x1b[48;5;22m" ++ opener ++ text_utils.repeat("a", 30) ++ link_close ++ "\x1b[0m", .linked = 30 },
         // The same, opened right before the character that wraps.
         .{ .row = gutter ++ text_utils.repeat("b", 16) ++ "\x1b[48;5;22m" ++ opener ++ text_utils.repeat("c", 10) ++ link_close ++ "\x1b[0m", .linked = 10 },
+        // Both end right at the row's edge: the close and the reset stay on
+        // the row they end, so the next row opens no link and draws plain.
+        .{ .row = gutter ++ "\x1b[48;5;22m" ++ opener ++ text_utils.repeat("d", 16) ++ link_close ++ "\x1b[0m" ++ text_utils.repeat("e", 10), .linked = 16 },
+        // An opener and then a reset before the character that wraps: the
+        // reset goes with the opener, so the link opens on the next row only.
+        .{ .row = gutter ++ text_utils.repeat("b", 16) ++ opener ++ "\x1b[0m" ++ text_utils.repeat("c", 10) ++ link_close, .linked = 10, .own_opener_reset = true },
     };
     for (cases) |case| {
         const reflowed = try reflowDiffBlock(alloc, case.row, 24);
@@ -5848,7 +5868,10 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
                     try std.testing.expect(cell.style.bg.eql(.default));
                 } else if (cell.style.hyperlink_id != 0) {
                     linked_text += 1;
-                    try std.testing.expect(!cell.style.bg.eql(.default));
+                    try std.testing.expect(!cell.style.bg.eql(.default) or case.own_opener_reset);
+                } else if (cell.codepoint != ' ' and cell.codepoint != 0) {
+                    // Text outside the link is outside its background too.
+                    try std.testing.expect(cell.style.bg.eql(.default));
                 }
             }
         }
@@ -5856,7 +5879,13 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
         try std.testing.expectEqual(case.linked, linked_text);
         // No row holds a link with no text.
         try std.testing.expect(std.mem.find(u8, reflowed, opener ++ link_close) == null);
-        try std.testing.expect(std.mem.find(u8, reflowed, opener ++ "\x1b[0m") == null);
+        if (!case.own_opener_reset) try std.testing.expect(std.mem.find(u8, reflowed, opener ++ "\x1b[0m") == null);
+        // No row opens the link with no text after it.
+        var rows = std.mem.splitScalar(u8, reflowed, '\n');
+        while (rows.next()) |row| {
+            const last = std.mem.findLast(u8, row, opener) orelse continue;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row[last + opener.len ..]) > 0);
+        }
     }
     // A zero-width mark after the sequences marks the character before them,
     // so they stay on its row.
