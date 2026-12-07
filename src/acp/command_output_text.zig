@@ -97,13 +97,17 @@ test "command output text is valid UTF-8 and matches the whole output however it
     try std.testing.fuzz({}, fuzzCommandOutputText, .{ .corpus = &(seeds ++ @import("fuzz_corpus").acp_command_output_utf8.*) });
 }
 
-test "every saved input of the acp_command_output_utf8 fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_command_output_utf8);
+test "every saved input of the acp_command_output_utf8 fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_command_output_utf8, acp_command_output_utf8_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzCommandOutputText` reads. A saved input past it
+/// reads as empty.
+const acp_command_output_utf8_buffer_bytes = 256;
 
 fn fuzzCommandOutputText(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    var buffer: [256]u8 = undefined;
+    var buffer: [acp_command_output_utf8_buffer_bytes]u8 = undefined;
     const raw = buffer[0..smith.slice(&buffer)];
     var output: CommandOutputText = .{};
     var joined: std.ArrayList(u8) = .empty;

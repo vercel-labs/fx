@@ -354,6 +354,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             var shutdown = app.shutdownForProcessExit();
             defer shutdown.deinit(alloc);
+            writeUnsentPrompts(deps, shutdown.unsent_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
@@ -425,6 +426,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
+    debug_trace.logf("shutdown", "stage_begin name=exit_records_clear", .{});
     // A quit the user chose removes the terminal's resume record. An upgrade
     // relaunch keeps it, since the process and its pid continue. A hang-up or a
     // signal never reaches this line.
@@ -445,6 +447,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.deinit();
         break :blk .{};
     } else app.shutdownForProcessExit();
+    writeUnsentPrompts(deps, shutdown.unsent_prompts);
     const handoff_value = shutdown.handoff;
     if (shutdown.failure) |err| {
         if (handoff_value) |value| {
@@ -501,9 +504,24 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             App.formatResumeHandoff(&message_buffer, handoff.session_id)
         else
             formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
+        debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
         deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
+    debug_trace.logf("shutdown", "exit_ready", .{});
     return .returned;
+}
+
+/// Says how many prompts the exit dropped before they started, on the resume
+/// line's stream and before it, so none is dropped in silence (R3.8).
+fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
+    if (count == 0) return;
+    var buffer: [96]u8 = undefined;
+    const text = if (count == 1)
+        "1 prompt had not started, so it was not sent.\n"
+    else
+        std.mem.print(&buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch return;
+    // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
+    deps.write_stdout(deps.stdout_ctx, text) catch {};
 }
 
 fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
@@ -687,6 +705,9 @@ fn terminalWriteMessage(err: anyerror) ?[]const u8 {
         // `terminal_diff.recoverPartialFrame`: fx could not follow what a
         // busy terminal took of a frame.
         error.TerminalCutShadowLost => "a busy terminal took part of a frame that fx could not follow, so fx stopped",
+        // `frame_surface.FrameSurface.feedAnsiBand`: a row fx drew held bytes
+        // its own terminal engine could not read.
+        error.AnsiBandUnreadable => "a row fx drew held bytes that fx could not read back, so fx stopped",
         else => null,
     };
 }
@@ -984,6 +1005,8 @@ const TestCapture = struct {
     crash_report_error: ?anyerror = null,
     crash_report_synced: bool = true,
     resume_handoff_id: ?[]const u8 = null,
+    /// The prompts `TestApp`'s shutdown says it dropped before they started.
+    unsent_prompts: usize = 0,
     shutdown_failure: ?anyerror = null,
     raise_sigint_during_deinit: bool = false,
     upgrade_relaunch_path: ?[]const u8 = null,
@@ -1158,7 +1181,7 @@ const TestApp = struct {
             _ = std.c.raise(std.posix.SIG.INT);
         }
         self.deinit();
-        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure };
+        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure, .unsent_prompts = active_capture.?.unsent_prompts };
     }
 
     pub fn takeUpgradeRelaunchRequest(_: *TestApp) ?auto_upgrade.RelaunchRequest {
@@ -1591,6 +1614,29 @@ test "app entry never relaunches without a validated handoff" {
     );
 }
 
+test "app entry says how many prompts had not started, before the resume line" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { count: usize, handoff: ?[]const u8, stdout: []const u8 }{
+        .{ .count = 1, .handoff = "session-123", .stdout = "1 prompt had not started, so it was not sent.\nResume this session with:\nfx --resume session-123\n" },
+        .{ .count = 3, .handoff = "session-123", .stdout = "3 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n" },
+        // A session with no saved turn has no resume line, and the prompt still is not dropped in silence.
+        .{ .count = 1, .handoff = null, .stdout = "1 prompt had not started, so it was not sent.\n" },
+        .{ .count = 0, .handoff = "session-123", .stdout = "Resume this session with:\nfx --resume session-123\n" },
+    };
+    for (cases) |case| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = case.handoff;
+        capture.unsent_prompts = case.count;
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(RunOutcome.returned, outcome);
+        try std.testing.expectEqualStrings(case.stdout, capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
+}
+
 test "app entry ignores resume handoff stdout failures" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -2011,6 +2057,16 @@ test "app entry says fx could not follow what a busy terminal took" {
 
     try std.testing.expectError(error.TerminalCutShadowLost, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: a busy terminal took part of a frame that fx could not follow, so fx stopped\n", capture.stderr.written());
+}
+
+test "app entry says fx could not read back a row it drew, not that it ran out of memory" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.AnsiBandUnreadable;
+
+    try std.testing.expectError(error.AnsiBandUnreadable, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("fx: a row fx drew held bytes that fx could not read back, so fx stopped\n", capture.stderr.written());
 }
 
 test "app entry preserves run errors when fatal formatting fails" {

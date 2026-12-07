@@ -536,23 +536,23 @@ const TranscriptRecoveryReceipt = struct {
     materialized_flow_len: ?usize = null,
     /// See `MaterializedEndpoint.flow_at_visual_row`.
     materialized_flow_at_visual_row: bool = false,
-    remaining_resize_reflow_rows: u16 = 0,
-    remaining_semantic_rows: u32 = 0,
+    // The debt fields have no default: every receipt states them, so none
+    // can drop a debt it was given.
+    remaining_resize_reflow_rows: u16,
+    remaining_semantic_rows: u32,
     // Only this remaining semantic suffix may advance the current projection.
-    remaining_semantic_progress_rows: u32 = 0,
+    remaining_semantic_progress_rows: u32,
     // Semantic rows the receipt owed that no frame wrote. The store reconciles
     // a source rewrite into the receipt before the next frame and zeroes the
     // rows above, and a frame can accept fewer rows than are owed. The stable
     // anchor such a receipt commits needs a catch-up flag for them. The count
     // is in rows at `attempt_cols`, so a resize frame does not carry it.
-    dropped_semantic_rows: u32 = 0,
-    remaining_unplanned_scroll_rows: u16 = 0,
+    dropped_semantic_rows: u32,
+    remaining_unplanned_scroll_rows: u16,
     attempt_cols: u16 = 0,
     attempt_resize_history_row_delta: ?i32 = null,
     attempt_resize_history_committed: bool = false,
-    projection_rebase_pending: bool = false,
-    // The debt fields below have no default: every receipt states them, so
-    // none can drop a debt it was given.
+    projection_rebase_pending: bool,
     tracks_semantic_progress: bool,
     flow: []u8 = &.{},
     flow_owned: bool = true,
@@ -672,6 +672,10 @@ test "retention rebase carries stable and recovering source boundaries" {
             .attempt_cols = 80,
             .remaining_semantic_rows = 2,
             .remaining_semantic_progress_rows = 1,
+            .remaining_resize_reflow_rows = 0,
+            .dropped_semantic_rows = 0,
+            .remaining_unplanned_scroll_rows = 0,
+            .projection_rebase_pending = false,
             .tracks_semantic_progress = false,
             .history_catchup_pending = false,
             .history_behind_live_view = false,
@@ -791,6 +795,12 @@ test "retention rebase recovery rejects the removed entry partial-row endpoint" 
         .attempt_cols = 3,
         .attempt_visual_offset = 2,
         .attempt_total_visual_rows = 6,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .projection_rebase_pending = false,
         .tracks_semantic_progress = false,
         .history_catchup_pending = false,
         .history_behind_live_view = false,
@@ -835,7 +845,7 @@ pub const TranscriptScrollFacts = struct {
     // The debt fields have no default: every plan states them, so none can
     // drop a debt the frame it recovers from owed.
     recovery_tracks_semantic_progress: bool,
-    recovery_projection_deferred: bool = false,
+    recovery_projection_deferred: bool,
     /// The frame writes owed history rows behind the live view, or recovers
     /// from a frame that did: they reach scrollback only through a history
     /// append, never by scrolling the rows on screen.
@@ -882,7 +892,7 @@ pub const TranscriptTransition = struct {
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
     recovery_tracks_semantic_progress: bool,
-    recovery_projection_deferred: bool = false,
+    recovery_projection_deferred: bool,
     history_behind_live_view: bool,
     body_disposition: TranscriptBodyDisposition = .paint,
     target_flow: []u8,
@@ -2379,6 +2389,12 @@ test "committed transcript source is not cached while released rows are still pu
         .attempt_total_visual_rows = 1,
         .materialized_visual_rows = 1,
         .materialized_flow_len = flow.bytes.len,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .projection_rebase_pending = false,
         .tracks_semantic_progress = true,
         .history_catchup_pending = false,
         .history_behind_live_view = false,
@@ -6467,8 +6483,14 @@ pub const TranscriptRuntime = struct {
             return err;
         };
         switch (event) {
-            .provisional => |provisional| try self.nameMcpTool(alloc, provisional.id, provisional.mcp_tool),
-            .authoritative_started => |started| try self.nameMcpTool(alloc, started.id, started.mcp_tool),
+            .provisional => |provisional| {
+                try self.nameMcpTool(alloc, provisional.id, provisional.mcp_tool);
+                try self.keepCancelledSummary(alloc, provisional.id, provisional.cancelled_summary);
+            },
+            .authoritative_started => |started| {
+                try self.nameMcpTool(alloc, started.id, started.mcp_tool);
+                try self.keepCancelledSummary(alloc, started.id, started.cancelled_summary);
+            },
             else => {},
         }
         debug_trace.eventf(
@@ -6567,8 +6589,10 @@ pub const TranscriptRuntime = struct {
         return self.notebook.lifecycle_state.activeCount();
     }
 
-    /// Publishes the terminal cancellation presentation immediately while the
-    /// worker retains lifecycle ownership until each tool actually settles.
+    /// Shows each running tool's final cancelled row at once, with the words
+    /// its start sent, while the worker keeps the lifecycle until each tool
+    /// settles. Nothing writes these rows again: a late end leaves them as
+    /// they are (`applyTerminalLifecycle`, `applyTurnFinishedLifecycle`).
     pub fn presentActiveToolCancellation(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -6581,8 +6605,15 @@ pub const TranscriptRuntime = struct {
         defer alloc.free(active);
         if (active.len == 0) return false;
 
-        const line = try lifecycleTerminalLine(alloc, .cancelled, "Cancelled");
-        defer alloc.free(line);
+        var lines: std.ArrayList([]u8) = .empty;
+        defer {
+            for (lines.items) |line| alloc.free(line);
+            lines.deinit(alloc);
+        }
+        try lines.ensureTotalCapacity(alloc, active.len);
+        for (active) |entry| {
+            lines.appendAssumeCapacity(try self.cancelledToolLine(alloc, entry.record.entry_id));
+        }
         const updates = try alloc.alloc(transcript_store.LifecycleEntryUpdate, active.len);
         defer alloc.free(updates);
         var detail_starts: std.ArrayList(PendingToolDetailStart) = .empty;
@@ -6606,7 +6637,7 @@ pub const TranscriptRuntime = struct {
             ));
             updates[index] = .{
                 .entry_id = entry.record.entry_id,
-                .bytes = line,
+                .bytes = lines.items[index],
             };
         }
         try transcript_store.replacePinnedToolStatusesAtomic(
@@ -7152,9 +7183,29 @@ pub const TranscriptRuntime = struct {
             );
             return error.UnknownToolLifecycleIdentity;
         };
-        const line = try lifecycleTerminalLine(alloc, outcome.kind, outcome.summary);
+        // A row that already shows its cancelled end, from the cancel key or
+        // the turn's end, keeps it: a shown end never changes. The call's
+        // own end still gives Ctrl+O its output, and the session keeps it.
+        const keeps_cancelled_row = record.cancellation_presentation == .tool_status;
+        if (keeps_cancelled_row) {
+            debug_trace.logf(
+                "ui_activity",
+                "late terminal kept cancelled row turn_id={d} outcome={s}",
+                .{ id.turn_id, @tagName(outcome.kind) },
+            );
+        }
+        const shown_kind: types.ToolOutcomeKind = if (keeps_cancelled_row) .cancelled else outcome.kind;
+        const line = if (keeps_cancelled_row)
+            try self.shownToolLine(alloc, record.entry_id)
+        else
+            try lifecycleTerminalLine(alloc, outcome.kind, outcome.summary);
         defer alloc.free(line);
-        const append_turn_cancellation = outcome.kind != .cancelled and
+        // An exit status would add a row under the kept one.
+        var kept_memory = result_memory;
+        if (keeps_cancelled_row) {
+            if (kept_memory) |*memory| memory.command_process_presentation = null;
+        }
+        const append_turn_cancellation = shown_kind != .cancelled and
             self.notebook.lifecycle_state.needsTurnCancellationNoticeAfterTerminal(id);
         const turn_cancellation_line = if (append_turn_cancellation)
             try lifecycleTerminalLine(alloc, .cancelled, "Cancelled")
@@ -7177,14 +7228,15 @@ pub const TranscriptRuntime = struct {
             alloc,
             id,
             record.activity_kind,
-            result,
-            result_memory,
+            if (keeps_cancelled_row) null else result,
+            kept_memory,
             command_artifact_handle,
             null,
             @as(u32, @intFromBool(append_turn_cancellation)),
         );
         defer detail_update.deinit(alloc);
-        var owned_resolved_path = if (resolved_path) |path| try resolvedPathIn(alloc, path, self.file_link_root) else null;
+        const shown_path = if (keeps_cancelled_row) null else resolved_path;
+        var owned_resolved_path = if (shown_path) |path| try resolvedPathIn(alloc, path, self.file_link_root) else null;
         defer if (owned_resolved_path) |path| alloc.free(path);
         if (!try transcript_store.replacePinnedToolStatusForTerminalAtomic(
             self,
@@ -7196,9 +7248,9 @@ pub const TranscriptRuntime = struct {
             turn_cancellation_line,
         )) return error.MissingLifecycleTranscriptEntry;
         record.phase = .terminal;
-        record.cancellation_presentation = if (outcome.kind == .cancelled)
+        record.cancellation_presentation = if (shown_kind == .cancelled)
             .tool_status
-        else if (record.cancellation_presentation != .none)
+        else if (record.cancellation_presentation == .pending)
             .replaced
         else
             .none;
@@ -7217,7 +7269,7 @@ pub const TranscriptRuntime = struct {
             alloc,
             record.entry_id,
             record.activity_kind,
-            outcome.kind,
+            shown_kind,
             &detail_update,
         );
         if (self.toolDetailPtr(record.entry_id)) |detail| {
@@ -7273,11 +7325,20 @@ pub const TranscriptRuntime = struct {
         if (finished.turn_id == 0) return error.InvalidTurnId;
         if (!self.notebook.lifecycle_state.shouldApplyTurnFinished(finished.turn_id)) return null;
 
-        const fallbacks = try self.notebook.lifecycle_state.collectFallbackRecords(
+        const unsettled = try self.notebook.lifecycle_state.collectFallbackRecords(
             alloc,
             finished.turn_id,
         );
-        defer alloc.free(fallbacks);
+        defer alloc.free(unsettled);
+        // A row the cancel key already showed cancelled keeps what it shows;
+        // the turn's end only closes it (`commitTurnFinished`).
+        var fallback_count: usize = 0;
+        for (unsettled, 0..) |fallback, index| {
+            if (fallback.record.cancellation_presentation == .tool_status) continue;
+            std.mem.swap(activity_runtime.FallbackRecord, &unsettled[fallback_count], &unsettled[index]);
+            fallback_count += 1;
+        }
+        const fallbacks = unsettled[0..fallback_count];
         const updates = try alloc.alloc(
             transcript_store.LifecycleEntryUpdate,
             fallbacks.len,
@@ -7389,7 +7450,7 @@ pub const TranscriptRuntime = struct {
             self.notebook.lifecycle_state.releasePausedTurn(alloc, finished.turn_id);
             try self.syncTranscriptWindow(alloc);
         } else {
-            self.notebook.lifecycle_state.commitTurnFinished(finished.turn_id, fallbacks);
+            self.notebook.lifecycle_state.commitTurnFinished(finished.turn_id, unsettled);
         }
         return null;
     }
@@ -7712,6 +7773,32 @@ pub const TranscriptRuntime = struct {
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
         try setMcpToolName(alloc, detail, value);
+    }
+
+    /// Keeps the words a starting call's row reads if a cancel stops it,
+    /// for `presentActiveToolCancellation`.
+    fn keepCancelledSummary(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, summary: ?[]const u8) !void {
+        const value = summary orelse return;
+        const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
+        const detail = self.toolDetailPtr(record.entry_id) orelse return;
+        const owned = try alloc.dupe(u8, value);
+        if (detail.cancelled_summary) |old| alloc.free(old);
+        detail.cancelled_summary = owned;
+    }
+
+    /// The row a cancelled call shows: its own words when its start sent
+    /// them, else the plain label. The caller owns the line.
+    fn cancelledToolLine(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32) ![]u8 {
+        const summary = if (self.toolDetailPtr(entry_id)) |detail| detail.cancelled_summary else null;
+        return lifecycleTerminalLine(alloc, .cancelled, summary orelse "Cancelled");
+    }
+
+    /// A copy of the row a tool's entry shows now. The caller owns it.
+    fn shownToolLine(self: *const TranscriptRuntime, alloc: Allocator, entry_id: u32) ![]u8 {
+        for (self.notebook.entries.items) |entry| {
+            if (entry == .raw_bytes and entry.raw_bytes.id == entry_id) return alloc.dupe(u8, entry.raw_bytes.bytes);
+        }
+        return error.MissingLifecycleTranscriptEntry;
     }
 
     /// Gives a resumed MCP call's detail the server and tool its session
@@ -9641,8 +9728,9 @@ pub const TranscriptRuntime = struct {
 
     /// Moves the reset a settled resize queued, which has not committed
     /// yet, to the current layout and `history_row_delta`. It stays the one
-    /// reset that resize requested, so it commits once, and the start of a
-    /// cut paint it kept stays (FXC-3360).
+    /// reset that resize requested, so it commits once (FXC-3360). The resize
+    /// signal that led here already dropped any kept paint
+    /// (`resize_runtime.admitResizeSignal`).
     pub fn rebaseTerminalResetAfterResize(
         self: *TranscriptRuntime,
         metrics: *Metrics,
@@ -9799,8 +9887,14 @@ pub const TranscriptRuntime = struct {
             if (identity.publication_entries.len > 0 or (self.fullTranscriptActive() and identity.lines.len > 0)) {
                 switch (self.transcript_commit_state) {
                     .stable => |*anchor| {
+                        // Rows owed behind the live view are on no screen,
+                        // and the history replay writes them from the
+                        // current flow, so only the live view repaints; a
+                        // recovery would paint old history over it once the
+                        // full transcript closes (`tests/tla/flow_ledger/FlowLedger.tla`
+                        // LiveShown).
+                        if (!historyOwedBehindView(anchor.*)) anchor.normal_buffer_recovery_pending = true;
                         anchor.flow_materialized = false;
-                        anchor.normal_buffer_recovery_pending = true;
                         anchor.history_catchup_pending = true;
                     },
                     .recovering => |*receipt| {
@@ -10095,6 +10189,34 @@ pub const TranscriptRuntime = struct {
                             return;
                         }
                     }
+                    if (force_rebase and historyOwedBehindView(anchor.*)) {
+                        if (self.owedRowsRewriteBlocker(anchor.*, rendered_flow)) |blocker| {
+                            debug_trace.logf(
+                                "scroll",
+                                "transcript_anchor_rewrite_cannot_keep_owed_rows owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
+                                .{ anchor.visual_offset - anchor.history_visual_offset, anchor.history_visual_offset, blocker, reason },
+                            );
+                        } else {
+                            debug_trace.logf(
+                                "scroll",
+                                "transcript_anchor_live_rewrite_keeps_owed_rows stable_start={d} visual_offset={d} history_visual_offset={d} reason={s}",
+                                .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, reason },
+                            );
+                            // The `/trace` report shows each outcome of a
+                            // rewrite: a preserve and a reset record theirs too.
+                            diagnostics.recordRenderEvent(
+                                .source_rewrite,
+                                "action=keep_owed reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
+                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset - anchor.history_visual_offset, anchor.selection.start_line },
+                            );
+                            // The rewritten entry's bytes on screen are no
+                            // longer the flow's, even when the new flow
+                            // starts with the old one, so no frame appends to
+                            // them; the next painted frame sets this again.
+                            anchor.flow_materialized = false;
+                            return;
+                        }
+                    }
                     self.invalidateTranscriptAnchor(reason);
                 }
             },
@@ -10136,6 +10258,30 @@ pub const TranscriptRuntime = struct {
                 receipt.document_append_committed = false;
             },
         }
+    }
+
+    /// Why an entry rewritten in place cannot keep the rows `anchor` owes
+    /// behind its view, or null when it can, as when Esc's "Cancelled"
+    /// replaces "Cancelling…" during a resumed fill. Written rows are final
+    /// (the finality floor), so the rewrite changes the owed rows or the live
+    /// view only. The owed rows are on no screen, and a frame writes them
+    /// only after it finds every byte up to them as the anchor committed
+    /// (`compatibleCommittedHistoryReplayRange`), so the anchor keeps its
+    /// debt and the frame repaints the live view
+    /// (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace). A reset would
+    /// count every row above the view as written.
+    fn owedRowsRewriteBlocker(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+        rendered_flow: []const u8,
+    ) ?[]const u8 {
+        // A published projection defers the invalidation instead
+        // (`invalidateTranscriptAnchor`). The full transcript does not: the
+        // rewrite changes only the live view, which the next frame after it
+        // closes repaints (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace,
+        // which replaces while the full transcript is open).
+        if (anchor.retention_identity.publication_entries.len > 0) return "publication";
+        return self.structuredRewritePreserveBlocker(anchor, rendered_flow);
     }
 
     fn structuredRewritePreserveBlocker(
@@ -10377,11 +10523,13 @@ pub const TranscriptRuntime = struct {
                 "transcript_transition_plan source_state=reset target_visual_offset={d} target_total_visual_rows={d} planned_rows=0",
                 .{ target_offset, target_total_visual_rows },
             );
-            // A reset replays every row, so it owes none behind the view.
+            // A reset replays every row, so it owes none behind the view and
+            // defers no projection.
             return .{
                 .target_visual_offset = target_offset,
                 .recovery_rebase = true,
                 .recovery_tracks_semantic_progress = false,
+                .recovery_projection_deferred = false,
                 .history_behind_live_view = false,
                 .finality_hold = false,
             };
@@ -10603,6 +10751,7 @@ pub const TranscriptRuntime = struct {
                 return .{
                     .target_visual_offset = target_offset,
                     .recovery_rebase = true,
+                    .recovery_projection_deferred = false,
                     .recovery_tracks_semantic_progress = false,
                     .history_behind_live_view = false,
                     .finality_hold = false,
@@ -10828,6 +10977,7 @@ pub const TranscriptRuntime = struct {
             // live rows that land meanwhile grow the debt, never a scroll
             // (`tests/tla/flow_ledger/FlowLedger.tla` Recover).
             .recovery_tracks_semantic_progress = !replay_behind_live_view and (source_compatible or geometry_rebase),
+            .recovery_projection_deferred = false,
             .history_behind_live_view = replay_behind_live_view and semantic_rows > 0,
         };
     }
@@ -10915,8 +11065,9 @@ pub const TranscriptRuntime = struct {
         cursor_row: u16,
         cursor_col: u16,
         measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin,
-        normal_buffer_recovery_pending: bool = false,
-        history_catchup_pending: bool = false,
+        // The debt flags have no default, as on the transition it becomes.
+        normal_buffer_recovery_pending: bool,
+        history_catchup_pending: bool,
         staged_flow_end: ?usize = null,
         projection_staged: bool = false,
         // The frame slides the viewport past withheld release with an
@@ -10937,6 +11088,9 @@ pub const TranscriptRuntime = struct {
                 .cursor_row = prepared.cursor.cursor_row,
                 .cursor_col = prepared.cursor.cursor_col,
                 .measured_history_origin = prepared.measured_history_origin,
+                // A new target owes nothing until the resolver finds a debt.
+                .normal_buffer_recovery_pending = false,
+                .history_catchup_pending = false,
             };
         }
 
@@ -13369,6 +13523,10 @@ pub const TranscriptRuntime = struct {
         alternate_screen_owner_change,
         /// The terminal was reset.
         terminal_reset,
+        /// The terminal was resized: it reflowed or cut what the kept bytes
+        /// painted, even when it is back at the size they were painted at
+        /// (`tests/tla/resize_runtime/ResizeLifecycle.tla` CutValid).
+        resize,
     };
 
     /// Ends the kept start of a cut screen paint. Every end but a whole paint
@@ -15548,6 +15706,7 @@ test "transition commit snapshot derives accepted rows and stable state from fra
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
@@ -15656,6 +15815,7 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
         .semantic_rows = 2,
         .semantic_progress_rows = 2,
         .recovery_progress_compatible = true,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = true,
         .target_flow = &target_flow,
         .target_cache = .empty,
@@ -15770,6 +15930,7 @@ test "a partial publication keeps its flow and debt and requests the next frame"
         .semantic_rows = 256,
         .semantic_progress_rows = 256,
         .recovery_progress_compatible = true,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = true,
         .target_flow = try alloc.dupe(u8, "pending"),
         .target_cache = .empty,
@@ -15833,6 +15994,7 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     runtime.installed_flow_unwritten = true;
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
@@ -15924,6 +16086,7 @@ fn commitResumeHandoff(
 ) !void {
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
@@ -16305,6 +16468,7 @@ test "transition commit keeps unplanned physical scroll as recovery debt" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
@@ -16938,6 +17102,12 @@ test "recovery append prefix requires exact materialized bytes" {
         .normal_buffer_recovery_pending = false,
         .flow = receipt_flow,
         .materialized_flow_len = 7,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .projection_rebase_pending = false,
         .tracks_semantic_progress = false,
         .history_catchup_pending = false,
         .history_behind_live_view = false,
@@ -17001,6 +17171,8 @@ test "measured recovery rebases from accepted projection before retiring resize 
         .remaining_semantic_progress_rows = 2,
         .attempt_cols = 20,
         .projection_rebase_pending = false,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
         .tracks_semantic_progress = true,
         .flow = try alloc.dupe(u8, flow),
         .cursor_row = 4,
@@ -17532,12 +17704,15 @@ test "a target between the on-screen history offset and the logical offset is no
         .cursor_row = 4,
         .cursor_col = 1,
         .measured_history_origin = null,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
     };
     const facts: TranscriptScrollFacts = .{
         .finality_hold = false,
         .source_compatible = true,
         .geometry_rebase = false,
         .target_visual_offset = 28,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
     };
@@ -17592,6 +17767,7 @@ test "frame scroll commit consumption releases rows before transition advancemen
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 4, 3, 1);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,

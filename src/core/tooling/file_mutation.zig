@@ -2678,9 +2678,13 @@ test "edit failure hints stay within their bounds for any file and old_string" {
     try std.testing.fuzz({}, fuzzEditFailureHints, .{ .corpus = &(seeds ++ @import("fuzz_corpus").edit_failure_hints.*) });
 }
 
-test "every saved input of the edit_failure_hints fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").edit_failure_hints);
+test "every saved input of the edit_failure_hints fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").edit_failure_hints, edit_failure_hints_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzEditFailureHints` reads. A saved input past it
+/// reads as empty.
+const edit_failure_hints_buffer_bytes = 8192;
 
 /// Edits a copy of a random part of the file, as a model's remembered
 /// old_string does, and checks the failure text stays bounded and quotes
@@ -2689,7 +2693,7 @@ fn fuzzEditFailureHints(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var content_buffer: [8192]u8 = undefined;
+    var content_buffer: [edit_failure_hints_buffer_bytes]u8 = undefined;
     const content = content_buffer[0..smith.slice(&content_buffer)];
     if (content.len == 0) return;
     const start = smith.index(content.len);

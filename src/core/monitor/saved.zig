@@ -278,8 +278,8 @@ test "a monitor record reads on fuzzed bytes and what it saves reads back" {
     });
 }
 
-test "every saved input of the monitor_record fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").monitor_record);
+test "every saved input of the monitor_record fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").monitor_record, max_file_bytes);
 }
 
 fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {

@@ -643,8 +643,8 @@ test "a command stream line parses or is refused, and a parsed line has a known 
     });
 }
 
-test "every saved input of the vercel_exec_line fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_exec_line);
+test "every saved input of the vercel_exec_line fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_exec_line, transport.max_response_bytes);
 }
 
 /// The wait answer (V7 to V8) read as the bytes of the whole answer: its exit code, or none while it runs.
@@ -671,8 +671,8 @@ test "a wait answer parses or is refused, and a parsed exit code holds when it i
     });
 }
 
-test "every saved input of the vercel_wait_answer fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_wait_answer);
+test "every saved input of the vercel_wait_answer fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_wait_answer, transport.max_response_bytes);
 }
 
 test "the wrapper's refusal line on stderr makes a 125 a refusal, and a command's own 125 stays its exit (L6)" {
