@@ -1533,7 +1533,8 @@ fn applyUserPatchToRoot(
 /// Moves each setting saved under an older name, such as `statusLine`, to its
 /// current name, at the top level and in each workspace entry, so the file
 /// ends up as fx read it: a value the current group sets wins, and the older
-/// group fills the rest. A current value that isn't an object was ignored, so
+/// group fills the rest, except a bad switch, which fx ignored and drops here
+/// (`mergeOlderGroup`). A current value that isn't an object was ignored, so
 /// an older group replaces it.
 fn renameOlderSettings(arena: Allocator, root: *std.json.ObjectMap) !void {
     try renameOlderSettingsIn(arena, root);
@@ -1548,20 +1549,42 @@ fn renameOlderSettingsIn(arena: Allocator, object: *std.json.ObjectMap) !void {
     for (settings_keys.keys) |key| {
         const current = key.renamedTo() orelse continue;
         const older = (object.fetchOrderedRemove(key.name) orelse continue).value;
-        const kept = object.getPtr(current) orelse {
-            try object.put(arena, current, older);
-            continue;
-        };
-        if (older != .object) continue;
-        if (kept.* != .object) {
-            kept.* = older;
+        const kept = object.getPtr(current);
+        if (older != .object) {
+            if (kept == null) try object.put(arena, current, older);
             continue;
         }
-        var children = older.object.iterator();
-        while (children.next()) |child| {
-            if (kept.object.contains(child.key_ptr.*)) continue;
-            try kept.object.put(arena, child.key_ptr.*, child.value_ptr.*);
+        if (kept) |value| {
+            if (value.* == .object) {
+                try mergeOlderGroup(arena, key, older.object, &value.object);
+                continue;
+            }
         }
+        var group: std.json.ObjectMap = .empty;
+        try mergeOlderGroup(arena, key, older.object, &group);
+        // A group left with nothing is not written.
+        if (group.count() == 0) continue;
+        if (kept) |value| {
+            value.* = .{ .object = group };
+        } else {
+            try object.put(arena, current, .{ .object = group });
+        }
+    }
+}
+
+/// Copies each child of the older group that `group` lacks into `group`. A bad
+/// switch (`settings_keys.badOlderSwitch`) is left out: fx ignored it under
+/// the older name, and under the current name it would make fx refuse the
+/// whole file. The backup the save writes keeps it.
+fn mergeOlderGroup(arena: Allocator, key: settings_keys.Key, older: std.json.ObjectMap, group: *std.json.ObjectMap) !void {
+    var children = older.iterator();
+    while (children.next()) |child| {
+        if (group.contains(child.key_ptr.*)) continue;
+        if (settings_keys.badOlderSwitch(key, child.key_ptr.*, child.value_ptr.*)) {
+            debug_trace.logf("config", "dropping {s}.{s} while renaming {s}: not true or false", .{ key.name, child.key_ptr.*, key.name });
+            continue;
+        }
+        try group.put(arena, child.key_ptr.*, child.value_ptr.*);
     }
 }
 
@@ -2830,6 +2853,34 @@ test "saving a renamed group replaces a stray value fx ignored under its current
     try std.testing.expect(!sound.get("turn_end").?.bool);
     try std.testing.expect(parsed.value.object.get("status_line").?.object.get("context").?.bool);
     try std.testing.expect(parsed.value.object.get("notifications") == null);
+}
+
+test "a save drops an older group's bad switch, so the renamed file still loads" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{\"statusLine\":{\"context\":\"yes\",\"session\":true,\"future\":1},\"notifications\":{\"max\":1}," ++
+            "\"workspaces\":{\"/w\":{\"status_line\":{\"session\":false},\"statusLine\":{\"session\":7,\"context\":[]}}}}",
+        .{},
+    );
+    const application = try applyMutationToRoot(arena.allocator(), &root, .{ .user = .{ .fast_mode = true } });
+    try std.testing.expect(application.changed);
+    try std.testing.expect(!root.object.contains("statusLine") and !root.object.contains("notifications"));
+    // The bad switch is dropped; a good one and a child fx doesn't know stay.
+    const status = root.object.get("status_line").?.object;
+    try std.testing.expect(!status.contains("context"));
+    try std.testing.expect(status.get("session").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), status.get("future").?.integer);
+    // A group left with nothing is not written.
+    try std.testing.expect(!root.object.contains("sound"));
+    // In a workspace entry, the current value wins and the bad one is dropped.
+    const workspace = root.object.get("workspaces").?.object.get("/w").?.object;
+    try std.testing.expect(!workspace.contains("statusLine"));
+    try std.testing.expectEqual(@as(usize, 1), workspace.get("status_line").?.object.count());
+    try std.testing.expect(!workspace.get("status_line").?.object.get("session").?.bool);
 }
 
 test "every save writes renamed settings under their current names, and the current value wins" {

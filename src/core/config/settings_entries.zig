@@ -155,7 +155,7 @@ fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.jso
 
 /// Shows a setting saved under its older name, such as `statusLine`, under its
 /// current one, leaving out each value the current key also sets, since that
-/// one wins.
+/// one wins, and each bad switch, which fx ignores.
 fn appendRenamed(
     alloc: Allocator,
     list: *std.ArrayList(Entry),
@@ -173,6 +173,7 @@ fn appendRenamed(
     while (iterator.next()) |child| {
         if (!key.hasChild(child.key_ptr.*)) continue;
         if (shadow) |object| if (object.contains(child.key_ptr.*)) continue;
+        if (settings_keys.badOlderSwitch(key, child.key_ptr.*, child.value_ptr.*)) continue;
         const child_key = try std.mem.concat(alloc, u8, &.{ key.name, ".", child.key_ptr.* });
         defer alloc.free(child_key);
         try appendValue(alloc, list, child_key, child.value_ptr.*, origin, null);
@@ -245,7 +246,7 @@ test "entries follow precedence and flatten nested values" {
 test "an older name shows under the current one, which wins any value both set" {
     const alloc = std.testing.allocator;
     var profile = try parseForTest(
-        \\{"status_line":{"context":true},"statusLine":{"context":false,"session":true},
+        \\{"status_line":{"context":true},"statusLine":{"context":false,"session":true,"workspace":"yes"},
         \\ "notifications":{"max":true},
         \\ "workspaces":{"/w":{"notifications":{"turn_end":true}}}}
     );

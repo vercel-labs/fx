@@ -303,15 +303,32 @@ pub fn currentPath(path: []const u8) []const u8 {
 
 pub const File = enum { profile, project };
 
+/// Whether fx skips `value` under `child` of a group saved under its older
+/// name, such as `context` in `statusLine`, when the current group doesn't set
+/// that child: a switch fx knows that isn't true or false. An older group
+/// never makes fx refuse the file, so fx ignores the value, `fx doctor` warns
+/// about it, and the next save drops it. A child fx doesn't know is kept as
+/// data. `key` is the renamed key or its current one; both have the same
+/// children.
+pub fn badOlderSwitch(key: Key, child: []const u8, value: std.json.Value) bool {
+    return key.hasChild(child) and value != .bool;
+}
+
 pub const OlderName = struct {
     older: []const u8,
     current: []const u8,
-    /// Whether the current name is set beside it as an object, so its values
-    /// win over the older ones.
-    both: bool = true,
+    /// The older group's value, borrowed from the parsed settings.
+    value: std.json.Value = .null,
+    /// The current group when it is set beside the older one as an object, so
+    /// its values win; borrowed from the parsed settings.
+    shadow: ?std.json.ObjectMap = null,
     /// The workspace override holding it, borrowed from the parsed settings,
     /// or null at the top level.
     workspace: ?[]const u8 = null,
+
+    pub fn both(self: OlderName) bool {
+        return self.shadow != null;
+    }
 };
 
 /// Lists the settings that `root` saves under an older name, at the top level
@@ -339,10 +356,10 @@ pub fn findOlderNames(alloc: Allocator, root: std.json.Value, file: File) ![]Old
 fn appendOlderNames(alloc: Allocator, found: *std.ArrayList(OlderName), object: std.json.ObjectMap, workspace: ?[]const u8) !void {
     for (keys) |key| {
         const current = key.renamedTo() orelse continue;
-        if (!object.contains(key.name)) continue;
+        const value = object.get(key.name) orelse continue;
         // fx ignores a current group that isn't an object.
-        const both = if (object.get(current)) |value| value == .object else false;
-        try found.append(alloc, .{ .older = key.name, .current = current, .both = both, .workspace = workspace });
+        const shadow: ?std.json.ObjectMap = if (object.get(current)) |group| (if (group == .object) group.object else null) else null;
+        try found.append(alloc, .{ .older = key.name, .current = current, .value = value, .shadow = shadow, .workspace = workspace });
     }
 }
 
@@ -497,18 +514,27 @@ test "older names map to the current ones, in paths and in files" {
     // `sound` isn't an object, so fx ignores it and uses `notifications` alone.
     try std.testing.expectEqualStrings("notifications", found[0].older);
     try std.testing.expectEqualStrings("sound", found[0].current);
-    try std.testing.expect(!found[0].both and found[0].workspace == null);
+    try std.testing.expect(!found[0].both() and found[0].workspace == null);
     try std.testing.expectEqualStrings("statusLine", found[1].older);
     try std.testing.expectEqualStrings("status_line", found[1].current);
-    try std.testing.expect(found[1].both and found[1].workspace == null);
+    try std.testing.expect(found[1].both() and found[1].workspace == null);
+    try std.testing.expect(found[1].value.object.get("context").?.bool);
     try std.testing.expectEqualStrings("notifications", found[2].older);
-    try std.testing.expect(found[2].both);
+    try std.testing.expect(found[2].both());
     try std.testing.expectEqualStrings("/w", found[2].workspace.?);
 
     // fx never rewrites a project file, so its older names are not listed.
     const project = try findOlderNames(alloc, parsed.value, .project);
     defer alloc.free(project);
     try std.testing.expectEqual(@as(usize, 0), project.len);
+}
+
+test "an older group's switch is bad only when fx knows it and it isn't true or false" {
+    const older = find("statusLine").?;
+    try std.testing.expect(badOlderSwitch(older, "context", .{ .integer = 1 }));
+    try std.testing.expect(badOlderSwitch(older, "session", .{ .string = "yes" }));
+    try std.testing.expect(!badOlderSwitch(older, "context", .{ .bool = false }));
+    try std.testing.expect(!badOlderSwitch(older, "future", .{ .integer = 1 }));
 }
 
 test "keys are unique and sorted so the list stays easy to scan" {
