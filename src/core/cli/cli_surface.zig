@@ -3360,7 +3360,7 @@ fn runNonInteractiveWithDeps(
             };
             return switch (opts.action) {
                 .list, .get => runConfig(alloc, cfg, deps, opts),
-                .set, .unset => runConfigWrite(alloc, deps, opts),
+                .set, .unset => runConfigWrite(alloc, deps, opts, "config"),
                 .schema => runConfigSchema(alloc, deps, opts),
             };
         },
@@ -3369,6 +3369,7 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .theme, "theme", err, rest);
                 return usage_failure;
             };
+            if (opts.verb == .set) return runConfigWrite(alloc, deps, cli_theme.configSetOptions(opts), "theme");
             return runTheme(alloc, cfg, deps, opts);
         },
         .replay => |rest| {
@@ -6349,24 +6350,27 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 
 /// Saves what `fx config set` or `fx config unset` asks for to the profile's
 /// top level and prints one line naming the key, the value, and the file.
-fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
+/// `command` is the group the person typed, `config` or `theme` for
+/// `fx theme set`, and names it in each message.
+fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
+    const message_line = "fx " ++ command ++ ": {s}\n";
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
-        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx config");
+        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     };
     if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+            try writeJsonCommandFailure(alloc, deps, command, error.InvalidConfigValue, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     }
@@ -6375,9 +6379,9 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return .handled_failure;
     };
@@ -6394,7 +6398,7 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
     try writeFormattedOutput(deps, text, opts.format);
     if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
         defer alloc.free(warning);
-        try writeStderrLine(alloc, deps, "fx config: {s}\n", warning);
+        try writeStderrLine(alloc, deps, message_line, warning);
     }
     return .handled_success;
 }

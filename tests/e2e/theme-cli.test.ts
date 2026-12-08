@@ -151,7 +151,7 @@ describe("fx theme show", () => {
     const word = fx(r, ["theme", "current"]);
     expect(word.status).toBe(2);
     expect(word.stdout).toBe("");
-    expect(word.stderr).toContain("usage: fx theme [list|show|check <name|path>|schema] [--json]");
+    expect(word.stderr).toContain("usage: fx theme [list|show|check <name|path>|set <name>|schema] [--json]");
     const flag = fx(r, ["theme", "show", "--jsno"]);
     expect(flag.status).toBe(2);
     expect(flag.stderr).toContain("unknown flag --jsno (did you mean --json?)");
@@ -641,5 +641,157 @@ describe("a theme's background", () => {
     const schema = JSON.parse(fx(r, ["theme", "schema"]).stdout);
     expect(schema.properties.background).toMatchObject({ $ref: "#/$defs/color" });
     expect(schema.properties.background.description.length).toBeGreaterThan(0);
+  });
+});
+
+/** settings.json and every backup the settings store keeps, by its sequence
+ * number: a backup's name also holds its time and a random part. */
+function savedFiles(r: Root): Record<string, string> {
+  const fxDir = join(r.home, ".fx");
+  const files: Record<string, string> = { "settings.json": readFileSync(join(fxDir, "settings.json"), "utf8") };
+  const backups = join(fxDir, "backups");
+  let names: string[] = [];
+  try {
+    names = readdirSync(backups);
+  } catch {
+    // No save has made a backup yet.
+  }
+  for (const name of names) {
+    const sequence = /^settings\.json\.backup\.\d+-(\d+)-[0-9a-f]+$/.exec(name)?.[1];
+    expect(sequence).toBeDefined();
+    files[`backups/settings.json.backup.${sequence}`] = readFileSync(join(backups, name), "utf8");
+  }
+  return files;
+}
+
+/** Two profiles with the same settings and theme files, run in one folder. */
+function twoRoots(settings: (workspace: string) => Record<string, unknown>, themeFiles: Record<string, unknown> = {}): [Root, Root] {
+  const first = makeRoot();
+  const second = makeRoot();
+  second.workspace = first.workspace;
+  for (const r of [first, second]) {
+    writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify(settings(first.workspace)));
+    for (const [name, body] of Object.entries(themeFiles)) {
+      writeFileSync(join(r.themes, name), typeof body === "string" ? body : JSON.stringify(body));
+    }
+  }
+  return [first, second];
+}
+
+describe("fx theme set", () => {
+  test("saves a theme as fx config set theme does, in the same bytes, and prints one line", () => {
+    for (const json of [[], ["--json"]]) {
+      // A workspace's own theme is legacy, so the save removes it.
+      const [themeRoot, configRoot] = twoRoots((workspace) => ({ fast_mode: true, workspaces: { [workspace]: { theme: "dark" } } }));
+      const viaTheme = fx(themeRoot, ["theme", "set", "geist", ...json]);
+      const viaConfig = fx(configRoot, ["config", "set", "theme", "geist", ...json]);
+      expect(viaTheme).toEqual(viaConfig);
+      expect(viaTheme.status).toBe(0);
+      expect(viaTheme.stderr).toBe("");
+      if (json.length === 0) {
+        expect(viaTheme.stdout).toBe("theme set to geist in ~/.fx/settings.json.\n");
+      } else {
+        expect(viaTheme.stdout.trimEnd().split("\n")).toHaveLength(1);
+        expect(JSON.parse(viaTheme.stdout)).toMatchObject({ action: "set", key: "theme", value: "geist", changed: true, file: "~/.fx/settings.json" });
+      }
+      expect(savedFiles(themeRoot)).toEqual(savedFiles(configRoot));
+      expect(JSON.parse(savedFiles(themeRoot)["settings.json"])).toEqual({ fast_mode: true, theme: "geist", workspaces: {} });
+      expect(Object.keys(savedFiles(themeRoot)).some((name) => name.startsWith("backups/settings.json.backup."))).toBe(true);
+    }
+  });
+
+  test("takes fx's own values and a file theme, as fx config set theme does", () => {
+    const [themeRoot, configRoot] = twoRoots(() => ({}), { "mine.json": { type: "dark", colors: { hint: "#E0A040" } } });
+    for (const [value, saved] of [["OFF", "off"], ["light", "light"], ["mine", "mine"]]) {
+      const viaTheme = fx(themeRoot, ["theme", "set", value]);
+      expect(viaTheme).toEqual(fx(configRoot, ["config", "set", "theme", value]));
+      expect(viaTheme).toMatchObject({ status: 0, stdout: `theme set to ${saved} in ~/.fx/settings.json.\n`, stderr: "" });
+    }
+    const again = fx(themeRoot, ["theme", "set", "mine"]);
+    expect(again).toMatchObject({ status: 0, stdout: "theme is already mine.\n", stderr: "" });
+    expect(savedFiles(themeRoot)).toEqual(savedFiles(configRoot));
+  });
+
+  test("refuses a theme that is missing or does not load, names the key, and changes nothing", () => {
+    const [themeRoot, configRoot] = twoRoots(() => ({ theme: "geist" }), {
+      "half.json": '{ "type": "dark", "colors": ',
+      "pz-dark.json": { type: "dark" },
+      "pz-light.json": { type: "light", colors: { divider: "red" } },
+    });
+    const before = savedFiles(themeRoot);
+    for (const value of ["nope", "half", "pz-light", "bad/name"]) {
+      const viaTheme = fx(themeRoot, ["theme", "set", value]);
+      const viaConfig = fx(configRoot, ["config", "set", "theme", value]);
+      expect(viaTheme.status).toBe(2);
+      expect(viaTheme.status).toBe(viaConfig.status!);
+      expect(viaTheme.stdout).toBe("");
+      expect(viaConfig.stderr).toStartWith("fx config: invalid value for theme: ");
+      expect(viaTheme.stderr).toBe(viaConfig.stderr.replace(/^fx config: /, "fx theme: "));
+
+      const jsonTheme = fx(themeRoot, ["theme", "set", value, "--json"]);
+      const jsonConfig = fx(configRoot, ["config", "set", "theme", value, "--json"]);
+      expect([jsonTheme.status, jsonTheme.stderr]).toEqual([2, ""]);
+      expect(JSON.parse(jsonTheme.stdout)).toEqual({ ...JSON.parse(jsonConfig.stdout), kind: "theme" });
+      expect(JSON.parse(jsonTheme.stdout)).toMatchObject({ code: "InvalidConfigValue" });
+    }
+    expect(fx(themeRoot, ["theme", "set", "nope"]).stderr).toBe(
+      "fx theme: invalid value for theme: nope (use off, fx, light, dark, geist, breadbin, dotmatrix, beige, or pz-dark)\n",
+    );
+    expect(fx(themeRoot, ["theme", "set", "pz-light"]).stderr).toContain('~/.fx/themes/pz-light.json is not a theme fx can read (colors.divider "red" is not a color');
+    expect(savedFiles(themeRoot)).toEqual(before);
+    expect(savedFiles(configRoot)).toEqual(before);
+  });
+
+  test("saves a theme with ignored keys or a broken sibling, and says so as fx config set theme does", () => {
+    const [themeRoot, configRoot] = twoRoots(() => ({}), {
+      "xmas.json": { type: "dark", colors: { statusLine: "#ff0000", accentColor: "#ff0000" } },
+      "pz-dark.json": { type: "dark" },
+      "pz-light.json": { type: "light", colors: { divider: "red" } },
+    });
+    const xmas = fx(themeRoot, ["theme", "set", "xmas"]);
+    expect(xmas).toEqual({
+      status: 0,
+      stdout: "theme set to xmas in ~/.fx/settings.json.\n",
+      stderr: "fx theme: xmas loads, but fx ignores 2 of its keys · fx theme check xmas names them\n",
+    });
+    const pz = fx(themeRoot, ["theme", "set", "pz-dark"]);
+    expect(pz.status).toBe(0);
+    expect(pz.stderr).toBe(
+      "fx theme: pz-dark is saved, but ~/.fx/themes/pz-light.json does not load, so a terminal in its mode shows fx's own colors · fx theme check pz-dark says where\n",
+    );
+    for (const value of ["xmas", "pz-dark"]) fx(configRoot, ["config", "set", "theme", value]);
+    expect(savedFiles(themeRoot)).toEqual(savedFiles(configRoot));
+  });
+
+  test("with FX_THEME set, says what fx config set theme says", () => {
+    const [themeRoot, configRoot] = twoRoots(() => ({}));
+    const viaTheme = fx(themeRoot, ["theme", "set", "geist"], { FX_THEME: "dark" });
+    expect(viaTheme).toEqual(fx(configRoot, ["config", "set", "theme", "geist"], { FX_THEME: "dark" }));
+    expect(viaTheme.status).toBe(0);
+    expect(savedFiles(themeRoot)).toEqual(savedFiles(configRoot));
+  });
+
+  test("takes exactly one name and no scope flag, and help names it", () => {
+    const r = makeRoot({ theme: "geist" });
+    const before = savedFiles(r);
+    for (const args of [["theme", "set"], ["theme", "set", "geist", "dark"], ["theme", "set", ""]]) {
+      const plain = fx(r, args);
+      expect(plain.status).toBe(2);
+      expect(plain.stdout).toBe("");
+      expect(plain.stderr).toContain("usage: fx theme [list|show|check <name|path>|set <name>|schema] [--json]");
+      const json = fx(r, [...args, "--json"]);
+      expect([json.status, json.stderr]).toEqual([2, ""]);
+      expect(JSON.parse(json.stdout)).toMatchObject({ kind: "theme", code: "InvalidThemeArgs" });
+    }
+    const scoped = fx(r, ["theme", "set", "dark", "--workspace"]);
+    expect(scoped.status).toBe(2);
+    expect(scoped.stderr).toContain("unknown flag --workspace");
+    expect(savedFiles(r)).toEqual(before);
+
+    const help = fx(r, ["theme", "--help"]);
+    expect(help.status).toBe(0);
+    expect(help.stdout).toMatch(/^ +set <name> +Save a theme in ~\/\.fx\/settings\.json/m);
+    expect(help.stdout).toContain("Choose one with /theme or fx theme set <name>");
+    expect(help.stdout).not.toContain("fx config set theme <name>");
   });
 });
