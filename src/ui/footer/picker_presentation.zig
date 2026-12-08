@@ -499,6 +499,7 @@ fn composeSignInPickerRow(
         const status = switch (snapshot.state) {
             .idle => "Preparing sign-in…",
             .polling => "Waiting for authorization…",
+            .saving => "Saving sign-in…",
             .succeeded => "Authorization complete",
             .failed => "Sign-in failed",
             .cancelled => "Sign-in cancelled",
@@ -670,6 +671,7 @@ fn composeSignInPickerRow(
         5 => if (snapshot.preparing) "   Preparing sign-in…" else switch (snapshot.state) {
             .idle => "   Preparing sign-in…",
             .polling => "   Waiting for authorization…",
+            .saving => "   Saving sign-in…",
             .succeeded => "   Authorization complete",
             .failed => "   Sign-in failed",
             .cancelled => "   Sign-in cancelled",

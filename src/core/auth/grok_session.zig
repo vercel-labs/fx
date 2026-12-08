@@ -18,6 +18,7 @@ pub const requireSignInStorage = store.requireSignInStorage;
 pub const refreshDeadlineMs = subscription_session.refreshDeadlineMs;
 pub const load = store.load;
 pub const saveNewSession = store.saveNewSession;
+pub const saveNewSessionGated = store.saveNewSessionGated;
 pub const beginExistingMutation = store.beginExistingMutation;
 
 pub fn validAccountId(account_id: []const u8) bool {

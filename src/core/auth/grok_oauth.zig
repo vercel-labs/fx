@@ -334,12 +334,12 @@ fn completeSignIn(
     return completion;
 }
 
-fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion) !void {
+fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion, gate: login_flow.SaveGate) !void {
     const session = switch (completion) {
         .grok => |session| session,
         .vercel, .chatgpt, .google => return error.InvalidSignInCompletion,
     };
-    try grok_session.saveNewSession(alloc, session);
+    try grok_session.saveNewSessionGated(alloc, session, gate);
 }
 
 fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {

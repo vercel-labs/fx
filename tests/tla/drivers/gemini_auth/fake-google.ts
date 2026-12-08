@@ -70,6 +70,8 @@ export function writeGoogleAuth(home: string, opts: SeedLoginOptions = {}): void
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
+  // fx offers the Google provider only when the profile turns it on (`src/core/config/experiments.zig`).
+  writeFileSync(join(fxDir, "settings.json"), `${JSON.stringify({ experimental: { google: true } })}\n`, { mode: 0o600 });
 
   const account: Record<string, unknown> = {
     subject: SUBJECT,

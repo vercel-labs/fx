@@ -11,6 +11,7 @@ const leased_lock = @import("../shared/leased_lock.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const js_host_auth = @import("js_host_auth.zig");
+const save_gate = @import("save_gate.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
@@ -817,14 +818,22 @@ fn parseStoredSession(alloc: Allocator, bytes: []const u8) !Session {
 }
 
 pub fn saveNewSession(alloc: Allocator, session: Session) !void {
+    return saveNewSessionGated(alloc, session, save_gate.open);
+}
+
+/// Saves a sign-in's new login when `gate` lets it, under the fx login lock,
+/// and returns `error.Cancelled` when it does not.
+pub fn saveNewSessionGated(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !void {
     if (comptime host_target.is_wasm) {
         var mutation = HostMutation.init(js_host_auth.oauth_session_store);
         defer mutation.deinit();
         try mutation.captureRevision(alloc);
+        if (!gate.enter()) return error.Cancelled;
         return mutation.save(alloc, session);
     }
     var mutation = try beginMutation();
     defer mutation.deinit();
+    if (!gate.enter()) return error.Cancelled;
     try mutation.save(alloc, session);
 }
 

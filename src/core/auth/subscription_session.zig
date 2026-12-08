@@ -11,6 +11,7 @@ const leased_lock = @import("../shared/leased_lock.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const types = @import("../shared/types.zig");
 const oauth_transport = @import("oauth_transport.zig");
+const save_gate = @import("save_gate.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
 
@@ -169,9 +170,16 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
         }
 
         pub fn saveNewSession(alloc: Allocator, session: Session) !void {
+            return saveNewSessionGated(alloc, session, save_gate.open);
+        }
+
+        /// Saves a sign-in's new login when `gate` lets it, under the
+        /// login's lock, and returns `error.Cancelled` when it does not.
+        pub fn saveNewSessionGated(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !void {
             if (comptime host_target.is_wasm) return unavailable;
             var mutation = try beginMutation();
             defer mutation.deinit();
+            if (!gate.enter()) return error.Cancelled;
             try mutation.save(alloc, session);
         }
 
