@@ -1032,6 +1032,10 @@ pub fn loadAccess(
     };
 
     switch (google_refresh.decide(active.asSavedAccess(), rejected, now_s)) {
+        .account_changed => {
+            debug_trace.logf("auth", "Google refresh refused: the active account is not the one this login holds", .{});
+            return error.GoogleAccountChanged;
+        },
         .sign_in_required => return error.GoogleSignInRequired,
         .adopt => return try cloneAccess(alloc, active.*),
         .refresh => {},
