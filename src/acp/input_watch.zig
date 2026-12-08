@@ -98,8 +98,7 @@ pub const Watch = struct {
             if (fds[1].revents != 0) {
                 // The input can be ready in the same poll as the stop: a
                 // cancel or EOF that came before the wait ended still counts.
-                // The poll said the read does not block.
-                if (fds[0].revents != 0 and self.readAhead(reader)) _ = self.checkLines(reader, &checked);
+                if (fds[0].revents != 0) self.readArrived(reader, &checked);
                 return;
             }
             if (fds[0].revents == 0) continue;
@@ -122,6 +121,24 @@ pub const Watch = struct {
         }
         checked.* += rest.len - lines.len;
         return false;
+    }
+
+    /// Reads all the input that has arrived, EOF included, and checks it for
+    /// a cancel, before the watch ends on its stop
+    /// (`tests/tla/acp_eof/CatalogWait.tla` `WatchLastRead`). Each read
+    /// follows a poll that says it does not block, and the read ahead's
+    /// limit bounds the reads.
+    fn readArrived(self: *Watch, reader: *jsonrpc.Reader, checked: *usize) void {
+        while (true) {
+            if (!self.readAhead(reader)) return;
+            if (self.checkLines(reader, checked)) return;
+            var input = [_]std.posix.pollfd{.{ .fd = reader.fd.?, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&input, 0) catch |err| {
+                debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
+                return;
+            };
+            if (ready == 0 or input[0].revents & std.posix.POLL.NVAL != 0) return;
+        }
     }
 
     /// Reads once more into the reader's buffer. Returns whether the watch
@@ -439,12 +456,20 @@ test "a cancel ends the wait, also one the reader read with the request" {
     }
 }
 
-test "a cancel or EOF ready in the same poll as the stop still ends the wait" {
+test "a cancel or EOF ready in the same poll as the stop still ends the wait, also EOF behind lines" {
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
     const first = "{\"id\":3}\n";
-    for ([_]bool{ false, true }) |ends| {
+    // EOF behind lines shows only on a read after the one that takes them.
+    const Case = struct { lines_before: usize, ends: bool };
+    for ([_]Case{
+        .{ .lines_before = 0, .ends = false },
+        .{ .lines_before = 0, .ends = true },
+        .{ .lines_before = 1, .ends = true },
+        .{ .lines_before = 50, .ends = true },
+    }) |case| {
+        const ends = case.ends;
         var input: PipeInput = undefined;
         try input.init();
         defer input.deinit();
@@ -459,6 +484,9 @@ test "a cancel or EOF ready in the same poll as the stop still ends the wait" {
         try PipeInput.awaitFlag(&input.in_read);
         // While the watch reads the first line, the cancel or EOF and the
         // stop both arrive, so its next poll finds the two ready at once.
+        const before = try testLines(alloc, case.lines_before);
+        defer alloc.free(before);
+        try input.send(before);
         if (ends) input.end() else try input.send(cancel ++ "\n");
         _ = std.c.write(watch.stop_pipe[1], &[1]u8{0}, 1);
         input.release.store(true, .seq_cst);
@@ -466,6 +494,7 @@ test "a cancel or EOF ready in the same poll as the stop still ends the wait" {
 
         try std.testing.expect(watch.cancelled.load(.seq_cst));
         try input.expectLine(alloc, "{\"id\":3}");
+        if (case.lines_before > 0) try expectTestLines(&input, alloc, case.lines_before);
         if (ends) {
             try std.testing.expect((try input.reader.readLine(alloc)) == null);
         } else {
