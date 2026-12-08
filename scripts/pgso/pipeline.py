@@ -20,6 +20,7 @@ from scripts.pgso.model import (
     copy_file,
     path_error,
     present,
+    raw_profiles,
     sha256_file,
     size_gate,
 )
@@ -1113,7 +1114,7 @@ def collect_instrumented_profile(
     if re.fullmatch(r"[a-z0-9][a-z0-9-]*", training_name) is None:
         raise PgsoError(f"invalid instrumented training name: {training_name}")
     _require_nonempty_file(paths.instrumented_binary, "instrumented executable")
-    before = set(paths.raw_profiles.glob("*.profraw"))
+    before = raw_profiles(paths.raw_profiles)
     environment = _runtime_environment(paths)
     environment["LLVM_PROFILE_FILE"] = str(paths.raw_profile_pattern)
     run_checked(
@@ -1124,7 +1125,7 @@ def collect_instrumented_profile(
         log_path=paths.logs / f"instrumented-{training_name}.json",
         require_empty_stderr=True,
     )
-    generated = tuple(sorted(set(paths.raw_profiles.glob("*.profraw")) - before))
+    generated = tuple(sorted(raw_profiles(paths.raw_profiles) - before))
     if len(generated) != 1:
         raise PgsoError(
             f"instrumented {training_name} must create one raw profile; "
@@ -1919,7 +1920,9 @@ def verify_candidate(
         paths.candidate_binary, toolchain.platform.SIZE_CEILING_MIB
     )
 
-    before = set(paths.candidate_profiles.glob("*.profraw"))
+    # A folder that cannot be listed is an error, not one with no profiles:
+    # reject_profile_outputs would pass without seeing a profile there.
+    before = raw_profiles(paths.candidate_profiles, "candidate profile folder")
     environment = _runtime_environment(paths)
     environment["LLVM_PROFILE_FILE"] = str(
         paths.candidate_profiles / "candidate-%p.profraw"
@@ -1944,7 +1947,7 @@ def verify_candidate(
     )
     if not version_result.stdout.strip():
         raise PgsoError("candidate version output is empty")
-    after = set(paths.candidate_profiles.glob("*.profraw"))
+    after = raw_profiles(paths.candidate_profiles, "candidate profile folder")
     reject_profile_outputs(before, after)
 
     return CandidateEvidence(

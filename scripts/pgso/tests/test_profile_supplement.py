@@ -854,3 +854,88 @@ class ProfileSupplementPathTests(unittest.TestCase):
                     self.assertEqual(f"could not write mapped benchmark profile: {mapped}: Permission denied", str(raised.exception))
                     self.assertEqual([f"the temporary mapped benchmark profile {mapped_temporary} could not be removed"], raised.exception.__notes__)
                     self.assertTrue(mapped_temporary.exists())
+
+    # FXC-3521: the output folders and the output text were a raw OSError.
+
+    def test_an_output_folder_that_cannot_be_made_is_named(self) -> None:
+        runs, patches = self.supplement_runs()
+        with patches, mock.patch.object(profile_supplement, "run_checked", self.profdata):
+            for function, folder, what in (
+                ("supplement", self.root / "out", "profile supplement folder"),
+                ("mapped", self.root / "out", "mapped profile text folder"),
+                ("mapped", self.root / "profiles", "mapped profile folder"),
+                ("supplement", self.root / "logs", "profile supplement log folder"),
+                ("mapped", self.root / "logs", "profile supplement log folder"),
+            ):
+                with self.subTest(function=function, folder=folder.name):
+                    for path in (self.root / "out", self.root / "profiles", self.root / "logs"):
+                        shutil.rmtree(path, ignore_errors=True)
+                    folder.write_text("a file in the way", encoding="utf-8")
+                    try:
+                        with self.assertRaises(PgsoError) as raised:
+                            runs[function][1]()
+                        self.assertEqual(f"could not create {what}: {folder}: File exists", str(raised.exception))
+                    finally:
+                        folder.unlink()
+
+    def test_an_output_text_that_cannot_be_written_is_named(self) -> None:
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        probe = self.root / "probe"
+        probe.mkdir()
+        probe.chmod(0o555)
+        holds = mode_holds(lambda: (probe / "file").write_text("x", encoding="utf-8"))
+        probe.chmod(0o755)
+        runs, patches = self.supplement_runs()
+        names = {"supplement": "profile supplement", "mapped": "mapped benchmark text profile"}
+        with patches:
+            for function, (output_text, run) in runs.items():
+                texts = [output_text.with_suffix(f".{kind}.txt") for kind in ("production", "benchmark")]
+                with self.subTest(function=function, case="a folder in its place"):
+                    output_text.mkdir(parents=True)
+                    try:
+                        with mock.patch.object(profile_supplement, "run_checked", self.profdata), self.assertRaises(PgsoError) as raised:
+                            run()
+                        self.assertEqual(f"could not write {names[function]}: {output_text}: Is a directory", str(raised.exception))
+                        self.assertFalse(any(text.exists() for text in texts))
+                    finally:
+                        output_text.rmdir()
+                if not holds:
+                    continue
+
+                def locking_profdata(argv, **kwargs):
+                    result = self.profdata(argv, **kwargs)
+                    if str(texts[1]) in argv:
+                        output_text.parent.chmod(0o555)
+                    return result
+
+                with self.subTest(function=function, case="a real folder that cannot be written"):
+                    try:
+                        with mock.patch.object(profile_supplement, "run_checked", locking_profdata), self.assertRaises(PgsoError) as raised:
+                            run()
+                    finally:
+                        output_text.parent.chmod(0o755)
+                    self.assertEqual(f"could not write {names[function]}: {output_text}: Permission denied", str(raised.exception))
+                    self.assertEqual(
+                        [f"the temporary {kind} text profile {text} could not be removed" for kind, text in zip(("production", "benchmark"), texts)],
+                        raised.exception.__notes__,
+                    )
+                for text in texts:
+                    text.unlink(missing_ok=True)
+
+    def test_both_functions_dump_their_text_profiles_through_one_helper(self) -> None:
+        # The deep review of #4965 (GP-18, GP-4): the two functions had the
+        # same 11-line dump loop, and create_profile_supplement was over 60
+        # lines.
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(profile_supplement))
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        supplement = functions["create_profile_supplement"]
+        self.assertLess(supplement.end_lineno - supplement.lineno + 1, 60)
+        for name in ("create_profile_supplement", "create_mapped_benchmark_profile"):
+            with self.subTest(function=name):
+                calls = [node.func.id for node in ast.walk(functions[name]) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
+                self.assertEqual(1, calls.count("_dump_profile_texts"))
+                self.assertNotIn("_dump_profile_text", calls)

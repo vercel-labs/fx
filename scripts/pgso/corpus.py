@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
-import fnmatch
 import json
 import os
 import pathlib
@@ -17,7 +16,20 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_executable, missing_or_empty, path_error, present, sha256_file
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    copy_executable,
+    make_folder,
+    matching_names,
+    missing_or_empty,
+    path_error,
+    present,
+    raw_profiles,
+    resolved,
+    sha256_file,
+)
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
 from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
@@ -159,19 +171,20 @@ def _string_sequence(
 
 def _resolve_cwd(repo_root: pathlib.Path, cwd: str) -> pathlib.Path:
     repo_root = repo_root.resolve()
-    resolved = (repo_root / cwd).resolve()
+    # A symlink loop is RuntimeError on Python 3.12 (`resolved`).
+    resolved_cwd = resolved(repo_root / cwd, "scenario cwd")
     try:
-        resolved.relative_to(repo_root)
+        resolved_cwd.relative_to(repo_root)
     except ValueError as error:
         raise PgsoError(f"scenario cwd escapes repository: {cwd}") from error
     try:
-        found = checked_is_dir(resolved)
+        found = checked_is_dir(resolved_cwd)
     except OSError as error:
         # A folder that is there and cannot be checked is not a missing one.
-        raise PgsoError(f"could not read scenario cwd: {path_error(resolved, error)}") from error
+        raise PgsoError(f"could not read scenario cwd: {path_error(resolved_cwd, error)}") from error
     if not found:
         raise PgsoError(f"scenario cwd does not exist: {cwd}")
-    return resolved
+    return resolved_cwd
 
 
 def _is_live_test(test_file: str) -> bool:
@@ -315,34 +328,10 @@ def _parse_scenario(
     )
 
 
-def _matching_names(folder: pathlib.Path, pattern: str) -> set[str]:
-    """The names of the entries directly in `folder` that match `pattern`, as
-    `folder.glob(pattern)` gives them: case and all, hidden names too, and
-    any kind of entry, a link or a folder. Path.glob gives no names for a
-    folder it cannot list; this raises that folder's OSError. A folder that
-    is not there has no entries, as before."""
-    try:
-        with os.scandir(folder) as entries:
-            return {entry.name for entry in entries if fnmatch.fnmatchcase(entry.name, pattern)}
-    except (FileNotFoundError, NotADirectoryError):
-        return set()
-
-
 def _e2e_test_files(folder: pathlib.Path) -> set[str]:
-    """The names of the `*.test.ts` entries in `folder` (`_matching_names`):
+    """The names of the `*.test.ts` entries in `folder` (`matching_names`):
     a locked tests/e2e is an error, not one with no test files."""
-    return _matching_names(folder, "*.test.ts")
-
-
-def _raw_profiles(profile_dir: pathlib.Path) -> set[pathlib.Path]:
-    """The `*.profraw` entries in `profile_dir` (`_matching_names`). A folder
-    that cannot be listed is PgsoError `could not read raw profile folder:
-    ...`: Path.glob gave nothing for it, which read as a scenario that wrote
-    no profile."""
-    try:
-        return {profile_dir / name for name in _matching_names(profile_dir, "*.profraw")}
-    except OSError as error:
-        raise PgsoError(f"could not read raw profile folder: {path_error(profile_dir, error)}") from error
+    return matching_names(folder, "*.test.ts")
 
 
 def load_corpus(
@@ -586,33 +575,65 @@ def _restore_canonical_binary(
 
 
 def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
-    """The tmux sockets under `tmux_dir`, one for each server started there. A
-    link, to a folder or to a socket, could lead to a server outside it, so
-    only a real socket in a real folder counts, as in
-    tests/e2e/ci-run-files.sh reset_tmux. Each entry is checked by itself
-    (`_entry_is`), so a link is skipped and a link to a target that cannot
-    be read is skipped too. A folder that cannot be listed or searched is an
-    error that names it: a server there would outlive the run. A folder that
-    is not there, or is gone before it is listed, has no servers."""
+    """The tmux sockets under `tmux_dir`, one for each server started there:
+    each real socket in `tmux_dir` and in each real folder directly in it,
+    tmux-<uid> for the default server and any other folder a test gave to
+    `tmux -S`. rmtree would remove the socket of a server left out, and the
+    server would outlive the run. A link, to a folder or to a socket, could
+    lead to a server outside it, so only a real socket in a real folder
+    counts, as in tests/e2e/ci-run-files.sh reset_tmux. Each entry is
+    checked by itself (`_entry_mode`), so a link is skipped and a link to a
+    target that cannot be read is skipped too. A folder that cannot be
+    listed or searched is an error that names it. A folder that is not
+    there, or is gone before it is listed, has no servers."""
     sockets: list[pathlib.Path] = []
     try:
-        for folder in _entries(tmux_dir):
-            if folder.name.startswith("tmux-") and _entry_is(folder, stat.S_ISDIR):
-                sockets += [path for path in _entries(folder) if _entry_is(path, stat.S_ISSOCK)]
+        for entry in _entries(tmux_dir):
+            mode = _entry_mode(entry)
+            if mode is not None and stat.S_ISSOCK(mode):
+                sockets.append(entry)
+            elif mode is not None and stat.S_ISDIR(mode):
+                sockets += [path for path in _entries(entry) if _is_socket(path)]
     except OSError as error:
         raise PgsoError(f"could not read tmux directory: {path_error(tmux_dir, error)}") from error
     return sorted(sockets)
 
 
-def _entry_is(path: pathlib.Path, kind: Callable[[int], bool]) -> bool:
-    """Whether `path` itself, never what a link leads to, is of `kind`, such
-    as stat.S_ISDIR. An entry removed since it was listed is not. Any other
-    error is raised: Path.is_dir(), is_socket() and is_symlink() say False
-    on Python 3.14 for an entry in a folder without search permission."""
+def _entry_mode(path: pathlib.Path) -> int | None:
+    """The mode of `path` itself, never of what a link leads to. An entry
+    removed since it was listed has none. Any other error is raised:
+    Path.is_dir(), is_socket() and is_symlink() say False on Python 3.14
+    for an entry in a folder without search permission."""
     try:
-        return kind(path.lstat().st_mode)
+        return path.lstat().st_mode
     except FileNotFoundError:
-        return False
+        return None
+
+
+def _is_socket(path: pathlib.Path) -> bool:
+    mode = _entry_mode(path)
+    return mode is not None and stat.S_ISSOCK(mode)
+
+
+def _restore_owner_access(tmux_dir: pathlib.Path) -> None:
+    """Gives u+rwx back to `tmux_dir` and to each real folder under it, so a
+    server under a folder that a test locked (mode 0400, 0000 or 0100) is
+    found and stopped, and the folder can be removed. Each folder is checked
+    with lstat first, since chmod follows a link. `tmux_dir` is the run's own
+    (`_cleanup_tmux` checks it first). A folder that cannot be checked or
+    changed is left as it is: the socket listing then names it."""
+    folders = [tmux_dir]
+    while folders:
+        folder = folders.pop()
+        try:
+            mode = folder.lstat().st_mode
+            if not stat.S_ISDIR(mode):
+                continue
+            if mode & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(folder, stat.S_IMODE(mode) | stat.S_IRWXU)
+            folders += _entries(folder)
+        except OSError:
+            continue
 
 
 def _entries(folder: pathlib.Path) -> list[pathlib.Path]:
@@ -639,6 +660,7 @@ def _cleanup_tmux(
     # tests/e2e/ci-run-files.sh reset_tmux does. A bare `tmux kill-server`
     # would follow a linked tmux-<uid>/default to a server outside it.
     cleanup_failure: tuple[str, BaseException] | None = None
+    _restore_owner_access(tmux_dir)
     try:
         sockets = _tmux_sockets(tmux_dir)
     except PgsoError as error:
@@ -832,17 +854,23 @@ def _reset_failed_tmux_e2e_attempt(
     scenario_home = runtime_home / scenario.name
     if scenario_home.parent != runtime_home or scenario_home.is_symlink():
         raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
-    shutil.rmtree(scenario_home, ignore_errors=False)
+    try:
+        shutil.rmtree(scenario_home, ignore_errors=False)
+    except OSError as error:
+        raise PgsoError(f"could not remove scenario home: {path_error(scenario_home, error)}") from error
 
     profile_pattern = environment.get("LLVM_PROFILE_FILE")
     if profile_pattern is not None:
         if not isinstance(state, set):
             raise PgsoError("invalid training profile snapshot")
         profile_dir = pathlib.Path(profile_pattern).parent
-        for profile in _raw_profiles(profile_dir) - state:
+        for profile in raw_profiles(profile_dir) - state:
             if profile.parent != profile_dir or profile.suffix != ".profraw":
                 raise PgsoError(f"refusing to remove unsafe profile path: {profile}")
-            profile.unlink()
+            try:
+                profile.unlink()
+            except OSError as error:
+                raise PgsoError(f"could not remove raw profile: {path_error(profile, error)}") from error
 
     trace_path = environment.get("FX_TRACE_LOG")
     if trace_path is not None:
@@ -965,16 +993,16 @@ def run_corpus(
         raise PgsoError(f"startup scenarios are missing from the corpus: {sorted(missing)}")
     if startup_scenarios and startup_profile_dir is None:
         raise PgsoError("startup scenarios need a startup profile directory")
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(profile_dir, "raw profile folder")
     log_dir = profile_dir.parent.parent / "logs" / "corpus"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(log_dir, "corpus log folder")
     runtime_home = profile_dir.parent / "home"
-    runtime_home.mkdir(parents=True, exist_ok=True)
+    make_folder(runtime_home, "corpus runtime home")
     def prepare(scenario: Scenario, environment: dict[str, str]) -> object:
         environment["LLVM_PROFILE_FILE"] = str(
             profile_dir / f"{scenario.name}-%m-%p-%c.profraw"
         )
-        return _raw_profiles(profile_dir)
+        return raw_profiles(profile_dir)
 
     def finish(
         scenario: Scenario,
@@ -984,7 +1012,7 @@ def run_corpus(
         before = state
         if not isinstance(before, set):
             raise PgsoError("invalid training profile snapshot")
-        generated = tuple(sorted(_raw_profiles(profile_dir) - before))
+        generated = tuple(sorted(raw_profiles(profile_dir) - before))
         if not generated or any(missing_or_empty(profile, "raw profile") for profile in generated):
             raise PgsoError("produced no raw profile")
         if scenario.name in startup_scenarios:

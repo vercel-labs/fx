@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import fnmatch
 import hashlib
 import os
 import pathlib
@@ -92,6 +93,96 @@ def read_size(path: pathlib.Path, what: str) -> int:
         return path.stat().st_size
     except OSError as error:
         raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def hash_and_size(path: pathlib.Path, what: str) -> dict[str, object]:
+    """The `sha256` and `size_bytes` of `path` for a manifest (`read_sha256`,
+    `read_size`)."""
+    return {"sha256": read_sha256(path, what), "size_bytes": read_size(path, what)}
+
+
+def read_text(path: pathlib.Path, what: str, *, errors: str = "strict") -> str:
+    """The UTF-8 text of `path`; a read that fails is PgsoError `could not
+    read <what>: <path>: ...`."""
+    try:
+        return path.read_text(encoding="utf-8", errors=errors)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def write_text(path: pathlib.Path, text: str, what: str) -> None:
+    """Writes `text` to `path` as UTF-8; a write that fails is PgsoError
+    `could not write <what>: <path>: ...`."""
+    try:
+        path.write_text(text, encoding="utf-8")
+    except OSError as error:
+        raise PgsoError(f"could not write {what}: {path_error(path, error)}") from error
+
+
+def make_folder(path: pathlib.Path, what: str) -> None:
+    """`path.mkdir(parents=True, exist_ok=True)`; a folder that cannot be
+    made is PgsoError `could not create <what>: <path>: ...`, which names
+    the folder on its way that failed."""
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not create {what}: {path_error(path, error)}") from error
+
+
+def resolved(path: pathlib.Path, what: str) -> pathlib.Path:
+    """`path.resolve()`. Python 3.12 raises RuntimeError for a symlink loop
+    (3.13 and later return the path, and the next check raises ELOOP): that
+    is PgsoError `could not read <what>: <path>: symlink loop`."""
+    try:
+        return path.resolve()
+    except RuntimeError as error:
+        raise PgsoError(f"could not read {what}: {display(str(path))}: symlink loop") from error
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def matching_names(folder: pathlib.Path, pattern: str) -> set[str]:
+    """The names of the entries directly in `folder` that match `pattern`, as
+    `folder.glob(pattern)` gives them: case and all, hidden names too, and
+    any kind of entry, a link or a folder. Path.glob gives no names for a
+    folder it cannot list; this raises that folder's OSError. A folder that
+    is not there has no entries, as before."""
+    try:
+        with os.scandir(folder) as entries:
+            return {entry.name for entry in entries if fnmatch.fnmatchcase(entry.name, pattern)}
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+
+
+def raw_profiles(folder: pathlib.Path, what: str = "raw profile folder") -> set[pathlib.Path]:
+    """The `*.profraw` entries in `folder` (`matching_names`). A folder that
+    cannot be listed is PgsoError `could not read <what>: ...`: Path.glob
+    gave nothing for it, which read as a run that wrote no profile."""
+    try:
+        return {folder / name for name in matching_names(folder, "*.profraw")}
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(folder, error)}") from error
+
+
+def raw_profiles_under(root: pathlib.Path, what: str) -> set[pathlib.Path]:
+    """The `*.profraw` entries in `root` and every folder under it, as
+    `root.rglob("*.profraw")` gives them: hidden folders count, a link counts
+    by its name, and a linked folder is not entered. Path.rglob skips a
+    folder that it cannot list; this walk is PgsoError `could not read
+    <what>: ...` for it. A root that is not there has none."""
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    try:
+        if not present(root):
+            return set()
+        found = set()
+        for folder, folders, files in os.walk(root, onerror=stop):
+            found |= {pathlib.Path(folder) / name for name in (*folders, *files) if fnmatch.fnmatchcase(name, "*.profraw")}
+        return found
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(root, error)}") from error
 
 
 def path_error(path: pathlib.Path, error: OSError) -> str:
