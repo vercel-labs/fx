@@ -152,6 +152,30 @@ def unsearchable_on_3_14(target: pathlib.Path) -> Iterator[None]:
         yield
 
 
+SHUTIL_COPIES = ("copy", "copy2", "copyfile", "copytree")
+
+
+def shutil_copies(source: str, name: str) -> list[str]:
+    """Each place in `source` that names a copy of shutil's, as `name:line:
+    what`: `shutil.copy*`, written out or through `import shutil as X`, and a
+    `from shutil import` of one, with or without `as`, or of `*`. A copy
+    there names both files for one failure, so PGSO copies through
+    model.copy_file."""
+    import ast
+
+    tree = ast.parse(source)
+    modules = {"shutil"} | {
+        alias.asname for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names if alias.name == "shutil" and alias.asname
+    }
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "shutil":
+            found += [f"{name}:{node.lineno}: from shutil import {alias.name}" for alias in node.names if alias.name in (*SHUTIL_COPIES, "*")]
+        elif isinstance(node, ast.Attribute) and node.attr in SHUTIL_COPIES and isinstance(node.value, ast.Name) and node.value.id in modules:
+            found.append(f"{name}:{node.lineno}: {ast.unparse(node)}")
+    return sorted(found, key=lambda item: int(item.split(":")[1]))
+
+
 class UnreadablePathTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-")
@@ -1878,15 +1902,38 @@ class UnreadablePathTests(unittest.TestCase):
     # used shutil, which raised raw, or named both files for one failure.
 
     def test_every_pgso_copy_names_the_side_that_failed(self) -> None:
-        import ast
-
         found = []
         for path in sorted(pathlib.Path(corpus.__file__).parent.glob("*.py")):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                function = node.func if isinstance(node, ast.Call) else None
-                if isinstance(function, ast.Attribute) and function.attr in ("copy", "copy2", "copyfile") and ast.unparse(function.value) == "shutil":
-                    found.append(f"{path.name}:{node.lineno}: {ast.unparse(function)}")
+            found += shutil_copies(path.read_text(encoding="utf-8"), path.name)
         self.assertEqual([], found, "copy through model.copy_file or model.copy_executable")
+
+    def test_the_copy_scan_finds_every_way_to_name_a_shutil_copy(self) -> None:
+        # FXC-3516: the scan saw only `shutil.copy*` written out, so an import
+        # of the function or of the module under another name passed it.
+        cases = {
+            "import shutil\nshutil.copy2(a, b)\n": ["m.py:2: shutil.copy2"],
+            "import shutil\nshutil.copytree(a, b)\n": ["m.py:2: shutil.copytree"],
+            "import shutil\ncopy_function = shutil.copy\n": ["m.py:2: shutil.copy"],
+            "import shutil as sh\nsh.copyfile(a, b)\n": ["m.py:2: sh.copyfile"],
+            "import os, shutil as files\nfiles.copy(a, b)\n": ["m.py:2: files.copy"],
+            "from shutil import copy\n": ["m.py:1: from shutil import copy"],
+            "from shutil import copy2 as replicate\n": ["m.py:1: from shutil import copy2"],
+            "from shutil import rmtree, copyfile\n": ["m.py:1: from shutil import copyfile"],
+            "from shutil import copytree\n": ["m.py:1: from shutil import copytree"],
+            "from shutil import *\n": ["m.py:1: from shutil import *"],
+            "def f():\n    import shutil as s\n    s.copy2(a, b)\n": ["m.py:3: s.copy2"],
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(expected, shutil_copies(source, "m.py"))
+        for source in (
+            "import shutil\nshutil.rmtree(a)\nshutil.which('zig')\n",
+            "from shutil import rmtree, which\n",
+            "import copy\ncopy.copy(a)\n",
+            "data.copy()\nfiles.copy2(a)\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual([], shutil_copies(source, "m.py"))
 
     def test_the_control_addon_copy_names_its_side(self) -> None:
         import types
@@ -1965,6 +2012,292 @@ class UnreadablePathTests(unittest.TestCase):
         copy.unlink(missing_ok=True)
         self.assertEqual({"direct-help": document["startup_profiles"]["direct-help"]}, collect())
         self.assertEqual(b"profile", copy.read_bytes())
+
+    # The deep review of #4938, FOLLOW-UP 1: the failure records kept only
+    # str(error), so a note on it, such as where the old binary is, was lost.
+
+    NOTED = "the old binary is at /b/.fx.pgso-backup-1"
+
+    def test_a_failed_shard_record_keeps_the_notes(self) -> None:
+        import argparse
+
+        from scripts.pgso.model import BuildIdentity
+
+        identity = BuildIdentity(
+            source_sha="s", target="aarch64-linux", host_arch="aarch64", zig_version="0.17.1", llvm_version="22.1.8",
+            bitcode_sha256="b" * 64, corpus_sha256="c" * 64, update_channel="dev", generation_flags=(),
+        )
+        failed = corpus.CorpusRunError("training corpus scenario failed: a: boom", corpus._result([], 0))
+        failed.add_note(self.NOTED)
+
+        def common():
+            return (
+                mock.patch.object(distributed, "load_corpus"),
+                mock.patch.object(distributed, "_require_version", return_value=pathlib.Path("/bun")),
+                mock.patch.object(distributed, "select_corpus"),
+            )
+
+        cases = (
+            ("training", distributed.run_training_shard, lambda: (
+                mock.patch.object(distributed, "_load_seed", return_value=(mock.Mock(), {"instrumented": {"sha256": "i" * 64}}, identity)),
+                mock.patch.object(distributed.Toolchain, "discover", return_value=mock.Mock(platform=mock.Mock(STARTUP_SCENARIOS=()))),
+                mock.patch.object(distributed, "_validate_toolchain"),
+                mock.patch.object(distributed, "run_corpus", side_effect=failed),
+            )),
+            ("behavior", distributed.run_behavior_shard, lambda: (
+                mock.patch.object(distributed, "_load_candidate", return_value=(mock.Mock(), {}, identity, "h" * 64)),
+                mock.patch.object(distributed, "run_behavior_corpus", side_effect=failed),
+            )),
+        )
+        for phase, run, patches in cases:
+            with self.subTest(phase=phase):
+                output = self.root / phase
+                arguments = argparse.Namespace(
+                    output_dir=output, corpus=self.root / "corpus.json", seed_dir=self.root / "seed", candidate_dir=self.root / "candidate",
+                    zig="zig", llvm_bin="/llvm", bun="bun", scenarios="a", shard_id="1",
+                )
+                with contextlib.ExitStack() as stack:
+                    for patch in (*common(), *patches()):
+                        stack.enter_context(patch)
+                    with self.assertRaises(corpus.CorpusRunError):
+                        run(arguments)
+                record = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(("failed", f"training corpus scenario failed: a: boom\n{self.NOTED}"), (record["status"], record["error"]))
+
+    def test_a_failed_stage_record_and_line_keep_the_notes(self) -> None:
+        import io
+
+        from scripts.pgso import qualify
+
+        error = PgsoError("first error from the run")
+        error.add_note(self.NOTED)
+        error.add_note("forged\n::error::x ##[add-mask]y")
+        manifest = self.root / "manifest.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            recorder = qualify.EvidenceRecorder(manifest, command="build", configuration={})
+            recorder.stage("candidate-corpus", "running")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            recorder.fail("candidate-corpus", error)
+        record = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(f"first error from the run\n{self.NOTED}\nforged\n::error::x ##[add-mask]y", record["error"])
+        lines = stdout.getvalue().splitlines()
+        self.assertRegex(lines[0], r"^\[pgso\] stage failed in \d+\.\d{3}s: candidate-corpus: first error from the run$")
+        self.assertEqual([f"     | {self.NOTED}", "     | forged", "     | ::error::x ##\\x5badd-mask]y"], lines[1:])
+
+    # The deep review of #4938, FOLLOW-UP 2: bare checks that Python 3.14
+    # answers with False for a path in a folder without search permission.
+
+    def test_a_merged_profile_accumulator_that_cannot_be_checked(self) -> None:
+        # exists() said False, so the merge went on without the profiles
+        # merged so far.
+        import os
+
+        raw = self.root / "a.profraw"
+        merged = self.root / "locked" / "merged.profdata"
+        merged.parent.mkdir()
+        merged.write_bytes(b"merged")
+
+        def merge_batch():
+            raw.write_bytes(b"raw")
+            return pipeline.merge_profile_batch(mock.Mock(), [raw], merged, self.root / "merge.json")
+
+        with mock.patch.object(pipeline, "_merge_profiles") as merge:
+            for name, patch in (("stat", denied("stat", merged)), ("3.14", unsearchable_on_3_14(merged))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        merge_batch()
+                    self.assert_could_not_read(raised.exception, "could not read merged profile accumulator: ", merged)
+            merged.parent.chmod(0)
+            try:
+                if mode_holds(lambda: os.stat(merged)):
+                    with self.subTest(case="a real mode 000 folder"):
+                        with self.assertRaises(PgsoError) as raised:
+                            merge_batch()
+                        self.assertEqual(f"could not read merged profile accumulator: {merged}: Permission denied", str(raised.exception))
+            finally:
+                merged.parent.chmod(0o755)
+            with self.subTest(case="merges without the accumulator"):
+                merge.assert_not_called()
+            self.assertEqual(1, merge_batch())
+            self.assertEqual([merged, raw], merge.call_args.args[1])
+            merged.unlink()
+            merge_batch()
+            self.assertEqual([raw], merge.call_args.args[1])
+
+    def test_an_ir_pass_script_that_cannot_be_checked(self) -> None:
+        from scripts.pgso import platforms, toolchain
+
+        llvm_bin = self.llvm_tree()
+        host = mock.Mock(LIBLLVM_NAME="libLLVM.dylib")
+        host.check_host.return_value = "arm64"
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(platforms, "for_target", return_value=host))
+        patches.enter_context(mock.patch.object(toolchain, "_resolve_executable", return_value=pathlib.Path("/zig")))
+        patches.enter_context(mock.patch.object(toolchain, "_capture", return_value=toolchain.REQUIRED_ZIG_VERSION))
+        patches.enter_context(mock.patch.object(toolchain, "require_llvm_version", return_value=toolchain.REQUIRED_LLVM_VERSION))
+
+        def discover():
+            return toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
+
+        scripts = (("IR_SIZE_SCRIPT", "IR size passes"), ("IR_MERGE_SIMILAR_SCRIPT", "IR merge-similar pass"))
+        with patches:
+            for attribute, what in scripts:
+                script = getattr(toolchain, attribute)
+                for name, patch in (("is_file", denied("is_file", script)), ("3.14", unsearchable_on_3_14(script))):
+                    with self.subTest(script=attribute, case=name):
+                        with patch, self.assertRaises(PgsoError) as raised:
+                            discover()
+                        self.assert_could_not_read(raised.exception, f"could not read {what}: ", script)
+            for attribute, what in scripts:
+                gone = self.root / f"{attribute}.py"
+                with self.subTest(script=attribute, case="missing"):
+                    with mock.patch.object(toolchain, attribute, gone), self.assertRaises(PgsoError) as raised:
+                        discover()
+                    self.assertEqual(f"missing {what}: {gone}", str(raised.exception))
+
+    def test_an_external_o2_control_that_cannot_be_checked(self) -> None:
+        import types
+
+        from scripts.pgso import linux, qualify
+
+        toolchain = types.SimpleNamespace(opt="opt", llc="llc", zig="zig", target="aarch64-linux", platform=linux, tools=None)
+
+        def build(name: str, writes: bool, patch_for) -> tuple[pathlib.Path, PgsoError]:
+            paths = pipeline.PipelinePaths.create(self.root / f"run-{name}", selector="ui_activity")
+            binary = paths.root / "external-control" / paths.binary_name
+
+            def run(argv, **_kwargs):
+                if writes and "-o" in argv:
+                    pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"artifact")
+                return mock.Mock(stdout="", stderr="")
+
+            with mock.patch.object(qualify, "run_checked", side_effect=run), patch_for(binary), self.assertRaises(PgsoError) as raised:
+                qualify.build_external_o2_control(toolchain, paths)
+            return binary, raised.exception
+
+        for name, patch_for in (("is_file", lambda binary: denied("is_file", binary)), ("3.14", unsearchable_on_3_14)):
+            with self.subTest(case=name):
+                binary, raised = build(name, True, patch_for)
+                self.assert_could_not_read(raised, "could not read external O2 control: ", binary)
+        with self.subTest(case="missing"):
+            binary, raised = build("missing", False, lambda _binary: contextlib.nullcontext())
+            self.assertEqual(f"external O2 control is missing or empty: {binary}", str(raised))
+
+    def test_a_prebuilt_benchmark_binary_that_cannot_be_checked(self) -> None:
+        from scripts.pgso import qualify
+
+        control = self.root / "heavy" / "control"
+        candidate = self.root / "heavy" / "candidate"
+        control.parent.mkdir()
+        for path in (control, candidate):
+            path.write_bytes(b"executable")
+        pair = qualify.BenchmarkPair(selector="ui_activity", control_binary=control, candidate_binary=candidate, bitcode_sha256="b" * 64, merged_raw_profiles=1)
+        runs = iter(range(100))
+
+        def measure():
+            qualify.measure_heavy_workloads(
+                toolchain=None, repo_root=self.root, output_dir=self.root / f"measure-{next(runs)}", samples=50, timeout_s=10,
+                workload_names=("ui-activity",), prebuilt_pairs={"ui_activity": pair},
+            )
+
+        for label, binary in (("control", control), ("candidate", candidate)):
+            for name, patch in (("is_file", denied("is_file", binary)), ("3.14", unsearchable_on_3_14(binary))):
+                with self.subTest(label=label, case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        measure()
+                    self.assert_could_not_read(raised.exception, f"could not read prebuilt benchmark {label}: ", binary)
+        # Both binaries are there: the check passes, and the next one stops it.
+        with self.assertRaisesRegex(PgsoError, "^microbenchmark measurement requires Hyperfine: ui_activity$"):
+            measure()
+        candidate.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            measure()
+        self.assertEqual(f"prebuilt benchmark candidate is missing: {candidate}", str(raised.exception))
+
+    # The deep review of #4938, FOLLOW-UP 3: the removal checked a link's
+    # target before it checked for the link, so a link to a target in a
+    # locked folder failed and stayed.
+
+    def test_a_training_binary_link_is_removed_without_reading_its_target(self) -> None:
+        import os
+
+        canonical = self.reset_canonical_folder(None)
+        target = self.root / "locked" / "fx"
+        target.parent.mkdir()
+        target.write_bytes(b"target")
+        real_stat = pathlib.Path.stat
+
+        def stat(path, *args, follow_symlinks=True, **kwargs):
+            # A target in a locked folder: the link itself can be read.
+            if path == canonical and follow_symlinks:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_stat(path, *args, follow_symlinks=follow_symlinks, **kwargs)
+
+        canonical.symlink_to(target)
+        with self.subTest(case="a target that cannot be read"):
+            with mock.patch.object(pathlib.Path, "stat", stat):
+                corpus._restore_canonical_binary(canonical, None, None)
+            self.assertFalse(canonical.is_symlink())
+            self.assertEqual(b"target", target.read_bytes())
+        canonical.unlink(missing_ok=True)
+        canonical.symlink_to(target)
+        target.parent.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(canonical)):
+                with self.subTest(case="a link into a real mode 000 folder"):
+                    corpus._restore_canonical_binary(canonical, None, None)
+                    self.assertFalse(canonical.is_symlink())
+        finally:
+            target.parent.chmod(0o755)
+        canonical.unlink(missing_ok=True)
+        canonical.write_bytes(b"training")
+        corpus._restore_canonical_binary(canonical, None, None)
+        self.assertFalse(canonical.exists())
+
+    # The deep review of #4938, FOLLOW-UP 4: the hashes of the startup copy
+    # had no handler.
+
+    def test_a_startup_copy_that_cannot_be_hashed(self) -> None:
+        from scripts.pgso import qualify
+
+        binary = self.root / "control" / "fx"
+        binary.parent.mkdir()
+        binary.write_bytes(b"binary")
+        binary.chmod(0o755)
+        directory = self.root / "binaries" / "control"
+        copy = directory / "fx"
+        real_hash = qualify.sha256_file
+        for side, refused in (("copy", copy), ("binary", binary)):
+
+            def hash_refused(path, refused=refused):
+                if path == refused:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_hash(path)
+
+            with self.subTest(side=side):
+                with mock.patch.object(qualify, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+                    qualify._fresh_copy(binary, directory)
+                self.assertEqual(f"could not read startup {side}: {refused}: Permission denied", str(raised.exception))
+        real_copy = qualify.copy_executable
+
+        def copy_then_lock(source, destination, read_what, write_what):
+            # The copy keeps a mode that does not let its owner read it, as a
+            # copy of another user's binary can.
+            real_copy(source, destination, read_what, write_what)
+            destination.chmod(0o311)
+
+        copy.unlink(missing_ok=True)
+        with mock.patch.object(qualify, "copy_executable", copy_then_lock):
+            try:
+                if mode_holds(lambda: (copy_then_lock(binary, copy, "", ""), copy.open("rb").close())):
+                    with self.subTest(side="a real mode 311 copy"):
+                        with self.assertRaises(PgsoError) as raised:
+                            qualify._fresh_copy(binary, directory)
+                        self.assertEqual(f"could not read startup copy: {copy}: Permission denied", str(raised.exception))
+            finally:
+                copy.chmod(0o755)
+        self.assertEqual(copy, qualify._fresh_copy(binary, directory))
 
 
 class CommandSafetyNetTests(unittest.TestCase):

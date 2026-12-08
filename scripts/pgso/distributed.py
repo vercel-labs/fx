@@ -971,7 +971,7 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": instrumented_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
-            "error": str(error),
+            "error": error_with_notes(error),
         }
         _write_json(manifest_path, payload)
         raise
@@ -1194,7 +1194,7 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": candidate_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
-            "error": str(error),
+            "error": error_with_notes(error),
         }
         _write_json(manifest_path, payload)
         raise

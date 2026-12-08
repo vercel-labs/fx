@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, copy_executable, path_error, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, copy_executable, path_error, sha256_file
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
@@ -29,7 +29,7 @@ from scripts.pgso.profile_supplement import (
     merge_profile_supplement,
     verify_supplement_functions,
 )
-from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
+from scripts.pgso.runner import emit_progress, error_with_notes, hermetic_environment, run_checked
 from scripts.pgso.toolchain import Toolchain
 
 
@@ -337,7 +337,7 @@ class EvidenceRecorder:
         self.payload["stage"] = stage
         self.payload["status"] = "failed"
         self.payload["eligible"] = False
-        self.payload["error"] = str(error)
+        self.payload["error"] = error_with_notes(error)
         stages = self.payload["stages"]
         if isinstance(stages, list):
             stages.append(
@@ -350,7 +350,7 @@ class EvidenceRecorder:
         self._write()
         self._active_stage = None
         emit_progress(
-            f"stage failed in {elapsed_seconds:.3f}s: {stage}: {error}"
+            f"stage failed in {elapsed_seconds:.3f}s: {stage}: {error_with_notes(error)}"
         )
 
     def complete(self) -> None:
@@ -670,7 +670,11 @@ def build_external_o2_control(
             log_path=paths.logs / "external-control-strip.json",
             require_empty_stderr=True,
         )
-    if not binary.is_file() or binary.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(binary) or binary.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read external O2 control: {path_error(binary, error)}") from error
+    if missing:
         raise PgsoError(f"external O2 control is missing or empty: {binary}")
     return binary
 
@@ -1078,7 +1082,15 @@ def _fresh_copy(binary: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
         raise PgsoError(f"could not write startup copy: {path_error(copy, error)}") from error
     # The copy writes every byte now, also over a copy from an earlier run.
     copy_executable(binary, copy, "startup binary", "startup copy")
-    if sha256_file(copy) != sha256_file(binary):
+    try:
+        copy_hash = sha256_file(copy)
+    except OSError as error:
+        raise PgsoError(f"could not read startup copy: {path_error(copy, error)}") from error
+    try:
+        binary_hash = sha256_file(binary)
+    except OSError as error:
+        raise PgsoError(f"could not read startup binary: {path_error(binary, error)}") from error
+    if copy_hash != binary_hash:
         raise PgsoError(f"startup copy of {binary} does not match it")
     return copy
 
@@ -1216,7 +1228,11 @@ def measure_heavy_workloads(
                 ("control", pair.control_binary),
                 ("candidate", pair.candidate_binary),
             ):
-                if not binary.is_file() or binary.stat().st_size == 0:
+                try:
+                    missing = not checked_is_file(binary) or binary.stat().st_size == 0
+                except OSError as error:
+                    raise PgsoError(f"could not read prebuilt benchmark {label}: {path_error(binary, error)}") from error
+                if missing:
                     raise PgsoError(
                         f"prebuilt benchmark {label} is missing: {binary}"
                     )

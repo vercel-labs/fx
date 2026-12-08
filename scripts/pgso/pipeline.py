@@ -992,21 +992,6 @@ def rewrite_sparse_constants(
         )
         cleanup_input.unlink()
         cleanup_input = compressed_rodata
-    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
-        cold_sched = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".cold-sched"
-        )
-        run_checked(
-            ir_size_argv(toolchain, "cold-arm64-scheduling", cleanup_input, cold_sched),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "cold-arm64-scheduling.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
-        cleanup_input.unlink()
-        cleanup_input = cold_sched
     run_checked(
         (
             str(toolchain.opt),
@@ -1237,7 +1222,13 @@ def merge_profile_batch(
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
     inputs: list[pathlib.Path] = []
-    if merged_profile.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check, which
+        # would merge without the profiles merged so far.
+        accumulated = present(merged_profile)
+    except OSError as error:
+        raise PgsoError(f"could not read merged profile accumulator: {path_error(merged_profile, error)}") from error
+    if accumulated:
         _require_nonempty_file(merged_profile, "merged profile accumulator")
         inputs.append(merged_profile)
     inputs.extend(raw_profiles)
