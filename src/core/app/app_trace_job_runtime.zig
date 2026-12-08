@@ -21,9 +21,9 @@ const status_text = "Preparing trace…";
 /// it, so a test can pass steps that wait or fail.
 pub const Steps = struct {
     context: ?*anyopaque = null,
-    /// Runs `ps` and git into the snapshot and returns the finished report, which the caller owns. Returns
-    /// error.Canceled once `cancel` is set.
-    finish_fn: *const fn (context: ?*anyopaque, alloc: std.mem.Allocator, taken: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror![]u8,
+    /// Reads the files and runs `ps` and git into the snapshot and returns the finished report, whose bytes the
+    /// caller owns. Returns error.Canceled once `cancel` is set.
+    finish_fn: *const fn (context: ?*anyopaque, alloc: std.mem.Allocator, taken: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace,
     /// Writes the report and returns its path, which the caller owns.
     write_fn: *const fn (context: ?*anyopaque, alloc: std.mem.Allocator, report: []const u8) anyerror![]u8,
     clipboard: host.Clipboard,
@@ -34,7 +34,7 @@ pub fn traceSteps(clipboard: host.Clipboard) Steps {
     return .{ .finish_fn = finishReport, .write_fn = writeReport, .clipboard = clipboard };
 }
 
-fn finishReport(_: ?*anyopaque, alloc: std.mem.Allocator, taken: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror![]u8 {
+fn finishReport(_: ?*anyopaque, alloc: std.mem.Allocator, taken: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace {
     return trace_report.finish(alloc, taken, cancel);
 }
 
@@ -69,6 +69,8 @@ const Job = struct {
     /// Set by the job's task when it returns. The terminal's thread reads `outcome` only after this is set.
     done: std.atomic.Value(bool) = .init(false),
     outcome: Outcome = .cancelled,
+    /// The saved crash report the finished trace includes. Set with `outcome`.
+    crash: ?trace_report.IncludedCrash = null,
     /// The task that runs the steps. `finish` and `deinit` await it.
     future: ?std.Io.Future(void) = null,
 
@@ -80,23 +82,38 @@ const Job = struct {
 
     fn runSteps(self: *Job) Outcome {
         if (self.cancelled()) return .cancelled;
-        const report = self.steps.finish_fn(self.steps.context, self.alloc, &self.snapshot, &self.cancel) catch |err| {
+        const built = self.steps.finish_fn(self.steps.context, self.alloc, &self.snapshot, &self.cancel) catch |err| {
             if (err == error.Canceled) return .cancelled;
             debug_trace.logf("core", "trace job could not finish the trace err={s}", .{@errorName(err)});
             return .build_failed;
         };
-        defer self.alloc.free(report);
+        defer self.alloc.free(built.bytes);
+        self.crash = built.crash;
         if (self.cancelled()) return .cancelled;
         // Once a close began, the job holds here until fx ends, so it writes no trace after the close
         // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
         close_latch.holdWhileClosing("trace_write");
-        const path = self.steps.write_fn(self.steps.context, self.alloc, report) catch |err| {
+        const path = self.steps.write_fn(self.steps.context, self.alloc, built.bytes) catch |err| {
             debug_trace.logf("core", "trace job could not write the trace err={s}", .{@errorName(err)});
             return .write_failed;
         };
-        if (self.cancelled()) return .{ .written = .{ .path = path, .copied = false } };
+        // A cancel or a close that came while the file was written, after the checks above: the file goes again,
+        // so a cancelled job leaves no trace, and none is left from after a close began. One that comes after this
+        // check came after the file was whole.
+        if (self.cancelled() or close_latch.isClosing()) {
+            removeWritten(path);
+            self.alloc.free(path);
+            close_latch.holdWhileClosing("trace_write");
+            return .cancelled;
+        }
         const copied = self.steps.clipboard.copy_file(self.alloc, path) catch false;
         return .{ .written = .{ .path = path, .copied = copied } };
+    }
+
+    fn removeWritten(path: []const u8) void {
+        std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch |err| {
+            debug_trace.logf("core", "trace job could not remove the cancelled trace err={s}", .{@errorName(err)});
+        };
     }
 
     fn cancelled(self: *const Job) bool {
@@ -149,7 +166,7 @@ pub const State = struct {
     pub fn finished(self: *const State) ?Result {
         const job = self.job orelse return null;
         if (!job.done.load(.acquire)) return null;
-        return .{ .outcome = job.outcome, .crash = job.snapshot.crash };
+        return .{ .outcome = job.outcome, .crash = job.crash };
     }
 
     /// Awaits the job and frees it. Call it after the result has been shown.
@@ -164,7 +181,8 @@ pub const State = struct {
     /// on, and ends the git command that runs. `deinit` awaits it.
     pub fn cancel(self: *State) void {
         const job = self.job orelse return;
-        job.cancel.store(true, .release);
+        if (job.cancel.swap(true, .acq_rel) or job.done.load(.acquire)) return;
+        debug_trace.logf("shutdown", "event=trace_job_cancel", .{});
     }
 
     /// Shutdown: cancels a running job and awaits it. The flag stops the job before its next step and ends the git
@@ -192,6 +210,11 @@ const HeldSteps = struct {
     copies: bool = true,
     write_calls: std.atomic.Value(u32) = .init(0),
     copy_calls: std.atomic.Value(u32) = .init(0),
+    /// When set, `write` writes a real file in this folder and returns its path.
+    write_dir: ?[]const u8 = null,
+    /// What comes while `write` writes the file, after the job's checks: a cancel of `state`'s job, or a close.
+    during_write: enum { nothing, cancel, close } = .nothing,
+    state: ?*State = null,
 
     fn steps(self: *HeldSteps) Steps {
         return .{
@@ -202,7 +225,7 @@ const HeldSteps = struct {
         };
     }
 
-    fn finish(context: ?*anyopaque, alloc: std.mem.Allocator, _: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror![]u8 {
+    fn finish(context: ?*anyopaque, alloc: std.mem.Allocator, _: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace {
         const self: *HeldSteps = @ptrCast(@alignCast(context.?));
         self.finish_started.store(true, .release);
         // As git does in a real job: the task's cancel ends the wait.
@@ -212,14 +235,25 @@ const HeldSteps = struct {
             };
         }
         if (self.finish_fails) return error.InjectedBuildFailure;
-        return alloc.dupe(u8, "{\"type\":\"end\",\"records\":0}\n");
+        return .{ .bytes = try alloc.dupe(u8, "{\"type\":\"end\",\"records\":0}\n"), .crash = null };
     }
 
     fn write(context: ?*anyopaque, alloc: std.mem.Allocator, _: []const u8) anyerror![]u8 {
         const self: *HeldSteps = @ptrCast(@alignCast(context.?));
         _ = self.write_calls.fetchAdd(1, .acq_rel);
         if (self.write_fails) return error.InjectedWriteFailure;
-        return alloc.dupe(u8, "/tmp/fx-trace-test.jsonl");
+        const path = if (self.write_dir) |dir| blk: {
+            const written = try std.Io.Dir.path.join(alloc, &.{ dir, "trace.jsonl" });
+            errdefer alloc.free(written);
+            try std.Io.Dir.cwd().writeFile(io_mod.getIo(), .{ .sub_path = written, .data = "{}\n" });
+            break :blk written;
+        } else try alloc.dupe(u8, "/tmp/fx-trace-test.jsonl");
+        switch (self.during_write) {
+            .nothing => {},
+            .cancel => self.state.?.cancel(),
+            .close => close_latch.close(),
+        }
+        return path;
     }
 
     fn copyText(_: ?*anyopaque, _: []const u8) host.ClipboardError!bool {
@@ -322,4 +356,51 @@ test "a trace job says when the trace could not be built or written, and when th
         try testing.expect(!result.outcome.written.copied);
         try testing.expectEqual(@as(u32, 1), held.copy_calls.load(.acquire));
     }
+}
+
+test "a cancel that comes while the trace file is written leaves no file" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var state: State = .{};
+    defer state.deinit();
+    var held: HeldSteps = .{ .write_dir = dir, .during_write = .cancel, .state = &state };
+    try state.start(alloc, try emptySnapshot(alloc), held.steps());
+    // Only now: the job's `write` reads `state.job`, which `start` set, and the release orders the two.
+    held.letGo();
+
+    try testing.expectEqual(Outcome.cancelled, (try waitDone(&state)).outcome);
+    try testing.expectEqual(@as(u32, 1), held.write_calls.load(.acquire));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "trace.jsonl", .{}));
+    try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
+}
+
+test "a close that begins while the trace file is written leaves no file, and the job holds" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var state: State = .{};
+    defer state.deinit();
+    var held: HeldSteps = .{ .write_dir = dir, .during_write = .close };
+    try state.start(alloc, try emptySnapshot(alloc), held.steps());
+    held.letGo();
+
+    // The job holds until fx ends; a test's reset ends the hold.
+    const job = state.job.?;
+    while (close_latch.heldForTest() == 0 and !job.done.load(.acquire)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "trace.jsonl", .{}));
+    close_latch.resetForTest();
+    try testing.expectEqual(Outcome.cancelled, (try waitDone(&state)).outcome);
+    try testing.expectEqual(@as(u32, 0), held.copy_calls.load(.acquire));
 }

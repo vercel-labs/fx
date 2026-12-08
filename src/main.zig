@@ -1368,6 +1368,8 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
+        self.trace_job.cancel();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
         // Hand the terminal back first; nothing below renders. Keep close
@@ -1499,6 +1501,8 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
+        self.trace_job.cancel();
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -5882,8 +5886,8 @@ test "app teardown names each step that can wait when it starts" {
         "stream_stop",        "background_stops",        "children_stop",           "worker_join",
         "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
         "session_close",      "transcript_loads_stop",   "persistence_finalize",    "hook_job_join",
-        "folder_trust_stop",  "mcp_children_terminate",  "mods_stop",               "file_index_join",
-        "hook_runtimes_stop", "credentials_save",        "workspace_stop",
+        "trace_job_join",     "folder_trust_stop",       "mcp_children_terminate",  "mods_stop",
+        "file_index_join",    "hook_runtimes_stop",      "credentials_save",        "workspace_stop",
     });
 }
 
@@ -11181,14 +11185,14 @@ const HeldTraceSteps = struct {
         return .{ .context = self, .finish_fn = finish, .write_fn = write, .clipboard = host.unavailable_clipboard };
     }
 
-    fn finish(context: ?*anyopaque, alloc: Allocator, _: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror![]u8 {
+    fn finish(context: ?*anyopaque, alloc: Allocator, _: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace {
         const self: *HeldTraceSteps = @ptrCast(@alignCast(context.?));
         while (self.release.load(.acquire) == 0 and !cancel.load(.acquire)) {
             io_mod.getIo().futexWait(u32, &self.release.raw, 0) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
             };
         }
-        return alloc.dupe(u8, "");
+        return .{ .bytes = try alloc.dupe(u8, ""), .crash = null };
     }
 
     fn write(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
@@ -11200,6 +11204,22 @@ const HeldTraceSteps = struct {
         io_mod.getIo().futexWake(u32, &self.release.raw, std.math.maxInt(u32));
     }
 };
+
+test "app teardown stops a running /trace before its first stage, not only when it awaits it" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const trace = try shutdownTraceOf(std.testing.allocator, struct {
+        fn run(app: *App) void {
+            var held: HeldTraceSteps = .{};
+            app.trace_job.start(std.heap.c_allocator, trace_report.Snapshot.initForTest(std.heap.c_allocator, "") catch unreachable, held.steps()) catch unreachable;
+            app.deinit();
+        }
+    }.run);
+    defer std.testing.allocator.free(trace);
+    const cancel_at = std.mem.find(u8, trace, "[shutdown] event=trace_job_cancel") orelse return error.TestExpectedCancel;
+    const first_stage_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=stream_stop ") orelse return error.TestExpectedStage;
+    try std.testing.expect(cancel_at < first_stage_at);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=trace_job_cancel"));
+}
 
 test "a window that closes while a /trace runs stops the trace before it writes the file" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
@@ -11404,6 +11424,70 @@ test "a crash report lists the session approvals while the authority lock is fre
     try expectReportListsApproval(report);
 }
 
+/// Writes `data` at `path`, making its folder.
+fn writeTestProfileFile(path: []const u8, data: []const u8) !void {
+    if (std.Io.Dir.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+}
+
+/// The one record of `kind` in `report`, a trace's JSON Lines. Caller frees it.
+fn traceRecordOf(alloc: Allocator, report: []const u8, kind: []const u8) !std.json.Parsed(std.json.Value) {
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        const record_type = parsed.value.object.get("type") orelse {
+            parsed.deinit();
+            continue;
+        };
+        if (record_type == .string and std.mem.eql(u8, record_type.string, kind)) return parsed;
+        parsed.deinit();
+    }
+    return error.TestRecordMissing;
+}
+
+test "a /trace snapshot reads no file: the job reads the saved reports and settings as they are when it runs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.workspace_root = home;
+    const shutdown_path = try profile_paths.lastShutdownReportPath(alloc, home);
+    defer alloc.free(shutdown_path);
+    const crash_path = try profile_paths.lastCrashReportPath(alloc, home);
+    defer alloc.free(crash_path);
+    const settings_path = try profile_paths.settingsPath(alloc, home);
+    defer alloc.free(settings_path);
+    try writeTestProfileFile(shutdown_path, "{\"total_ms\":11,\"recorded_at_ms\":1700000000000,\"stages\":[]}");
+
+    var taken = try trace_report.snapshot(alloc, app);
+    defer taken.deinit(alloc);
+    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (R2.1).
+    try writeTestProfileFile(shutdown_path, "{\"total_ms\":22,\"recorded_at_ms\":1700000000000,\"stages\":[]}");
+    var crash_buf: [8192]u8 = undefined;
+    try writeTestProfileFile(crash_path, crash_panic.formatRecord(&crash_buf, "9.9.9", "abc1234", io_mod.milliTimestamp(), "panic", "boom"));
+    try writeTestProfileFile(settings_path, "{\"model\":\"openai/set-after-the-snapshot\"}");
+    var not_cancelled: std.atomic.Value(bool) = .init(false);
+    const finished = try trace_report.finish(alloc, &taken, &not_cancelled);
+    defer alloc.free(finished.bytes);
+
+    const shutdown = try traceRecordOf(alloc, finished.bytes, "last_shutdown");
+    defer shutdown.deinit();
+    try std.testing.expectEqual(@as(i64, 22), shutdown.value.object.get("total_ms").?.integer);
+    const crash = try traceRecordOf(alloc, finished.bytes, "last_crash");
+    defer crash.deinit();
+    try std.testing.expectEqualStrings("recorded", crash.value.object.get("status").?.string);
+    try std.testing.expect(finished.crash != null);
+    try std.testing.expect(std.mem.find(u8, finished.bytes, "openai/set-after-the-snapshot") != null);
+}
+
 test "a /trace report gets its process object and git record where the snapshot left them" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -11420,9 +11504,11 @@ test "a /trace report gets its process object and git record where the snapshot 
 
     var taken = try trace_report.snapshot(alloc, app);
     defer taken.deinit(alloc);
-    try std.testing.expectEqualStrings("null", taken.bytes[taken.process_at.start..taken.process_at.end]);
+    const process_at = taken.holeOf(.process).?;
+    try std.testing.expectEqualStrings("null", taken.bytes[process_at.start..process_at.end]);
     var not_cancelled: std.atomic.Value(bool) = .init(false);
-    const report = try trace_report.finish(alloc, &taken, &not_cancelled);
+    const finished = try trace_report.finish(alloc, &taken, &not_cancelled);
+    const report = finished.bytes;
     defer alloc.free(report);
 
     var records: usize = 0;
@@ -11480,7 +11566,7 @@ test "a /trace report lists the session approvals" {
     var taken = try trace_report.snapshot(alloc, app);
     defer taken.deinit(alloc);
     var not_cancelled: std.atomic.Value(bool) = .init(false);
-    const report = try trace_report.finish(alloc, &taken, &not_cancelled);
+    const report = (try trace_report.finish(alloc, &taken, &not_cancelled)).bytes;
     defer alloc.free(report);
     try expectReportListsApproval(report);
 }

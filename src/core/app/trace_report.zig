@@ -609,6 +609,14 @@ const Records = struct {
     count: usize = 0,
     /// The saved crash report that this trace includes, set by `writeLastCrash`.
     included_crash: ?IncludedCrash = null,
+    /// A `/trace` job's cancel flag, which a long part checks as it goes, so exit does not wait for it.
+    cancel: ?*const std.atomic.Value(bool) = null,
+
+    /// error.Canceled once the job that writes these records was cancelled.
+    fn stopIfCancelled(self: *const Records) error{Canceled}!void {
+        const flag = self.cancel orelse return;
+        if (flag.load(.acquire)) return error.Canceled;
+    }
 
     fn init(out: *std.Io.Writer, arena: std.mem.Allocator) Records {
         return .{ .out = out, .arena = arena, .json = .{ .writer = out } };
@@ -900,37 +908,77 @@ pub const IncludedCrash = struct {
 };
 
 /// A trace, and the saved crash report that it includes, if any.
-const BuiltTrace = struct {
+pub const BuiltTrace = struct {
     /// The trace's JSON Lines bytes. The caller owns them.
     bytes: []u8,
     /// The crash report that the trace includes as `last_crash`, or null.
     crash: ?IncludedCrash,
 };
 
-/// A trace as the terminal's thread writes it, with reads that never wait
-/// (`RULES.md` R2.1), and without the two parts that start a child process:
-/// the `process` object, whose `memory` comes from `ps`, and the `git`
-/// record. `finish` adds them off that thread, and a crash report adds them
-/// without a child process.
+/// A part of a trace that reads a file or starts a child process, which a
+/// snapshot leaves out and `fill` writes.
+pub const Part = enum {
+    /// The `process` object, whose `memory` comes from `ps`.
+    process,
+    /// The `last_shutdown` record, from the saved shutdown report.
+    last_shutdown,
+    /// The `last_crash` record, from the saved crash report, which can be 16 MB.
+    last_crash,
+    /// The `git` record.
+    git,
+    /// The `settings` records, from `settings.json` and `.fx.json`.
+    settings,
+    /// The `shell` record, whose login shell comes from the user database.
+    shell,
+    /// The `trace_log` record, from the trace log's tail.
+    trace_log,
+};
+
+/// A trace as the terminal's thread writes it, from what fx holds in memory,
+/// with reads that never wait and no file read (`RULES.md` R2.1). It leaves a
+/// hole for each `Part`, which `finish` fills off that thread; a crash report
+/// fills them without a child process. `fill` also writes the `end` record,
+/// since a part can write any number of records.
 pub const Snapshot = struct {
-    /// The report with a `null` in place of the `process` object and no
-    /// `git` record. Owned.
+    /// The report with a hole for each part, and no `end` record. Owned.
     bytes: []u8,
-    /// The `null` the `process` object replaces.
-    process_at: Span,
-    /// The start of the line where the `git` record goes. The `end` record
-    /// already counts it.
-    git_at: usize,
-    /// The workspace that git runs in. Owned.
+    /// The holes, in the order they come in `bytes`.
+    holes: [max_holes]Hole = undefined,
+    hole_count: usize = 0,
+    /// How many records `bytes` holds.
+    records: usize = 0,
+    /// The workspace that git runs in and the settings come from. Owned.
     workspace_root: []u8,
-    /// The saved crash report that the trace includes, if any.
-    crash: ?IncludedCrash,
+    /// The home folder the saved reports are under, or null when it is not
+    /// known, which reads them as missing. Owned.
+    home: ?[]u8 = null,
+    /// The trace log that the trace includes the tail of, or null. Owned.
+    trace_log_path: ?[]u8 = null,
+    /// The shell snapshot's state, for the `shell` record. It holds no pointer
+    /// into the shell snapshot.
+    shell_view: shell_snapshot.TraceView = .{ .state = "empty", .dirty = false },
+    /// The time every age check in the trace uses.
+    now_ms: i64 = 0,
 
     pub const Span = struct { start: usize, end: usize };
+    pub const Hole = struct { part: Part, at: Span };
+    const max_holes = @typeInfo(Part).@"enum".field_names.len;
+
+    pub fn holesInOrder(self: *const Snapshot) []const Hole {
+        return self.holes[0..self.hole_count];
+    }
+
+    /// The span of the hole for `part`, or null when it has none.
+    pub fn holeOf(self: *const Snapshot, part: Part) ?Span {
+        for (self.holesInOrder()) |hole| if (hole.part == part) return hole.at;
+        return null;
+    }
 
     pub fn deinit(self: *Snapshot, alloc: std.mem.Allocator) void {
         alloc.free(self.bytes);
         alloc.free(self.workspace_root);
+        if (self.home) |home| alloc.free(home);
+        if (self.trace_log_path) |path| alloc.free(path);
         self.* = undefined;
     }
 
@@ -940,13 +988,7 @@ pub const Snapshot = struct {
         if (comptime !builtin.is_test) @compileError("initForTest is test-only");
         const owned = try alloc.dupe(u8, bytes);
         errdefer alloc.free(owned);
-        return .{
-            .bytes = owned,
-            .process_at = .{ .start = 0, .end = 0 },
-            .git_at = 0,
-            .workspace_root = try alloc.dupe(u8, ""),
-            .crash = null,
-        };
+        return .{ .bytes = owned, .workspace_root = try alloc.dupe(u8, "") };
     }
 };
 
@@ -957,11 +999,11 @@ pub fn snapshot(alloc: std.mem.Allocator, app: anytype) !Snapshot {
     return takeSnapshot(alloc, app, null);
 }
 
-/// The finished trace: `taken` with `ps` and git run now, for a `/trace`
-/// job off the terminal's thread. Returns error.Canceled once `cancel` is
-/// set: before each child process, or while git runs, which the cancel
+/// The finished trace: `taken` with its files read and `ps` and git run now,
+/// for a `/trace` job off the terminal's thread. Returns error.Canceled once
+/// `cancel` is set: before each part, or while git runs, which the cancel
 /// ends. The caller owns the bytes.
-pub fn finish(alloc: std.mem.Allocator, taken: *const Snapshot, cancel: *std.atomic.Value(bool)) ![]u8 {
+pub fn finish(alloc: std.mem.Allocator, taken: *const Snapshot, cancel: *std.atomic.Value(bool)) !BuiltTrace {
     return fill(alloc, taken, .{ .run_children = cancel });
 }
 
@@ -975,22 +1017,42 @@ const Fill = union(enum) {
     crash_report,
 };
 
-/// `taken` with the `process` object and the `git` record in their places.
-/// The caller owns the bytes.
-fn fill(alloc: std.mem.Allocator, taken: *const Snapshot, how: Fill) ![]u8 {
+/// `taken` with each part in its hole and the `end` record. The caller owns
+/// the bytes.
+fn fill(alloc: std.mem.Allocator, taken: *const Snapshot, how: Fill) !BuiltTrace {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     var records = Records.init(&out.writer, arena_state.allocator());
-    try out.writer.writeAll(taken.bytes[0..taken.process_at.start]);
-    try stopIfCancelled(how);
-    try writeProcess(&records, how);
-    try out.writer.writeAll(taken.bytes[taken.process_at.end..taken.git_at]);
-    try stopIfCancelled(how);
-    try writeGit(&records, taken.workspace_root, how);
-    try out.writer.writeAll(taken.bytes[taken.git_at..]);
-    return out.toOwnedSlice();
+    records.cancel = switch (how) {
+        .run_children => |cancel| cancel,
+        .crash_report => null,
+    };
+    var copied: usize = 0;
+    for (taken.holesInOrder()) |hole| {
+        try out.writer.writeAll(taken.bytes[copied..hole.at.start]);
+        try stopIfCancelled(how);
+        try writePart(&records, taken, hole.part, how);
+        copied = hole.at.end;
+    }
+    try out.writer.writeAll(taken.bytes[copied..]);
+    records.count += taken.records;
+    try writeEnd(&records);
+    return .{ .bytes = try out.toOwnedSlice(), .crash = records.included_crash };
+}
+
+/// Writes `part`, which reads a file or starts a child process, into its hole.
+fn writePart(r: *Records, taken: *const Snapshot, part: Part, how: Fill) !void {
+    switch (part) {
+        .process => try writeProcess(r, how),
+        .last_shutdown => try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReportIn(r.arena, taken.home)),
+        .last_crash => try writeLastCrashRead(r, readLastCrashReportIn(r.arena, taken.home), taken.now_ms),
+        .git => try writeGit(r, taken.workspace_root, how),
+        .settings => try writeSettings(r, taken.workspace_root),
+        .shell => try writeShell(r, &taken.shell_view, shell_resolver.configuredLoginShellInto(try r.arena.alloc(u8, std.Io.Dir.max_path_bytes))),
+        .trace_log => if (taken.trace_log_path) |path| try writeTraceLog(r, path),
+    }
 }
 
 /// error.Canceled once a cancelled `/trace` job would start a child process.
@@ -1007,7 +1069,7 @@ fn stopIfCancelled(how: Fill) error{Canceled}!void {
 fn buildCrashReport(app: anytype, fatal: anyerror) !BuiltTrace {
     var taken = try takeSnapshot(app.alloc, app, fatal);
     defer taken.deinit(app.alloc);
-    return .{ .bytes = try fill(app.alloc, &taken, .crash_report), .crash = taken.crash };
+    return fill(app.alloc, &taken, .crash_report);
 }
 
 /// The snapshot `snapshot` takes, and with `fatal` the one a crash report
@@ -1033,15 +1095,16 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
+    var holes: Holes = .{ .records = r };
 
     try writeHeader(r, App.app_version, io_mod.milliTimestamp());
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
-    const process_at = try writeCurrentState(r, app);
+    holes.addSpan(.process, try writeCurrentState(r, app));
     try writeProblems(r, app);
-    try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReport(arena));
+    holes.add(.last_shutdown);
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
-    if (fatal == null) try writeLastCrashRead(r, readLastCrashReport(arena), now_ms);
+    if (fatal == null) holes.add(.last_crash);
     try writeCompaction(r);
     try writeInterruptedTurn(r, history);
     try writeSessionTitle(r, app);
@@ -1052,14 +1115,12 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     try writeToolCalls(r, history, shell_view);
     try writePermissions(r, permission_grants);
     try writeAutoReviews(r);
-    // `fill` writes the git record here.
-    const git_at = r.offset();
-    r.count += 1;
-    try writeSettings(r, app.workspace_root);
+    holes.add(.git);
+    holes.add(.settings);
     try writeSkills(r, app);
     try writeRuntimeContext(r, app);
     try writeMcpSignIns(r, app);
-    try writeShell(r, shell_view, shell_resolver.configuredLoginShellInto(try arena.alloc(u8, std.Io.Dir.max_path_bytes)));
+    holes.add(.shell);
     // Prepared first: masking the transcript collects the secrets the visible rows need.
     const notebook = &app.shell.notebook;
     const command_lines = try commandLines(arena, notebook);
@@ -1071,20 +1132,45 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     try writeRendererState(r, app, &secrets, &masking);
     try writeRendererEvents(r);
     try writeTranscript(r, transcript);
-    if (traceLogPath()) |path| {
-        try writeTraceLog(r, path);
-    }
-    try writeEnd(r);
+    const trace_log_path: ?[]u8 = if (traceLogPath()) |path| try alloc.dupe(u8, path) else null;
+    errdefer if (trace_log_path) |path| alloc.free(path);
+    if (trace_log_path != null) holes.add(.trace_log);
     const workspace_root = try alloc.dupe(u8, app.workspace_root);
     errdefer alloc.free(workspace_root);
-    return .{
+    const home: ?[]u8 = if (io_mod.homeDir()) |dir| try alloc.dupe(u8, dir) else null;
+    errdefer if (home) |dir| alloc.free(dir);
+    var taken: Snapshot = .{
         .bytes = try out.toOwnedSlice(),
-        .process_at = process_at,
-        .git_at = git_at,
+        .hole_count = holes.count,
+        .records = r.count,
         .workspace_root = workspace_root,
-        .crash = records.included_crash,
+        .home = home,
+        .trace_log_path = trace_log_path,
+        .shell_view = shell_view.*,
+        .now_ms = now_ms,
     };
+    taken.holes = holes.list;
+    return taken;
 }
+
+/// The holes a snapshot leaves, as `takeSnapshot` writes them in order.
+const Holes = struct {
+    records: *Records,
+    list: [Snapshot.max_holes]Snapshot.Hole = undefined,
+    count: usize = 0,
+
+    /// A hole for whole records, where the next record would start.
+    fn add(self: *Holes, part: Part) void {
+        const at = self.records.offset();
+        self.addSpan(part, .{ .start = at, .end = at });
+    }
+
+    /// A hole that replaces `at`, such as the `null` the `process` object takes.
+    fn addSpan(self: *Holes, part: Part, at: Snapshot.Span) void {
+        self.list[self.count] = .{ .part = part, .at = at };
+        self.count += 1;
+    }
+};
 
 /// The trace log path a report names: only a path that a trace actually opened.
 /// A refused path is never reported, even when `FX_TRACE_LOG` names it.
@@ -1691,11 +1777,11 @@ fn writeLastShutdown(r: *Records, contents: ?[]const u8) !void {
 /// A longer file reads as `too_large`.
 const last_crash_max_bytes = 16 * 1024 * 1024;
 
-/// The crash report that `writeCrashReport` saved, read for the /trace report.
-/// The bytes are allocated in `alloc`. A home folder that is not known reads as
-/// missing.
-fn readLastCrashReport(alloc: std.mem.Allocator) io_mod.FileRead {
-    const home = io_mod.homeDir() orelse return .missing;
+/// The crash report that `writeCrashReport` saved under `home`, read for the
+/// /trace report. The bytes are allocated in `alloc`. A home folder that is
+/// not known reads as missing.
+fn readLastCrashReportIn(alloc: std.mem.Allocator, home_dir: ?[]const u8) io_mod.FileRead {
+    const home = home_dir orelse return .missing;
     const path = profile_paths.lastCrashReportPath(alloc, home) catch return .unreadable;
     defer alloc.free(path);
     return readLastCrashReportAt(alloc, path);
@@ -1734,6 +1820,8 @@ fn writeLastCrash(r: *Records, contents: ?[]const u8, now_ms: i64) !void {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
         position += 1;
+        // A report can be 16 MB, so a cancelled job stops while it reads one.
+        if (position % crash_lines_per_cancel_check == 0) try r.stopIfCancelled();
         const object = try parseObjectLine(r.arena, line);
         if (position == 1) header = object;
         if (position == 2) fatal = object;
@@ -1767,12 +1855,16 @@ fn writeLastCrash(r: *Records, contents: ?[]const u8, now_ms: i64) !void {
     try r.number("records", objects.items.len);
     try r.number("skipped", skipped);
     try r.end();
-    for (objects.items) |object| {
+    for (objects.items, 1..) |object, index| {
+        if (index % crash_lines_per_cancel_check == 0) try r.stopIfCancelled();
         try r.begin("last_crash_record");
         try r.parsedValue("record", try shownRecord(r.arena, object));
         try r.end();
     }
 }
+
+/// How many lines of a saved crash report a cancelled `/trace` job reads or writes before it stops.
+const crash_lines_per_cancel_check = 256;
 
 fn writeLastCrashStatus(r: *Records, status: []const u8) !void {
     try r.begin("last_crash");
@@ -9370,4 +9462,30 @@ test "the process snapshot holds at the process door once a close saved" {
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(ProcessRead.run, .{}));
+}
+
+test "a cancelled /trace job stops while it reads a long saved crash report" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var report: std.ArrayList(u8) = .empty;
+    var buf: [8192]u8 = undefined;
+    try report.appendSlice(a, crash_panic.formatRecord(&buf, "9.9.9", "abc1234", crash_test_now_ms, "panic", "boom"));
+    for (0..2 * crash_lines_per_cancel_check) |_| try report.appendSlice(a, "{\"type\":\"transcript_line\",\"text\":\"x\"}\n");
+
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    const stopped = try TestWriter.create();
+    defer stopped.destroy();
+    stopped.records.cancel = &cancelled;
+    try std.testing.expectError(error.Canceled, writeLastCrash(&stopped.records, report.items, crash_test_now_ms));
+
+    // A job that runs on reads it whole.
+    cancelled.store(false, .release);
+    const read = try TestWriter.create();
+    defer read.destroy();
+    read.records.cancel = &cancelled;
+    try writeLastCrash(&read.records, report.items, crash_test_now_ms);
+    var trace = try read.trace();
+    defer trace.deinit();
+    try std.testing.expectEqualStrings("recorded", try testString(try trace.one("last_crash"), "status"));
 }
