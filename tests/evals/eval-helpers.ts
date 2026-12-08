@@ -766,6 +766,27 @@ export function refuseCopiedEnv(
   throw new Error(`${door} env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ${advice}`);
 }
 
+/// The key that marks the object fxChildEnv returns. It is an enumerable
+/// symbol key, so a spread such as `{ ...fxChildEnv(...), NAME: value }` and
+/// Object.assign keep it, while Object.keys, Object.entries, for...in, JSON,
+/// and the environment a child process gets ignore it. Object.fromEntries and
+/// structuredClone drop it.
+const FX_CHILD_ENV_MARK = Symbol("fxChildEnv");
+
+/// Whether `env` is fxChildEnv's output, or a spread of it.
+export function isFxChildEnv(env: Record<string, string | undefined>): boolean {
+  return Object.prototype.hasOwnProperty.call(env, FX_CHILD_ENV_MARK);
+}
+
+/// Refuses fxChildEnv's output for `door`, a door that builds the rest of
+/// fx's environment itself: a copy of the whole shell environment there would
+/// replace or keep names that the door decides. `advice` ends the error: what
+/// the caller of `door` should pass instead.
+export function refuseFxChildEnv(door: string, env: Record<string, string | undefined>, advice: string): void {
+  if (!isFxChildEnv(env)) return;
+  throw new Error(`${door} env is fxChildEnv(...) output, a copy of the whole shell environment. ${advice}`);
+}
+
 /// How a test changes the environment it starts fx with: each name of
 /// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
 /// key the caller sets, even one on that list, reaches fx as given, and a key
@@ -816,7 +837,9 @@ export function fxChildEnv(
   const changes = envChanges("fxChildEnv", own, options, inherited);
   for (const key of changes.unset) delete env[key];
   for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
-  return { ...env, ...changes.set };
+  const built: Record<string, string | undefined> = { ...env, ...changes.set };
+  Object.defineProperty(built, FX_CHILD_ENV_MARK, { value: true, enumerable: true });
+  return built;
 }
 
 /// `fxEnvChanges` as the arguments of `env` before a tmux pane's command,
@@ -849,6 +872,12 @@ export async function runFx(
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
+  refuseFxChildEnv(
+    "runFx",
+    opts.env ?? {},
+    "runFx builds fx's environment itself, so the copy would replace its own names, such as NO_COLOR. " +
+      "Pass only the names the test sets; runFx builds the rest.",
+  );
   refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
   if (!existsSync(FX_BIN)) {
     throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);

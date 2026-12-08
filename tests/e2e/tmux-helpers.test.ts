@@ -975,17 +975,19 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
 test("fxChildEnv drops every name on the unset list and keeps the caller's own", () => {
   const inherited: Record<string, string> = { PATH: "/usr/bin" };
   for (const key of DEFAULT_UNSET_ENV_KEYS) inherited[key] = `stale-${key.toLowerCase()}`;
+  // The names alone: toEqual also compares the symbol key that marks fxChildEnv's output.
+  const names = (env: Record<string, string | undefined>) => Object.fromEntries(Object.entries(env));
 
   // Every child is muted, unless the test sets FX_SOUND itself.
-  expect(fxChildEnv({}, { inherited })).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
-  expect(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited })).toEqual({
+  expect(names(fxChildEnv({}, { inherited }))).toEqual({ PATH: "/usr/bin", FX_SOUND: "0" });
+  expect(names(fxChildEnv({ HOME: "/Users/example", FX_HOME: "/Users/example/profile", NO_COLOR: undefined }, { inherited }))).toEqual({
     PATH: "/usr/bin",
     FX_SOUND: "0",
     HOME: "/Users/example",
     FX_HOME: "/Users/example/profile",
     NO_COLOR: undefined,
   });
-  expect(fxChildEnv({}, { inherited, keepCredentials: true })).toEqual({
+  expect(names(fxChildEnv({}, { inherited, keepCredentials: true }))).toEqual({
     PATH: "/usr/bin",
     FX_SOUND: "0",
     AI_GATEWAY_API_KEY: "stale-ai_gateway_api_key",
@@ -1847,15 +1849,13 @@ test("buildTmuxLaunchCommand keeps tmux new-session under 16 KiB for a large wor
   const built = buildTmuxLaunchCommand({
     cmd: shellQuote(FX_BIN),
     cwd: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-refused-taYC9i/workspace",
-    env: fxChildEnv(
-      {
-        HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
-        AI_GATEWAY_API_KEY: secret,
-        GEMINI_API_KEY: "AIza-fake-gemini-key",
-        FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
-      },
-      { inherited: bigEnv },
-    ),
+    env: {
+      ...bigEnv,
+      HOME: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/home",
+      AI_GATEWAY_API_KEY: secret,
+      GEMINI_API_KEY: "AIza-fake-gemini-key",
+      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:51167",
+    },
     stderrPath: "/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-ask-image-copy-5hx64o/plain-stderr.log",
     exitStatusPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.exit-status",
     launchScriptPath: "/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/fx-test-2324-335.launch.sh",
@@ -1935,9 +1935,12 @@ test("buildTmuxLaunchCommand takes a test's own values even when the runner's sh
   }
 });
 
-test("buildTmuxLaunchCommand takes fxChildEnv's environment and unsets the runner's names", () => {
+test("buildTmuxLaunchCommand refuses fxChildEnv's environment, and unsets the runner's names for a test's own", () => {
   const inherited = { PATH: "/usr/bin", FX_DEBUG_RECORD: "1", FX_TEST_RUNNER_CANARY: "1" };
-  const built = launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited);
+  expect(() => launchWith(fxChildEnv({ FOO: "1" }, { inherited }), inherited)).toThrow(
+    "TmuxSession env is fxChildEnv(...) output, a copy of the whole shell environment.",
+  );
+  const built = launchWith({ FOO: "1" }, inherited);
   expect(built.launchScript).toContain(`-u ${shellQuote("FX_DEBUG_RECORD")}`);
   expect(built.launchScript).toContain(`-u ${shellQuote("FX_TEST_RUNNER_CANARY")}`);
   expect(built.launchScript).toContain(shellQuote("FOO=1"));
@@ -1970,6 +1973,80 @@ test("TmuxSession.create refuses a copy of process.env before it starts tmux", a
     expect(tmuxStatus(["list-sessions"], { server: socketName })).not.toBe(0);
   } finally {
     tmuxStatus(["kill-server"], { server: socketName });
+  }
+});
+
+test("runFx and TmuxSession refuse fxChildEnv's output, also after a spread, and say what to pass", async () => {
+  const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
+  const built = () => fxChildEnv({ HOME: "/tmp/fx-home" }, { inherited });
+  const forms: Record<string, Record<string, string | undefined>> = {
+    output: built(),
+    spread: { ...built(), FX_PERMISSION_MODE: "auto" },
+    assign: Object.assign({}, built(), { NO_COLOR: "1" }),
+  };
+  const refusal = async (start: () => unknown) => {
+    try {
+      await start();
+    } catch (err) {
+      return String(err);
+    }
+    throw new Error("expected a refusal");
+  };
+  for (const [form, env] of Object.entries(forms)) {
+    const tmux = await refusal(() => launchWith(env, inherited));
+    expect(tmux, form).toContain("TmuxSession env is fxChildEnv(...) output, a copy of the whole shell environment.");
+    expect(tmux, form).toContain("Set only the names the test needs");
+    const run = await refusal(() => runFx(["--version"], { env }));
+    expect(run, form).toContain("runFx env is fxChildEnv(...) output, a copy of the whole shell environment.");
+    expect(run, form).toContain("Pass only the names the test sets; runFx builds the rest.");
+  }
+  // The same object with only the test's names passes both.
+  expect(launchWith({ HOME: "/tmp/fx-home", FX_PERMISSION_MODE: "auto" }, inherited).launchScript).toContain(
+    "FX_PERMISSION_MODE=auto",
+  );
+});
+
+test("TmuxSession.create refuses fxChildEnv's output before it starts tmux", async () => {
+  const socketName = `fx-env-built-${process.pid}-${Date.now()}`;
+  try {
+    await expect(
+      TmuxSession.create({ cmd: "true", socketName, startupWaitMs: 0, env: { ...fxChildEnv(), FX_MODEL: "m" } }),
+    ).rejects.toThrow("TmuxSession env is fxChildEnv(...) output");
+    expect(tmuxStatus(["list-sessions"], { server: socketName })).not.toBe(0);
+  } finally {
+    tmuxStatus(["kill-server"], { server: socketName });
+  }
+});
+
+test("each fx-spawn door takes fxChildEnv's output, also after a spread, and its child gets every name", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-door-built-"));
+  const bin = join(dir, "fx");
+  // Writes the names it got, one per line, to the file the env names.
+  writeFileSync(bin, `#!/bin/sh\nenv > "$FX_DOOR_ENV_OUT"\n`, { mode: 0o755 });
+  const envOf = (door: string) => join(dir, `${door}.env`);
+  const forms = (door: string): Record<string, Record<string, string | undefined>> => ({
+    output: fxChildEnv({ FX_DOOR_ENV_OUT: envOf(`${door}-output`), FX_DOOR_OWN: "own" }),
+    spread: { ...fxChildEnv({ FX_DOOR_ENV_OUT: envOf(`${door}-spread`), FX_DOOR_OWN: "own" }), FX_DOOR_EXTRA: "extra" },
+  });
+  const exited = (child: ReturnType<typeof spawnFx>) => new Promise((done) => child.on("close", done));
+  try {
+    for (const [form, env] of Object.entries(forms("spawnFx"))) await exited(spawnFx([], { bin, env, stdio: "ignore" }));
+    for (const [, env] of Object.entries(forms("spawnFxSync"))) expect(spawnFxSync([], { bin, env }).status).toBe(0);
+    for (const [, env] of Object.entries(forms("execFxSync"))) execFxSync([], { bin, env });
+    for (const [, env] of Object.entries(forms("bunSpawnFx"))) expect(await bunSpawnFx([], { bin, env }).exited).toBe(0);
+    for (const [, env] of Object.entries(forms("bunSpawnFxSync"))) expect(bunSpawnFxSync([], { bin, env }).exitCode).toBe(0);
+    for (const door of ["spawnFx", "spawnFxSync", "execFxSync", "bunSpawnFx", "bunSpawnFxSync"]) {
+      for (const form of ["output", "spread"]) {
+        const names = readFileSync(envOf(`${door}-${form}`), "utf8");
+        expect({ door, form, own: names.includes("FX_DOOR_OWN=own\n") }).toEqual({ door, form, own: true });
+        expect({ door, form, path: /^PATH=/m.test(names) }).toEqual({ door, form, path: true });
+        expect({ door, form, sound: names.includes("FX_SOUND=0\n") }).toEqual({ door, form, sound: true });
+        expect({ door, form, extra: names.includes("FX_DOOR_EXTRA=extra\n") }).toEqual({ door, form, extra: form === "spread" });
+        expect({ door, form, symbol: names.includes("Symbol") }).toEqual({ door, form, symbol: false });
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -2065,7 +2142,6 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
   bigEnv.GITHUB_WORKFLOW_REF =
     "vercel-labs/fx/.github/workflows/macos.yml@refs/heads/fazxes/keep-all-mcp-test-homes-under-tmp";
   bigEnv.GITHUB_EVENT_NAME = "workflow_dispatch";
-  bigEnv.FX_TEST_GREP_RELEASE = "stale-hold-value";
 
   const secret = "large-env-credential-sentinel";
   writeFileSync(
@@ -2089,14 +2165,14 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
       stderrPath,
       isolated: true,
       startupWaitMs: 100,
-      env: fxChildEnv(
-        {
-          HOME: root,
-          AI_GATEWAY_API_KEY: secret,
-          PATH: process.env.PATH ?? "/usr/bin:/bin",
-        },
-        { inherited: bigEnv },
-      ),
+      // The test's own names: TmuxSession refuses fxChildEnv's output, and
+      // unsets every listed name that the test does not set.
+      env: {
+        ...bigEnv,
+        HOME: root,
+        AI_GATEWAY_API_KEY: secret,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+      },
     });
     launchScriptPath = join(tmpdir(), `${session.name}.launch.sh`);
     exitStatusPath = join(tmpdir(), `${session.name}.exit-status`);

@@ -20,6 +20,7 @@ import {
   PANE_OWN_ENV_KEYS,
   REPO_ROOT,
   refuseCopiedEnv,
+  refuseFxChildEnv,
 } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 
@@ -1011,13 +1012,20 @@ export function buildTmuxLaunchCommand(opts: {
   tmuxCommand: string;
 } {
   const inherited = opts.inheritedEnv ?? process.env;
+  refuseFxChildEnv(
+    "TmuxSession",
+    opts.env,
+    "Set only the names the test needs: the pane's launch script in the temp directory holds every name of the " +
+      "env but the credentials, and stays there if the test process dies before kill(). TmuxSession adds the rest " +
+      "of the environment itself.",
+  );
   refuseCopiedEnv(
     "TmuxSession",
     opts.env,
     inherited,
     "Set only the names the test needs: the pane's launch script in the temp directory holds every name of the " +
-      "env but the credentials, and stays there if the test process dies before kill(). fxChildEnv(...) passes " +
-      "too, but puts the whole shell environment in that file.",
+      "env but the credentials, and stays there if the test process dies before kill(). fxChildEnv(...) output is " +
+      "refused too, since it would put the whole shell environment in that file.",
   );
   const env = localCreditsEnv(opts.env);
   const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
