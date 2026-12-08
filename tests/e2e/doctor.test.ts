@@ -420,6 +420,15 @@ describe("fx doctor areas", () => {
     expect(text.code).toBe(0);
     const json = JSON.parse((await doctor(r, environment, ["mcp", "--json"])).stdout);
     for (const check of json.checks.filter((entry: any) => entry.name === "mcp")) expect(check.fix).toBeUndefined();
+
+    // A server whose name fx won't print is skipped, as fx's MCP host skips
+    // it, and its skip note is the area's line.
+    const odd = makeRoot();
+    writeFileSync(join(odd.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { "bad\u001bname": { command: ["/bin/true"] } } }));
+    const oddJson = JSON.parse((await doctor(odd, env(odd), ["mcp", "--json"])).stdout);
+    expect(oddJson.mcp.servers).toEqual([]);
+    expect(oddJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
+    expect(oddJson.checks[0].detail).toBe("~/.fx/mcp.json server 'bad\\x1bname' was skipped: its name has a character fx won't print.");
   }, TIMEOUT);
 
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {
