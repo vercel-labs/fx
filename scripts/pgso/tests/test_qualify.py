@@ -59,6 +59,9 @@ class PgsoQualificationTests(unittest.TestCase):
         control: pathlib.Path,
         candidate: pathlib.Path,
         candidate_seconds=lambda export_path: 0.9,
+        control_times=None,
+        round_cpu=None,
+        probe_seconds: float = 0.0015,
     ):
         calls: list[tuple[str, ...]] = []
 
@@ -67,6 +70,8 @@ class PgsoQualificationTests(unittest.TestCase):
             calls.append(command)
             if command[0] != str(hyperfine):
                 return CommandResult(command, 0, "output\n", "", 0.01)
+            if command == (str(hyperfine), "--version"):
+                return CommandResult(command, 0, "hyperfine 1.20.0\n", "", probe_seconds)
 
             export_path = pathlib.Path(
                 command[command.index("--export-json") + 1]
@@ -80,12 +85,21 @@ class PgsoQualificationTests(unittest.TestCase):
                 binary = command[index + 2].split(" ", 1)[0]
                 if label == "control":
                     self.assertEqual(str(self.measured_copy("control", control)), binary)
-                    times = [1.0] * runs
+                    times = (
+                        list(control_times(export_path, runs))
+                        if control_times is not None
+                        else [1.0] * runs
+                    )
                 else:
                     self.assertEqual("candidate", label)
                     self.assertEqual(str(self.measured_copy("candidate", candidate)), binary)
                     times = [candidate_seconds(export_path)] * runs
-                results.append({"command": label, "times": times})
+                entry: dict[str, object] = {"command": label, "times": times}
+                if round_cpu is not None:
+                    user_s, sys_s = round_cpu(export_path, label)
+                    entry["user"] = user_s
+                    entry["system"] = sys_s
+                results.append(entry)
             export_path.parent.mkdir(parents=True, exist_ok=True)
             export_path.write_text(json.dumps({"results": results}))
             return CommandResult(command, 0, "", "", 0.01)
@@ -265,12 +279,13 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertEqual(b"canonical", canonical.read_bytes())
         control_copy = self.measured_copy("control", control)
         candidate_copy = self.measured_copy("candidate", candidate)
+        fx_calls = [command for command in calls if command[0] != str(hyperfine)]
         self.assertEqual(
             [
                 (str(control_copy), "help"),
                 (str(candidate_copy), "help"),
             ],
-            calls[:2],
+            fx_calls[:2],
         )
         self.assertEqual((b"control", b"candidate"), (control_copy.read_bytes(), candidate_copy.read_bytes()))
         self.assertEqual((b"control", b"candidate"), (control.read_bytes(), candidate.read_bytes()))
@@ -329,7 +344,14 @@ class PgsoQualificationTests(unittest.TestCase):
             )
 
         self.assertEqual(("startup-sessions",), tuple(item.name for item in results))
-        self.assertEqual(100, sum(command[0] == str(hyperfine) for command in calls))
+        self.assertEqual(
+            100,
+            sum(
+                command[0] == str(hyperfine) and "--export-json" in command
+                for command in calls
+            ),
+        )
+        self.assertEqual(1, calls.count((str(hyperfine), "--version")))
         self.assertIsNone(results[0].first_attempt)
 
     def measure_one_startup_command(self, candidate_seconds, **options):
@@ -364,7 +386,7 @@ class PgsoQualificationTests(unittest.TestCase):
         exports = [
             pathlib.Path(command[command.index("--export-json") + 1])
             for command in calls
-            if command[0] == str(hyperfine)
+            if command[0] == str(hyperfine) and "--export-json" in command
         ]
         return results[0], exports
 
@@ -437,7 +459,9 @@ class PgsoQualificationTests(unittest.TestCase):
             )
 
         hyperfine_calls = [
-            command for command in calls if command[0] == str(hyperfine)
+            command
+            for command in calls
+            if command[0] == str(hyperfine) and "--export-json" in command
         ]
         # 100 rounds for each of the four startup commands.
         self.assertEqual(400, len(hyperfine_calls))
@@ -490,7 +514,9 @@ class PgsoQualificationTests(unittest.TestCase):
             )
 
         hyperfine_calls = [
-            command for command in calls if command[0] == str(hyperfine)
+            command
+            for command in calls
+            if command[0] == str(hyperfine) and "--export-json" in command
         ]
         self.assertEqual(100, len(hyperfine_calls))
         self.assertTrue(
@@ -631,7 +657,7 @@ class PgsoQualificationTests(unittest.TestCase):
 
         def fake_run(argv, **kwargs):
             command = tuple(str(argument) for argument in argv)
-            if command[0] == str(hyperfine):
+            if command[0] == str(hyperfine) and "--export-json" in command:
                 self.assertFalse(kwargs["require_empty_stderr"])
             return base_runner(argv, **kwargs)
 
@@ -647,6 +673,150 @@ class PgsoQualificationTests(unittest.TestCase):
             )
 
         self.assertTrue(all(result.passed for result in results))
+
+    def test_fresh_copy_fsyncs_the_copied_binary_and_reports_flush_errors(self) -> None:
+        from scripts.pgso import qualify
+
+        binary = self.root / "source" / "fx"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"executable")
+        binary.chmod(0o755)
+        directory = self.root / "copies" / "candidate"
+
+        real_fsync = os.fsync
+        synced_inodes: list[int] = []
+
+        def tracking_fsync(fd: int) -> None:
+            synced_inodes.append(os.fstat(fd).st_ino)
+            real_fsync(fd)
+
+        with mock.patch("scripts.pgso.qualify.os.fsync", side_effect=tracking_fsync):
+            copy = qualify._fresh_copy(binary, directory)
+
+        self.assertEqual([copy.stat().st_ino], synced_inodes)
+
+        with (
+            mock.patch(
+                "scripts.pgso.qualify.os.fsync",
+                side_effect=OSError(5, "Input/output error"),
+            ),
+            self.assertRaisesRegex(PgsoError, "could not flush startup copy: .*Input/output error"),
+        ):
+            qualify._fresh_copy(binary, directory)
+
+    def test_startup_measurement_records_diagnostics_in_payload_and_failure_message(self) -> None:
+        import statistics
+        from scripts.pgso.qualify import require_measurements_passed
+
+        control = self.root / "control" / "fx"
+        candidate = self.root / "candidate" / "fx"
+        hyperfine = self.root / "tools" / "hyperfine"
+        for path in (control, candidate, hyperfine):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"executable")
+
+        calls, fake_run = self.fake_startup_runner(
+            hyperfine=hyperfine,
+            control=control,
+            candidate=candidate,
+            control_times=lambda _export, runs: [0.004 if i % 2 == 0 else 0.006 for i in range(runs)],
+            candidate_seconds=lambda _export: 0.007,
+            round_cpu=lambda _export, label: (0.0001, 0.0048) if label == "control" else (0.00005, 0.0062),
+            probe_seconds=0.00809,
+        )
+        with mock.patch("scripts.pgso.qualify.run_checked", side_effect=fake_run):
+            results = measure_startup(
+                repo_root=self.root,
+                control_binary=control,
+                candidate_binary=candidate,
+                hyperfine_binary=hyperfine,
+                output_dir=self.root / "measurements",
+                samples=50,
+                timeout_s=10,
+                command_names=("sessions",),
+                retry_speed_failures=False,
+            )
+
+        self.assertIn((str(hyperfine), "--version"), calls)
+        result = results[0]
+        self.assertFalse(result.passed)
+        self.assertIsNotNone(result.diagnostics)
+        expected_cv = statistics.stdev(result.control_samples) / statistics.fmean(result.control_samples)
+        self.assertAlmostEqual(expected_cv, result.diagnostics.control_cv)
+        self.assertAlmostEqual(0.0001, result.diagnostics.control_user_median)
+        self.assertAlmostEqual(0.0048, result.diagnostics.control_sys_median)
+        self.assertAlmostEqual(0.00005, result.diagnostics.candidate_user_median)
+        self.assertAlmostEqual(0.0062, result.diagnostics.candidate_sys_median)
+        self.assertAlmostEqual(8.09, result.diagnostics.hyperfine_version_ms)
+
+        payload = json.loads(json.dumps(measurement_payload(results)))[0]
+        self.assertAlmostEqual(expected_cv, payload["diagnostics"]["control_cv"])
+        self.assertAlmostEqual(0.0048, payload["diagnostics"]["control_sys_median"])
+        self.assertAlmostEqual(0.0062, payload["diagnostics"]["candidate_sys_median"])
+        self.assertAlmostEqual(8.09, payload["diagnostics"]["hyperfine_version_ms"])
+
+        with self.assertRaises(PgsoError) as raised:
+            require_measurements_passed("startup", results)
+        message = str(raised.exception)
+        self.assertIn("startup qualification failed: startup-sessions", message)
+        self.assertIn("control user/sys=0.100/4.800ms", message)
+        self.assertIn("candidate user/sys=0.050/6.200ms", message)
+        self.assertIn(f"control cv={expected_cv:.3f}", message)
+        self.assertIn("hyperfine --version=8.09ms", message)
+
+    def test_startup_retry_preserves_first_attempt_diagnostics(self) -> None:
+        control = self.root / "control" / "fx"
+        candidate = self.root / "candidate" / "fx"
+        hyperfine = self.root / "tools" / "hyperfine"
+        for path in (control, candidate, hyperfine):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"executable")
+        retry_logs = self.root / "measurements" / "logs" / "retry"
+
+        _, fake_run = self.fake_startup_runner(
+            hyperfine=hyperfine,
+            control=control,
+            candidate=candidate,
+            candidate_seconds=lambda export_path: 0.9 if export_path.parent == retry_logs else 1.2,
+            round_cpu=lambda export_path, label: (
+                (0.0002, 0.0001)
+                if export_path.parent == retry_logs
+                else ((0.0001, 0.0040) if label == "control" else (0.0001, 0.0060))
+            ),
+            probe_seconds=0.0025,
+        )
+        with mock.patch("scripts.pgso.qualify.run_checked", side_effect=fake_run):
+            results = measure_startup(
+                repo_root=self.root,
+                control_binary=control,
+                candidate_binary=candidate,
+                hyperfine_binary=hyperfine,
+                output_dir=self.root / "measurements",
+                samples=50,
+                timeout_s=10,
+                command_names=("help",),
+            )
+
+        result = results[0]
+        self.assertTrue(result.passed)
+        self.assertIsNotNone(result.diagnostics)
+        self.assertIsNotNone(result.first_attempt_diagnostics)
+        self.assertAlmostEqual(0.0001, result.diagnostics.candidate_sys_median)
+        self.assertAlmostEqual(0.0060, result.first_attempt_diagnostics.candidate_sys_median)
+        payload = json.loads(json.dumps(measurement_payload(results)))[0]
+        self.assertAlmostEqual(0.0060, payload["first_attempt_diagnostics"]["candidate_sys_median"])
+
+    def test_hyperfine_round_rejects_invalid_user_or_system_values(self) -> None:
+        for field, bad_value in (("user", -0.1), ("system", True), ("user", float("nan"))):
+            path = self.write_hyperfine_export(
+                [
+                    {"command": "control", "times": [1.0] * 50, field: bad_value},
+                    {"command": "candidate", "times": [0.9] * 50},
+                ]
+            )
+            with self.subTest(field=field, bad_value=bad_value):
+                with self.assertRaisesRegex(PgsoError, f"Hyperfine control {field} time must be finite and nonnegative"):
+                    _read_hyperfine_samples(path, expected_samples=50)
 
     def test_heavy_measurement_uses_the_prebuilt_profiled_pair(self) -> None:
         control = self.root / "heavy" / "control"

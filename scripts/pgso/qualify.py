@@ -6,6 +6,7 @@ import math
 import os
 import pathlib
 import shlex
+import statistics
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -241,6 +242,16 @@ class Comparison:
 
 
 @dataclasses.dataclass(frozen=True)
+class MeasurementDiagnostics:
+    control_cv: float
+    control_user_median: float | None = None
+    control_sys_median: float | None = None
+    candidate_user_median: float | None = None
+    candidate_sys_median: float | None = None
+    hyperfine_version_ms: float | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class MeasurementResult:
     name: str
     argv: tuple[str, ...]
@@ -256,6 +267,8 @@ class MeasurementResult:
     # was measured a second time. This result's own fields describe the second
     # attempt, which decides.
     first_attempt: Comparison | None = None
+    diagnostics: MeasurementDiagnostics | None = None
+    first_attempt_diagnostics: MeasurementDiagnostics | None = None
 
 
 class EvidenceRecorder:
@@ -452,11 +465,40 @@ def _round_runs(samples: int) -> tuple[int, ...]:
     return tuple(per_round + (index < extra) for index in range(rounds))
 
 
-def _read_hyperfine_samples(
+def _control_cv(control_samples: Sequence[float]) -> float:
+    mean = statistics.fmean(control_samples)
+    if not math.isfinite(mean) or mean <= 0:
+        raise PgsoError("control samples must have a positive mean")
+    if len(control_samples) < 2:
+        return 0.0
+    return statistics.stdev(control_samples) / mean
+
+
+def _parse_optional_nonnegative_seconds(
+    entry: Mapping[str, object],
+    label: str,
+    field: str,
+) -> float | None:
+    if field not in entry or entry[field] is None:
+        return None
+    raw = entry[field]
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, (int, float))
+        or not math.isfinite(raw)
+        or raw < 0
+    ):
+        raise PgsoError(
+            f"Hyperfine {label} {field} time must be finite and nonnegative"
+        )
+    return float(raw)
+
+
+def _read_hyperfine_round(
     path: pathlib.Path,
     *,
     expected_samples: int,
-) -> dict[str, tuple[float, ...]]:
+) -> tuple[dict[str, tuple[float, ...]], dict[str, float | None], dict[str, float | None]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -465,6 +507,8 @@ def _read_hyperfine_samples(
         raise PgsoError("Hyperfine export is missing its results list")
 
     parsed: dict[str, tuple[float, ...]] = {}
+    user_times: dict[str, float | None] = {}
+    system_times: dict[str, float | None] = {}
     for entry in payload["results"]:
         if not isinstance(entry, dict):
             raise PgsoError("Hyperfine result must be an object")
@@ -494,11 +538,21 @@ def _read_hyperfine_samples(
                 )
             samples.append(float(sample))
         parsed[label] = tuple(samples)
+        user_times[label] = _parse_optional_nonnegative_seconds(entry, label, "user")
+        system_times[label] = _parse_optional_nonnegative_seconds(entry, label, "system")
 
     missing = tuple(label for label in ("control", "candidate") if label not in parsed)
     if missing:
         raise PgsoError(f"Hyperfine round is missing label: {', '.join(missing)}")
-    return parsed
+    return parsed, user_times, system_times
+
+
+def _read_hyperfine_samples(
+    path: pathlib.Path,
+    *,
+    expected_samples: int,
+) -> dict[str, tuple[float, ...]]:
+    return _read_hyperfine_round(path, expected_samples=expected_samples)[0]
 
 
 def measure_alternating(
@@ -591,7 +645,11 @@ def _measure_with_one_retry(
         f"p95 {first.comparison.p95_change:+.1%})"
     )
     second = measure(logs / "retry")
-    return dataclasses.replace(second, first_attempt=first.comparison)
+    return dataclasses.replace(
+        second,
+        first_attempt=first.comparison,
+        first_attempt_diagnostics=first.diagnostics,
+    )
 
 
 def _external_control_link_argv(
@@ -964,6 +1022,15 @@ def measure_startup(
     logs.mkdir(parents=True, exist_ok=True)
     control_binary = _fresh_copy(control_binary, output_dir / "binaries" / "control")
     candidate_binary = _fresh_copy(candidate_binary, output_dir / "binaries" / "candidate")
+    runner_probe = run_checked(
+        (str(hyperfine_binary), "--version"),
+        cwd=repo_root,
+        env=_measurement_environment(home),
+        timeout_s=min(timeout_s, 30.0),
+        log_path=logs / "runner-probe.json",
+        require_empty_stderr=True,
+    )
+    hyperfine_version_ms = runner_probe.elapsed_seconds * 1000.0
     results: list[MeasurementResult] = []
     startup_samples = max(samples, TAIL_SAMPLES)
     round_samples = _round_runs(startup_samples)
@@ -987,6 +1054,14 @@ def measure_startup(
         def measure_command(attempt_logs: pathlib.Path) -> MeasurementResult:
             attempt_logs.mkdir(parents=True, exist_ok=True)
             samples_by_label: dict[str, list[float]] = {
+                "control": [],
+                "candidate": [],
+            }
+            user_by_label: dict[str, list[float]] = {
+                "control": [],
+                "candidate": [],
+            }
+            sys_by_label: dict[str, list[float]] = {
                 "control": [],
                 "candidate": [],
             }
@@ -1033,17 +1108,45 @@ def measure_startup(
                     log_path=attempt_logs / f"{command_name}-round-{round_index}.json",
                     require_empty_stderr=False,
                 )
-                round_results = _read_hyperfine_samples(
+                round_results, round_user, round_sys = _read_hyperfine_round(
                     export_path,
                     expected_samples=count,
                 )
                 for label, measured in round_results.items():
                     samples_by_label[label].extend(measured)
+                    if round_user[label] is not None:
+                        user_by_label[label].append(round_user[label])
+                    if round_sys[label] is not None:
+                        sys_by_label[label].append(round_sys[label])
 
             comparison = compare_samples(
                 samples_by_label["control"],
                 samples_by_label["candidate"],
                 minimum_samples=startup_samples,
+            )
+            diagnostics = MeasurementDiagnostics(
+                control_cv=_control_cv(samples_by_label["control"]),
+                control_user_median=(
+                    statistics.median(user_by_label["control"])
+                    if user_by_label["control"]
+                    else None
+                ),
+                control_sys_median=(
+                    statistics.median(sys_by_label["control"])
+                    if sys_by_label["control"]
+                    else None
+                ),
+                candidate_user_median=(
+                    statistics.median(user_by_label["candidate"])
+                    if user_by_label["candidate"]
+                    else None
+                ),
+                candidate_sys_median=(
+                    statistics.median(sys_by_label["candidate"])
+                    if sys_by_label["candidate"]
+                    else None
+                ),
+                hyperfine_version_ms=hyperfine_version_ms,
             )
             return MeasurementResult(
                 name=f"startup-{command_name}",
@@ -1056,6 +1159,7 @@ def measure_startup(
                 errors=(),
                 comparison=comparison,
                 passed=comparison.passed,
+                diagnostics=diagnostics,
             )
 
         results.append(
@@ -1092,6 +1196,11 @@ def _fresh_copy(binary: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
         raise PgsoError(f"could not read startup binary: {path_error(binary, error)}") from error
     if copy_hash != binary_hash:
         raise PgsoError(f"startup copy of {binary} does not match it")
+    try:
+        with copy.open("rb") as stream:
+            os.fsync(stream.fileno())
+    except OSError as error:
+        raise PgsoError(f"could not flush startup copy: {path_error(copy, error)}") from error
     return copy
 
 
@@ -1295,10 +1404,35 @@ def measurement_payload(
     return [dataclasses.asdict(result) for result in results]
 
 
+def _format_failed_measurement(result: MeasurementResult) -> str:
+    parts: list[str] = []
+    if result.comparison is not None:
+        parts.append(f"control p50={result.comparison.control_p50 * 1000.0:.3f}ms")
+        parts.append(f"candidate p50={result.comparison.candidate_p50 * 1000.0:.3f}ms")
+        parts.append(f"p50 {result.comparison.p50_change:+.1%}")
+        parts.append(f"p95 {result.comparison.p95_change:+.1%}")
+    diag = result.diagnostics
+    if diag is not None:
+        if diag.control_user_median is not None and diag.control_sys_median is not None:
+            parts.append(
+                f"control user/sys={diag.control_user_median * 1000.0:.3f}/{diag.control_sys_median * 1000.0:.3f}ms"
+            )
+        if diag.candidate_user_median is not None and diag.candidate_sys_median is not None:
+            parts.append(
+                f"candidate user/sys={diag.candidate_user_median * 1000.0:.3f}/{diag.candidate_sys_median * 1000.0:.3f}ms"
+            )
+        parts.append(f"control cv={diag.control_cv:.3f}")
+        if diag.hyperfine_version_ms is not None:
+            parts.append(f"hyperfine --version={diag.hyperfine_version_ms:.2f}ms")
+    if not parts:
+        return result.name
+    return f"{result.name} ({', '.join(parts)})"
+
+
 def require_measurements_passed(
     label: str,
     results: Sequence[MeasurementResult],
 ) -> None:
-    failed = tuple(result.name for result in results if not result.passed)
+    failed = tuple(_format_failed_measurement(result) for result in results if not result.passed)
     if failed:
         raise PgsoError(f"{label} qualification failed: {', '.join(failed)}")
