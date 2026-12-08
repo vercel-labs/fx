@@ -85,6 +85,15 @@ def read_sha256(path: pathlib.Path, what: str) -> str:
         raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
 
 
+def read_size(path: pathlib.Path, what: str) -> int:
+    """The size of `path` in bytes; a stat that fails is PgsoError `could not
+    read <what>: <path>: ...`."""
+    try:
+        return path.stat().st_size
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
 def path_error(path: pathlib.Path, error: OSError) -> str:
     """`path` and why `error` failed, escaped, for "could not read <what>: ".
     When the error names another file or folder, such as a locked folder
@@ -156,12 +165,11 @@ def copy_file(
     except OSError as error:
         raise read_failed(error) from error
     try:
-        mode = _open_file_mode(reader, read_failed) if keep_mode else None
-        try:
-            same = present(destination) and os.path.samefile(source, destination)
-        except OSError as error:
-            raise write_failed(error) from error
-        if same:
+        # The open source, not its path: a source removed after it was
+        # opened is still the bytes copied, and its own mode.
+        source_stat = _open_file_stat(reader, read_failed)
+        mode = stat.S_IMODE(source_stat.st_mode) if keep_mode else None
+        if _is_file_of(source_stat, destination, write_failed):
             raise PgsoError(f"{write_what} is the same file as {read_what}: {display(str(destination))}")
         try:
             writer = open(destination, "wb")
@@ -190,12 +198,25 @@ def copy_executable(source: pathlib.Path, destination: pathlib.Path, read_what: 
     copy_file(source, destination, read_what, write_what, keep_mode=True)
 
 
-def _open_file_mode(reader, read_failed) -> int:
-    """The permission bits of the file `reader` has open."""
+def _open_file_stat(reader, read_failed) -> os.stat_result:
+    """os.fstat of the file `reader` has open."""
     try:
-        return stat.S_IMODE(os.fstat(reader.fileno()).st_mode)
+        return os.fstat(reader.fileno())
     except OSError as error:
         raise read_failed(error) from error
+
+
+def _is_file_of(source_stat: os.stat_result, destination: pathlib.Path, write_failed) -> bool:
+    """Whether `destination`, following links, is the file of `source_stat`.
+    A destination that is not there is not, as `present` says; any other
+    error checking it raises write_failed."""
+    try:
+        destination_stat = destination.stat()
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    except OSError as error:
+        raise write_failed(error) from error
+    return os.path.samestat(source_stat, destination_stat)
 
 
 def _copy_chunks(reader, writer, read_failed, write_failed) -> None:

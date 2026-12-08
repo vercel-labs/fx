@@ -32,7 +32,7 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from scripts.pgso import linux, macos
-from scripts.pgso.model import PgsoError, checked_is_file, copy_file, path_error, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, copy_file, path_error, present, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
@@ -728,7 +728,12 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
 def fresh_output(path: pathlib.Path) -> AddonPaths:
     path = path.resolve()
     try:
-        if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        # exists() is False on Python 3.14 for a path it cannot check.
+        found = present(path)
+    except OSError as error:
+        raise PgsoError(f"could not read output directory: {path_error(path, error)}") from error
+    try:
+        if found and (not path.is_dir() or any(path.iterdir())):
             raise PgsoError(f"output directory is not empty: {path}")
         paths = AddonPaths(path)
         paths.logs.mkdir(parents=True, exist_ok=True)

@@ -1096,6 +1096,69 @@ class PgsoCorpusTests(unittest.TestCase):
         with self.assertRaisesRegex(CorpusRunError, "produced no raw profile"):
             self.run_fixture(corpus, omit_profile_for="missing-profile")
 
+    def unlistable_profile_folder(self, profile_dir: pathlib.Path, *, once_it_has_a_profile: bool):
+        """`profile_dir` cannot be listed, as with mode 000: os.scandir
+        raises PermissionError and Path.glob gives nothing for it. With
+        `once_it_has_a_profile`, only after a scenario wrote a raw profile."""
+        real_scandir, real_glob, real_listdir = os.scandir, pathlib.Path.glob, os.listdir
+
+        def locked(path) -> bool:
+            if not (isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == profile_dir):
+                return False
+            return not once_it_has_a_profile or any(name.endswith(".profraw") for name in real_listdir(profile_dir))
+
+        def scandir(path=".", *args, **kwargs):
+            if locked(path):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real_scandir(path, *args, **kwargs)
+
+        def glob(path, *args, **kwargs):
+            return iter(()) if locked(path) else real_glob(path, *args, **kwargs)
+
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(os, "scandir", scandir))
+        patches.enter_context(mock.patch.object(pathlib.Path, "glob", glob))
+        return patches
+
+    def test_a_raw_profile_folder_that_cannot_be_listed_is_named(self) -> None:
+        # The #4958 gate: Path.glob gave no raw profiles for a profile folder
+        # it could not list, so the scenario "produced no raw profile".
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        profile_dir = self.root / "output" / "profiles" / "raw"
+        message = f"training corpus scenario failed: first: could not read raw profile folder: {profile_dir}: Permission denied"
+        for case, after in (("before the scenario", False), ("after the scenario", True)):
+            with self.subTest(case=case):
+                shutil.rmtree(self.root / "output", ignore_errors=True)
+                profile_dir.mkdir(parents=True)
+                with self.unlistable_profile_folder(profile_dir, once_it_has_a_profile=after), self.assertRaises(CorpusRunError) as raised:
+                    self.run_fixture(self.make_corpus(self.make_scenario("first")))
+                self.assertEqual(message, str(raised.exception))
+        shutil.rmtree(self.root / "output", ignore_errors=True)
+        profile_dir.mkdir(parents=True)
+        profile_dir.chmod(0)
+        try:
+            if mode_holds(lambda: os.listdir(profile_dir)):
+                with self.subTest(case="a real mode 000 folder"):
+                    with self.assertRaises(CorpusRunError) as raised:
+                        self.run_fixture(self.make_corpus(self.make_scenario("first")))
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            profile_dir.chmod(0o755)
+
+    def test_the_raw_profile_listing_finds_what_glob_found(self) -> None:
+        profile_dir = self.root / "raw"
+        profile_dir.mkdir()
+        (profile_dir / "folder.profraw").mkdir()
+        for name in ("a.profraw", ".hidden.profraw", "B.PROFRAW", "c.profraw.tmp", "line\nfeed.profraw", "d.profdata"):
+            (profile_dir / name).write_bytes(b"x")
+        (profile_dir / "link.profraw").symlink_to(profile_dir / "a.profraw")
+        (profile_dir / "broken.profraw").symlink_to(profile_dir / "gone")
+        found = set(profile_dir.glob("*.profraw"))
+        self.assertEqual(6, len(found))
+        self.assertEqual(found, corpus_module._raw_profiles(profile_dir))
+        self.assertEqual(set(), corpus_module._raw_profiles(self.root / "missing"))
+
     def test_a_raw_profile_that_cannot_be_checked_is_not_called_missing(self) -> None:
         # The deep review of #4954: the bare is_file() raised a raw
         # PermissionError on Python 3.12 and 3.13, and on 3.14 said the

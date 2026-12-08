@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 import pathlib
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -677,3 +678,179 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 self.assertEqual(f"could not remove temporary benchmark text profile: {benchmark_text}: Permission denied", str(raised.exception))
                 self.assertEqual("supplement", output_text.read_text(encoding="utf-8"))
                 self.assertFalse(production_text.exists())
+
+    # The #4958 gate, A, B and C: a failed dump left the first text profile
+    # with no note, a failed move of the mapped profile was raw, and a text
+    # profile that could not be read was raw.
+
+    def supplement_runs(self):
+        """Both functions that dump the two text profiles, each with its
+        output text, and the patches that stand in for their parsers."""
+        for name in ("production.profdata", "benchmark.profdata", "benchmark.ll"):
+            (self.root / name).write_text("x", encoding="utf-8")
+        supplement_text = self.root / "out" / "supplement.txt"
+        mapped_text = self.root / "out" / "mapped.txt"
+        runs = {
+            "supplement": (
+                supplement_text,
+                lambda: profile_supplement.create_profile_supplement(
+                    self.toolchain,
+                    production_profile=self.root / "production.profdata",
+                    benchmark_profile=self.root / "benchmark.profdata",
+                    benchmark_ir=self.root / "benchmark.ll",
+                    output_text=supplement_text,
+                    source_module="fx",
+                    destination_module="bench",
+                    allowed_prefixes=("core.",),
+                    log_dir=self.root / "logs",
+                ),
+            ),
+            "mapped": (
+                mapped_text,
+                lambda: profile_supplement.create_mapped_benchmark_profile(
+                    self.toolchain,
+                    production_profile=self.root / "production.profdata",
+                    benchmark_profile=self.root / "benchmark.profdata",
+                    output_text=mapped_text,
+                    output_profile=self.root / "profiles" / "mapped.profdata",
+                    source_module="fx",
+                    destination_module="bench",
+                    log_dir=self.root / "logs",
+                ),
+            ),
+        }
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(profile_supplement, "speed_shaped_functions", return_value=()))
+        patches.enter_context(mock.patch.object(profile_supplement, "extract_compatible_profile", return_value=mock.Mock(text="supplement")))
+        patches.enter_context(mock.patch.object(profile_supplement, "map_production_profile", return_value=mock.Mock(text="mapped")))
+        return runs, patches
+
+    def test_a_failed_dump_removes_the_text_profile_before_it(self) -> None:
+        from scripts.pgso.tests.test_unreadable_paths import denied
+
+        runs, patches = self.supplement_runs()
+        with patches:
+            for function, (output_text, run) in runs.items():
+                production_text = output_text.with_suffix(".production.txt")
+                benchmark_text = output_text.with_suffix(".benchmark.txt")
+
+                def failing_profdata(argv, **kwargs):
+                    if str(benchmark_text) in argv:
+                        raise PgsoError("llvm-profdata failed")
+                    return self.profdata(argv, **kwargs)
+
+                with mock.patch.object(profile_supplement, "run_checked", failing_profdata):
+                    with self.subTest(function=function, case="a failed dump"):
+                        with self.assertRaises(PgsoError) as raised:
+                            run()
+                        self.assertEqual("llvm-profdata failed", str(raised.exception))
+                        self.assertFalse(hasattr(raised.exception, "__notes__"))
+                        self.assertFalse(production_text.exists())
+                    with self.subTest(function=function, case="a failed dump and a refused removal"):
+                        with denied("unlink", production_text), self.assertRaises(PgsoError) as raised:
+                            run()
+                        self.assertEqual("llvm-profdata failed", str(raised.exception))
+                        self.assertEqual([f"the temporary production text profile {production_text} could not be removed"], raised.exception.__notes__)
+                production_text.unlink(missing_ok=True)
+
+    def test_a_text_profile_that_cannot_be_read_is_named(self) -> None:
+        from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds
+
+        probe = self.root / "probe"
+        probe.write_text("x", encoding="utf-8")
+        probe.chmod(0)
+        holds = mode_holds(lambda: probe.read_text(encoding="utf-8"))
+        runs, patches = self.supplement_runs()
+        with patches:
+            for function, (output_text, run) in runs.items():
+                for kind in ("production", "benchmark"):
+                    text = output_text.with_suffix(f".{kind}.txt")
+                    message = f"could not read {kind} text profile: {text}: Permission denied"
+                    with self.subTest(function=function, kind=kind, case="a refused read"):
+                        with mock.patch.object(profile_supplement, "run_checked", self.profdata), denied("read_text", text):
+                            with self.assertRaises(PgsoError) as raised:
+                                run()
+                        self.assertEqual(message, str(raised.exception))
+                        self.assertFalse(text.exists())
+                    if not holds:
+                        continue
+
+                    def locking_profdata(argv, **kwargs):
+                        result = self.profdata(argv, **kwargs)
+                        if str(text) in argv:
+                            text.chmod(0)
+                        return result
+
+                    with self.subTest(function=function, kind=kind, case="a real mode 000 text profile"):
+                        with mock.patch.object(profile_supplement, "run_checked", locking_profdata), self.assertRaises(PgsoError) as raised:
+                            run()
+                        self.assertEqual(message, str(raised.exception))
+                        self.assertFalse(text.exists())
+
+    def test_a_profile_that_cannot_be_moved_into_place_is_named(self) -> None:
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        runs, patches = self.supplement_runs()
+        mapped = self.root / "profiles" / "mapped.profdata"
+        production = self.root / "production.profdata"
+        merged_temporary = production.with_name(".production.profdata.fixed.tmp")
+        mapped_temporary = mapped.with_name(".mapped.profdata.fixed.tmp")
+
+        def merge():
+            profile_supplement.merge_profile_supplement(
+                self.toolchain,
+                production_profile=production,
+                supplement_text=self.root / "supplement.txt",
+                log_path=self.root / "merge.json",
+            )
+
+        patches.enter_context(mock.patch.object(profile_supplement.uuid, "uuid4", return_value=mock.Mock(hex="fixed")))
+        patches.enter_context(mock.patch.object(profile_supplement, "run_checked", self.profdata))
+        with patches:
+            mapped.mkdir(parents=True)
+            (mapped / "kept").write_text("x", encoding="utf-8")
+            with self.subTest(case="a mapped profile over a folder"):
+                with self.assertRaises(PgsoError) as raised:
+                    runs["mapped"][1]()
+                self.assertEqual(f"could not write mapped benchmark profile: {mapped}: Is a directory", str(raised.exception))
+                self.assertFalse(mapped_temporary.exists())
+            production.unlink()
+            production.mkdir()
+            (production / "kept").write_text("x", encoding="utf-8")
+            with self.subTest(case="a merged profile over a folder"):
+                with self.assertRaises(PgsoError) as raised:
+                    merge()
+                self.assertEqual(f"could not write merged production profile: {production}: Is a directory", str(raised.exception))
+                self.assertFalse(hasattr(raised.exception, "__notes__"))
+                self.assertFalse(merged_temporary.exists())
+            with self.subTest(case="a merged profile that is missing"):
+                merged_temporary.unlink(missing_ok=True)
+                self.unwritten.add(merged_temporary)
+                with self.assertRaises(PgsoError) as raised:
+                    merge()
+                self.assertEqual(f"merged production profile is missing: {merged_temporary}", str(raised.exception))
+            shutil.rmtree(production)
+            production.write_text("x", encoding="utf-8")
+            shutil.rmtree(mapped)
+            probe = self.root / "probe"
+            probe.mkdir()
+            probe.chmod(0o555)
+            holds = mode_holds(lambda: (probe / "file").write_text("x", encoding="utf-8"))
+            probe.chmod(0o755)
+            if holds:
+
+                def locking_profdata(argv, **kwargs):
+                    result = self.profdata(argv, **kwargs)
+                    if str(mapped_temporary) in argv:
+                        mapped.parent.chmod(0o555)
+                    return result
+
+                with self.subTest(case="a real output folder that cannot be written"):
+                    try:
+                        with mock.patch.object(profile_supplement, "run_checked", locking_profdata), self.assertRaises(PgsoError) as raised:
+                            runs["mapped"][1]()
+                    finally:
+                        mapped.parent.chmod(0o755)
+                    self.assertEqual(f"could not write mapped benchmark profile: {mapped}: Permission denied", str(raised.exception))
+                    self.assertEqual([f"the temporary mapped benchmark profile {mapped_temporary} could not be removed"], raised.exception.__notes__)
+                    self.assertTrue(mapped_temporary.exists())
