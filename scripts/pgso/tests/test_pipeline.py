@@ -969,6 +969,7 @@ print('{{}}')""",
             (
                 "-machine-outliner-reruns=1",
                 "-homogeneous-prolog-epilog",
+                "-apply-ext-tsp-for-size",
             ),
             FX_CODEGEN_FLAGS,
         )
@@ -1286,6 +1287,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
                 "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
+                "-apply-ext-tsp-for-size "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "

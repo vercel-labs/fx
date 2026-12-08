@@ -131,6 +131,7 @@ BENCHMARK_USE_FLAGS = (
 FX_CODEGEN_FLAGS = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
+    "-apply-ext-tsp-for-size",
 )
 
 
