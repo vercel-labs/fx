@@ -2719,13 +2719,18 @@ class CommandSafetyNetTests(unittest.TestCase):
     step's own handler)."""
 
     def run_command(self, label: str, patch: contextlib.AbstractContextManager, run) -> str:
+        stderr, stdout = self.run_streams(patch, run)
+        return stderr + stdout
+
+    def run_streams(self, patch: contextlib.AbstractContextManager, run) -> tuple[str, str]:
+        """What a failed run wrote to stderr, then to stdout."""
         import io
 
         stderr = io.StringIO()
         stdout = io.StringIO()
         with patch, contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
             self.assertEqual(1, run())
-        return stderr.getvalue() + stdout.getvalue()
+        return stderr.getvalue(), stdout.getvalue()
 
     def assert_one_entry(self, label: str, shown: str) -> None:
         lines = shown.splitlines()
@@ -2747,7 +2752,10 @@ class CommandSafetyNetTests(unittest.TestCase):
         )
         for label, patch, run in cases:
             with self.subTest(label=label):
-                self.assert_one_entry(label, self.run_command(label, patch, run))
+                # The error is a diagnostic, so it goes to stderr (RULES.md R5.2).
+                shown, stdout = self.run_streams(patch, run)
+                self.assertEqual("", stdout)
+                self.assert_one_entry(label, shown)
 
     @staticmethod
     def noted_error() -> PgsoError:
@@ -2774,7 +2782,8 @@ class CommandSafetyNetTests(unittest.TestCase):
         )
         for label, patch, run in cases:
             with self.subTest(label=label):
-                shown = self.run_command(label, patch(), run)
+                shown, stdout = self.run_streams(patch(), run)
+                self.assertEqual("", stdout)
                 self.assertEqual([f"{label}first error from the run", *notes], shown.splitlines())
 
     def test_a_distributed_failure_record_keeps_the_notes(self) -> None:
