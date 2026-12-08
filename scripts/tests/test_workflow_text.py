@@ -1,10 +1,25 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import tempfile
 import unittest
 
 from scripts.tests.workflow_text import comment_out, has_line, workflow_files, workflow_jobs
+
+
+class ScriptTestsInCiTests(unittest.TestCase):
+    def test_every_scripts_test_module_runs_in_a_workflow(self) -> None:
+        # The deep review of #5017: the workflows name each module, so a new
+        # scripts/tests/test_*.py that no workflow names never runs in CI.
+        named = set()
+        for workflow in workflow_files():
+            for line in workflow.read_text(encoding="utf-8").splitlines():
+                if line.lstrip().startswith("#"):
+                    continue
+                named.update(re.findall(r"\bscripts\.tests\.(test_\w+)", line))
+        modules = {path.stem for path in (pathlib.Path(__file__).parent).glob("test_*.py")}
+        self.assertEqual([], sorted(modules - named))
 
 
 class HasLineTests(unittest.TestCase):
