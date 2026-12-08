@@ -17908,8 +17908,8 @@ function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
   );
 }
 
-// The variables these tests give fx. TmuxSession adds the rest of the
-// environment itself, so it gets only these.
+// The variables these tests give fx. TmuxSession and runFx add the rest of
+// the environment themselves, so they get only these.
 function geminiVars(home: string, baseUrl: string): Record<string, string> {
   return {
     HOME: home,
@@ -17922,10 +17922,6 @@ function geminiVars(home: string, baseUrl: string): Record<string, string> {
     FX_E2E_DISABLE_DOTENV: "1",
     NO_COLOR: "1",
   };
-}
-
-function geminiEnv(home: string, baseUrl: string): Record<string, string | undefined> {
-  return fxChildEnv(geminiVars(home, baseUrl));
 }
 
 async function launchGeminiFx(root: string, home: string, workspace: string, baseUrl: string, args: string, name: string) {
@@ -17957,7 +17953,7 @@ test.skipIf(!tmuxAvailable())(
       writeFileSync(image, TINY_PNG);
       const result = await runFx(["ask", "--image", image, "Describe this image"], {
         cwd: fixture.workspace,
-        env: geminiEnv(fixture.home, gemini.baseUrl),
+        env: geminiVars(fixture.home, gemini.baseUrl),
         timeoutMs: TIMEOUT,
       });
       expect(result.code).toBe(1);
