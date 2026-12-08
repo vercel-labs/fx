@@ -10643,8 +10643,14 @@ test "the report lines keep only the reports in the caller's arena, not the log 
     });
     // A long session: about 2 MB of log, all of it read to find the reports.
     var reply: [2048]u8 = @splat('x');
-    for (0..1000) |_| {
-        try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("go on") }, .assistant = &reply } }, types.ConversationLanguage.default());
+    for (0..1000) |turn| {
+        // Every other turn takes a report, so the scan decodes 500 of them.
+        var opened: [256]u8 = undefined;
+        const user: types.UserTurn = if (turn % 2 == 0)
+            .{ .text = @constCast(try std.mem.print(&opened, agent_frame.report_header ++ "{{\"agent\":\"reviewer\",\"child_id\":\"{s}\",\"work_id\":\"r{d}\"}}\n", .{ child, turn })), .author = .child }
+        else
+            .{ .text = @constCast("go on") };
+        try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = &reply } }, types.ConversationLanguage.default());
     }
     try s.appendChildLines(&.{
         .{ .finished = .{ .child = child, .work_id = "w1", .outcome = .ok } },
@@ -10652,12 +10658,22 @@ test "the report lines keep only the reports in the caller's arena, not the log 
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
+    var kept: testing_allocator.LiveBytes = .{ .child = arena.allocator() };
     const live_before = counted.live;
     counted.peak = live_before;
-    const lines = try s.reportLines(arena.allocator());
-    try testing.expectEqual(@as(usize, 2), lines.len);
-    try testing.expectEqualStrings("w1", lines[1].finished.work_id);
-    try testing.expect(arena.queryCapacity() < 64 * 1024);
+    const lines = try s.reportLines(kept.allocator());
+    try testing.expectEqual(@as(usize, 502), lines.len);
+    try testing.expectEqualStrings("r0", lines[1].taken.work_id);
+    try testing.expectEqualStrings("w1", lines[501].finished.work_id);
+    // The caller's arena holds the lines and their strings, and nothing the
+    // scan read or decoded on the way.
+    var needed: usize = lines.len * @sizeOf(ReportLine);
+    for (lines) |line| needed += switch (line) {
+        .spawned => |spawned| spawned.child.len + spawned.work_id.len + if (spawned.data) |data| data.len else 0,
+        .finished => |finished| finished.child.len + finished.work_id.len + if (finished.data) |data| data.len else 0,
+        .taken => |taken| taken.child.len + taken.work_id.len,
+    };
+    try testing.expect(kept.live <= needed + 1024);
     // The pages it read went back one at a time: a page here is about
     // 1 MB, and the whole log it read is about 10 MB once parsed.
     try testing.expect(counted.peak - live_before < 2 * 1024 * 1024);
