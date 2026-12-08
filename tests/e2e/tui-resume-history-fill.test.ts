@@ -250,11 +250,17 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // terminal needs only the newest, so a report that waits whole gives way
     // to the next one, and the queue of bytes fx owes stays small however
     // long the stall (`tests/tla/flow_ledger/OwedQueue.tla` ProgressBounded).
+    // The stop needs a write the terminal refuses. Since a cut frame's tail is
+    // owed instead of repainted (#4942), the turn's small frames alone may not
+    // fill the stopped terminal within the wait (the Linux arm64 PGSO build did
+    // not), so a reply streams right after the stop and its rows make the
+    // refusal certain. The reply stays open, so the turn keeps reporting.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
       busyTerminal: true,
       stopReader: "after_turn_starts",
+      replyWhileStopped: 1500,
       progressWhileStopped: { reports: 11 },
     });
     expect(result.progress!.owed_reports).toBeGreaterThanOrEqual(11);
