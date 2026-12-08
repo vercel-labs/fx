@@ -1250,7 +1250,7 @@ test "a sign-in at a new authorization server forgets the refused refresh and th
     try testing.expectEqual(@as(?Rejected, null), a.rejection());
     // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
     a.actions.clearRetainingCapacity();
-    a.announced = false;
+    a.announced = .none;
     try a.announce(false);
     const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);

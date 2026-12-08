@@ -2811,7 +2811,6 @@ pub const Runtime = struct {
             const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey()) orelse return;
             r.flags[i].needs_login = true;
             r.flags[i].login.set(record.reason());
-            recordReasonOfDrop(s.name, record);
             return;
         };
         defer secret.zeroAndFree(r.gpa, saved);
@@ -3306,7 +3305,10 @@ pub const Runtime = struct {
             if (whyFromRecord(taken, r.flags[i].login.kind)) {
                 if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| {
                     r.flags[i].login.set(record.reason());
-                    recordReasonOfDrop(s.name, record);
+                    // No request goes out to leave an event with this reason, so `/trace` would
+                    // name the older one. A reload, and a refresh that finds the login gone, send
+                    // one, and its 401 leaves it.
+                    sign_in_events.record(s.name, .needs_login, .{ .login = record.reason().kind });
                 }
             }
             return false;
@@ -3378,7 +3380,6 @@ pub const Runtime = struct {
             try r.engine.signOut(s.name);
             const was_working = !r.flags[f.server].login.kind.dropped();
             r.flags[f.server] = flagsAfterLoginGone(record);
-            if (record) |gone| recordReasonOfDrop(s.name, gone);
             const now = r.flags[f.server].login.view();
             if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
             return;
@@ -3609,13 +3610,6 @@ fn declaredCapabilities(questions: elicitation.Capabilities) []const u8 {
 }
 
 /// The event a notice leaves for `/trace`. The address a login opens at is no end.
-/// A reason read from another fx's record of a drop, kept as a sign-in event
-/// too, so `/trace` names it and not an older event's. The start needs none:
-/// no event comes before it.
-fn recordReasonOfDrop(server: []const u8, record: dropped_logins.Record) void {
-    sign_in_events.record(server, .needs_login, .{ .login = record.reason().kind });
-}
-
 fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_events.Kind } {
     return switch (notice) {
         .authorize => null,
