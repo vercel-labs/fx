@@ -6743,6 +6743,41 @@ test "a time-bounded drain applies a cancelled take whole" {
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
 }
 
+test "a cancelled turn split by the time budget still ends on the screen when its end comes after the take" {
+    // The turn's end is pushed after the first take, so each later drain
+    // finds that its segment ended interrupted only by reading on from the
+    // scan it carried, over many give-backs.
+    for ([_]bool{ false, true }) |bounded| {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        var capture = BudgetCapture{};
+        defer capture.deinit();
+        try queueBudgetEvents(&app, &.{ .{ .phase = 5 }, .{ .text = "a" } });
+        for (0..40) |_| try queueBudgetEvents(&app, &.{.{ .text = "dropped" }});
+        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try queueBudgetEvents(&app, &.{
+            .{ .text = "late" },
+            .{ .finished = .{ .turn_id = 5, .outcome = .interrupted } },
+            .{ .text = "after the end" },
+        });
+
+        var ticks: usize = 0;
+        while (app.main_agent.worker.events.pending().len > 0) : (ticks += 1) {
+            if (bounded) {
+                try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+            } else {
+                try Runtime(FakeApp).tick(&app, (&app).agent(), capture.handlers(&app));
+            }
+        }
+        if (bounded) try std.testing.expect(ticks > 40);
+        const shown = try capture.joined();
+        defer std.testing.allocator.free(shown);
+        try std.testing.expectEqualStrings("a", shown);
+        try std.testing.expectEqual(@as(u64, 5), app.shell.finalizedToolTurnWatermark());
+    }
+}
+
 const GateApp = struct {
     alloc: std.mem.Allocator,
     pacer: assistant_pacer.AssistantPacer = .{},
