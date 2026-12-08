@@ -850,7 +850,7 @@ pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "com
 pub const color_slot_names: []const []const u8 = &colorSlotNames();
 
 /// The `colors` slots that take one color and no style.
-const single_color_slots = [_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" };
+pub const single_color_slots = [_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" };
 
 fn colorSlotNames() [colorSlotCount()][]const u8 {
     var names: [colorSlotCount()][]const u8 = undefined;

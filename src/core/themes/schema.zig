@@ -6,7 +6,7 @@
 const std = @import("std");
 const shared_theme = @import("../shared/theme.zig");
 
-pub const url = "https://fx.sh/schemas/theme.json";
+const url = "https://fx.sh/schemas/theme.json";
 
 const SlotDoc = struct { name: []const u8, about: []const u8 };
 
@@ -107,7 +107,7 @@ test "the build names the theme slot whose schema line is missing, empty, double
 }
 
 fn isSingleColor(name: []const u8) bool {
-    for ([_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" }) |single| {
+    for (shared_theme.single_color_slots) |single| {
         if (std.mem.eql(u8, name, single)) return true;
     }
     return false;
@@ -294,4 +294,9 @@ test "the theme schema names every slot the parser reads, and no other" {
     try std.testing.expectEqualStrings("#/$defs/style", colors.get("statusline").?.object.get("$ref").?.string);
     const syntax = properties.get("syntax").?.object.get("oneOf").?.array.items[0].object.get("properties").?.object;
     try std.testing.expectEqual(shared_theme.syntax_slot_names.len, syntax.count());
+}
+
+test "the schema's single-color slots are the parser's" {
+    for (shared_theme.single_color_slots) |name| try std.testing.expect(isSingleColor(name));
+    try std.testing.expect(!isSingleColor("hint"));
 }
