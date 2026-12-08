@@ -1538,7 +1538,7 @@ pub const Runtime = struct {
             .tools => |name| {
                 const i = r.serverIndex(name) orelse return r.finish(req, .{ .tools = .unknown_server });
                 if (r.heldReason(req.alloc, i)) |why| return r.finish(req, .{ .tools = .{ .failed = try why } });
-                if (r.flags[i].needs_login and r.loginFor(i) == null and !try r.pickUpLogin(i)) {
+                if (r.loginFor(i) == null and try r.needsLoginAfterPickUp(i)) {
                     if (try r.unreadText(req.alloc, i)) |why| return r.finish(req, .{ .tools = .{ .failed = why } });
                     return r.finish(req, .{ .tools = .needs_login });
                 }
@@ -3534,6 +3534,16 @@ pub const Runtime = struct {
     /// refresh does (`signOutAfterLoginGone`), not only at its next refresh.
     fn lostHeldLogin(taken: Taken, flags: Flags) bool {
         return taken == .none_saved and flags.signed_in and flags.tried != null;
+    }
+
+    /// Whether server `i` needs a login once `pickUpLogin` has looked at the
+    /// store: read from the flags it leaves, not from those before it. A login
+    /// another fx saved since is taken, and one this fx held that another fx
+    /// logged out of signs this fx out too, with no login known to be needed.
+    fn needsLoginAfterPickUp(r: *Runtime, i: usize) !bool {
+        if (!r.flags[i].needs_login) return false;
+        _ = try r.pickUpLogin(i);
+        return r.flags[i].needs_login;
     }
 
     /// `saved` given to server `i`, as `takeSaved` does.
@@ -5703,6 +5713,39 @@ test "a server a reload adds, with no saved login and a record of why the last w
     try testing.expect(!got[0].needs_login);
     // Its tools wait for a login: the request ends at once, with nothing sent to an address that never answers.
     try testing.expect((try r.tools(a, "web", null)) == .needs_login);
+}
+
+test "a tool list after another fx logged out of a stepped-up login goes by the flags the pick-up left, as the status does" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(testing.allocator, key, credential);
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    // The login asked for more scopes: it still works for what it had, so the server needs a login and holds one.
+    r.flags[0] = .{ .needs_login = true, .signed_in = true, .tried = credentials.digest(credential) };
+    r.flags[0].login.set(.{ .kind = .more_scopes, .at_ms = 1_765_045_200_000 });
+    // Another fx logs out of it: no login is saved, and no record of a drop.
+    try testing.expect(try store.remove(testing.allocator, key));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+    try r.handle(&req);
+    // This fx signs out too, and needs no login it knows of: the tool list is asked for, not refused for one.
+    try testing.expect(!r.flags[0].needs_login and !r.flags[0].signed_in);
+    const refused = switch (req.result) {
+        .tools => |t| t == .needs_login,
+        else => false,
+    };
+    try testing.expect(!refused);
+    // It waits for the list; nothing will answer the address, so it ends here.
+    try testing.expect(req.result == .none);
+    r.endToolWaiters(0, .failed);
 }
 
 test "only a server with no saved login takes the reason from the record of a drop" {
