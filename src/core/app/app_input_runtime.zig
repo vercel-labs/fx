@@ -2983,6 +2983,7 @@ pub fn Runtime(comptime App: type) type {
         /// (`settleModelChoiceTarget`), so a stale stash never keeps Enter
         /// from submitting.
         pub fn settleModelPickerDraft(app: *App) void {
+            settleQueryMenuDraft(app);
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return;
             if (comptime @hasField(App, "model_choice_target")) {
                 if (picker == .agent_choice and app.model_choice_target != null) return;
@@ -2997,6 +2998,20 @@ pub fn Runtime(comptime App: type) type {
                 );
             }
             restoreModelPickerDraft(app);
+        }
+
+        /// Gives back the draft a menu that searches with the composer set
+        /// aside (`app_commands.setDraftAsideForQueryMenu`) once no such menu
+        /// is open, such as `/mcp` closed by its own key, outside
+        /// `closeQueryMenus`. The query the menu left goes.
+        fn settleQueryMenuDraft(app: *App) void {
+            if (comptime !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return;
+            if (app.input_runtime.query_menu_draft == null) return;
+            if (settingsMenuActive(app) or mcpHostMenuActive(app) or sessionMenuActive(agents.screenAgentOf(app))) return;
+            if (comptime @hasField(App, "skills")) {
+                if (app.skills.menu.active) return;
+            }
+            _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "menu_closed");
         }
 
         /// A model picker still holds the composer until its draft comes
@@ -3086,7 +3101,15 @@ pub fn Runtime(comptime App: type) type {
                 }
                 return true;
             };
-            const target = if (!origin.isMention())
+            // A typed `/skills` searched with the composer, so the skill takes
+            // the query's place. When the menu set a draft aside, the draft
+            // comes back first and the skill goes at its end.
+            const draft_back = !origin.isMention() and app_commands.Handlers(App).giveBackQueryMenuDraft(app, "skill_chosen");
+            const separated = draft_back and try appendBlankAfterDraft(app);
+            const draft_end = app.input_runtime.edit_state.input.items.len;
+            const target = if (draft_back)
+                skill_runtime.SkillMenuTarget{ .start = draft_end, .end = draft_end }
+            else if (!origin.isMention())
                 skill_runtime.SkillMenuTarget{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }
             else
                 app.skills.menu.target orelse skill_runtime.SkillMenuTarget{
@@ -3104,6 +3127,7 @@ pub fn Runtime(comptime App: type) type {
                 raw_len,
                 max_input_len,
             )) {
+                if (separated) _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
                 app.skills.closeMenu();
                 app.shell.render_requests.request(.footer);
                 try input_limit_feedback.report(App, app, .composer, raw_len);
@@ -3120,6 +3144,18 @@ pub fn Runtime(comptime App: type) type {
             );
             app.skills.closeMenu();
             app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        /// Puts a blank after a draft that does not end in one, such as the
+        /// image a `[Image #1]/skills` kept, so a skill placed after it is a
+        /// word of its own. True when it added the blank.
+        fn appendBlankAfterDraft(app: *App) !bool {
+            const edit = &app.input_runtime.edit_state;
+            const len = edit.input.items.len;
+            if (len == 0 or std.ascii.isWhitespace(edit.input.items[len - 1])) return false;
+            _ = edit.setCursor(len);
+            try edit.insertSlice(app.alloc, " ");
             return true;
         }
 
@@ -5539,6 +5575,109 @@ test "Ctrl+D over a composer menu with a query deletes forward and keeps the men
         try std.testing.expect(routingComposerMenuActive(&app, menu));
         try std.testing.expectEqualStrings("q", app.input_runtime.edit_state.input.items);
         try std.testing.expect(!app.should_exit);
+    }
+}
+
+/// Stages image 1 and puts `draft`, which holds its placeholder, in the
+/// composer, as the images a command typed after them keep.
+fn stageRoutingImageDraft(app: *RoutingFakeApp, draft: []const u8) !void {
+    try app.agent().pending_images.append(app.alloc, .{
+        .id = 1,
+        .path = try app.alloc.dupe(u8, "/tmp/image.png"),
+        .media_type = try app.alloc.dupe(u8, "image/png"),
+    });
+    try app.input_runtime.textReplacementState().replace(app.alloc, draft);
+    const start = std.mem.find(u8, draft, "[Image #1]").?;
+    try app.input_runtime.entities.image_tokens.append(app.alloc, .{
+        .id = 1,
+        .span = .{ .raw_start = start, .raw_end = start + "[Image #1]".len },
+    });
+}
+
+fn expectRoutingImageDraft(app: *RoutingFakeApp, draft: []const u8) !void {
+    try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expect(app.input_runtime.query_menu_draft == null);
+}
+
+/// Sets the draft aside and opens `menu`, as `/settings`, a typed `/skills`,
+/// and `/resume` do, and checks that its query starts empty.
+fn openRoutingQueryMenuOverDraft(app: *RoutingFakeApp, menu: RoutingComposerMenu) !void {
+    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(app);
+    try openRoutingComposerMenu(app, menu);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
+    // The image stays staged while its placeholder is set aside.
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+}
+
+test "a menu that searches with the composer opens over the images a command kept with an empty query, and its close gives them back" {
+    const alloc = std.testing.allocator;
+    for ([_]RoutingComposerMenu{ .settings, .skills, .sessions }) |menu| {
+        for ([_]u8{ 3, 0x1b }) |close_key| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            defer app.clearPendingImages(app.agent());
+            try stageRoutingImageDraft(&app, "[Image #1] ");
+            try openRoutingQueryMenuOverDraft(&app, menu);
+            try feedRoutingBytes(&app, "zq");
+
+            try Runtime(RoutingFakeApp).handleByte(&app, close_key, RoutingFakeApp.input_byte_limit, 100);
+            if (close_key == 0x1b) try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+
+            try std.testing.expect(!routingComposerMenuActive(&app, menu));
+            try expectRoutingImageDraft(&app, "[Image #1] ");
+        }
+    }
+}
+
+test "a menu that searches with the composer and closes by its own key gives back the draft it set aside" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.clearPendingImages(app.agent());
+    try stageRoutingImageDraft(&app, "[Image #1] ");
+    app_commands.Handlers(RoutingFakeApp).setDraftAsideForQueryMenu(&app);
+    app.mcp.host_menu_active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "filter");
+
+    // While `/mcp` is open, the draft stays aside.
+    Runtime(RoutingFakeApp).settleModelPickerDraft(&app);
+    try std.testing.expectEqualStrings("filter", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.query_menu_draft != null);
+
+    // `/mcp` closes outside `closeQueryMenus`; the filter goes and the draft comes back.
+    app.mcp.host_menu_active = false;
+    Runtime(RoutingFakeApp).settleModelPickerDraft(&app);
+    try expectRoutingImageDraft(&app, "[Image #1] ");
+}
+
+test "a skill picked from a typed /skills over a draft goes after the draft" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .global_fx }};
+    // A draft that does not end in a blank, as `[Image #1]/skills` keeps, gets one before the skill.
+    for ([_][]const u8{ "[Image #1] ", "[Image #1]" }) |draft| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        defer app.clearPendingImages(app.agent());
+        app.skills.items = @constCast(&skills);
+        try stageRoutingImageDraft(&app, draft);
+        try openRoutingQueryMenuOverDraft(&app, .skills);
+        try feedRoutingBytes(&app, "rev");
+
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+
+        try std.testing.expect(!app.skills.menu.active);
+        try std.testing.expectEqualStrings("[Image #1] $review ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, "[Image #1] $review ".len), app.input_runtime.edit_state.cursor);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items[0].span.raw_start);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, "[Image #1] ".len), app.input_runtime.entities.skill_tokens.items[0].raw_start);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+        try std.testing.expect(app.input_runtime.query_menu_draft == null);
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
     }
 }
 
@@ -18100,6 +18239,18 @@ const FakeSubmitApp = struct {
         return if (self.on_subagent_screen) "reviewer" else "main";
     }
 
+    /// The instance a notice on the subagent's screen points back to, and
+    /// the key that opens the agent list from the composer as it is now, as
+    /// `app_agents_runtime.homeOfScreen` gives them: ↓ while the composer is
+    /// idle, else Ctrl+X.
+    pub fn subagentHome(self: *const FakeSubmitApp, _: []u8) ?struct { name: []const u8, key: []const u8 } {
+        if (!self.on_subagent_screen) return null;
+        const idle = self.input_runtime.edit_state.input.items.len == 0 and
+            self.input_runtime.entities.pasted_blocks.items.len == 0 and
+            self.main_agent.pending_images.items.len == 0;
+        return .{ .name = "main", .key = if (idle) "\u{2193}" else "ctrl+x" };
+    }
+
     fn deinit(self: *FakeSubmitApp) void {
         if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
         self.agent().submission.pending = null;
@@ -18703,6 +18854,42 @@ test "app_input_runtime submit leaves a waiting upgrade restart alone when Enter
     try std.testing.expect(app.agent().submission.pending == null);
 }
 
+test "app_input_runtime submit leaves a waiting upgrade restart alone when the composer shows nothing to send" {
+    const alloc = std.testing.allocator;
+
+    // An image staged without a placeholder is not in the draft the composer shows, so the Enter sends
+    // nothing and the image leaves.
+    var orphan = FakeSubmitApp{ .alloc = alloc };
+    defer orphan.deinit();
+    try appendOwnedPendingImage(&orphan, 1, "/tmp/orphan.png");
+    orphan.upgrader.restart = .waiting;
+    try Runtime(FakeSubmitApp).submit(&orphan, 100);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, orphan.upgrader.restart);
+    try std.testing.expect(orphan.last_prompt == null);
+    try std.testing.expect(orphan.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 0), orphan.agent().pending_images.items.len);
+
+    // A paste of blanks expands to nothing either.
+    var blank = FakeSubmitApp{ .alloc = alloc };
+    defer blank.deinit();
+    const placeholder = "[Pasted text #3, 2 lines]";
+    try blank.input_runtime.edit_state.input.appendSlice(alloc, placeholder);
+    blank.input_runtime.edit_state.cursor = placeholder.len;
+    try blank.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 3,
+        .text = try alloc.dupe(u8, "  \n\t "),
+        .line_count = 2,
+        .span = .{ .raw_start = 0, .raw_end = placeholder.len },
+    });
+    blank.upgrader.restart = .waiting;
+    try Runtime(FakeSubmitApp).submit(&blank, 100);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.waiting, blank.upgrader.restart);
+    try std.testing.expect(blank.last_prompt == null);
+    try std.testing.expect(blank.agent().submission.pending == null);
+    try std.testing.expectEqualStrings("", blank.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), blank.input_runtime.entities.pasted_blocks.items.len);
+}
+
 test "app_input_runtime submit keeps a prompt in the composer only once the held turns were let go for the restart" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
@@ -18889,20 +19076,22 @@ test "app_input_runtime a credential command after images or in a paste keeps wa
 
 test "app_input_runtime a session command after an image is refused on a subagent's screen, and the image stays in the composer" {
     const alloc = std.testing.allocator;
-    const refused = "/clear works on main's screen. Press \u{2193} and pick main to go back.";
 
-    // Typed alone, the command does not run there, and the composer clears.
+    // Typed alone, the command does not run there, and the composer clears. The notice names the key the
+    // footer shows once the composer is idle.
     var plain = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
     defer plain.deinit();
     try plain.input_runtime.edit_state.input.appendSlice(alloc, "/clear");
     plain.input_runtime.edit_state.cursor = "/clear".len;
     try Runtime(FakeSubmitApp).submit(&plain, 100);
     try std.testing.expect(plain.last_command == null);
-    try std.testing.expectEqualStrings(refused, plain.notice_body.items);
+    try std.testing.expectEqualStrings("/clear works on main's screen. Press \u{2193} and pick main to go back.", plain.notice_body.items);
     try std.testing.expectEqualStrings("", plain.input_runtime.edit_state.input.items);
 
     // After an image, it does not run either. The command leaves the composer, and the image before it stays
-    // there with its placeholder, as it does when a command after an image runs.
+    // there with its placeholder, as it does when a command after an image runs. The composer still holds the
+    // image, so ↓ does not open the agent list and the notice names Ctrl+X.
+    const refused = "/clear works on main's screen. Press ctrl+x and pick main to go back.";
     var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
     defer app.deinit();
     const input = "[Image #1] /clear";
@@ -18951,6 +19140,8 @@ test "app_input_runtime a session command before an image is refused on a subage
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    // The composer is idle after the refusal, so the notice names ↓, the key the footer shows.
+    try std.testing.expectEqualStrings("/clear works on main's screen. Press \u{2193} and pick main to go back.", app.notice_body.items);
     // The image's placeholder left the composer, so the image is gone too.
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
@@ -19012,6 +19203,7 @@ test "app_input_runtime a pasted session command refused on a subagent's screen 
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqualStrings("/clear works on main's screen. Press \u{2193} and pick main to go back.", app.notice_body.items);
 }
 
 test "app_input_runtime a command between images keeps only the image before it" {
@@ -19092,6 +19284,53 @@ test "app_input_runtime images alone sent while a prompt waits for a sign-in are
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
     try std.testing.expectEqualStrings("[Image #1]", app.agent().submission.held.items[0].prompt);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items[0].images.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime an Enter that shows nothing to send while a prompt waits for a sign-in retries the sign-in, and drops what it holds" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().worker.hold_available = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "pending first");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+
+    // Blanks and an image staged without a placeholder: the composer shows no prompt.
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "  ");
+    app.input_runtime.edit_state.cursor = "  ".len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/orphan.png");
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expectEqual(@as(usize, 1), app.preflight_count);
+    try std.testing.expectEqual(input_submit_runtime.PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime an Enter that shows nothing to send while a prompt waits to start keeps it waiting, and drops what it holds" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().worker.hold_available = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "pending first");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    const phase = app.agent().submission.pending.?.phase;
+    try std.testing.expect(phase != .awaiting_auth);
+
+    try app.input_runtime.edit_state.input.appendSlice(alloc, " \t");
+    app.input_runtime.edit_state.cursor = " \t".len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/orphan.png");
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
+    try std.testing.expectEqual(phase, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
 
