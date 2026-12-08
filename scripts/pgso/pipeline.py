@@ -104,7 +104,7 @@ IR_OUTLINER_FLAGS = (
 # nothing reaches them (`ir_size.py dropped-outputs`). Each round marks the
 # callers of such functions `nooutline` and outlines again from the same
 # input; a function still found after this many rounds fails the build.
-IR_OUTLINER_ROUNDS = 4
+IR_OUTLINER_ROUNDS = 8
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
