@@ -161,8 +161,22 @@ const MUTANTS: Mutant[] = [
   {
     id: "widening-not-asked",
     note: "a turn that finds a widening does not ask the client about it",
-    from: `IF Widens(acc, profile) THEN Asked(Enforce(Capped(cur, ceil')))`,
+    from: `IF AskNow THEN Asked(Enforce(Capped(cur, ceil')))`,
     to: `IF FALSE THEN Asked(Enforce(Capped(cur, ceil')))`,
+    expect: "PromptEnforcesMode",
+  },
+  {
+    id: "not-now-puts-back",
+    note: "after an uncertain start a declined widening is put back, as fx did before Not now",
+    from: `[] unsure -> UNCHANGED <<profile, acc, ceil>>`,
+    to: `[] unsure -> /\\ profile' = acc\n                  /\\ UNCHANGED <<acc, ceil>>`,
+    expect: "NotNowWritesNothing",
+  },
+  {
+    id: "not-now-asks-again",
+    note: "after Not now every prompt asks again, though the file did not change",
+    from: `IF AskNow THEN Asked(Enforce(Capped(cur, ceil')))`,
+    to: `IF Widens(acc, profile) THEN Asked(Enforce(Capped(cur, ceil')))`,
     expect: "PromptEnforcesMode",
   },
   {
@@ -177,7 +191,7 @@ const MUTANTS: Mutant[] = [
 const SPEC_FILES = ["AcpPermissionModes.tla", "MCAcpPermissionModes.tla", "MCAcpPermissionModes.cfg"];
 const ACTION_PROPERTIES = new Set([
   "RejectedChangesNothing", "PromptEnforcesMode", "NarrowingCapsAtOnce", "WideningPutBack",
-  "OutsideWideningNeverRaises", "FullAccessOnlyByChoice",
+  "OutsideWideningNeverRaises", "FullAccessOnlyByChoice", "NotNowWritesNothing",
 ]);
 
 /// Checks a mutant against its target property alone, so a kill shows that

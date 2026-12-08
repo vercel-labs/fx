@@ -21,7 +21,13 @@
 (*    narrows only when it is ask, so unset to auto widens.                *)
 (*  - A process stops by SIGTERM. Its exit is clean when the disk is as    *)
 (*    it accepted, and the next start then accepts the disk. After an      *)
-(*    unclean exit the start accepts a narrowing and holds a widening.     *)
+(*    unclean exit the start accepts a narrowing and holds a widening: fx  *)
+(*    cannot tell who changed the file (`unsure`). It uses what both       *)
+(*    versions allow, the accepted mode, and asks at the next prompt; a    *)
+(*    decline is "Not now": fx writes nothing, keeps the hold, asks again  *)
+(*    in this run only when the file changes again (`declined`), and the   *)
+(*    exit stays unclean, so the next start asks again. The person's own   *)
+(*    choice of a mode ends the window.                                    *)
 (*  - An accepted change, through session/set_config_option or the older  *)
 (*    session/set_mode, switches the session, saves the mode as the        *)
 (*    profile's default, as /permissions does in the CLI, and is accepted: *)
@@ -88,8 +94,10 @@ Asked(e) ==
       [] e = "reviewed/ran" -> "asked+reviewed/ran"
       [] e = "direct/ran" -> "asked/ran"
 
-VARIABLES profile, acc, ceil, cur, saved, last
-vars == <<profile, acc, ceil, cur, saved, last>>
+VARIABLES profile, acc, ceil, cur, saved, last,
+          unsure,    \* this process's start held a widening it could not attribute
+          declined   \* the saved mode the person last answered Not now about in this process, or "none"
+vars == <<profile, acc, ceil, cur, saved, last, unsure, declined>>
 
 \* The mode the session's actions use now.
 Enforced == Capped(cur, ceil)
@@ -118,6 +126,8 @@ Init ==
     /\ cur = Eff(profile)
     /\ saved = FALSE
     /\ last = Obs("new", "none", TRUE, TRUE, SessionView(Eff(profile)), "none", profile)
+    /\ unsure = FALSE
+    /\ declined = "none"
 
 \* The person's choice lifts a cap that a narrowing set up to the chosen mode.
 Lifted(v) == IF ceil = "none" THEN "none" ELSE Wider(ceil, v)
@@ -155,10 +165,12 @@ AcceptNarrowing ==
     /\ UNCHANGED profile
 
 \* The check at the start of a turn. A widening is put to the client, which
-\* declines, so fx puts the file back as accepted.
+\* declines, so fx puts the file back as accepted. After an uncertain start
+\* the decline is Not now, and nothing is written.
 CheckAtTurn ==
     CASE profile = acc -> UNCHANGED <<profile, acc, ceil>>
       [] Narrows(acc, profile) -> AcceptNarrowing
+      [] unsure -> UNCHANGED <<profile, acc, ceil>>
       [] OTHER -> /\ profile' = acc
                   /\ UNCHANGED <<acc, ceil>>
 
@@ -177,8 +189,12 @@ CheckAtStart ==
     /\ IF Widens(acc, profile) THEN UNCHANGED acc ELSE acc' = profile
     /\ UNCHANGED profile
 
+\* A turn asks about a widening, except one the person answered Not now about
+\* in this process.
+AskNow == Widens(acc, profile) /\ ~(unsure /\ profile = declined)
+
 PromptEnforce ==
-    IF Widens(acc, profile) THEN Asked(Enforce(Capped(cur, ceil')))
+    IF AskNow THEN Asked(Enforce(Capped(cur, ceil')))
     ELSE Enforce(Capped(cur, ceil'))
 
 Prompt ==
@@ -186,6 +202,14 @@ Prompt ==
     /\ saved' = TRUE
     /\ last' = Obs("prompt", "none", TRUE, FALSE, NoView, PromptEnforce, profile')
     /\ UNCHANGED cur
+    /\ declined' = IF unsure /\ Widens(acc, profile) THEN profile ELSE declined
+    /\ unsure' = (unsure /\ profile' # acc')
+
+\* A start that holds a widening after an unclean exit cannot tell who
+\* changed the file.
+StartWindow ==
+    /\ unsure' = Widens(acc, profile)
+    /\ declined' = "none"
 
 \* A new fx acp process resumes the session.
 Resume ==
@@ -195,6 +219,7 @@ Resume ==
            /\ cur' = resumed
            /\ last' = Obs("resume", "none", TRUE, TRUE, SessionView(resumed), "none", profile)
     /\ UNCHANGED saved
+    /\ StartWindow
 
 \* A new fx acp process starts a new session. The check at its session/new
 \* finds the disk as the start left it.
@@ -204,6 +229,7 @@ Fresh ==
            /\ cur' = started
            /\ last' = Obs("fresh", "none", TRUE, TRUE, SessionView(started), "none", profile)
     /\ saved' = FALSE
+    /\ StartWindow
 
 \* session/new in the running process.
 NewSession ==
@@ -225,14 +251,26 @@ Status ==
     /\ last' = Obs("status", "none", TRUE, TRUE, StatusView(Eff(profile)), "none", profile)
     /\ UNCHANGED <<profile, acc, ceil, cur, saved>>
 
+\* The person's own choice of a mode ends the uncertain window; the other
+\* steps leave it as it is.
+Settles(v) ==
+    IF v \in Modes THEN /\ unsure' = FALSE
+                        /\ declined' = "none"
+    ELSE UNCHANGED <<unsure, declined>>
+DoSet(v) == SetConfig(v) /\ Settles(v)
+DoLegacy(v) == SetLegacy(v) /\ Settles(v)
+DoExternal(v) == External(v) /\ UNCHANGED <<unsure, declined>>
+DoNew == NewSession /\ UNCHANGED <<unsure, declined>>
+DoStatus == Status /\ UNCHANGED <<unsure, declined>>
+
 Next ==
-    \/ \E v \in Values : SetConfig(v) \/ SetLegacy(v)
-    \/ \E v \in Modes : External(v)
+    \/ \E v \in Values : DoSet(v) \/ DoLegacy(v)
+    \/ \E v \in Modes : DoExternal(v)
     \/ Prompt
     \/ Resume
     \/ Fresh
-    \/ NewSession
-    \/ Status
+    \/ DoNew
+    \/ DoStatus
 
 Spec == Init /\ [][Next]_vars
 
@@ -299,6 +337,8 @@ TypeOK ==
     /\ ceil \in Modes \cup {"none"}
     /\ cur \in Modes
     /\ saved \in BOOLEAN
+    /\ unsure \in BOOLEAN
+    /\ declined \in Modes \cup {"unset", "none"}
 
 \* A rejected change leaves the session, the profile and the guard as they were.
 RejectedChangesNothing ==
@@ -308,7 +348,7 @@ RejectedChangesNothing ==
 \* about a widening.
 PromptEnforcesMode ==
     [][last'.op = "prompt" =>
-           last'.enforce = IF Widens(acc, profile) THEN AskedTable[Enforced']
+           last'.enforce = IF AskNow THEN AskedTable[Enforced']
                            ELSE EnforceTable[Enforced']]_vars
 
 \* An outside narrowing caps the very prompt that finds it.
@@ -318,7 +358,11 @@ NarrowingCapsAtOnce ==
 
 \* A widening found at a turn is put back on disk.
 WideningPutBack ==
-    [][(last'.op = "prompt" /\ Widens(acc, profile)) => profile' = acc]_vars
+    [][(last'.op = "prompt" /\ ~unsure /\ Widens(acc, profile)) => profile' = acc]_vars
+
+\* After an uncertain start a declined widening is Not now: the file keeps it.
+NotNowWritesNothing ==
+    [][(last'.op = "prompt" /\ unsure /\ Widens(acc, profile)) => profile' = profile]_vars
 
 \* Only the person's choice raises the mode actions use: an outside widening,
 \* a new session, or a new process never does.
