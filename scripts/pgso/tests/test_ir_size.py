@@ -3547,3 +3547,224 @@ class CompressColdRodataTests(LlvmCase):
         subprocess.run([zig, "cc", str(obj), "-o", str(exe)], check=True)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         self.assertEqual(0, run.returncode, f"native rodata test failed: rc={run.returncode} stderr={run.stderr}")
+
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 tools and libLLVM are required")
+class ColdArm64SchedulingTests(LlvmCase):
+    LINUX_ARM64_TARGET = (
+        'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"\n'
+        'target triple = "aarch64-unknown-linux5.10.0-musl"\n'
+    )
+
+    def assemble_linux_arm64(self, name: str, ir: str) -> pathlib.Path:
+        source = self.root / f"{name}.ll"
+        source.write_text(self.LINUX_ARM64_TARGET + ir, encoding="utf-8")
+        output = self.root / f"{name}.bc"
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(source), "-o", str(output)], check=True)
+        return output
+
+    def test_updates_only_minsize_functions_and_preserves_hot_and_optsize(self) -> None:
+        ir = (
+            'declare void @ext_decl(i64)\n'
+            'define i64 @cold_generic(i64 %a, i64 %b) #0 {\n'
+            '  %s = add i64 %a, %b\n'
+            '  ret i64 %s\n'
+            '}\n'
+            'define i64 @cold_no_features(i64 %a) #1 {\n'
+            '  %s = add i64 %a, 1\n'
+            '  ret i64 %s\n'
+            '}\n'
+            'define i64 @cold_already_tuned(i64 %a) #2 {\n'
+            '  %s = add i64 %a, 2\n'
+            '  ret i64 %s\n'
+            '}\n'
+            'define i64 @hot_o2(i64 %a, i64 %b) #3 {\n'
+            '  %s = add i64 %a, %b\n'
+            '  ret i64 %s\n'
+            '}\n'
+            'define i64 @startup_optsize(i64 %a, i64 %b) #4 {\n'
+            '  %s = add i64 %a, %b\n'
+            '  ret i64 %s\n'
+            '}\n'
+            'attributes #0 = { cold minsize nounwind "target-cpu"="generic" "target-features"="+enable-select-opt,+neon,+use-postra-scheduler,-disable-latency-sched-heuristic" }\n'
+            'attributes #1 = { minsize nounwind }\n'
+            'attributes #2 = { minsize nounwind "target-cpu"="generic" "target-features"="+neon,-use-postra-scheduler,+disable-latency-sched-heuristic" }\n'
+            'attributes #3 = { nounwind "target-cpu"="generic" "target-features"="+enable-select-opt,+neon,+use-postra-scheduler,-disable-latency-sched-heuristic" }\n'
+            'attributes #4 = { nounwind optsize "target-cpu"="generic" "target-features"="+enable-select-opt,+neon,+use-postra-scheduler,-disable-latency-sched-heuristic" }\n'
+        )
+        source = self.assemble_linux_arm64("cold_sched_attrs", ir)
+        result, output = self.run_pass("cold-arm64-scheduling", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(
+            {
+                "pass": "cold-arm64-scheduling",
+                "minsize_functions": 3,
+                "updated_functions": 2,
+                "unchanged_minsize": 1,
+                "skipped_non_minsize": 2,
+            },
+            summary,
+        )
+
+        # Idempotent on a second run.
+        second, second_out = self.run_pass("cold-arm64-scheduling", output)
+        self.assertEqual(0, second.returncode, second.stderr)
+        self.assertEqual(
+            {
+                "pass": "cold-arm64-scheduling",
+                "minsize_functions": 3,
+                "updated_functions": 0,
+                "unchanged_minsize": 3,
+                "skipped_non_minsize": 2,
+            },
+            json.loads(second.stdout),
+        )
+
+        # Verify IR via opt -passes=verify and check exact target-features per function.
+        dis = self.cleaned_ir(second_out)
+        attrs = {}
+        for line in dis.splitlines():
+            if line.startswith("attributes #"):
+                head, body = line.split(" = {", 1)
+                attrs[head.split()[1]] = body
+        fn_attrs = {}
+        for line in dis.splitlines():
+            if line.startswith("define "):
+                name = line.split("@", 1)[1].split("(", 1)[0]
+                tail = line.rsplit(")", 1)[1].rsplit("{", 1)[0]
+                for tok in tail.split():
+                    if tok.startswith("#"):
+                        fn_attrs[name] = attrs[tok]
+                        break
+
+        self.assertIn("-use-postra-scheduler", fn_attrs["cold_generic"])
+        self.assertNotIn("+use-postra-scheduler", fn_attrs["cold_generic"])
+        self.assertIn("+disable-latency-sched-heuristic", fn_attrs["cold_generic"])
+        self.assertNotIn("-disable-latency-sched-heuristic", fn_attrs["cold_generic"])
+        self.assertIn("+enable-select-opt,+neon", fn_attrs["cold_generic"])
+
+        self.assertIn('"target-features"="-use-postra-scheduler,+disable-latency-sched-heuristic"', fn_attrs["cold_no_features"])
+        self.assertIn("-use-postra-scheduler", fn_attrs["cold_already_tuned"])
+        self.assertIn("+disable-latency-sched-heuristic", fn_attrs["cold_already_tuned"])
+        self.assertEqual(1, fn_attrs["cold_already_tuned"].count("use-postra-scheduler"))
+
+        for untouched in ("hot_o2", "startup_optsize"):
+            self.assertIn("+use-postra-scheduler", fn_attrs[untouched])
+            self.assertIn("-disable-latency-sched-heuristic", fn_attrs[untouched])
+
+    def test_hot_and_optsize_machine_code_is_byte_identical_and_cold_outlines_more(self) -> None:
+        # Three cold minsize functions share an identical multi-load/store sequence
+        # interleaved with independent arithmetic that generic post-RA scheduling
+        # reorders differently per caller. Hot and optsize functions must compile
+        # to byte-identical machine code.
+        ir = (
+            'define i64 @hot_o2(ptr %p, i64 %a, i64 %b) #1 {\n'
+            '  %x = load i64, ptr %p, align 8\n'
+            '  %q = getelementptr inbounds i64, ptr %p, i64 1\n'
+            '  %y = load i64, ptr %q, align 8\n'
+            '  %m1 = mul i64 %x, %a\n'
+            '  %m2 = mul i64 %y, %b\n'
+            '  %r = add i64 %m1, %m2\n'
+            '  store i64 %r, ptr %p, align 8\n'
+            '  ret i64 %r\n'
+            '}\n'
+            'define i64 @startup_optsize(ptr %p, i64 %a, i64 %b) #2 {\n'
+            '  %x = load i64, ptr %p, align 8\n'
+            '  %q = getelementptr inbounds i64, ptr %p, i64 1\n'
+            '  %y = load i64, ptr %q, align 8\n'
+            '  %m1 = mul i64 %x, %a\n'
+            '  %m2 = mul i64 %y, %b\n'
+            '  %r = add i64 %m1, %m2\n'
+            '  store i64 %r, ptr %p, align 8\n'
+            '  ret i64 %r\n'
+            '}\n'
+            'declare void @sink(i64, i64, i64, i64)\n'
+            'define void @cold_a(ptr %p, i64 %k) #0 {\n'
+            '  %v0 = load i64, ptr %p, align 8\n'
+            '  %p1 = getelementptr inbounds i64, ptr %p, i64 1\n'
+            '  %v1 = load i64, ptr %p1, align 8\n'
+            '  %p2 = getelementptr inbounds i64, ptr %p, i64 2\n'
+            '  %v2 = load i64, ptr %p2, align 8\n'
+            '  %p3 = getelementptr inbounds i64, ptr %p, i64 3\n'
+            '  %v3 = load i64, ptr %p3, align 8\n'
+            '  %a0 = add i64 %v0, 11\n'
+            '  %a1 = add i64 %v1, 22\n'
+            '  %a2 = add i64 %v2, 33\n'
+            '  %a3 = add i64 %v3, 44\n'
+            '  %t = add i64 %a0, %k\n'
+            '  call void @sink(i64 %t, i64 %a1, i64 %a2, i64 %a3)\n'
+            '  ret void\n'
+            '}\n'
+            'define void @cold_b(ptr %p, i64 %k) #0 {\n'
+            '  %v0 = load i64, ptr %p, align 8\n'
+            '  %p1 = getelementptr inbounds i64, ptr %p, i64 1\n'
+            '  %v1 = load i64, ptr %p1, align 8\n'
+            '  %p2 = getelementptr inbounds i64, ptr %p, i64 2\n'
+            '  %v2 = load i64, ptr %p2, align 8\n'
+            '  %p3 = getelementptr inbounds i64, ptr %p, i64 3\n'
+            '  %v3 = load i64, ptr %p3, align 8\n'
+            '  %a0 = add i64 %v0, 11\n'
+            '  %a1 = add i64 %v1, 22\n'
+            '  %a2 = add i64 %v2, 33\n'
+            '  %a3 = add i64 %v3, 44\n'
+            '  %t = sub i64 %a0, %k\n'
+            '  call void @sink(i64 %t, i64 %a1, i64 %a2, i64 %a3)\n'
+            '  ret void\n'
+            '}\n'
+            'attributes #0 = { cold minsize nounwind "frame-pointer"="none" "target-cpu"="generic" "target-features"="+enable-select-opt,+neon,+use-postra-scheduler,-disable-latency-sched-heuristic" }\n'
+            'attributes #1 = { nounwind "frame-pointer"="none" "target-cpu"="generic" "target-features"="+enable-select-opt,+neon,+use-postra-scheduler,-disable-latency-sched-heuristic" }\n'
+            'attributes #2 = { nounwind optsize "frame-pointer"="none" "target-cpu"="generic" "target-features"="+enable-select-opt,+neon,+use-postra-scheduler,-disable-latency-sched-heuristic" }\n'
+        )
+        source = self.assemble_linux_arm64("cold_sched_mc", ir)
+        result, output = self.run_pass("cold-arm64-scheduling", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        def compile_sections(bc: pathlib.Path, stem: str) -> dict[str, bytes]:
+            obj = self.root / f"{stem}.o"
+            subprocess.run(
+                [
+                    str(LLVM_BIN / "llc"),
+                    "-filetype=obj",
+                    "-O=2",
+                    "-machine-outliner-reruns=1",
+                    "-homogeneous-prolog-epilog",
+                    "-function-sections",
+                    "-data-sections",
+                    "--addrsig",
+                    str(bc),
+                    "-o",
+                    str(obj),
+                ],
+                check=True,
+            )
+            raw = obj.read_bytes()
+            sec_out = subprocess.check_output([str(LLVM_BIN / "llvm-readelf"), "-S", "-W", str(obj)], text=True)
+            sections: dict[str, bytes] = {}
+            for line in sec_out.splitlines():
+                fields = line.split()
+                if len(fields) >= 7 and fields[0].startswith("[") and "PROGBITS" in fields:
+                    pb = fields.index("PROGBITS")
+                    name = fields[pb - 1]
+                    off = int(fields[pb + 2], 16)
+                    sz = int(fields[pb + 3], 16)
+                    if name.startswith(".text."):
+                        sections[name] = raw[off : off + sz]
+            return sections
+
+        before = compile_sections(source, "before")
+        after = compile_sections(output, "after")
+        self.assertEqual(before[".text.hot_o2"], after[".text.hot_o2"])
+        self.assertEqual(before[".text.startup_optsize"], after[".text.startup_optsize"])
+
+    def test_rejects_unrelated_options(self) -> None:
+        source = self.assemble_linux_arm64("cold_sched_err", "define void @f() minsize { ret void }\n")
+        output = self.root / "out.bc"
+        res = subprocess.run(
+            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "cold-arm64-scheduling", "--min-bytes", "16", str(source), str(output)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(0, res.returncode)
+        self.assertIn("--min-bytes goes only with cold-memops", res.stderr)

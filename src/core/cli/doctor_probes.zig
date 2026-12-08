@@ -24,6 +24,7 @@
 //! exit, which follows the report.
 const std = @import("std");
 const builtin = @import("builtin");
+const doctor_areas = @import("doctor_areas.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -730,22 +731,22 @@ pub fn catalogChecks(
     const label = providerLabel(provider);
     const login = doctor_runtime.loginCommand(provider);
     if (probe.start_error) |err| {
-        try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "fx could not start the check of {s} ({s})", .{ label, @errorName(err) }), "run fx doctor again");
+        try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "fx could not start the check of {s} ({s})", .{ label, @errorName(err) }), doctor_areas.Area.again(.auth));
         return;
     }
     if (!probe.in_time) {
-        try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "could not reach {s} in {d} s", .{ label, seconds(deadline_ms) }), "check the network connection, then run fx doctor again");
+        try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "could not reach {s} in {d} s", .{ label, seconds(deadline_ms) }), "check the network connection, then " ++ doctor_areas.Area.again(.auth));
         return;
     }
     switch (probe.outcome) {
         .failed => |category| switch (category) {
             .authentication => try appendStaticFix(checks, alloc, .auth, .fail, try fmt_rt.allocPrint(alloc, "{s} refused the credential", .{label}), login),
-            .rate_limited => try appendStaticFix(checks, alloc, .provider, .warn, try fmt_rt.allocPrint(alloc, "{s} rate-limited the check, so the credential is not confirmed", .{label}), "run fx doctor again in a minute"),
-            .malformed_response => try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "{s} sent a model list fx cannot read", .{label}), "run fx doctor again later"),
-            .resource_exhausted => try appendStaticFix(checks, alloc, .provider, .fail, try alloc.dupe(u8, "fx ran out of memory reading the model list"), "close other programs, then run fx doctor again"),
+            .rate_limited => try appendStaticFix(checks, alloc, .provider, .warn, try fmt_rt.allocPrint(alloc, "{s} rate-limited the check, so the credential is not confirmed", .{label}), doctor_areas.Area.again(.auth) ++ " in a minute"),
+            .malformed_response => try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "{s} sent a model list fx cannot read", .{label}), doctor_areas.Area.again(.auth) ++ " later"),
+            .resource_exhausted => try appendStaticFix(checks, alloc, .provider, .fail, try alloc.dupe(u8, "fx ran out of memory reading the model list"), "close other programs, then " ++ doctor_areas.Area.again(.auth)),
             // The provider answered, but with an error status.
-            .gateway_unavailable, .http_status => try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "{s} answered the check with an error", .{label}), "run fx doctor again later"),
-            .cancellation, .transport, .runtime => try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "could not reach {s}", .{label}), "check the network connection, then run fx doctor again"),
+            .gateway_unavailable, .http_status => try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "{s} answered the check with an error", .{label}), doctor_areas.Area.again(.auth) ++ " later"),
+            .cancellation, .transport, .runtime => try appendStaticFix(checks, alloc, .provider, .fail, try fmt_rt.allocPrint(alloc, "could not reach {s}", .{label}), "check the network connection, then " ++ doctor_areas.Area.again(.auth)),
         },
         .loaded => |loaded| {
             if (loaded.refused_key) {
@@ -895,7 +896,9 @@ fn wordFailure(checks: *std.ArrayList(Check), alloc: Allocator, name: []const u8
 pub fn serverStatusChecks(checks: *std.ArrayList(Check), alloc: Allocator, statuses: []const mcp_runtime.Status) !void {
     for (statuses) |s| {
         const status, const detail = (try statusLine(alloc, s)) orelse continue;
-        const fix = statusFix(alloc, s) catch |err| {
+        // A server the person turned off or rejected is their choice, not a
+        // problem, so its line has no fix.
+        const fix = if (status == .ok) null else statusFix(alloc, s) catch |err| {
             alloc.free(detail);
             return err;
         };
@@ -904,7 +907,8 @@ pub fn serverStatusChecks(checks: *std.ArrayList(Check), alloc: Allocator, statu
 }
 
 /// The status and detail of a server that gets no child, or null when it
-/// gets one or needs no line. The caller owns the detail.
+/// gets one, so that each configured server gets one line. The caller owns
+/// the detail.
 fn statusLine(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error!?struct { CheckStatus, []u8 } {
     return switch (s.state) {
         .idle => if (readsAsOption(s.name)) .{ .warn, try fmt_rt.allocPrint(alloc, "{s} was not checked: fx mcp show reads a name that starts with \"-\" as an option", .{s.name}) } else null,
@@ -912,7 +916,9 @@ fn statusLine(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error!?struct {
         .missing_env, .invalid_env => .{ .fail, try fmt_rt.allocPrint(alloc, "{s} needs {s}", .{ s.name, s.missing orelse "an environment variable" }) },
         .unsupported => .{ .warn, try fmt_rt.allocPrint(alloc, "{s} uses a transport fx does not support", .{s.name}) },
         .failed => .{ .fail, try fmt_rt.allocPrint(alloc, "{s} failed: {s}", .{ s.name, s.last_error orelse "no detail" }) },
-        .connecting, .ready, .retrying, .rejected, .disabled => null,
+        .disabled => .{ .ok, try fmt_rt.allocPrint(alloc, "{s} is turned off, so fx does not start it", .{s.name}) },
+        .rejected => .{ .ok, try fmt_rt.allocPrint(alloc, "{s} was rejected, so fx does not start it", .{s.name}) },
+        .connecting, .ready, .retrying => null,
     };
 }
 
@@ -931,7 +937,7 @@ fn statusFix(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
         .missing_env, .invalid_env => {
             const variable = if (s.missing) |name| try command_lex.quoteWord(alloc, name) else try alloc.dupe(u8, "the variable");
             defer alloc.free(variable);
-            return fmt_rt.allocPrint(alloc, "set {s}, then run fx doctor again", .{variable});
+            return fmt_rt.allocPrint(alloc, "set {s}, then " ++ doctor_areas.Area.again(.mcp), .{variable});
         },
         .unsupported => {
             const quoted = try command_lex.quoteWord(alloc, s.name);
@@ -1382,8 +1388,8 @@ test "every fix line passes a name from a config file to a shell as one word" {
         "fx mcp approve 'x; touch /tmp/p #'",
         "give 'it'\\''s' a stdio command or an HTTP URL, or run fx mcp remove 'it'\\''s'",
         "fx mcp show '$(id)'",
-        "set 'A`id`', then run fx doctor again",
-        "set the variable, then run fx doctor again",
+        "set 'A`id`', then run fx doctor mcp again",
+        "set the variable, then run fx doctor mcp again",
         "fx mcp login 'a b'",
         "fx mcp show '`id`'",
     };

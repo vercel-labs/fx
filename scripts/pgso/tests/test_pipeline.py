@@ -690,6 +690,50 @@ print('{}')""",
         compiles = [line for line in actions.read_text().splitlines() if line.startswith("zig build-exe ")]
         self.assertEqual(2, len(compiles))
 
+    def test_the_kept_unoptimized_bitcode_copies_name_their_side(self) -> None:
+        # The deep review of #4931, FOLLOW-UP 2: both copies of the kept
+        # module used shutil.copyfile, which raised raw.
+        import re
+
+        from scripts.pgso.tests.test_unreadable_paths import full_disk, mode_holds, refused_open
+
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=self.write_unreproducible_zig(self.root / "emit-kept"),
+            ir_size=self.write_passthrough_ir_size(),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+        kept_folder = self.paths.ir_cache / "pgso-unoptimized"
+
+        def staged_kept(path: pathlib.Path) -> bool:
+            return path.parent == kept_folder and path.name.endswith(".bc.staged")
+
+        with self.subTest(case="keep the module"):
+            with full_disk(staged_kept), self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths)
+            self.assertRegex(
+                str(raised.exception),
+                rf"^could not write kept unoptimized bitcode: {re.escape(str(kept_folder))}/[0-9a-f]{{64}}\.bc\.staged: No space left on device$",
+            )
+            self.assertEqual([], list(kept_folder.iterdir()))
+        digest = emit_bitcode(toolchain, self.spec, self.paths)
+        (kept,) = kept_folder.iterdir()
+        message = f"could not read kept unoptimized bitcode: {kept}: Permission denied"
+        with self.subTest(case="use the kept module"):
+            with refused_open(kept), self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+            self.assertEqual(message, str(raised.exception))
+        kept.chmod(0)
+        try:
+            if mode_holds(lambda: kept.open("rb").close()):
+                with self.subTest(case="a real mode 000 kept module"):
+                    with self.assertRaises(PgsoError) as raised:
+                        emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            kept.chmod(0o644)
+        self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
+
     def test_unoptimized_bitcode_argv_reruns_the_one_printed_compile(self) -> None:
         bitcode = pathlib.Path("/tmp/out/fx.bc")
         output = (
@@ -1675,6 +1719,24 @@ print('{{}}')""",
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
+        # The deep review of #4931, FOLLOW-UP 2: the copy of the profile
+        # before the exemption used shutil.copy2, which raised raw. A copy
+        # that fails names its side and leaves the merged profile as it was.
+        from scripts.pgso.tests.test_unreadable_paths import full_disk
+
+        original = self.paths.profiles / "merged-before-startup-exemption.profdata"
+        merged = self.paths.merged_profile.read_bytes()
+        with full_disk(original), self.assertRaises(PgsoError) as raised:
+            exempt_cold_startup_functions(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                ("direct-help", "direct-version"),
+                benchmark_profiles=(benchmark_profile,),
+            )
+        self.assertEqual(f"could not write profile before startup exemption: {original}: No space left on device", str(raised.exception))
+        self.assertFalse(original.exists())
+        self.assertEqual(merged, self.paths.merged_profile.read_bytes())
 
     def test_apply_profile_marks_exempt_startup_functions_optsize_and_leaves_macos_unchanged(self) -> None:
         actions = self.root / "optsize-actions.log"
@@ -2013,6 +2075,38 @@ print('{{"pass": "merge-similar-cold"}}')""",
             )
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
+
+    def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        cases = (
+            ("aarch64-linux", linux.ARM64, "fx", True),
+            ("aarch64-linux", linux.ARM64, "unit_tests", True),
+            ("aarch64-linux", linux.ARM64, "ui_activity", False),
+            ("x86_64-linux", linux.X86_64, "fx", False),
+            ("aarch64-macos", macos, "fx", False),
+        )
+        for target, plat, selector, expected in cases:
+            with self.subTest(target=target, selector=selector):
+                actions = self.root / f"sched-actions-{target}-{selector}"
+                paths = PipelinePaths.create(self.root / f"sched-{target}-{selector}", selector=selector)
+                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                toolchain = dataclasses.replace(
+                    self.profile_use_toolchain(actions),
+                    target=target,
+                    platform=plat,
+                )
+                rewrite_sparse_constants(toolchain, paths)
+                lines = actions.read_text().splitlines()
+                ran = any("cold-arm64-scheduling " in line for line in lines)
+                self.assertEqual(expected, ran, lines)
+                self.assertEqual(expected, (paths.logs / "cold-arm64-scheduling.json").is_file())
+                self.assertFalse(
+                    paths.profile_use_bitcode.with_name(
+                        paths.profile_use_bitcode.name + ".cold-sched"
+                    ).exists()
+                )
 
     def test_no_merge_functions_collects_benchmark_and_startup_profiles_and_forwards_flag(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions

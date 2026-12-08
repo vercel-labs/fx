@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import fnmatch
 import json
 import os
 import pathlib
@@ -15,16 +16,17 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_executable, path_error, present, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
+from scripts.zig_imports import display
+from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
     ("help",),
     ("--version",),
     ("status", "--json"),
-    ("doctor", "--json"),
+    ("doctor", "--all", "--json"),
     ("sessions", "--json"),
 )
 MAX_PROFILE_RUNS = 100
@@ -161,7 +163,12 @@ def _resolve_cwd(repo_root: pathlib.Path, cwd: str) -> pathlib.Path:
         resolved.relative_to(repo_root)
     except ValueError as error:
         raise PgsoError(f"scenario cwd escapes repository: {cwd}") from error
-    if not resolved.is_dir():
+    try:
+        found = checked_is_dir(resolved)
+    except OSError as error:
+        # A folder that is there and cannot be checked is not a missing one.
+        raise PgsoError(f"could not read scenario cwd: {path_error(resolved, error)}") from error
+    if not found:
         raise PgsoError(f"scenario cwd does not exist: {cwd}")
     return resolved
 
@@ -266,7 +273,11 @@ def _parse_scenario(
         if argv != expected_argv:
             raise PgsoError(f"scenario {name} test command mismatch")
         expected_test = repo_root / "tests" / "e2e" / test_file
-        if not expected_test.is_file():
+        try:
+            found = checked_is_file(expected_test)
+        except OSError as error:
+            raise PgsoError(f"could not read E2E test file: {path_error(expected_test, error)}") from error
+        if not found:
             raise PgsoError(f"test file does not exist: {test_file}")
     if profile_runs != 1 and (
         argv[0] != "{binary}"
@@ -303,6 +314,20 @@ def _parse_scenario(
     )
 
 
+def _e2e_test_files(folder: pathlib.Path) -> set[str]:
+    """The names of the `*.test.ts` entries directly in `folder`, as
+    `folder.glob("*.test.ts")` gives them: case and all, hidden names too,
+    and any kind of entry, a link or a folder. Path.glob gives no names for a
+    folder it cannot list, so a locked tests/e2e read as one with no test
+    files; this raises that folder's OSError. A folder that is not there
+    holds no test files, as before."""
+    try:
+        with os.scandir(folder) as entries:
+            return {entry.name for entry in entries if fnmatch.fnmatchcase(entry.name, "*.test.ts")}
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+
+
 def load_corpus(
     path: pathlib.Path,
     *,
@@ -310,9 +335,9 @@ def load_corpus(
 ) -> Corpus:
     path = path.resolve()
     try:
-        # is_file() is inside: before Python 3.14 it raises PermissionError
-        # for a file in a folder without search permission.
-        if not path.is_file():
+        # A manifest in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(path):
             raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -364,10 +389,11 @@ def load_corpus(
             + ", ".join(sorted(duplicated_exclusions))
         )
 
-    discovered_test_files = {
-        test_file.name
-        for test_file in (root / "tests" / "e2e").glob("*.test.ts")
-    }
+    e2e = root / "tests" / "e2e"
+    try:
+        discovered_test_files = _e2e_test_files(e2e)
+    except OSError as error:
+        raise PgsoError(f"could not read E2E test folder: {path_error(e2e, error)}") from error
     classified_test_files = set(test_files) | set(exclusions)
     unclassified = sorted(discovered_test_files - classified_test_files)
     if unclassified:
@@ -410,11 +436,22 @@ def _installed_training_binary(
     corpus: Corpus,
     binary: pathlib.Path,
 ) -> Iterator[pathlib.Path]:
-    if not binary.is_file() or binary.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(binary) or binary.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read training binary: {path_error(binary, error)}") from error
+    if missing:
         raise PgsoError(f"training binary is missing or empty: {binary}")
     canonical = corpus.repo_root / "zig-out" / "bin" / "fx"
-    canonical.parent.mkdir(parents=True, exist_ok=True)
-    if canonical.is_symlink():
+    try:
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not prepare canonical training binary folder: {path_error(canonical.parent, error)}") from error
+    try:
+        linked = canonical.is_symlink()
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if linked:
         raise PgsoError(f"canonical training binary cannot be a symlink: {canonical}")
     if binary.resolve() == canonical.resolve():
         yield canonical
@@ -422,15 +459,43 @@ def _installed_training_binary(
 
     backup: pathlib.Path | None = None
     original_hash: str | None = None
-    if canonical.exists():
-        if not canonical.is_file():
+    try:
+        installed = present(canonical)
+        if installed and not checked_is_file(canonical):
             raise PgsoError(f"canonical training binary is not a file: {canonical}")
-        original_hash = sha256_file(canonical)
+        if installed:
+            original_hash = sha256_file(canonical)
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if installed:
         backup = canonical.with_name(
             f".{canonical.name}.pgso-backup-{uuid.uuid4().hex}"
         )
-        os.replace(canonical, backup)
+        try:
+            os.replace(canonical, backup)
+        except OSError as error:
+            raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
 
+    try:
+        _install_training_binary(binary, canonical)
+        yield canonical
+    except BaseException as error:
+        # The first error stays the one raised; a failed restore is noted on
+        # it. Only a GeneratorExit, from close() or garbage collection,
+        # gives way: close() drops it, and its note with it.
+        try:
+            _restore_canonical_binary(canonical, backup, original_hash)
+        except PgsoError as restore_error:
+            if isinstance(error, GeneratorExit):
+                raise
+            error.add_note(str(restore_error))
+        raise
+    _restore_canonical_binary(canonical, backup, original_hash)
+
+
+def _install_training_binary(binary: pathlib.Path, canonical: pathlib.Path) -> None:
+    """Copies `binary` to `canonical` through a temporary file beside it, and
+    checks that the two hashes match."""
     try:
         with tempfile.NamedTemporaryFile(
             dir=canonical.parent,
@@ -439,21 +504,66 @@ def _installed_training_binary(
             delete=False,
         ) as temporary_file:
             temporary = pathlib.Path(temporary_file.name)
+    except OSError as error:
+        raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
+    try:
+        copy_executable(binary, temporary, "training binary", "canonical training binary")
         try:
-            shutil.copy2(binary, temporary)
             os.replace(temporary, canonical)
-        finally:
+        except OSError as error:
+            raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
+    except BaseException as error:
+        # The first error stays the one raised; a copy left behind is noted on it.
+        try:
             temporary.unlink(missing_ok=True)
-        if sha256_file(canonical) != sha256_file(binary):
-            raise PgsoError("canonical training binary hash mismatch after installation")
-        yield canonical
-    finally:
-        if canonical.is_file() or canonical.is_symlink():
-            canonical.unlink(missing_ok=True)
-        if backup is not None:
-            os.replace(backup, canonical)
-            if original_hash is None or sha256_file(canonical) != original_hash:
-                raise PgsoError("canonical training binary hash mismatch after restoration")
+        except OSError:
+            error.add_note(f"the temporary copy {display(str(temporary))} could not be removed")
+        raise
+    try:
+        # The move took the temporary file; this checks that nothing is left.
+        temporary.unlink(missing_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
+    try:
+        installed_hash = sha256_file(canonical)
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    try:
+        binary_hash = sha256_file(binary)
+    except OSError as error:
+        raise PgsoError(f"could not read training binary: {path_error(binary, error)}") from error
+    if installed_hash != binary_hash:
+        raise PgsoError("canonical training binary hash mismatch after installation")
+
+
+def _restore_canonical_binary(
+    canonical: pathlib.Path,
+    backup: pathlib.Path | None,
+    original_hash: str | None,
+) -> None:
+    """Takes the training binary out of `canonical`. When a binary was there
+    before, `backup` holds it and it goes back, which also replaces the
+    training binary."""
+    if backup is None:
+        try:
+            if checked_is_file(canonical) or canonical.is_symlink():
+                canonical.unlink(missing_ok=True)
+        except OSError as error:
+            raise PgsoError(f"could not remove training binary: {path_error(canonical, error)}") from error
+        return
+    try:
+        os.replace(backup, canonical)
+    except OSError as error:
+        raise PgsoError(
+            f"could not restore canonical training binary: {path_error(canonical, error)}; "
+            f"the old binary is at {display(str(backup))}"
+        ) from error
+    try:
+        restored_hash = sha256_file(canonical)
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if restored_hash != original_hash:
+        raise PgsoError("canonical training binary hash mismatch after restoration")
 
 
 def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
@@ -539,23 +649,41 @@ def _prepare_runtime_home(
     *,
     allow_keychain: bool,
 ) -> None:
-    runtime_home.mkdir(parents=True, exist_ok=True)
+    def unprepared(error: OSError) -> PgsoError:
+        return PgsoError(f"could not prepare runtime home: {path_error(runtime_home, error)}")
+
     tmux_config = runtime_home / ".tmux.conf"
-    if tmux_config.is_symlink():
+    try:
+        runtime_home.mkdir(parents=True, exist_ok=True)
+        linked = tmux_config.is_symlink()
+    except OSError as error:
+        raise unprepared(error) from error
+    if linked:
         raise PgsoError(f"isolated tmux config cannot be a symlink: {tmux_config}")
-    tmux_config.write_text(
-        "set-option -g history-limit 100000\n",
-        encoding="utf-8",
-    )
+    try:
+        tmux_config.write_text(
+            "set-option -g history-limit 100000\n",
+            encoding="utf-8",
+        )
+    except OSError as error:
+        raise unprepared(error) from error
     # Only macOS has a Keychain; on Linux fx keeps keys in its profile file.
     if allow_keychain and sys.platform == "darwin":
         source = pathlib.Path.home() / "Library" / "Keychains"
-        if not source.is_dir():
+        try:
+            found = checked_is_dir(source)
+        except OSError as error:
+            raise PgsoError(f"could not read host Keychains directory: {path_error(source, error)}") from error
+        if not found:
             raise PgsoError(f"host Keychains directory does not exist: {source}")
+        # Each run prepares a scenario's home once, and a retry removes it
+        # first, so a Library that is already there is an error too.
         library = runtime_home / "Library"
-        library.mkdir()
-        destination = library / "Keychains"
-        destination.symlink_to(source, target_is_directory=True)
+        try:
+            library.mkdir()
+            (library / "Keychains").symlink_to(source, target_is_directory=True)
+        except OSError as error:
+            raise unprepared(error) from error
 
 
 def _result(
@@ -923,8 +1051,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (PgsoError, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
-        # way: one escaped line, not a traceback.
-        show(sys.stderr, f"PGSO corpus failed: {entry_text(str(error))}\n")
+        # way: one escaped entry, not a traceback.
+        show(sys.stderr, f"PGSO corpus failed: {entry_text(error_with_notes(error))}\n")
         return 1
     return 0
 

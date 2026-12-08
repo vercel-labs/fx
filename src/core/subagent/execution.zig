@@ -345,6 +345,12 @@ pub const TurnContext = struct {
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
     live_metrics: ?*live_metrics.LiveMetrics = null,
+    /// The flag that a stop, a cancel, or a close of this turn's work sets,
+    /// never a shutdown. No turn's start clears it, as each clears the
+    /// worker's own. The child's log keeps the cancel by it (D108). Borrowed
+    /// from the work's slot, which outlives the turn and the child's session;
+    /// null where no slot owns the turn.
+    durable_cancel: ?*const std.atomic.Value(bool) = null,
     /// This child's event queue, which only the main loop drains.
     /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
@@ -608,11 +614,10 @@ pub const TurnContext = struct {
                 const child_id = self.turn.child_id orelse return;
                 const context = self.turn.approval_note_context orelse return;
                 if (!note(context, child_id, self.turn.child_name orelse child_id, request.label)) {
-                    // Not `resolve` here: this observer runs under the worker's
-                    // mutex, which resolving takes again, so it would deadlock.
-                    // Withdrawing and failing clears the worker's request before
-                    // it waits, and `requestChildPermission` answers it with the
-                    // refusal the subagent reads.
+                    // Not `resolve` here: withdrawing and failing clears the
+                    // worker's request before it waits, and
+                    // `requestChildPermission` answers it with the refusal the
+                    // subagent reads.
                     self.note_failed = true;
                     if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;

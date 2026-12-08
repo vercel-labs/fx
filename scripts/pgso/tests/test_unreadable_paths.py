@@ -8,6 +8,7 @@ sandbox user can read every file."""
 from __future__ import annotations
 
 import contextlib
+import json
 import pathlib
 import tempfile
 import unittest
@@ -31,6 +32,123 @@ def denied(method: str, target: pathlib.Path) -> Iterator[None]:
         return real(path, *args, **kwargs)
 
     with mock.patch.object(pathlib.Path, method, fake):
+        yield
+
+
+def is_target(path, target) -> bool:
+    """Whether `path`, as open() got it, is `target`: a path, or a test of a
+    path for a file whose name is not known before, such as a temporary one."""
+    import os
+
+    if not isinstance(path, (str, os.PathLike)):
+        return False
+    return target(pathlib.Path(path)) if callable(target) else pathlib.Path(path) == target
+
+
+def failing_io(target, method: str, number: int, reason: str) -> contextlib.AbstractContextManager:
+    """The file that model.copy_file opens at `target` (see is_target) raises
+    OSError(number) from its `method` (read, write or close), as a disk or a
+    full disk does."""
+    import builtins
+
+    from scripts.pgso import model
+
+    real_open = builtins.open
+
+    class Failing:
+        def __init__(self, file):
+            self._file = file
+
+        def __getattr__(self, name):
+            if name == method:
+                def fail(*args, **kwargs):
+                    if method == "close":
+                        self._file.close()
+                    raise OSError(number, reason)
+
+                return fail
+            return getattr(self._file, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            # As IOBase.__exit__: a close that fails is seen here too.
+            self.close()
+            return False
+
+    def fake(path, *args, **kwargs):
+        file = real_open(path, *args, **kwargs)
+        return Failing(file) if is_target(path, target) else file
+
+    return mock.patch.object(model, "open", fake, create=True)
+
+
+def full_disk(target) -> contextlib.AbstractContextManager:
+    """A write to the copy at `target` (see is_target) fails as on a full
+    disk (ENOSPC)."""
+    return failing_io(target, "write", 28, "No space left on device")
+
+
+def refused_open(target) -> contextlib.AbstractContextManager:
+    """model.copy_file cannot open `target` (see is_target): PermissionError,
+    as for mode 000."""
+    import builtins
+
+    from scripts.pgso import model
+
+    real_open = builtins.open
+
+    def fake(path, *args, **kwargs):
+        if is_target(path, target):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, *args, **kwargs)
+
+    return mock.patch.object(model, "open", fake, create=True)
+
+
+def mode_holds(attempt) -> bool:
+    """Whether a permission mode the test set refuses `attempt`. A user that
+    reads any file, such as root or the Linux sandbox's user with its read
+    capability, gets through, and os.access() does not tell (it checks the
+    real user)."""
+    try:
+        attempt()
+    except PermissionError:
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def unsearchable_on_3_14(target: pathlib.Path) -> Iterator[None]:
+    """What Python 3.14 shows for `target` in a folder without search
+    permission: is_file(), is_dir(), exists() and os.access() say False, as if
+    nothing were there, while stat() and listing it raise PermissionError."""
+    import os
+
+    def raising(real):
+        def fake(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+                raise PermissionError(13, "Permission denied", str(target))
+            return real(path, *args, **kwargs)
+
+        return fake
+
+    def false(real):
+        def fake(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+                return False
+            return real(path, *args, **kwargs)
+
+        return fake
+
+    with contextlib.ExitStack() as patches:
+        for method in ("stat", "iterdir"):
+            patches.enter_context(mock.patch.object(pathlib.Path, method, raising(getattr(pathlib.Path, method))))
+        for method in ("is_file", "is_dir", "exists"):
+            patches.enter_context(mock.patch.object(pathlib.Path, method, false(getattr(pathlib.Path, method))))
+        patches.enter_context(mock.patch.object(os, "scandir", raising(os.scandir)))
+        patches.enter_context(mock.patch.object(os, "access", false(os.access)))
         yield
 
 
@@ -60,11 +178,18 @@ class UnreadablePathTests(unittest.TestCase):
     def test_an_output_directory_that_cannot_be_listed(self) -> None:
         output = self.root / "out"
         output.mkdir()
-        for method in ("exists", "is_dir", "iterdir"):
+        for method in ("stat", "is_dir", "iterdir"):
             with self.subTest(method=method), denied(method, output), self.assertRaises(PgsoError) as caught:
                 pgso_main.ensure_fresh_output(output)
             self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
             self.assert_named_error(caught.exception, output)
+        # The deep review of #4879: on Python 3.14 exists() is False for a new
+        # output path in a folder without search permission, so it passed.
+        fresh = self.root / "locked" / "out"
+        with unsearchable_on_3_14(fresh), self.assertRaises(PgsoError) as caught:
+            pgso_main.ensure_fresh_output(fresh)
+        self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
+        self.assertEqual(self.root / "missing-out", pgso_main.ensure_fresh_output(self.root / "missing-out"))
 
     def test_a_report_manifest_that_cannot_be_checked(self) -> None:
         manifest = self.root / "manifest.json"
@@ -201,6 +326,1646 @@ class UnreadablePathTests(unittest.TestCase):
             sorted(distributed._artifact_document_paths(self.root)),
         )
 
+    # The gates of #4820 and #4825: the checks before them still said a path
+    # was missing when it was there but could not be read, named the wrong
+    # reason, or skipped a folder without a word.
+
+    def assert_could_not_read(self, raised: BaseException, prefix: str, path: pathlib.Path) -> None:
+        self.assertTrue(str(raised).startswith(prefix), str(raised))
+        self.assert_named_error(raised, path)
+
+    def test_the_path_check_tells_a_missing_path_from_one_it_cannot_read(self) -> None:
+        from scripts.pgso import model
+
+        listed = self.root / "functions.txt"
+        listed.write_text("main\n", encoding="utf-8")
+        for path in (self.root / "missing", listed / "child", self.root / "a\0b"):
+            with self.subTest(path=path):
+                self.assertFalse(model.present(path))
+                self.assertFalse(model.checked_is_file(path))
+                self.assertFalse(model.checked_is_dir(path))
+        self.assertTrue(model.checked_is_file(listed))
+        self.assertFalse(model.checked_is_dir(listed))
+        self.assertTrue(model.checked_is_dir(self.root))
+        self.assertFalse(model.checked_is_file(self.root))
+        for check in (model.present, model.checked_is_file, model.checked_is_dir):
+            with self.subTest(check=check.__name__), unsearchable_on_3_14(listed), self.assertRaises(PermissionError):
+                check(listed)
+
+    def test_guarded_checks_on_python_3_14_say_they_could_not_read(self) -> None:
+        from scripts.pgso import linux, model
+
+        def write(name: str, data: bytes = b"data") -> pathlib.Path:
+            path = self.root / name
+            path.write_bytes(data)
+            return path
+
+        pipeline_paths = pipeline.PipelinePaths.create(self.root / "pipeline")
+        pipeline_paths.bitcode.write_bytes(b"BC\xc0\xdebitcode")
+        pipeline_paths.merged_profile.write_bytes(b"profile")
+        pipeline_paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde")
+        libc = write("libc.a")
+        (pipeline_paths.logs / "control-link.json").write_text(
+            json.dumps({"argv": ["ld.lld"], "zig_object": "fx_zcu.o", "inputs": {str(libc): "0" * 64}}),
+            encoding="utf-8",
+        )
+
+        def run_checked(argv, **_kwargs):
+            for argument in argv:
+                if argument.startswith(str(pipeline_paths.root)) and not pathlib.Path(argument).exists():
+                    pathlib.Path(argument).write_bytes(b"BC\xc0\xde")
+            return mock.Mock(stdout='{"pass": "ok"}', stderr="")
+
+        toolchain = mock.Mock(ir_size="ir_size.py", libllvm="libLLVM")
+        cases = (
+            (write("manifest.json"), "could not read PGSO manifest: ", lambda path: pgso_main.load_read_only_manifest(path.parent)),
+            (write("corpus.json"), "could not read corpus manifest: ", lambda path: corpus.load_corpus(path)),
+            (write("seed.json"), "could not read seed manifest: ", lambda path: distributed._read_json(path, "seed manifest")),
+            (write("merged.profdata"), "could not read merged profile: ", lambda path: pipeline._require_nonempty_file(path, "merged profile")),
+            (write("seed.bc"), "could not read seed bitcode: ", lambda path: distributed._require_hash(path, "0" * 64, "seed bitcode")),
+            (write("profile.profdata"), "could not read profile: ", lambda path: model.profile_evidence(path, merged_raw_profiles=1)),
+            (write("control"), "could not read the file to place at zig-out/bin/fx: ", lambda path: repository_copy.repository_copy(self.root, "test", {"zig-out/bin/fx": path}).__enter__()),
+            (write("opt-size.txt"), "could not read opt-size function list: ", lambda path: pipeline.apply_profile(None, pipeline_paths, model.sha256_file(pipeline_paths.bitcode), opt_size_functions=path)),
+            (write("no-merge.txt"), "could not read no-merge function list: ", lambda path: pipeline.rewrite_sparse_constants(toolchain, pipeline_paths, no_merge_functions=path)),
+            (libc, "could not read control link input: ", lambda path: linux._control_link(pipeline_paths)),
+        )
+        for path, prefix, check in cases:
+            with self.subTest(prefix=prefix):
+                with (
+                    mock.patch.object(pipeline, "run_checked", side_effect=run_checked),
+                    unsearchable_on_3_14(path),
+                    self.assertRaises(PgsoError) as raised,
+                ):
+                    check(path)
+                self.assert_could_not_read(raised.exception, prefix, path)
+
+    def test_a_pipeline_folder_that_cannot_be_read_or_made(self) -> None:
+        root = self.root / "unsearchable\n[pgso] seed"
+        root.mkdir()
+        for name, patch in (("is_dir", denied("is_dir", root)), ("3.14", unsearchable_on_3_14(root))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    pipeline.PipelinePaths.open(root)
+                self.assert_could_not_read(raised.exception, "could not read pipeline output directory: ", root)
+        probe = root / "candidate" / "profile-probe"
+        for name, opened in (("create", pipeline.PipelinePaths.create), ("open", pipeline.PipelinePaths.open)):
+            with self.subTest(case=name):
+                with denied("mkdir", probe), self.assertRaises(PgsoError) as raised:
+                    opened(root)
+                self.assertEqual(
+                    f"could not prepare pipeline output directory: {display(str(root))}: {display(str(probe))}: Permission denied",
+                    str(raised.exception),
+                )
+        (root / "kept").write_text("x", encoding="utf-8")
+        with denied("iterdir", root), self.assertRaises(PgsoError) as raised:
+            pipeline.PipelinePaths.create(root)
+        self.assertEqual(f"could not prepare pipeline output directory: {display(str(root))}: Permission denied", str(raised.exception))
+        with self.assertRaises(PgsoError) as raised:
+            pipeline.PipelinePaths.create(root)
+        self.assertEqual(f"pipeline output directory is not empty: {root}", str(raised.exception))
+        with self.assertRaises(PgsoError) as raised:
+            pipeline.PipelinePaths.open(self.root / "missing")
+        self.assertEqual(f"pipeline output directory does not exist: {self.root / 'missing'}", str(raised.exception))
+
+    def llvm_tree(self) -> pathlib.Path:
+        llvm_bin = self.root / "llvm" / "bin"
+        llvm_bin.mkdir(parents=True)
+        for name in ("opt", "llc", "llvm-profdata", "llvm-ar", "llvm-nm", "llvm-link", "llvm-split", "llvm-dis", "llvm-objdump", "clang"):
+            (llvm_bin / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (llvm_bin / name).chmod(0o755)
+        (self.root / "llvm" / "lib").mkdir()
+        for name in ("libLLVM.dylib", "libLLVM.so"):
+            (self.root / "llvm" / "lib" / name).write_bytes(b"library")
+        return llvm_bin
+
+    def test_an_llvm_folder_tool_or_library_that_cannot_be_read(self) -> None:
+        from scripts.pgso import platforms, toolchain
+
+        llvm_bin = self.llvm_tree()
+        libllvm = self.root / "llvm" / "lib" / "libLLVM.dylib"
+        host = mock.Mock(LIBLLVM_NAME="libLLVM.dylib")
+        host.check_host.return_value = "arm64"
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(platforms, "for_target", return_value=host))
+        patches.enter_context(mock.patch.object(toolchain, "_resolve_executable", return_value=pathlib.Path("/zig")))
+        patches.enter_context(mock.patch.object(toolchain, "_capture", return_value=toolchain.REQUIRED_ZIG_VERSION))
+        patches.enter_context(mock.patch.object(toolchain, "require_llvm_version", return_value=toolchain.REQUIRED_LLVM_VERSION))
+        cases = (
+            ("could not read LLVM bin root: ", llvm_bin, ("is_dir",)),
+            ("could not read LLVM tool: ", llvm_bin / "llc", ("is_file",)),
+            ("could not read LLVM C library: ", libllvm, ("is_file", "stat")),
+        )
+        with patches:
+            for prefix, path, methods in cases:
+                for method in (*methods, "3.14"):
+                    patch = unsearchable_on_3_14(path) if method == "3.14" else denied(method, path)
+                    with self.subTest(prefix=prefix, method=method):
+                        with patch, self.assertRaises(PgsoError) as raised:
+                            toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
+                        self.assert_could_not_read(raised.exception, prefix, path)
+            (llvm_bin / "llc").unlink()
+            with self.assertRaises(PgsoError) as raised:
+                toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
+            self.assertEqual("missing executable: llc", str(raised.exception))
+
+    # The gate of #4879: two checks of the same kind still called a path they
+    # could not read missing on Python 3.14.
+
+    def test_an_llvm_profile_runtime_that_cannot_be_read(self) -> None:
+        from scripts.pgso import toolchain
+
+        resource = self.root / "resource"
+        relative = "triple/libclang_rt.profile.a"
+        runtime = resource / "lib" / relative
+        runtime.parent.mkdir(parents=True)
+        runtime.write_bytes(b"archive")
+        clang = self.root / "clang"
+        with mock.patch.object(toolchain, "_capture", return_value=str(resource)):
+            for name, patch in (("is_file", denied("is_file", runtime)), ("stat", denied("stat", runtime)), ("3.14", unsearchable_on_3_14(runtime))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        toolchain.llvm_profile_runtime(clang, relative)
+                    self.assert_could_not_read(raised.exception, "could not read LLVM profile runtime: ", runtime)
+            self.assertEqual(runtime, toolchain.llvm_profile_runtime(clang, relative))
+            runtime.unlink()
+            with self.assertRaises(PgsoError) as raised:
+                toolchain.llvm_profile_runtime(clang, relative)
+            self.assertEqual(f"missing LLVM profile runtime: {runtime}", str(raised.exception))
+
+    def test_a_linux_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
+        from scripts.pgso import linux
+
+        llvm_bin = self.root / "llvm" / "bin"
+        llvm_bin.mkdir(parents=True)
+        for name in ("clang", "ld.lld", "llvm-readelf"):
+            (llvm_bin / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (llvm_bin / name).chmod(0o755)
+        tool = llvm_bin / "ld.lld"
+
+        def discover() -> object:
+            return linux.discover_tools(self.root / "zig", llvm_bin / "clang", "triple")
+
+        for name, patch in (("is_file", denied("is_file", tool)), ("3.14", unsearchable_on_3_14(tool))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    discover()
+                self.assert_could_not_read(raised.exception, "could not read LLVM tool: ", tool)
+        tool.chmod(0o644)
+        with self.assertRaises(PgsoError) as raised:
+            discover()
+        self.assertEqual("missing executable: ld.lld", str(raised.exception))
+        tool.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            discover()
+        self.assertEqual("missing executable: ld.lld", str(raised.exception))
+
+    def test_a_control_link_input_that_cannot_be_hashed_when_recorded(self) -> None:
+        # The deep review of #4825: record_control_build hashed each input
+        # outside any OSError handler, so only the command's net caught it.
+        import shlex
+
+        from scripts.pgso import linux
+        from scripts.pgso.runner import CommandResult
+
+        paths = pipeline.PipelinePaths.create(self.root / "run")
+        crt1 = self.root / "crt1.o"
+        crt1.write_bytes(b"crt1")
+        libc = self.root / "libc\x1b[2J\u202e.a"
+        libc.write_bytes(b"libc")
+        link = shlex.join(["ld.lld", str(crt1), "/cache/fx_zcu.o", str(libc), "-o", "/cache/fx"])
+        result = CommandResult(argv=("zig", "build"), returncode=0, stdout="", stderr=link + "\n", elapsed_seconds=1.0)
+        with denied("open", libc), self.assertRaises(PgsoError) as raised:
+            linux.record_control_build(None, result, paths)
+        self.assertEqual(f"could not read control link input: {display(str(libc))}: Permission denied", str(raised.exception))
+        self.assertFalse((paths.logs / "control-link.json").exists())
+        linux.record_control_build(None, result, paths)
+        recorded = json.loads((paths.logs / "control-link.json").read_text(encoding="utf-8"))
+        self.assertEqual({str(crt1), str(libc)}, set(recorded["inputs"]))
+
+    def test_an_addon_llvm_tool_must_be_a_file(self) -> None:
+        # The deep review of #4879: the tool check took any path that was
+        # there, so a folder named `llc` passed as the tool.
+        import shutil
+
+        from scripts.pgso import addon
+
+        llvm_bin = self.llvm_tree()
+        (llvm_bin / "llc").unlink()
+        (llvm_bin / "llc").mkdir()
+        self.addCleanup(shutil.rmtree, llvm_bin / "llc", ignore_errors=True)
+        with self.assertRaises(PgsoError) as raised:
+            addon.Tools.discover("zig", str(llvm_bin))
+        self.assertEqual(f"missing LLVM tool: {llvm_bin / 'llc'}", str(raised.exception))
+
+    def test_an_addon_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
+        import sys
+
+        from scripts.pgso import addon
+
+        llvm_bin = self.llvm_tree()
+        libllvm = self.root / "llvm" / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")
+        for prefix, path, patch in (
+            ("could not read LLVM tool: ", llvm_bin / "llc", unsearchable_on_3_14(llvm_bin / "llc")),
+            ("could not read LLVM C library: ", libllvm, denied("is_file", libllvm)),
+            ("could not read LLVM C library: ", libllvm, unsearchable_on_3_14(libllvm)),
+        ):
+            with self.subTest(prefix=prefix):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    addon.Tools.discover("zig", str(llvm_bin))
+                self.assert_could_not_read(raised.exception, prefix, path)
+        self.assertEqual(libllvm, addon.Tools.discover("zig", str(llvm_bin)).libllvm)
+        (llvm_bin / "llc").unlink()
+        with self.assertRaises(PgsoError) as raised:
+            addon.Tools.discover("zig", str(llvm_bin))
+        self.assertEqual(f"missing LLVM tool: {llvm_bin / 'llc'}", str(raised.exception))
+
+    def test_a_function_list_the_standalone_passes_cannot_read(self) -> None:
+        import io
+
+        from scripts.pgso import ir_merge_similar, ir_size
+
+        listed = self.root / "unreadable\n[pgso] functions.txt"
+        listed.write_text("main\n", encoding="utf-8")
+        with denied("read_text", listed), self.assertRaises(ir_size.PassError) as raised:
+            ir_size._function_names(listed)
+        self.assertEqual(f"could not read --functions list: {listed}: Permission denied", str(raised.exception))
+        with denied("read_text", listed), self.assertRaises(RuntimeError) as raised:
+            ir_merge_similar._read_exclude_functions(listed)
+        self.assertEqual(f"could not read --exclude-functions list: {listed}: Permission denied", str(raised.exception))
+        source, output = str(self.root / "in.bc"), str(self.root / "out.bc")
+        for label, run, flag in (
+            ("ir_size", lambda: ir_size.main(["--libllvm", "/x", "no-outline", source, output, "--functions", str(listed)]), "--functions"),
+            ("ir_merge_similar", lambda: ir_merge_similar.main(["--libllvm", "/x", "--exclude-functions", str(listed), source, output]), "--exclude-functions"),
+        ):
+            stderr = io.StringIO()
+            with self.subTest(label=label):
+                with denied("read_text", listed), mock.patch.object(ir_size, "Llvm"), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(1, run())
+                self.assertEqual(f"{label}: could not read {flag} list: {display(str(listed))}: Permission denied\n", stderr.getvalue())
+
+    def test_a_seed_control_link_record_that_cannot_be_checked(self) -> None:
+        seed_logs = self.root / "seed-logs"
+        logs = self.root / "logs"
+        seed_logs.mkdir()
+        logs.mkdir()
+        record = seed_logs / "control-link.json"
+        distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertFalse((logs / "control-link.json").exists())
+        record.write_text("{}", encoding="utf-8")
+        for name, patch in (("is_file", denied("is_file", record)), ("3.14", unsearchable_on_3_14(record))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    distributed._copy_seed_control_link(seed_logs, logs)
+                self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
+        distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual("{}", (logs / "control-link.json").read_text(encoding="utf-8"))
+
+    def test_a_seed_control_link_record_that_cannot_be_copied(self) -> None:
+        # The deep review of #4879: the copy ran outside the handler, so a
+        # record that can be checked but not read (mode 000) raised a raw
+        # PermissionError from shutil.copy2.
+        seed_logs = self.root / "seed-logs"
+        logs = self.root / "logs"
+        seed_logs.mkdir()
+        logs.mkdir()
+        record = seed_logs / "control-link.json"
+        record.write_text("{}", encoding="utf-8")
+        copy = logs / "control-link.json"
+        with refused_open(record), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
+        self.assertFalse(copy.exists())
+        # The #4919 gate: a copy that logs/ refuses is a write, not a read.
+        with refused_open(copy), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual(f"could not write seed control link copy: {copy}: Permission denied", str(raised.exception))
+        # The deep review of #4919: a full disk during the copy was called a
+        # read of the record, since shutil's fast copy names both files.
+        with full_disk(copy), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual(f"could not write seed control link copy: {copy}: No space left on device", str(raised.exception))
+        self.assertFalse(copy.exists())
+        distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual("{}", copy.read_text(encoding="utf-8"))
+
+    def test_a_file_to_place_that_cannot_be_read_or_written(self) -> None:
+        # The deep review of #4919: the file to place passed its stat check,
+        # and then shutil.copyfile raised a raw PermissionError (mode 000).
+        source = self.root / "addon\x1b[2J.node"
+        source.write_bytes(b"addon")
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        destination = snapshot / "zig-out" / "lib" / "fx.node"
+        parts = ("zig-out", "lib", "fx.node")
+        with refused_open(source), self.assertRaises(PgsoError) as raised:
+            repository_copy._place(snapshot, parts, source)
+        self.assert_could_not_read(raised.exception, "could not read the file to place at zig-out/lib/fx.node: ", source)
+        self.assertFalse(destination.exists())
+        with full_disk(destination), self.assertRaises(PgsoError) as raised:
+            repository_copy._place(snapshot, parts, source)
+        self.assertEqual(
+            f"could not write the snapshot's zig-out/lib/fx.node: {destination}: No space left on device", str(raised.exception)
+        )
+        self.assertFalse(destination.exists())
+        source.chmod(0)
+        try:
+            if mode_holds(lambda: source.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    repository_copy._place(snapshot, parts, source)
+                self.assert_could_not_read(raised.exception, "could not read the file to place at zig-out/lib/fx.node: ", source)
+        finally:
+            source.chmod(0o644)
+        repository_copy._place(snapshot, parts, source)
+        self.assertEqual(b"addon", destination.read_bytes())
+
+    def test_copy_file_names_the_side_that_failed(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"x" * (model.COPY_CHUNK_BYTES + 3))
+        destination = self.root / "destination"
+        cases = (
+            ("open source", refused_open(source), f"could not read the source: {source}: Permission denied"),
+            ("open destination", refused_open(destination), f"could not write the copy: {destination}: Permission denied"),
+            ("read", failing_io(source, "read", 5, "Input/output error"), f"could not read the source: {source}: Input/output error"),
+            ("write", full_disk(destination), f"could not write the copy: {destination}: No space left on device"),
+            ("close", failing_io(destination, "close", 28, "No space left on device"), f"could not write the copy: {destination}: No space left on device"),
+        )
+        for name, patch, message in cases:
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    model.copy_file(source, destination, "the source", "the copy")
+                self.assertEqual(message, str(raised.exception))
+                self.assertFalse(destination.exists())
+        model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(source.read_bytes(), destination.read_bytes())
+
+    def test_a_stray_link_in_the_shard_root_is_skipped(self) -> None:
+        # The deep review of #4879: the root walk checked an entry's target
+        # before it skipped links, so a stray symlink loop in the shard root
+        # stopped the walk with an error; main skipped it.
+        import os
+
+        shard = self.root / "shard-1"
+        shard.mkdir()
+        (shard / "manifest.json").write_text("{}", encoding="utf-8")
+        os.symlink(self.root / "loop-b", self.root / "loop-a")
+        os.symlink(self.root / "loop-a", self.root / "loop-b")
+        os.symlink(self.root / "gone", self.root / "dangling")
+        self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # The #4919 gate: a root manifest.json that is a loop was the same
+        # kind of stray link, but its check raised before any skip.
+        os.symlink(self.root / "manifest.json", self.root / "manifest.json")
+        self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # A root manifest.json that links to a file still counts, as it did.
+        linked = self.root / "linked-root"
+        linked.mkdir()
+        (linked / "real.json").write_text("{}", encoding="utf-8")
+        os.symlink(linked / "real.json", linked / "manifest.json")
+        self.assertEqual((linked / "manifest.json",), distributed._artifact_document_paths(linked))
+
+    def test_a_locked_folder_in_the_shard_root_is_named(self) -> None:
+        import os
+
+        locked = self.root / "shard-2" / "nested\n[pgso] fake"
+        locked.mkdir(parents=True)
+        (self.root / "shard-1").mkdir()
+        (self.root / "shard-1" / "manifest.json").write_text("{}", encoding="utf-8")
+        real = os.scandir
+
+        def scandir(path=".", *args, **kwargs):
+            if pathlib.Path(path) == locked:
+                raise PermissionError(13, "Permission denied", str(locked))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(os, "scandir", scandir), self.assertRaises(PgsoError) as raised:
+            distributed._artifact_document_paths(self.root)
+        self.assertEqual(
+            f"could not read shard artifacts under {display(str(self.root))}: {display(str(locked))}: Permission denied",
+            str(raised.exception),
+        )
+
+    def test_shard_artifacts_on_python_3_14_are_not_called_missing_or_dropped(self) -> None:
+        (self.root / "shard-1").mkdir()
+        (self.root / "shard-1" / "manifest.json").write_text("{}", encoding="utf-8")
+        (self.root / "shard-2").mkdir()
+        (self.root / "shard-2" / "manifest.json").write_text("{}", encoding="utf-8")
+        shard = self.root / "shard-2"
+        # A root in a folder without search permission, and a root that can
+        # be listed but not searched (mode 444), whose shards cannot be
+        # checked: one must not be dropped for it.
+        for locked, failed in ((self.root, ""), (shard, f"{display(str(shard))}: ")):
+            with self.subTest(locked=locked.name):
+                with unsearchable_on_3_14(locked), self.assertRaises(PgsoError) as raised:
+                    distributed._artifact_document_paths(self.root)
+                self.assertEqual(
+                    f"could not read shard artifacts under {display(str(self.root))}: {failed}Permission denied",
+                    str(raised.exception),
+                )
+        with self.assertRaises(PgsoError) as raised:
+            distributed._artifact_document_paths(self.root / "missing")
+        self.assertEqual(f"no shard manifests found under {self.root / 'missing'}", str(raised.exception))
+
+    def test_build_outputs_that_cannot_be_listed_are_not_left_out_of_a_snapshot(self) -> None:
+        import os
+
+        repo = self.root / "repo"
+        snapshot = self.root / "snapshot"
+        outputs = repo / "zig-out"
+        locked = outputs / "lib" / "unsearchable\n[pgso] fake"
+        locked.mkdir(parents=True)
+        (outputs / "bin").mkdir()
+        (outputs / "bin" / "fx-core.wasm").write_bytes(b"wasm")
+        (snapshot / "zig-out" / "lib").mkdir(parents=True)
+        real = os.scandir
+
+        def scandir(path=".", *args, **kwargs):
+            if pathlib.Path(path) == locked:
+                raise PermissionError(13, "Permission denied", str(locked))
+            return real(path, *args, **kwargs)
+
+        with self.subTest(case="a folder inside"):
+            with mock.patch.object(os, "scandir", scandir), self.assertRaises(PgsoError) as raised:
+                repository_copy._link_outputs(repo, snapshot, "zig-out", {("zig-out", "lib", locked.name, "libfx.node")})
+            self.assertEqual(
+                f"could not read build outputs under {display(str(outputs))}: {display(str(locked))}: Permission denied",
+                str(raised.exception),
+            )
+        with self.subTest(case="the outputs folder on 3.14"):
+            with unsearchable_on_3_14(outputs), self.assertRaises(PgsoError) as raised:
+                repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+            self.assertEqual(f"could not read build outputs under {display(str(outputs))}: Permission denied", str(raised.exception))
+        repository_copy._link_outputs(repo, snapshot, "missing", set())
+        self.assertFalse((snapshot / "missing").exists())
+
+    # The deep review of #4820: corpus.load_corpus listed tests/e2e with
+    # Path.glob, which gives no files for a folder it cannot list, and the
+    # scenario and training binary checks called a path they could not read
+    # missing on Python 3.14.
+
+    def corpus_repo(self, *e2e_files: str) -> pathlib.Path:
+        """A repository with tests/e2e and a corpus manifest of the required
+        direct commands and exclusions, plus one scenario for each file in
+        `e2e_files`. Returns the manifest."""
+        e2e = self.root / "tests" / "e2e"
+        e2e.mkdir(parents=True)
+        exclusions = {name: "excluded" for name in corpus.REQUIRED_EXCLUSIONS}
+        for name in (*exclusions, *e2e_files):
+            (e2e / name).write_text("test", encoding="utf-8")
+        direct = [
+            {"name": f"direct-{index}", "argv": ["{binary}", *command], "cwd": ".", "timeout_seconds": 30, "requires_tmux": False}
+            for index, command in enumerate(corpus.REQUIRED_DIRECT_COMMANDS)
+        ]
+        tests = [
+            {"name": f"e2e-{index}", "argv": ["bun", "test", "--max-concurrency", "1", f"./{name}"], "cwd": "tests/e2e", "timeout_seconds": 30, "requires_tmux": False, "test_file": name}
+            for index, name in enumerate(e2e_files)
+        ]
+        manifest = self.root / "corpus.json"
+        manifest.write_text(
+            json.dumps({"version": 1, "intentional_exclusions": exclusions, "scenarios": direct + tests}),
+            encoding="utf-8",
+        )
+        return manifest
+
+    @contextlib.contextmanager
+    def unlistable(self, folder: pathlib.Path) -> Iterator[None]:
+        """`folder` has search but not read permission (mode 111), on every
+        Python: os.scandir raises PermissionError, and Path.glob gives no
+        entries, as it does for a folder it cannot list."""
+        import os
+
+        real_scandir, real_glob = os.scandir, pathlib.Path.glob
+
+        def scandir(path=".", *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder:
+                raise PermissionError(13, "Permission denied", str(folder))
+            return real_scandir(path, *args, **kwargs)
+
+        def glob(path, *args, **kwargs):
+            return iter(()) if path == folder else real_glob(path, *args, **kwargs)
+
+        with mock.patch.object(os, "scandir", scandir), mock.patch.object(pathlib.Path, "glob", glob):
+            yield
+
+    def test_an_e2e_test_folder_that_cannot_be_listed(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        with self.unlistable(e2e), self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(f"could not read E2E test folder: {display(str(e2e))}: Permission denied", str(raised.exception))
+        loaded = corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(["a.test.ts"], [scenario.test_file for scenario in loaded.scenarios if scenario.test_file])
+
+    def test_a_missing_e2e_test_folder_still_has_no_test_files(self) -> None:
+        import shutil
+
+        manifest = self.corpus_repo()
+        shutil.rmtree(self.root / "tests" / "e2e")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("excluded E2E test files do not exist: " + ", ".join(sorted(corpus.REQUIRED_EXCLUSIONS)), str(raised.exception))
+
+    def test_the_e2e_listing_finds_what_glob_found(self) -> None:
+        # Path.glob("*.test.ts") gives every entry directly in the folder
+        # whose name matches, case and all: hidden names, folders, and links,
+        # a broken one too, and nothing in a folder below.
+        e2e = self.root / "e2e"
+        (e2e / "sub").mkdir(parents=True)
+        (e2e / "folder.test.ts").mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        (other / "real.ts").write_text("x", encoding="utf-8")
+        for name in ("a.test.ts", ".hidden.test.ts", "B.TEST.TS", "c.test.tsx", "d.test.ts.bak", " space.test.ts", "line\nfeed.test.ts", "sub/nested.test.ts"):
+            (e2e / name).write_text("x", encoding="utf-8")
+        (e2e / "link.test.ts").symlink_to(other / "real.ts")
+        (e2e / "broken.test.ts").symlink_to(other / "gone.ts")
+        (e2e / "linked-folder.test.ts").symlink_to(other, target_is_directory=True)
+        expected = {"a.test.ts", ".hidden.test.ts", " space.test.ts", "line\nfeed.test.ts", "folder.test.ts", "link.test.ts", "broken.test.ts", "linked-folder.test.ts"}
+        self.assertEqual(expected, {path.name for path in e2e.glob("*.test.ts")})
+        self.assertEqual(expected, corpus._e2e_test_files(e2e))
+        self.assertEqual(set(), corpus._e2e_test_files(self.root / "missing"))
+
+    def test_a_scenario_cwd_or_test_file_that_cannot_be_checked(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        test_file = e2e / "a.test.ts"
+        for prefix, path, method in (
+            ("could not read scenario cwd: ", e2e, "is_dir"),
+            ("could not read E2E test file: ", test_file, "is_file"),
+        ):
+            for name, patch in ((method, denied(method, path)), ("3.14", unsearchable_on_3_14(path))):
+                with self.subTest(prefix=prefix, case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        corpus.load_corpus(manifest, repo_root=self.root)
+                    self.assert_could_not_read(raised.exception, prefix, path)
+        test_file.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("test file does not exist: a.test.ts", str(raised.exception))
+        e2e.rename(self.root / "tests" / "moved")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("scenario cwd does not exist: tests/e2e", str(raised.exception))
+
+    def test_a_training_binary_that_cannot_be_checked(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        for name, patch in (("is_file", denied("is_file", binary)), ("stat", denied("stat", binary)), ("3.14", unsearchable_on_3_14(binary))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        self.assertFalse((self.root / "zig-out").exists())
+        binary.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertEqual(f"training binary is missing or empty: {binary}", str(raised.exception))
+
+    @staticmethod
+    def temporary_training_copy(path: pathlib.Path) -> bool:
+        """Whether `path` is the temporary copy of the training binary in
+        zig-out/bin, whose name is random."""
+        return path.parent.name == "bin" and path.name.startswith(".fx.") and path.suffix == ".tmp"
+
+    def test_a_training_binary_that_cannot_be_copied_or_hashed(self) -> None:
+        # The deep review of #4898: the binary passed its stat check, then the
+        # copy or the hash raised a raw PermissionError (a mode-000 binary).
+        import re
+
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx\x1b[2J"
+        binary.write_bytes(b"binary")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        with refused_open(binary), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        # The deep review of #4931: shutil's fast copy named both files for a
+        # full disk; copy_file names the side that failed, the copy.
+        with full_disk(self.temporary_training_copy), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertRegex(
+            str(raised.exception),
+            rf"^could not write canonical training binary: {re.escape(f'{canonical.parent}/.fx.')}[^/]+\.tmp: No space left on device$",
+        )
+        self.assertEqual([], list(canonical.parent.iterdir()))
+        real_hash = corpus.sha256_file
+
+        def hash_refused(path):
+            if path == binary:
+                raise PermissionError(13, "Permission denied", str(binary))
+            return real_hash(path)
+
+        with mock.patch.object(corpus, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        self.assertFalse(canonical.exists())
+        # A real mode-000 binary, where the mode holds (not for a user that
+        # reads any file, such as root or the CI sandbox's).
+        binary.chmod(0)
+        try:
+            if mode_holds(lambda: binary.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+                self.assertFalse(canonical.exists())
+        finally:
+            binary.chmod(0o600)
+
+    def test_an_installed_training_binary_that_cannot_be_checked(self) -> None:
+        # The deep review of #4898: `canonical.exists()` raised on 3.12 and
+        # said False on 3.14, so the copy went on over a file it could not see.
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_bytes(b"old")
+        for name, patch in (("stat", denied("stat", canonical)), ("3.14", unsearchable_on_3_14(canonical))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+                self.assertEqual(b"old", canonical.read_bytes())
+        # The #4926 gate: a zig-out/bin/fx that is there but cannot be read
+        # (mode 000) raised raw from its hash, before the old one was kept.
+        real_hash = corpus.sha256_file
+
+        def hash_refused(path):
+            if path == canonical:
+                raise PermissionError(13, "Permission denied", str(canonical))
+            return real_hash(path)
+
+        with mock.patch.object(corpus, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+        self.assertEqual(b"old", canonical.read_bytes())
+        canonical.chmod(0)
+        try:
+            if mode_holds(lambda: canonical.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+        finally:
+            canonical.chmod(0o644)
+        self.assertEqual(b"old", canonical.read_bytes())
+
+    def test_a_canonical_binary_folder_that_cannot_be_made(self) -> None:
+        # The #4926 gate: the mkdir of zig-out/bin raised raw for a zig-out
+        # without write or search permission.
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        folder = self.root / "zig-out" / "bin"
+        with denied("mkdir", folder), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertTrue(str(raised.exception).startswith("could not prepare canonical training binary folder: "), str(raised.exception))
+        self.assert_named_error(raised.exception, folder)
+        (self.root / "zig-out").mkdir()
+        (self.root / "zig-out").chmod(0)
+        try:
+            if mode_holds(lambda: folder.mkdir()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_named_error(raised.exception, folder)
+        finally:
+            (self.root / "zig-out").chmod(0o755)
+
+    def test_a_host_keychains_folder_that_cannot_be_checked(self) -> None:
+        # The deep review of #4898: a bare is_dir() raised on 3.12 and said
+        # the folder does not exist on 3.14.
+        keychains = self.root / "home" / "Library" / "Keychains"
+        keychains.mkdir(parents=True)
+        with mock.patch.object(corpus.sys, "platform", "darwin"), mock.patch.object(pathlib.Path, "home", return_value=self.root / "home"):
+            for name, patch in (("is_dir", denied("is_dir", keychains)), ("3.14", unsearchable_on_3_14(keychains))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        corpus._prepare_runtime_home(self.root / f"runtime-{name}", allow_keychain=True)
+                    self.assert_could_not_read(raised.exception, "could not read host Keychains directory: ", keychains)
+            keychains.rmdir()
+            with self.assertRaises(PgsoError) as raised:
+                corpus._prepare_runtime_home(self.root / "runtime-missing", allow_keychain=True)
+            self.assertEqual(f"host Keychains directory does not exist: {keychains}", str(raised.exception))
+
+    def test_a_runtime_executable_that_cannot_be_checked(self) -> None:
+        # The deep review of #4898: `--bun` / `--hyperfine` used a bare
+        # is_file(), and a path that which() could not check was "missing".
+        import os
+        import shutil
+
+        tool = self.root / "bin" / "bun"
+        tool.parent.mkdir()
+        tool.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool.chmod(0o755)
+        for name, patch in (("is_file", denied("is_file", tool)), ("3.14", unsearchable_on_3_14(tool))):
+            with self.subTest(case=name):
+                with patch, mock.patch.object(shutil, "which", return_value=str(tool)), self.assertRaises(PgsoError) as raised:
+                    pgso_main._resolve_runtime_executable(str(tool), "Bun")
+                self.assert_could_not_read(raised.exception, "could not read runtime executable: Bun: ", tool)
+        with denied("stat", tool), mock.patch.object(shutil, "which", return_value=None), self.assertRaises(PgsoError) as raised:
+            pgso_main._resolve_runtime_executable(str(tool), "Bun")
+        self.assert_could_not_read(raised.exception, "could not read runtime executable: Bun: ", tool)
+        # A real folder without search permission, where the mode holds.
+        tool.parent.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(tool)):
+                with self.assertRaises(PgsoError) as raised:
+                    pgso_main._resolve_runtime_executable(str(tool), "Bun")
+                self.assert_could_not_read(raised.exception, "could not read runtime executable: Bun: ", tool)
+        finally:
+            tool.parent.chmod(0o755)
+        # A name that is not on PATH, and a path that is not there, are missing.
+        for command in ("fx-pgso-no-such-runtime", str(self.root / "bin" / "gone")):
+            with self.subTest(command=command), self.assertRaises(PgsoError) as raised:
+                pgso_main._resolve_runtime_executable(command, "Bun")
+            self.assertEqual("missing runtime executable: Bun", str(raised.exception))
+        self.assertEqual(tool.resolve(), pgso_main._resolve_runtime_executable(str(tool), "Bun"))
+
+    # The deep review of #4926: `--bun`, `--hyperfine` and `--zig` paths in
+    # a folder without search permission were "missing" in distributed and
+    # toolchain, since which() gives None for a path it cannot check.
+
+    def executable_resolvers(self) -> tuple:
+        """Each resolver of an executable that a caller names, with its own
+        words: (name, resolve, could-not-read prefix, missing message)."""
+        from scripts.pgso import toolchain
+
+        log = self.root / "version.json"
+        version = mock.Mock(stdout="1.2.3\n", stderr="")
+
+        def require_version(command: str) -> pathlib.Path:
+            with mock.patch.object(distributed, "run_checked", return_value=version):
+                return distributed._require_version(command, "1.2.3", "Bun", log)
+
+        return (
+            ("distributed", require_version, "could not read runtime executable: Bun: ", "missing runtime executable: Bun"),
+            ("toolchain", lambda command: toolchain._resolve_executable(command, "zig"), "could not read executable: zig: ", "missing executable: zig"),
+            ("main", lambda command: pgso_main._resolve_runtime_executable(command, "Bun"), "could not read runtime executable: Bun: ", "missing runtime executable: Bun"),
+        )
+
+    def test_an_executable_path_that_cannot_be_checked_is_not_missing(self) -> None:
+        import os
+        import shutil
+
+        tool = self.root / "bin" / "tool"
+        tool.parent.mkdir()
+        tool.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool.chmod(0o755)
+        for name, resolve, prefix, missing in self.executable_resolvers():
+            for case, patch, found in (
+                ("3.14", unsearchable_on_3_14(tool), None),
+                ("stat", denied("stat", tool), None),
+                ("found but not checkable", unsearchable_on_3_14(tool), str(tool)),
+            ):
+                which = mock.patch.object(shutil, "which", return_value=found) if found else contextlib.nullcontext()
+                with self.subTest(resolver=name, case=case):
+                    with patch, which, self.assertRaises(PgsoError) as raised:
+                        resolve(str(tool))
+                    self.assert_could_not_read(raised.exception, prefix, tool)
+            tool.parent.chmod(0)
+            try:
+                if mode_holds(lambda: os.stat(tool)):
+                    with self.subTest(resolver=name, case="mode 000 folder"):
+                        with self.assertRaises(PgsoError) as raised:
+                            resolve(str(tool))
+                        self.assert_could_not_read(raised.exception, prefix, tool)
+            finally:
+                tool.parent.chmod(0o755)
+            with self.subTest(resolver=name, case="found"):
+                self.assertEqual(tool.resolve(), resolve(str(tool)))
+
+    def test_an_executable_that_is_not_there_or_cannot_run_is_still_missing(self) -> None:
+        not_executable = self.root / "bin" / "plain"
+        not_executable.parent.mkdir()
+        not_executable.write_text("text", encoding="utf-8")
+        not_executable.chmod(0o644)
+        (self.root / "bin" / "folder").mkdir()
+        commands = ("fx-pgso-no-such-tool", str(self.root / "bin" / "gone"), str(self.root / "gone" / "tool"), str(not_executable), str(self.root / "bin" / "folder"))
+        for name, resolve, _prefix, missing in self.executable_resolvers():
+            for command in commands:
+                with self.subTest(resolver=name, command=command):
+                    with self.assertRaises(PgsoError) as raised:
+                        resolve(command)
+                    self.assertEqual(missing, str(raised.exception))
+
+    # The deep review of #4926: the Zig libSystem stub and the macOS SDK
+    # checks used a bare is_file() and is_dir().
+
+    def zig_darwin_sdk(self) -> pathlib.Path:
+        """A Zig lib folder with a Darwin SDK stub; returns the stub."""
+        sdk = self.root / "zig-lib" / "libc" / "darwin"
+        sdk.mkdir(parents=True)
+        (sdk / "SDKSettings.json").write_text('{"Version": "15.0"}', encoding="utf-8")
+        stub = sdk / "libSystem.tbd"
+        stub.write_text("stub", encoding="utf-8")
+        return stub
+
+    def test_a_zig_libsystem_stub_that_cannot_be_checked(self) -> None:
+        from scripts.pgso import macos
+
+        stub = self.zig_darwin_sdk()
+        environment = f'.{{\n    .lib_dir = {json.dumps(str(self.root / "zig-lib"))},\n}}\n'
+        with mock.patch.object(macos, "_capture", return_value=environment):
+            for name, patch in (("is_file", denied("is_file", stub)), ("stat", denied("stat", stub)), ("3.14", unsearchable_on_3_14(stub))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        macos._zig_darwin_sdk(pathlib.Path("zig"))
+                    self.assert_could_not_read(raised.exception, "could not read Zig libSystem stub: ", stub)
+            self.assertEqual((stub.parent, "15.0"), macos._zig_darwin_sdk(pathlib.Path("zig")))
+            for name, make in (("empty", lambda: stub.write_bytes(b"")), ("missing", stub.unlink), ("a folder", stub.mkdir)):
+                make()
+                with self.subTest(case=name), self.assertRaises(PgsoError) as raised:
+                    macos._zig_darwin_sdk(pathlib.Path("zig"))
+                self.assertEqual(f"missing Zig libSystem stub: {stub}", str(raised.exception))
+
+    def test_a_macos_sdk_that_cannot_be_checked(self) -> None:
+        from scripts.pgso import macos
+
+        sdk = self.root / "MacOSX.sdk"
+        sdk.mkdir()
+        answers = {
+            "Apple linker path": "/usr/bin/ld",
+            "Apple linker version": '{"version": "1100.0", "architectures": ["arm64"]}',
+            "macOS SDK path": str(sdk),
+            "macOS SDK version": "15.0",
+        }
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(macos, "_resolve_executable", side_effect=lambda command, _name: pathlib.Path(command)))
+        patches.enter_context(mock.patch.object(macos, "_capture", side_effect=lambda _argv, stage: answers[stage]))
+        patches.enter_context(mock.patch.object(macos, "_zig_darwin_sdk", return_value=(self.root, "15.0")))
+        patches.enter_context(mock.patch.object(macos, "llvm_profile_runtime", return_value=self.root / "runtime.a"))
+
+        def discover():
+            return macos.discover_tools(pathlib.Path("zig"), pathlib.Path("clang"))
+
+        with patches:
+            for name, patch in (("is_dir", denied("is_dir", sdk)), ("stat", denied("stat", sdk)), ("3.14", unsearchable_on_3_14(sdk))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        discover()
+                    self.assert_could_not_read(raised.exception, "could not read macOS SDK: ", sdk)
+            self.assertEqual(sdk, discover()[0].sdk)
+            sdk.rmdir()
+            for name, make in (("missing", lambda: None), ("a file", lambda: sdk.write_text("x", encoding="utf-8"))):
+                make()
+                with self.subTest(case=name), self.assertRaises(PgsoError) as raised:
+                    discover()
+                self.assertEqual(f"macOS SDK does not exist: {sdk}", str(raised.exception))
+
+    def test_a_startup_profile_that_cannot_be_checked_is_not_new(self) -> None:
+        # The deep review of #4926: exists() is False on Python 3.14 for a
+        # profile in a folder without search permission, or a link to one.
+        import os
+
+        raw = self.root / "raw.profraw"
+        raw.write_bytes(b"raw")
+        locked = self.root / "locked"
+        locked.mkdir()
+        (locked / "kept.profdata").write_bytes(b"profile")
+        output = self.root / "startup.profdata"
+        output.symlink_to(locked / "kept.profdata")
+
+        def keep() -> None:
+            pipeline.keep_startup_profile(mock.Mock(), [raw], output, self.root / "merge.json")
+
+        with mock.patch.object(pipeline, "_merge_profiles") as merge:
+            for name, patch in (("stat", denied("stat", output)), ("3.14", unsearchable_on_3_14(output))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        keep()
+                    self.assert_could_not_read(raised.exception, "could not read startup profile: ", output)
+            locked.chmod(0)
+            try:
+                if mode_holds(lambda: os.stat(output)):
+                    with self.subTest(case="a link into a mode 000 folder"):
+                        with self.assertRaises(PgsoError) as raised:
+                            keep()
+                        self.assertEqual(f"could not read startup profile: {output}: Permission denied", str(raised.exception))
+            finally:
+                locked.chmod(0o755)
+            merge.assert_not_called()
+            with self.assertRaises(PgsoError) as raised:
+                keep()
+            self.assertEqual(f"startup profile already exists: {output}", str(raised.exception))
+            output.unlink()
+            keep()
+            merge.assert_called_once()
+
+    # The deep review of #4926: in a zig-out/bin without write permission
+    # (mode 555), the install and the restore of the training binary raised
+    # raw errors, and an error in the restore hid the first error.
+
+    @contextlib.contextmanager
+    def refused_replace(self, refused) -> Iterator[None]:
+        """os.replace refuses to move a path for which `refused(path)` is
+        true, as a folder at mode 555 does."""
+        import os
+
+        real = os.replace
+
+        def replace(moved, destination, *args, **kwargs):
+            if refused(pathlib.Path(moved)):
+                raise PermissionError(13, "Permission denied", str(moved), None, str(destination))
+            return real(moved, destination, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", replace):
+            yield
+
+    def install(self, loaded, binary: pathlib.Path) -> None:
+        with corpus._installed_training_binary(loaded, binary):
+            pass
+
+    def test_a_training_binary_that_cannot_be_installed(self) -> None:
+        import re
+
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        folder = canonical.parent
+        temporary = folder / ".fx.refused.tmp"
+        prefix = f"could not install training binary: {canonical}: "
+        refused_temporary = PermissionError(13, "Permission denied", str(temporary))
+        cases = (
+            (
+                "temporary file",
+                None,
+                mock.patch.object(corpus.tempfile, "NamedTemporaryFile", side_effect=refused_temporary),
+                rf"^{re.escape(f'{prefix}{temporary}: Permission denied')}$",
+            ),
+            (
+                "move of the old binary",
+                b"old",
+                self.refused_replace(lambda moved: moved == canonical),
+                rf"^{re.escape(f'{prefix}Permission denied')}$",
+            ),
+            # The copy is made, and its move to zig-out/bin/fx is refused.
+            (
+                "move of the copy",
+                b"old",
+                self.refused_replace(lambda moved: moved.suffix == ".tmp"),
+                rf"^{re.escape(f'{prefix}{folder}/.fx.')}[^/]+\.tmp: Permission denied$",
+            ),
+        )
+        for name, old, patch, pattern in cases:
+            self.reset_canonical_folder(old)
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    self.install(loaded, binary)
+                self.assertRegex(str(raised.exception), pattern)
+                self.assertEqual([old] if old else [], [path.read_bytes() for path in folder.iterdir()])
+
+    def reset_canonical_folder(self, old: bytes | None) -> pathlib.Path:
+        """An empty zig-out/bin, with `old` at zig-out/bin/fx when it is given."""
+        import shutil
+
+        folder = self.root / "zig-out" / "bin"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        canonical = folder / "fx"
+        if old is not None:
+            canonical.write_bytes(old)
+        return canonical
+
+    def test_an_installed_training_binary_that_cannot_be_hashed(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        real_hash = corpus.sha256_file
+
+        def hash_refused(path):
+            if path == canonical:
+                raise PermissionError(13, "Permission denied", str(canonical))
+            return real_hash(path)
+
+        with mock.patch.object(corpus, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+            self.install(loaded, binary)
+        self.assertEqual(f"could not read canonical training binary: {canonical}: Permission denied", str(raised.exception))
+        self.assertFalse(canonical.exists())
+
+    def test_a_failed_restore_of_the_old_binary_is_named_and_keeps_the_first_error(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+
+        def backup() -> pathlib.Path:
+            (found,) = canonical.parent.glob(".fx.pgso-backup-*")
+            return found
+
+        def refused_restore():
+            return self.refused_replace(lambda moved: moved.name.startswith(".fx.pgso-backup-"))
+
+        with self.subTest(case="after a first error"):
+            self.reset_canonical_folder(b"old")
+            first = RuntimeError("scenario failed")
+            with self.assertRaises(RuntimeError) as raised:
+                with refused_restore(), corpus._installed_training_binary(loaded, binary):
+                    raise first
+            self.assertIs(first, raised.exception)
+            self.assertEqual(
+                [f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied; the old binary is at {backup()}"],
+                raised.exception.__notes__,
+            )
+            self.assertEqual(b"old", backup().read_bytes())
+        # With no first error, the restore's own error is the one raised.
+        with self.subTest(case="with no first error"):
+            self.reset_canonical_folder(b"old")
+            with self.assertRaises(PgsoError) as raised:
+                with refused_restore(), corpus._installed_training_binary(loaded, binary):
+                    pass
+            self.assertEqual(
+                f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied; the old binary is at {backup()}",
+                str(raised.exception),
+            )
+        with self.subTest(case="hash of the restored binary"):
+            self.reset_canonical_folder(b"old")
+            real_hash = corpus.sha256_file
+            hashed: list[pathlib.Path] = []
+
+            def third_hash_refused(path):
+                hashed.append(path)
+                if hashed.count(canonical) == 3:
+                    raise PermissionError(13, "Permission denied", str(canonical))
+                return real_hash(path)
+
+            with mock.patch.object(corpus, "sha256_file", third_hash_refused), self.assertRaises(PgsoError) as raised:
+                self.install(loaded, binary)
+            self.assertEqual(f"could not read canonical training binary: {canonical}: Permission denied", str(raised.exception))
+            self.assertEqual(b"old", canonical.read_bytes())
+
+    def test_a_training_binary_that_cannot_be_removed_after_the_run(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        with denied("unlink", canonical), self.assertRaises(PgsoError) as raised:
+            self.install(loaded, binary)
+        self.assertEqual(f"could not remove training binary: {canonical}: Permission denied", str(raised.exception))
+        self.assertEqual(b"new", canonical.read_bytes())
+        canonical.unlink()
+        self.install(loaded, binary)
+        self.assertFalse(canonical.exists())
+
+    def test_a_read_only_canonical_binary_folder(self) -> None:
+        # A real zig-out/bin at mode 555, where the mode holds.
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        folder = self.root / "zig-out" / "bin"
+        folder.mkdir(parents=True)
+        canonical = folder / "fx"
+        prefix = f"could not install training binary: {canonical}: "
+        for name, old in (("empty folder", None), ("old binary", b"old")):
+            if old is not None:
+                canonical.write_bytes(old)
+            folder.chmod(0o555)
+            try:
+                if not mode_holds(lambda: (folder / "probe").touch()):
+                    self.skipTest("this user writes into a mode 555 folder")
+                with self.subTest(case=name):
+                    with self.assertRaises(PgsoError) as raised:
+                        self.install(loaded, binary)
+                    self.assertTrue(str(raised.exception).startswith(prefix), str(raised.exception))
+                    self.assertTrue(str(raised.exception).endswith(": Permission denied"), str(raised.exception))
+            finally:
+                folder.chmod(0o755)
+            with self.subTest(case=name, check="folder unchanged"):
+                self.assertEqual([old] if old else [], [path.read_bytes() for path in folder.iterdir()])
+
+    # The deep review of #4926: the runtime home's folder and tmux config
+    # raised raw errors.
+
+    def test_a_runtime_home_that_cannot_be_prepared(self) -> None:
+        home = self.root / "runtime"
+        config = home / ".tmux.conf"
+        cases = (
+            ("mkdir", denied("mkdir", home), f"{home}: Permission denied"),
+            ("is_symlink", denied("is_symlink", config), f"{home}: {config}: Permission denied"),
+            ("write_text", denied("write_text", config), f"{home}: {config}: Permission denied"),
+        )
+        for name, patch, reason in cases:
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    corpus._prepare_runtime_home(home, allow_keychain=False)
+                self.assertEqual(f"could not prepare runtime home: {reason}", str(raised.exception))
+        home.mkdir(exist_ok=True)
+        home.chmod(0o555)
+        try:
+            if mode_holds(lambda: config.write_text("x", encoding="utf-8")):
+                with self.assertRaises(PgsoError) as raised:
+                    corpus._prepare_runtime_home(home, allow_keychain=False)
+                self.assertEqual(f"could not prepare runtime home: {home}: {config}: Permission denied", str(raised.exception))
+        finally:
+            home.chmod(0o755)
+        # Where the mode does not hold, the probe wrote the config.
+        config.unlink(missing_ok=True)
+        config.symlink_to(self.root / "elsewhere")
+        with self.assertRaises(PgsoError) as raised:
+            corpus._prepare_runtime_home(home, allow_keychain=False)
+        self.assertEqual(f"isolated tmux config cannot be a symlink: {config}", str(raised.exception))
+        config.unlink()
+        corpus._prepare_runtime_home(home, allow_keychain=False)
+        self.assertEqual("set-option -g history-limit 100000\n", config.read_text(encoding="utf-8"))
+
+    # The #4931 gate: copy_file(p, p) opened p for writing and emptied it, and
+    # a partial copy that could not be removed was left without a word.
+
+    def test_copy_file_refuses_to_copy_a_file_onto_itself(self) -> None:
+        import os
+
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"data")
+        hard_link = self.root / "hard-link"
+        os.link(source, hard_link)
+        soft_link = self.root / "soft-link"
+        soft_link.symlink_to(source)
+        for destination in (source, hard_link, soft_link):
+            with self.subTest(destination=destination.name):
+                with self.assertRaises(PgsoError) as raised:
+                    model.copy_file(source, destination, "the source", "the copy")
+                self.assertEqual(f"the copy is the same file as the source: {destination}", str(raised.exception))
+            with self.subTest(destination=destination.name, case="not emptied"):
+                self.assertEqual(b"data", source.read_bytes())
+            source.write_bytes(b"data")
+        other = self.root / "other"
+        other.write_bytes(b"old")
+        model.copy_file(source, other, "the source", "the copy")
+        self.assertEqual(b"data", other.read_bytes())
+
+    def test_copy_file_says_when_a_partial_copy_is_left(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"data")
+        destination = self.root / "destination"
+        with full_disk(destination), denied("unlink", destination), self.assertRaises(PgsoError) as raised:
+            model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(
+            f"could not write the copy: {destination}: No space left on device; the partial copy {destination} could not be removed",
+            str(raised.exception),
+        )
+        self.assertEqual(28, raised.exception.__cause__.errno)
+        self.assertTrue(destination.exists())
+
+    # The #4931 gate: the startup copy used shutil, which raised a raw
+    # PermissionError for a binary that cannot be read.
+
+    def test_a_startup_binary_that_cannot_be_copied(self) -> None:
+        from scripts.pgso import model, qualify
+
+        binary = self.root / "control" / "fx"
+        binary.parent.mkdir()
+        binary.write_bytes(b"binary")
+        binary.chmod(0o755)
+        directory = self.root / "binaries" / "control"
+        copy = directory / "fx"
+        refused_mode = PermissionError(13, "Permission denied", str(copy))
+        cases = (
+            ("open", refused_open(binary), directory, f"could not read startup binary: {binary}: Permission denied"),
+            ("mode", mock.patch.object(model.shutil, "copymode", side_effect=refused_mode), directory, f"could not write startup copy: {copy}: Permission denied"),
+            ("same file", contextlib.nullcontext(), binary.parent, f"startup copy is the same file as startup binary: {binary}"),
+        )
+        for name, patch, into, message in cases:
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    qualify._fresh_copy(binary, into)
+                self.assertEqual(message, str(raised.exception))
+                self.assertEqual(b"binary", binary.read_bytes())
+        binary.chmod(0)
+        try:
+            if mode_holds(lambda: binary.open("rb").close()):
+                with self.subTest(case="mode 000 binary"):
+                    with self.assertRaises(PgsoError) as raised:
+                        qualify._fresh_copy(binary, directory)
+                    self.assertEqual(f"could not read startup binary: {binary}: Permission denied", str(raised.exception))
+        finally:
+            binary.chmod(0o755)
+
+    def test_a_startup_copy_is_written_fresh(self) -> None:
+        # The copy must be written now, also over one from an earlier run, so
+        # both binaries start from the same page-cache state (_fresh_copy).
+        import os
+        import time
+
+        from scripts.pgso import qualify
+
+        binary = self.root / "control" / "fx"
+        binary.parent.mkdir()
+        binary.write_bytes(b"new binary")
+        binary.chmod(0o755)
+        directory = self.root / "binaries" / "control"
+        directory.mkdir(parents=True)
+        stale = directory / "fx"
+        stale.write_bytes(b"stale")
+        stale.chmod(0o644)
+        os.utime(stale, (1_000_000_000, 1_000_000_000))
+        before = time.time() - 5
+        self.assertEqual(stale, qualify._fresh_copy(binary, directory))
+        self.assertEqual(b"new binary", stale.read_bytes())
+        self.assertGreater(stale.stat().st_mtime, before)
+        self.assertEqual(0o755, stale.stat().st_mode & 0o777)
+
+    # The #4938 gate: the run failed, then zig-out/bin was 0555 at the
+    # restore. main() printed only the run's error, the new binary stayed as
+    # fx, and nothing said that the old one was in the backup.
+
+    def mode_555_holds(self) -> bool:
+        """Whether a folder at mode 555 refuses a new file for this user."""
+        folder = self.root / "probe-555"
+        folder.mkdir()
+        folder.chmod(0o555)
+        try:
+            return mode_holds(lambda: (folder / "probe").touch())
+        finally:
+            folder.chmod(0o755)
+
+    def test_a_failed_restore_after_a_failed_run_is_shown_with_the_backup(self) -> None:
+        import io
+        import types
+
+        canonical = self.reset_canonical_folder(b"old")
+        folder = canonical.parent
+        binary = self.root / "new"
+        binary.write_bytes(b"new")
+        loaded = types.SimpleNamespace(repo_root=self.root)
+
+        def run_command(_arguments):
+            with corpus._installed_training_binary(loaded, binary):
+                folder.chmod(0o555)
+                raise PgsoError("first error from the run")
+
+        # Where the mode does not hold, the restore's move is refused as the
+        # mode refuses it.
+        refused = contextlib.nullcontext() if self.mode_555_holds() else self.refused_replace(lambda moved: moved.name.startswith(".fx.pgso-backup-"))
+        stderr = io.StringIO()
+        with mock.patch.object(pgso_main, "run_command", side_effect=run_command), refused, contextlib.redirect_stderr(stderr):
+            try:
+                status = pgso_main.main(["build", "--llvm-bin", "x", "--output-dir", str(self.root / "out")])
+            finally:
+                folder.chmod(0o755)
+        (backup,) = folder.glob(".fx.pgso-backup-*")
+        self.assertEqual(1, status)
+        self.assertEqual(
+            [
+                "PGSO failed: first error from the run",
+                f"     | could not restore canonical training binary: {canonical}: {backup}: Permission denied; the old binary is at {backup}",
+            ],
+            stderr.getvalue().splitlines(),
+        )
+        self.assertEqual((b"new", b"old"), (canonical.read_bytes(), backup.read_bytes()))
+
+    @contextlib.contextmanager
+    def refused_unlink(self, refused) -> Iterator[None]:
+        """Path.unlink refuses a path for which `refused(path)` is true, as a
+        folder at mode 555 does."""
+        real = pathlib.Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if refused(path):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(pathlib.Path, "unlink", unlink):
+            yield
+
+    def test_a_temporary_copy_that_cannot_be_removed(self) -> None:
+        # The #4938 gate: the unlink of the temporary copy in a `finally`
+        # replaced the named copy error with a raw PermissionError.
+        import re
+
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        folder = canonical.parent
+
+        def copy_error(left: pathlib.Path) -> str:
+            # copy_file says that it could not remove its partial copy, and
+            # the install step says the same of its temporary file.
+            return f"could not write canonical training binary: {left}: No space left on device; the partial copy {left} could not be removed"
+
+        with self.subTest(case="after a copy error"):
+            self.reset_canonical_folder(b"old")
+            with (
+                full_disk(self.temporary_training_copy),
+                self.refused_unlink(lambda path: path.suffix == ".tmp"),
+                self.assertRaises(PgsoError) as raised,
+            ):
+                self.install(loaded, binary)
+            (left,) = folder.glob(".fx.*.tmp")
+            self.assertEqual(copy_error(left), str(raised.exception))
+            self.assertEqual([f"the temporary copy {left} could not be removed"], raised.exception.__notes__)
+            self.assertEqual(b"old", canonical.read_bytes())
+        with self.subTest(case="after the move"):
+            self.reset_canonical_folder(b"old")
+            with self.refused_unlink(lambda path: path.suffix == ".tmp"), self.assertRaises(PgsoError) as raised:
+                self.install(loaded, binary)
+            self.assertRegex(str(raised.exception), rf"^{re.escape(f'could not install training binary: {canonical}: {folder}/.fx.')}[^/]+\.tmp: Permission denied$")
+            self.assertEqual([canonical], list(folder.iterdir()))
+            self.assertEqual(b"old", canonical.read_bytes())
+        if not self.mode_555_holds():
+            return
+        with self.subTest(case="a real mode 555 folder after a copy error"):
+            self.reset_canonical_folder(b"old")
+
+            def lock_when_opened(path: pathlib.Path) -> bool:
+                # The folder turns 0555 once the copy is open, so each later
+                # removal and the restore are refused for real.
+                opened = self.temporary_training_copy(path)
+                if opened:
+                    folder.chmod(0o555)
+                return opened
+
+            try:
+                with full_disk(lock_when_opened), self.assertRaises(PgsoError) as raised:
+                    self.install(loaded, binary)
+            finally:
+                folder.chmod(0o755)
+            (left,) = folder.glob(".fx.*.tmp")
+            (backup,) = folder.glob(".fx.pgso-backup-*")
+            self.assertEqual(copy_error(left), str(raised.exception))
+            self.assertEqual(
+                [
+                    f"the temporary copy {left} could not be removed",
+                    f"could not restore canonical training binary: {canonical}: {backup}: Permission denied; the old binary is at {backup}",
+                ],
+                raised.exception.__notes__,
+            )
+            self.assertEqual(b"old", backup.read_bytes())
+
+    def test_a_startup_copy_folder_that_cannot_be_made(self) -> None:
+        # The #4938 gate: the mkdir in _fresh_copy raised raw.
+        from scripts.pgso import qualify
+
+        binary = self.root / "control" / "fx"
+        binary.parent.mkdir()
+        binary.write_bytes(b"binary")
+        directory = self.root / "binaries" / "control"
+        message = f"could not write startup copy: {directory / 'fx'}: {directory}: Permission denied"
+        with self.subTest(case="mkdir"):
+            with denied("mkdir", directory), self.assertRaises(PgsoError) as raised:
+                qualify._fresh_copy(binary, directory)
+            self.assertEqual(message, str(raised.exception))
+        directory.parent.mkdir()
+        directory.parent.chmod(0o555)
+        try:
+            if mode_holds(lambda: directory.mkdir()):
+                with self.subTest(case="a real mode 555 parent"):
+                    with self.assertRaises(PgsoError) as raised:
+                        qualify._fresh_copy(binary, directory)
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            directory.parent.chmod(0o755)
+
+    def test_a_keychain_link_that_cannot_be_made(self) -> None:
+        # The #4938 gate: the Keychain Library mkdir and link raised raw, for
+        # example on a second prepare of the same home. A run prepares each
+        # scenario's home once (a retry removes it first), so that is an
+        # error, now a named one.
+        keychains = self.root / "host" / "Library" / "Keychains"
+        keychains.mkdir(parents=True)
+        home = self.root / "runtime"
+        with mock.patch.object(corpus.sys, "platform", "darwin"), mock.patch.object(pathlib.Path, "home", return_value=self.root / "host"):
+            corpus._prepare_runtime_home(home, allow_keychain=True)
+            self.assertEqual(keychains, (home / "Library" / "Keychains").readlink())
+            with self.subTest(case="a second prepare"):
+                with self.assertRaises(PgsoError) as raised:
+                    corpus._prepare_runtime_home(home, allow_keychain=True)
+                self.assertEqual(f"could not prepare runtime home: {home}: {home / 'Library'}: File exists", str(raised.exception))
+            other = self.root / "other-runtime"
+            link = other / "Library" / "Keychains"
+            with self.subTest(case="a refused link"):
+                with denied("symlink_to", link), self.assertRaises(PgsoError) as raised:
+                    corpus._prepare_runtime_home(other, allow_keychain=True)
+                self.assertEqual(f"could not prepare runtime home: {other}: {link}: Permission denied", str(raised.exception))
+
+    # The #4938 gate (item B): an install whose context was closed without an
+    # exit, by close() or by garbage collection, noted a failed restore on the
+    # GeneratorExit, and close() dropped both without a word.
+
+    def test_a_failed_restore_when_the_install_is_closed_without_an_exit(self) -> None:
+        import gc
+        import sys
+        import types
+
+        canonical = self.reset_canonical_folder(b"old")
+        folder = canonical.parent
+        binary = self.root / "new"
+        binary.write_bytes(b"new")
+        loaded = types.SimpleNamespace(repo_root=self.root)
+
+        def backup() -> pathlib.Path:
+            (found,) = folder.glob(".fx.pgso-backup-*")
+            return found
+
+        def restore_error() -> str:
+            return f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied; the old binary is at {backup()}"
+
+        def refused_restore():
+            return self.refused_replace(lambda moved: moved.name.startswith(".fx.pgso-backup-"))
+
+        def entered():
+            context = corpus._installed_training_binary(loaded, binary)
+            self.assertEqual(canonical, context.__enter__())
+            return context
+
+        with self.subTest(case="closed by hand"):
+            context = entered()
+            with refused_restore(), self.assertRaises(PgsoError) as raised:
+                context.gen.close()
+            self.assertEqual(restore_error(), str(raised.exception))
+            # It failed while the close ran: the refused move's context.
+            self.assertIsInstance(raised.exception.__cause__.__context__, GeneratorExit)
+            self.assertEqual((b"new", b"old"), (canonical.read_bytes(), backup().read_bytes()))
+        with self.subTest(case="garbage collected"):
+            self.reset_canonical_folder(b"old")
+            unraisable: list[BaseException] = []
+            context = entered()
+            with refused_restore(), mock.patch.object(sys, "unraisablehook", lambda hook: unraisable.append(hook.exc_value)):
+                del context
+                gc.collect()
+            self.assertEqual([restore_error()], [str(error) for error in unraisable])
+        if self.mode_555_holds():
+            with self.subTest(case="closed by hand at a real mode 555"):
+                self.reset_canonical_folder(b"old")
+                context = entered()
+                folder.chmod(0o555)
+                try:
+                    with self.assertRaises(PgsoError) as raised:
+                        context.gen.close()
+                finally:
+                    folder.chmod(0o755)
+                self.assertEqual(restore_error(), str(raised.exception))
+        with self.subTest(case="closed by hand, restored"):
+            self.reset_canonical_folder(b"old")
+            entered().gen.close()
+            self.assertEqual([canonical], list(folder.iterdir()))
+            self.assertEqual(b"old", canonical.read_bytes())
+
+    # The deep review of #4931, FOLLOW-UP 1 and 3.
+
+    def test_copy_file_names_a_source_that_cannot_be_closed(self) -> None:
+        # The source's close was outside any handler, so its OSError
+        # escaped raw.
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"data")
+        destination = self.root / "destination"
+        with failing_io(source, "close", 5, "Input/output error"), self.assertRaises(PgsoError) as raised:
+            model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(f"could not read the source: {source}: Input/output error", str(raised.exception))
+        self.assertFalse(destination.exists())
+
+    def test_copy_file_copies_an_empty_file(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "empty"
+        source.write_bytes(b"")
+        destination = self.root / "destination"
+        destination.write_bytes(b"old")
+        model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(b"", destination.read_bytes())
+
+    def test_copy_file_lets_an_interrupt_through_and_removes_the_partial_copy(self) -> None:
+        import builtins
+
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"x" * (2 * model.COPY_CHUNK_BYTES + 1))
+        destination = self.root / "destination"
+        real_open = builtins.open
+
+        class InterruptedOnSecondWrite:
+            def __init__(self, file):
+                self._file = file
+                self.writes = 0
+
+            def __getattr__(self, name):
+                return getattr(self._file, name)
+
+            def write(self, chunk):
+                self.writes += 1
+                if self.writes == 2:
+                    raise KeyboardInterrupt
+                return self._file.write(chunk)
+
+        def fake(path, *args, **kwargs):
+            file = real_open(path, *args, **kwargs)
+            return InterruptedOnSecondWrite(file) if is_target(path, destination) else file
+
+        with mock.patch.object(model, "open", fake, create=True), self.assertRaises(KeyboardInterrupt):
+            model.copy_file(source, destination, "the source", "the copy")
+        self.assertFalse(destination.exists())
+
+    # The deep review of #4931, FOLLOW-UP 2: the other copies in scripts/pgso
+    # used shutil, which raised raw, or named both files for one failure.
+
+    def test_every_pgso_copy_names_the_side_that_failed(self) -> None:
+        import ast
+
+        found = []
+        for path in sorted(pathlib.Path(corpus.__file__).parent.glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                function = node.func if isinstance(node, ast.Call) else None
+                if isinstance(function, ast.Attribute) and function.attr in ("copy", "copy2", "copyfile") and ast.unparse(function.value) == "shutil":
+                    found.append(f"{path.name}:{node.lineno}: {ast.unparse(function)}")
+        self.assertEqual([], found, "copy through model.copy_file or model.copy_executable")
+
+    def test_the_control_addon_copy_names_its_side(self) -> None:
+        import types
+
+        from scripts.pgso import addon
+
+        source = self.root / "control-prefix" / "lib" / "libfx.node"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"addon")
+        paths = types.SimpleNamespace(root=self.root, logs=self.root / "logs", control=self.root / "control" / "libfx.node")
+        built = mock.Mock(stdout="", stderr="", stdout_truncated=False, stderr_truncated=False)
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(addon, "zig_build_argv", return_value=("zig", "build")))
+        patches.enter_context(mock.patch.object(addon, "run_checked", return_value=built))
+        patches.enter_context(mock.patch.object(addon, "addon_compile_argv", return_value=["cc"]))
+
+        def build():
+            return addon.build_control(mock.Mock(), paths, (), "dev")
+
+        cases = (
+            ("read", refused_open(source), f"could not read control addon: {source}: Permission denied"),
+            ("write", full_disk(paths.control), f"could not write control addon copy: {paths.control}: No space left on device"),
+        )
+        with patches:
+            for name, patch, message in cases:
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        build()
+                    self.assertEqual(message, str(raised.exception))
+                    self.assertFalse(paths.control.exists())
+            source.chmod(0)
+            try:
+                if mode_holds(lambda: source.open("rb").close()):
+                    with self.subTest(case="a real mode 000 addon"):
+                        with self.assertRaises(PgsoError) as raised:
+                            build()
+                        self.assertEqual(f"could not read control addon: {source}: Permission denied", str(raised.exception))
+            finally:
+                source.chmod(0o644)
+            self.assertEqual(["cc"], build())
+            self.assertEqual(b"addon", paths.control.read_bytes())
+
+    def test_a_startup_profile_copy_names_its_side(self) -> None:
+        import hashlib
+
+        shard = self.root / "shard-1"
+        profile = shard / "profiles" / "startup" / "direct-help.profdata"
+        profile.parent.mkdir(parents=True)
+        profile.write_bytes(b"profile")
+        document = {"startup_profiles": {"direct-help": hashlib.sha256(b"profile").hexdigest()}}
+        destination = self.root / "candidate" / "startup"
+        copy = destination / "direct-help.profdata"
+
+        def collect():
+            return distributed.collect_startup_profiles((shard / "manifest.json",), (document,), ("direct-help",), destination)
+
+        cases = (
+            ("read", refused_open(profile), f"could not read direct-help startup profile: {profile}: Permission denied"),
+            ("write", full_disk(copy), f"could not write direct-help startup profile copy: {copy}: No space left on device"),
+        )
+        for name, patch, message in cases:
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    collect()
+                self.assertEqual(message, str(raised.exception))
+                self.assertFalse(copy.exists())
+        destination.chmod(0o555)
+        try:
+            if mode_holds(lambda: copy.write_bytes(b"")):
+                with self.subTest(case="a real mode 555 destination"):
+                    with self.assertRaises(PgsoError) as raised:
+                        collect()
+                    self.assertEqual(f"could not write direct-help startup profile copy: {copy}: Permission denied", str(raised.exception))
+        finally:
+            destination.chmod(0o755)
+        copy.unlink(missing_ok=True)
+        self.assertEqual({"direct-help": document["startup_profiles"]["direct-help"]}, collect())
+        self.assertEqual(b"profile", copy.read_bytes())
+
 
 class CommandSafetyNetTests(unittest.TestCase):
     """An OSError that no step turned into a PgsoError ends each PGSO command
@@ -238,6 +2003,43 @@ class CommandSafetyNetTests(unittest.TestCase):
         for label, patch, run in cases:
             with self.subTest(label=label):
                 self.assert_one_entry(label, self.run_command(label, patch, run))
+
+    @staticmethod
+    def noted_error() -> PgsoError:
+        error = PgsoError("first error from the run")
+        error.add_note("could not restore canonical training binary: ...; the old binary is at /b/.fx.pgso-backup-1")
+        error.add_note("forged\n::error::x ##[add-mask]y")
+        return error
+
+    def test_every_command_shows_the_notes_on_its_error(self) -> None:
+        # The #4938 gate: each command printed only str(error), so a note,
+        # such as where the old binary was left, never reached the person.
+        from scripts.pgso import addon
+
+        notes = [
+            "     | could not restore canonical training binary: ...; the old binary is at /b/.fx.pgso-backup-1",
+            "     | forged",
+            "     | ::error::x ##\\x5badd-mask]y",
+        ]
+        cases = (
+            ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=self.noted_error()), lambda: pgso_main.main([])),
+            ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=self.noted_error()), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=self.noted_error()), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("[pgso] error: ", lambda: mock.patch.object(addon, "_run_command", side_effect=self.noted_error()), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
+        )
+        for label, patch, run in cases:
+            with self.subTest(label=label):
+                shown = self.run_command(label, patch(), run)
+                self.assertEqual([f"{label}first error from the run", *notes], shown.splitlines())
+
+    def test_a_distributed_failure_record_keeps_the_notes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-") as tmp:
+            output = pathlib.Path(tmp) / "out"
+            arguments = ["train-shard", "--seed-dir", str(pathlib.Path(tmp) / "seed"), "--output-dir", str(output), "--shard-id", "1", "--scenarios", "a", "--llvm-bin", "/x"]
+            patch = mock.patch.object(distributed, "run_training_shard", side_effect=self.noted_error())
+            self.run_command("Distributed PGSO", patch, lambda: distributed.main(arguments))
+            record = json.loads((output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual("\n".join(["first error from the run", *self.noted_error().__notes__]), record["error"])
 
     def test_a_distributed_failure_record_that_cannot_be_written_still_prints_the_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-") as tmp:

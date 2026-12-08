@@ -38,6 +38,7 @@ const transcript_viewport_runtime = @import("viewport_runtime.zig");
 const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const types = @import("../../core/shared/types.zig");
+const mcp_tool_words = @import("../../core/mcp/tool_words.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -857,13 +858,15 @@ fn recoveryAppendPrefixMatches(
 }
 
 pub const TranscriptScrollFacts = struct {
-    publication_hold: enum { none, restore, finality } = .none,
+    // The hold and the row counts have no default: every plan states them,
+    // so none can drop a hold or rows it owes.
+    publication_hold: enum { none, restore, finality },
     source_visual_offset: u32 = 0,
     target_visual_offset: u32 = 0,
-    resize_reflow_rows: u16 = 0,
-    semantic_rows: u32 = 0,
-    semantic_progress_rows: u32 = 0,
-    planned_rows: u16 = 0,
+    resize_reflow_rows: u16,
+    semantic_rows: u32,
+    semantic_progress_rows: u32,
+    planned_rows: u16,
     source_compatible: bool = false,
     geometry_rebase: bool = false,
     recovery_rebase: bool = false,
@@ -912,9 +915,11 @@ pub const TranscriptTransition = struct {
     history_settle_pending: bool,
     /// Owns `document_append.bytes` when append preparation allocates wire bytes.
     document_append_bytes: []u8 = &.{},
-    resize_reflow_rows: u16 = 0,
-    semantic_rows: u32 = 0,
-    semantic_progress_rows: u32 = 0,
+    // The row counts the receipt's remaining rows are derived from have no
+    // default: every transition states them.
+    resize_reflow_rows: u16,
+    semantic_rows: u32,
+    semantic_progress_rows: u32,
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
     recovery_tracks_semantic_progress: bool,
@@ -1044,6 +1049,15 @@ fn lifecycleStartLine(
     alloc: Allocator,
     tool_name: ?[]const u8,
 ) ![]u8 {
+    // An MCP tool's call names it in words until core's own line arrives,
+    // which can wait on an approval.
+    if (tool_name) |name| if (types.isMcpToolName(name)) {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        if (try mcp_tool_words.words(scratch.allocator(), name, null, "")) |words| {
+            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
+        }
+    };
     var label_buf: [512]u8 = undefined;
     const label = std.mem.print(
         &label_buf,
@@ -1054,6 +1068,16 @@ fn lifecycleStartLine(
         "{s}{s}\n",
         .{ label, ui_render.reset_style },
     );
+}
+
+test "an MCP call's line names its tool in words before core's line arrives" {
+    const alloc = std.testing.allocator;
+    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo");
+    defer alloc.free(mcp);
+    try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
+    const builtin_line = try lifecycleStartLine(alloc, "read_file");
+    defer alloc.free(builtin_line);
+    try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -5576,6 +5600,7 @@ test "render diagnostic commit skips unchanged same-row paints" {
         .bytes_written = 12,
         .changed_cells = 1,
         .full_repaint = false,
+        .terminal_scroll_rows_committed = 0,
         .committed_cursor_row = 3,
         .committed_cursor_col = 1,
         .shadow_state = .committed,
@@ -6087,6 +6112,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
+        self.terminal_owed.deinit();
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -6964,16 +6990,11 @@ pub const TranscriptRuntime = struct {
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
-            if (record.phase == .terminal) {
+            if (record.showsEnd()) {
                 traceLateLifecycleEvent(id, "provisional");
                 return null;
             }
             const name = tool_name orelse return null;
-            // A row that shows its cancelled end keeps it.
-            if (record.cancellation_presentation == .tool_status) {
-                traceLateLifecycleEvent(id, "provisional");
-                return null;
-            }
             var detail_start = try self.prepareToolDetailStart(
                 alloc,
                 record.entry_id,
@@ -7083,7 +7104,7 @@ pub const TranscriptRuntime = struct {
                 try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
                 const owned_call_id = try alloc.dupe(u8, id.call_id);
                 errdefer alloc.free(owned_call_id);
-                const owned_tool_name = try alloc.dupe(u8, if (keeps_row) alias_record.tool_name orelse tool_name else tool_name);
+                const owned_tool_name = try alloc.dupe(u8, if (keeps_row) alias_record.tool_name orelse "tool" else tool_name);
                 errdefer alloc.free(owned_tool_name);
                 if (keeps_row) {
                     traceLateLifecycleEvent(alias, "authoritative_started");
@@ -7117,8 +7138,7 @@ pub const TranscriptRuntime = struct {
         }
 
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
-            // A row that shows its cancelled end keeps it.
-            if (record.phase == .terminal or record.cancellation_presentation == .tool_status) {
+            if (record.showsEnd()) {
                 traceLateLifecycleEvent(id, "authoritative_started");
                 return null;
             }
@@ -7201,8 +7221,7 @@ pub const TranscriptRuntime = struct {
             );
             return error.UnknownToolLifecycleIdentity;
         };
-        // A row that shows its cancelled end keeps it.
-        if (record.phase == .terminal or record.cancellation_presentation == .tool_status) {
+        if (record.showsEnd()) {
             traceLateLifecycleEvent(id, "progress");
             return null;
         }
@@ -7592,9 +7611,9 @@ pub const TranscriptRuntime = struct {
         started: @FieldType(types.ToolLifecycleEvent, "authoritative_started"),
     ) void {
         const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return;
-        // A row that shows its cancelled end keeps the name it shows.
+        // A row that shows its end keeps the name it shows.
         if (self.notebook.lifecycle_state.record(started.id)) |record| {
-            if (record.cancellation_presentation == .tool_status) return;
+            if (record.showsEnd()) return;
         }
         const call: types.ToolCall = .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = arguments_json };
         switch (tooling_presentation.startedCommandRow(alloc, registry, workspace_root, sessions, call)) {
@@ -7837,8 +7856,8 @@ pub const TranscriptRuntime = struct {
     fn nameMcpTool(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, name: ?types.McpToolName) !void {
         const value = name orelse return;
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
-        // A row that shows its cancelled end keeps the name it shows.
-        if (record.cancellation_presentation == .tool_status) return;
+        // A row that shows its end keeps the name it shows.
+        if (record.showsEnd()) return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
         try setMcpToolName(alloc, detail, value);
     }
@@ -7848,7 +7867,7 @@ pub const TranscriptRuntime = struct {
     fn keepCancelledSummary(self: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId, summary: ?[]const u8) !void {
         const value = summary orelse return;
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
-        if (record.cancellation_presentation == .tool_status) return;
+        if (record.showsEnd()) return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
         const owned = try alloc.dupe(u8, value);
         if (detail.cancelled_summary) |old| alloc.free(old);
@@ -10622,6 +10641,11 @@ pub const TranscriptRuntime = struct {
                 .recovery_projection_deferred = false,
                 .history_behind_live_view = false,
                 .finality_hold = false,
+                .publication_hold = .none,
+                .resize_reflow_rows = 0,
+                .semantic_rows = 0,
+                .semantic_progress_rows = 0,
+                .planned_rows = 0,
             };
         }
         const anchor = switch (self.transcript_commit_state) {
@@ -10847,6 +10871,7 @@ pub const TranscriptRuntime = struct {
                         receipt.attempt_cols == self.layout.cols and
                         self.resize_history_row_delta == null,
                     .finality_hold = false,
+                    .publication_hold = .none,
                 };
             },
             .invalid => {
@@ -10857,6 +10882,11 @@ pub const TranscriptRuntime = struct {
                     .recovery_tracks_semantic_progress = false,
                     .history_behind_live_view = false,
                     .finality_hold = false,
+                    .publication_hold = .none,
+                    .resize_reflow_rows = 0,
+                    .semantic_rows = 0,
+                    .semantic_progress_rows = 0,
+                    .planned_rows = 0,
                 };
             },
         };
@@ -11072,6 +11102,7 @@ pub const TranscriptRuntime = struct {
             .geometry_rebase = geometry_rebase,
             .recovery_rebase = recovery_rebase,
             .finality_hold = finality_hold,
+            .publication_hold = .none,
             .recovery_progress_compatible = !recovery_rebase,
             // Only a frame whose view moves tracks view progress. Rows written
             // behind the live view move no view (`semantic_progress_rows` is
@@ -13550,7 +13581,12 @@ pub const TranscriptRuntime = struct {
         if (comptime @import("builtin").is_test) {
             if (self.test_frame_sink) |sink| return sink;
         }
-        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink, oweFrameSink);
+        return .{
+            .ctx = @ptrCast(self),
+            .write_frame = writeFrameSink,
+            .owe_bytes = oweFrameSink,
+            .owe_frame_bytes = oweFrameTailSink,
+        };
     }
 
     /// Writes a whole control sequence to the terminal after the bytes it
@@ -13651,8 +13687,16 @@ pub const TranscriptRuntime = struct {
 
     /// Writes what a busy terminal is owed once it takes bytes again, with or
     /// without a frame (`transcript_io.drainOwedBytes`).
-    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) void {
-        transcript_io.drainOwedBytes(self, metrics);
+    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) !void {
+        try transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    pub fn hasOwedBytes(self: *const TranscriptRuntime) bool {
+        return transcript_io.hasOwedBytes(self);
+    }
+
+    pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
+        return transcript_io.hasOwedFrameBytes(self);
     }
 
     /// The terminal the loop watches for room while it holds back owed bytes
@@ -13672,12 +13716,17 @@ pub const TranscriptRuntime = struct {
     /// then does its cursor stand where the committed footer says, so only
     /// then can a cursor report tell that the screen was cleared outside fx.
     pub fn terminalHoldsCommittedFrame(self: *const TranscriptRuntime) bool {
-        return self.transcript_commit_state != .recovering and self.terminal_owed.len == 0;
+        return self.transcript_commit_state != .recovering and !self.terminal_owed.hasOwed();
     }
 
     fn oweFrameSink(ctx: *anyopaque, bytes: []const u8) bool {
         const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
         return transcript_io.oweFrameBytes(self, bytes);
+    }
+
+    fn oweFrameTailSink(ctx: *anyopaque, alloc: Allocator, bytes: []const u8) bool {
+        const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        return transcript_io.oweFrameTail(self, self.shadow_vt_alloc orelse alloc, bytes);
     }
 
     pub fn writeNotificationBell(
@@ -15974,6 +16023,7 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     };
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
         .history_catchup_pending = false,
@@ -16088,6 +16138,7 @@ test "a partial publication keeps its flow and debt and requests the next frame"
     defer runtime.deinit(alloc);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
         .history_catchup_pending = false,
@@ -16161,6 +16212,9 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     runtime.installed_flow_unwritten = true;
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -16253,6 +16307,9 @@ fn commitResumeHandoff(
 ) !void {
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -16635,6 +16692,7 @@ test "transition commit keeps unplanned physical scroll as recovery debt" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -17876,6 +17934,11 @@ test "a target between the on-screen history offset and the logical offset is no
     };
     const facts: TranscriptScrollFacts = .{
         .finality_hold = false,
+        .publication_hold = .none,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
+        .planned_rows = 0,
         .source_compatible = true,
         .geometry_rebase = false,
         .target_visual_offset = 28,
@@ -17934,6 +17997,7 @@ test "frame scroll commit consumption releases rows before transition advancemen
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 4, 3, 1);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,

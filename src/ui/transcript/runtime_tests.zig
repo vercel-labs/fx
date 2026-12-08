@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -148,6 +149,9 @@ fn installStableAnchorWithOriginForTest(
     try target_cache.appendSlice(alloc, flow);
     var transition = transcript_runtime.TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -14417,6 +14421,48 @@ test "an interrupted turn's end names a running call with its own cancelled word
     try std.testing.expect(std.mem.find(u8, rawEntryBytesForTest(&runtime, unnamed_entry_id), "Tool cancelled") != null);
 }
 
+test "a nameless late streamed start on a cancelled row is traced as ignored" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "ui-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "ui_activity");
+
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    const id = lifecycleId(1, "streamed");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .cancelled_summary = "Cancelled notes.md",
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    const entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(shown);
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = null,
+        .activity_kind = .read,
+    } });
+    try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expect(std.mem.find(u8, trace, "late lifecycle event ignored turn_id=1 kind=provisional") != null);
+}
+
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |streaming_at_cancel| {
@@ -14493,6 +14539,93 @@ test "late starts and progress leave a row the cancel key showed cancelled as it
         try std.testing.expect(detail.mcp_server == null);
         try std.testing.expectEqualStrings("Cancelled notes.md", detail.cancelled_summary.?);
     }
+}
+
+test "a late start and the names it brings leave a row that shows its end as it is" {
+    const alloc = std.testing.allocator;
+    const late = struct {
+        const arguments = "{\"command\":\"sleep 30\"}";
+        fn start(call_id: []const u8) @FieldType(types.ToolLifecycleEvent, "authoritative_started") {
+            return .{
+                .id = lifecycleId(1, call_id),
+                .reconciles_provisional_call_id = null,
+                .tool_name = "run_command",
+                .activity_kind = .command,
+                .arguments_json = arguments,
+                .mcp_tool = .{ .server = "late_server", .tool = "late_tool" },
+                .cancelled_summary = "Cancelled late",
+            };
+        }
+    };
+
+    // The control: a running row takes the command's name.
+    {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = late.start("live") });
+        runtime.nameStartedCommand(alloc, .{}, "/tmp", null, late.start("live"));
+        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(lifecycleId(1, "live")).?.entry_id).?;
+        try std.testing.expect(detail.command_display != null);
+    }
+
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    for ([_][]const u8{ "ended", "cancelled" }) |call_id| {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = lifecycleId(1, call_id),
+            .reconciles_provisional_call_id = null,
+            .tool_name = "run_command",
+            .activity_kind = .command,
+            .arguments_json = late.arguments,
+        } });
+    }
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = lifecycleId(1, "ended"),
+        .outcome = .{ .kind = .completed, .summary = "Ran sleep 30" },
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    var before = try runtime.prepareTranscriptSource(alloc, null);
+    defer before.deinit(alloc);
+    const before_bytes = try alloc.dupe(u8, before.bytes);
+    defer alloc.free(before_bytes);
+
+    for ([_][]const u8{ "ended", "cancelled" }) |call_id| {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = late.start(call_id) });
+        runtime.nameStartedCommand(alloc, .{}, "/tmp", null, late.start(call_id));
+        errdefer std.debug.print("row={s}\n", .{call_id});
+        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(lifecycleId(1, call_id)).?.entry_id).?;
+        try std.testing.expect(detail.command_display == null);
+        try std.testing.expect(detail.command_action_label == null);
+        try std.testing.expect(detail.mcp_server == null);
+        try std.testing.expect(detail.cancelled_summary == null);
+    }
+    var after = try runtime.prepareTranscriptSource(alloc, null);
+    defer after.deinit(alloc);
+    try std.testing.expectEqualStrings(before_bytes, after.bytes);
+}
+
+test "a late start that renames a nameless cancelled row keeps the name the row shows" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    const streamed = lifecycleId(1, "streamed");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = streamed,
+        .tool_name = null,
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    const started = lifecycleId(1, "call");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = started,
+        .reconciles_provisional_call_id = streamed.call_id,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+    } });
+    const record = runtime.toolActivityRecord(started).?;
+    const detail = runtime.toolDetailForEntry(record.entry_id).?;
+    try std.testing.expectEqualStrings(detail.tool_name, record.tool_name.?);
 }
 
 fn rawEntryBytesForTest(runtime: *const TranscriptRuntime, entry_id: u32) []const u8 {

@@ -6,7 +6,6 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import stat
 import sys
 import tempfile
@@ -17,6 +16,11 @@ from typing import Any
 from scripts.pgso.model import (
     ArtifactEvidence,
     PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    copy_file,
+    path_error,
+    present,
     sha256_file,
     size_gate,
 )
@@ -233,7 +237,11 @@ class PipelinePaths:
         selector: str = "fx",
     ) -> "PipelinePaths":
         root = root.resolve()
-        if not root.is_dir():
+        try:
+            found = checked_is_dir(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        if not found:
             raise PgsoError(f"pipeline output directory does not exist: {root}")
         return cls._initialize(root, selector=selector, require_empty=False)
 
@@ -249,10 +257,6 @@ class PipelinePaths:
             raise PgsoError(f"unsupported pipeline artifact: {selector}")
         _, binary_name, bitcode_name = ARTIFACT_LAYOUTS[selector]
         root = root.resolve()
-        if require_empty and root.exists() and any(root.iterdir()):
-            raise PgsoError(f"pipeline output directory is not empty: {root}")
-        root.mkdir(parents=True, exist_ok=True)
-
         control_prefix = root / "control"
         ir_prefix = root / "ir"
         instrumented = root / "instrumented"
@@ -267,22 +271,31 @@ class PipelinePaths:
         ir_cache = cache / "ir"
         global_cache = cache / "global"
         logs = root / "logs"
-        for directory in (
-            control_prefix,
-            ir_prefix,
-            ir_prefix / "pgso",
-            instrumented,
-            compiler_runtime,
-            raw_profiles,
-            candidate,
-            candidate_profiles,
-            runtime_home,
-            control_cache,
-            ir_cache,
-            global_cache,
-            logs,
-        ):
-            directory.mkdir(parents=True, exist_ok=True)
+        try:
+            if require_empty and root.exists() and any(root.iterdir()):
+                raise PgsoError(f"pipeline output directory is not empty: {root}")
+            for directory in (
+                root,
+                control_prefix,
+                ir_prefix,
+                ir_prefix / "pgso",
+                instrumented,
+                compiler_runtime,
+                raw_profiles,
+                candidate,
+                candidate_profiles,
+                runtime_home,
+                control_cache,
+                ir_cache,
+                global_cache,
+                logs,
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            # A folder of the caller's output that cannot be listed or made,
+            # such as a seed's candidate folder without write permission, is
+            # an error that names the output and the folder that failed.
+            raise PgsoError(f"could not prepare pipeline output directory: {path_error(root, error)}") from error
 
         return cls(
             selector=selector,
@@ -419,11 +432,10 @@ def parse_llvm_function_name(line: str) -> str:
 
 
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
-    # Before Python 3.14, is_file() raises PermissionError for a file in a
-    # folder without search permission, and stat() can fail too: an error
-    # that names the file, not a traceback.
+    # A file in a folder without search permission, or one stat() fails on,
+    # is an error that names it, not a traceback or a missing file.
     try:
-        missing = not path.is_file() or path.stat().st_size == 0
+        missing = not checked_is_file(path) or path.stat().st_size == 0
     except OSError as error:
         raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
     if missing:
@@ -713,7 +725,7 @@ def emit_bitcode(
     # `pgso-ir` installed the optimized module here; it must not survive.
     paths.bitcode.unlink()
     if kept.is_file():
-        shutil.copyfile(kept, paths.bitcode)
+        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
     else:
         run_checked(
             compile_argv,
@@ -730,7 +742,7 @@ def emit_bitcode(
     if not kept.is_file():
         kept.parent.mkdir(parents=True, exist_ok=True)
         staged = kept.with_name(kept.name + ".staged")
-        shutil.copyfile(paths.bitcode, staged)
+        copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
         os.replace(staged, kept)
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
@@ -904,14 +916,13 @@ def rewrite_sparse_constants(
         exclude_path: pathlib.Path | None = None
         if no_merge_functions is not None:
             try:
-                if not no_merge_functions.is_file():
+                if not checked_is_file(no_merge_functions):
                     raise PgsoError(f"no-merge function list is missing: {display(str(no_merge_functions))}")
                 listed = no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape")
             except OSError as error:
                 # The same rule as the opt-size list in apply_profile: a list
-                # that cannot be read is an error that names it. is_file() is
-                # inside too: before Python 3.14 it raises PermissionError for
-                # a list in a folder without search permission.
+                # that cannot be read, or one in a folder without search
+                # permission (`checked_is_file`), is an error that names it.
                 raise PgsoError(
                     f"could not read no-merge function list: {display(str(no_merge_functions))}: {error.strerror or error}"
                 ) from error
@@ -981,6 +992,21 @@ def rewrite_sparse_constants(
         )
         cleanup_input.unlink()
         cleanup_input = compressed_rodata
+    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
+        cold_sched = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-sched"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "cold-arm64-scheduling", cleanup_input, cold_sched),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-arm64-scheduling.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
+        cleanup_input.unlink()
+        cleanup_input = cold_sched
     run_checked(
         (
             str(toolchain.opt),
@@ -1260,7 +1286,12 @@ def keep_startup_profile(
     """
     if not raw_profiles:
         raise PgsoError("startup scenario produced no raw profile")
-    if output.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        kept = present(output)
+    except OSError as error:
+        raise PgsoError(f"could not read startup profile: {path_error(output, error)}") from error
+    if kept:
         raise PgsoError(f"startup profile already exists: {output}")
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
@@ -1410,7 +1441,7 @@ def exempt_cold_startup_functions(
     filtered_text = paths.logs / "production-startup-exempt.proftext"
     filtered_text.write_text(filtered, encoding="utf-8")
     original = paths.profiles / "merged-before-startup-exemption.profdata"
-    shutil.copy2(paths.merged_profile, original)
+    copy_file(paths.merged_profile, original, "merged profile", "profile before startup exemption")
     _merge_profiles(toolchain, (filtered_text,), paths.merged_profile, paths.logs / "production-startup-exempt.json")
 
     startup_order = paths.logs / "startup-profile.order"
@@ -1688,7 +1719,7 @@ def apply_profile(
     staged_opt_size: pathlib.Path | None = None
     if opt_size_functions is not None:
         try:
-            if not opt_size_functions.is_file():
+            if not checked_is_file(opt_size_functions):
                 raise PgsoError(f"opt-size function list is missing: {display(str(opt_size_functions))}")
             listed = opt_size_functions.read_text(encoding="utf-8")
         except UnicodeDecodeError as error:
@@ -1700,8 +1731,8 @@ def apply_profile(
             ) from error
         except OSError as error:
             # A list that cannot be read, such as one without read permission
-            # or in a folder without search permission (is_file() raises
-            # there before Python 3.14), is an error that names the file too.
+            # or in a folder without search permission (`checked_is_file`),
+            # is an error that names the file too.
             raise PgsoError(
                 f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
             ) from error
