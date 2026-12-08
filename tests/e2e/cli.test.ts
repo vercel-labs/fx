@@ -4923,11 +4923,11 @@ describe("cli: status", () => {
         const warnings = JSON.parse(doctor.stdout)
           .checks.filter((check: { name: string; status: string }) => check.name === "config" && check.status === "warn")
           .map((check: { detail: string }) => check.detail);
-        // The old `statusLine` group is an unknown key now, so doctor names its
-        // current key. Its children are not checked, since the group is ignored.
+        // `statusLine` is the older name of `status_line`, so only its mistyped
+        // child is unknown.
         expect(warnings).toEqual([
           "unknown setting fast_mdoe in ~/.fx/settings.json (did you mean fast_mode?)",
-          "unknown setting statusLine in ~/.fx/settings.json (did you mean status_line?)",
+          "unknown setting statusLine.contxt in ~/.fx/settings.json (did you mean statusLine.context?)",
           `unknown setting efort in ~/.fx/settings.json for workspace ${cwd} (did you mean effort?)`,
           "unknown setting max_agent_step in .fx.json (did you mean max_agent_steps?)",
         ]);
@@ -4958,7 +4958,7 @@ describe("cli: status", () => {
         expect(schema.properties.provider.description).toBe("The service for model requests: gateway, google, codex, grok, or a name under providers");
         expect(schema.properties.permission_mode.enum).toEqual(["ask", "auto", "full-access", "yolo"]);
         expect(schema.properties.auto_compact_percent).toMatchObject({ type: "integer", minimum: 10, maximum: 80 });
-        expect(schema.properties.statusLine).toBeUndefined();
+        expect(schema.properties.statusLine).toMatchObject({ description: "Older name of status_line", deprecated: true });
         expect(schema.properties.status_line).toMatchObject({ description: "What the footer shows" });
         expect(schema.properties.workspaces.additionalProperties).toEqual({ $ref: "#/$defs/workspace" });
         expect(schema.properties.additional_directories).toBeUndefined();
@@ -5077,6 +5077,169 @@ describe("cli: status", () => {
         });
 
         expect(readFileSync(settingsPath, "utf8")).toBe(before);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a renamed settings key is read under its current name and renamed at the next save",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-settings-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+        const backupTexts = () => {
+          const dir = join(home, ".fx", "backups");
+          if (!existsSync(dir)) return [];
+          return readdirSync(dir)
+            .filter((name) => name.startsWith("settings.json.backup."))
+            .map((name) => readFileSync(join(dir, name), "utf8"));
+        };
+        const get = async (key: string) => {
+          const result = await runFx(["config", "get", key], { cwd, env });
+          return [result.code, result.stdout, result.stderr];
+        };
+        const renameNotices = async () => {
+          const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+          const checks = JSON.parse(doctor.stdout).checks.filter((check: { name: string }) => check.name === "config");
+          expect(checks.filter((check: { status: string }) => check.status === "warn")).toEqual([]);
+          return checks
+            .filter((check: { detail: string }) => check.detail.startsWith("fx reads "))
+            .map((check: { status: string; detail: string }) => [check.status, check.detail]);
+        };
+
+        // Only the old names: fx reads them as the current ones.
+        const older = JSON.stringify({ statusLine: { context: true }, notifications: { max: true } }) + "\n";
+        writeFileSync(settingsPath, older, { mode: 0o600 });
+        expect(await get("status_line.context")).toEqual([0, "true\n", ""]);
+        expect(await get("sound.max")).toEqual([0, "true\n", ""]);
+        expect(await get("statusLine.context")).toEqual([0, "true\n", ""]);
+        const json = await runFx(["config", "get", "status_line.context", "--json"], { cwd, env });
+        expect(json.code).toBe(0);
+        expect(JSON.parse(json.stdout).entries.map((entry: { key: string; value: unknown }) => [entry.key, entry.value])).toEqual([
+          ["status_line.context", true],
+        ]);
+        const list = await runFx(["config", "list", "--global"], { cwd, env });
+        expect([list.code, list.stdout, list.stderr]).toEqual([0, "status_line.context=true\nsound.max=true\n", ""]);
+        expect(await renameNotices()).toEqual([
+          ["ok", "fx reads notifications in ~/.fx/settings.json as sound and renames it at its next save"],
+          ["ok", "fx reads statusLine in ~/.fx/settings.json as status_line and renames it at its next save"],
+        ]);
+        // Reading never rewrites the file.
+        expect(readFileSync(settingsPath, "utf8")).toBe(older);
+
+        // The next save writes the current names and backs up the old text.
+        const set = await runFx(["config", "set", "fast_mode", "true"], { cwd, env });
+        expect([set.code, set.stderr]).toEqual([0, ""]);
+        expect(settings()).toEqual({ status_line: { context: true }, sound: { max: true }, fast_mode: true });
+        expect(backupTexts()).toEqual([older]);
+        expect(await renameNotices()).toEqual([]);
+
+        // Both names set: the current one wins, and the old one fills its gaps.
+        const both =
+          JSON.stringify({
+            statusLine: { context: false, session: true },
+            status_line: { context: true },
+            notifications: { max: false, turn_end: true },
+            sound: { max: true },
+            workspaces: { [cwd]: { notifications: { attention_required: true } } },
+          }) + "\n";
+        writeFileSync(settingsPath, both, { mode: 0o600 });
+        expect(await get("status_line.context")).toEqual([0, "true\n", ""]);
+        expect(await get("status_line.session")).toEqual([0, "true\n", ""]);
+        expect(await get("sound.max")).toEqual([0, "true\n", ""]);
+        expect(await get("sound.turn_end")).toEqual([0, "true\n", ""]);
+        expect(await get("sound.attention_required")).toEqual([0, "true\n", ""]);
+        expect(await renameNotices()).toEqual([
+          ["ok", "fx reads notifications in ~/.fx/settings.json as sound and renames it at its next save; sound wins where both set a value"],
+          ["ok", "fx reads statusLine in ~/.fx/settings.json as status_line and renames it at its next save; status_line wins where both set a value"],
+          ["ok", `fx reads notifications in ~/.fx/settings.json for workspace ${cwd} as sound and renames it at its next save`],
+        ]);
+        const setBoth = await runFx(["config", "set", "fast_mode", "false"], { cwd, env });
+        expect([setBoth.code, setBoth.stderr]).toEqual([0, ""]);
+        expect(settings()).toEqual({
+          status_line: { context: true, session: true },
+          sound: { max: true, turn_end: true },
+          workspaces: { [cwd]: { sound: { attention_required: true } } },
+          fast_mode: false,
+        });
+        expect(backupTexts()).toContain(both);
+
+        // Removing a value under its current name also removes it from the old
+        // group, so it does not come back.
+        writeFileSync(settingsPath, JSON.stringify({ statusLine: { context: true, session: true } }) + "\n", { mode: 0o600 });
+        const unset = await runFx(["config", "unset", "status_line.context"], { cwd, env });
+        expect([unset.code, unset.stderr]).toEqual([0, ""]);
+        expect(settings()).toEqual({ status_line: { session: true } });
+        expect(await get("status_line.context")).toEqual([0, "false\n", ""]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a bad value under a renamed settings key is ignored, not the whole file",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-bad-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const get = async (key: string) => {
+          const result = await runFx(["config", "get", key], { cwd, env });
+          return [result.code, result.stdout, result.stderr];
+        };
+        const configChecks = async () => {
+          const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+          expect(doctor.stdout).not.toContain("malformed_settings");
+          return JSON.parse(doctor.stdout)
+            .checks.filter((check: { name: string; status: string }) => check.name === "config" && check.status !== "ok")
+            .map((check: { status: string; detail: string; fix?: string }) => [check.status, check.detail, check.fix]);
+        };
+
+        // The current group sets the child, so the older bad value is never read.
+        writeFileSync(settingsPath, JSON.stringify({ status_line: { context: true }, statusLine: { context: 1 } }) + "\n", { mode: 0o600 });
+        expect(await get("status_line.context")).toEqual([0, "true\n", ""]);
+        expect(await configChecks()).toEqual([]);
+
+        // The older group alone holds a bad value: fx ignores that child, keeps
+        // the rest of the file, and doctor says so.
+        writeFileSync(settingsPath, JSON.stringify({ statusLine: { context: "yes" }, fast_mode: true }) + "\n", { mode: 0o600 });
+        expect(await get("fast_mode")).toEqual([0, "true\n", ""]);
+        expect(await get("status_line.context")).toEqual([0, "false\n", ""]);
+        expect(await configChecks()).toEqual([
+          [
+            "warn",
+            "statusLine.context in ~/.fx/settings.json is text, not true or false; fx ignores it and drops it at its next save",
+            "set status_line.context to true or false in ~/.fx/settings.json",
+          ],
+        ]);
+
+        // The next save drops the bad child, so the renamed file still loads.
+        const set = await runFx(["config", "set", "theme", "dark"], { cwd, env });
+        expect([set.code, set.stderr]).toEqual([0, ""]);
+        expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({ fast_mode: true, theme: "dark" });
+        expect(await get("fast_mode")).toEqual([0, "true\n", ""]);
+        expect(await configChecks()).toEqual([]);
+
+        // A bad value under the current name still makes fx refuse the file.
+        writeFileSync(settingsPath, JSON.stringify({ status_line: { context: "yes" }, fast_mode: true }) + "\n", { mode: 0o600 });
+        const refused = await runFx(["config", "get", "fast_mode"], { cwd, env });
+        expect([refused.code, refused.stdout]).toEqual([0, "false\n"]);
+        expect(refused.stderr).toContain("malformed_settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

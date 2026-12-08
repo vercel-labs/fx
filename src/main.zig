@@ -730,6 +730,16 @@ const App = struct {
     approval_screen: ApprovalScreenState = .{},
 
     should_exit: bool = false,
+    /// The restart the picker's folder question asked for, which the exit runs.
+    session_folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
+    /// This launch's flags as argv words, for the restart in a session's
+    /// folder (`LaunchModifiers.relaunch_args`, D112). Owned.
+    launch_args: [][]u8 = &.{},
+    /// The permission mode this launch named (`--permission-mode` and its
+    /// shortcuts), which wins over a profile's own mode, as `--model` wins
+    /// over a profile's model. The folder restart names the mode in use, so
+    /// a mode the person narrowed stays narrowed (D112).
+    launch_permission_override: ?PermissionMode = null,
     input_runtime: InputRuntime = .{},
     terminal_input_runtime: TerminalInputRuntime = .{},
     /// The clipboard image read for /paste and Ctrl+V, off the input loop.
@@ -908,6 +918,9 @@ const App = struct {
             launch.requested_resume = null;
         }
         errdefer if (app.requested_resume) |*target| target.deinit(alloc);
+        // A copy: a failed init runs again on the same launch.
+        app.launch_args = try cli_surface.dupeArgs(alloc, launch.modifiers.relaunch_args);
+        errdefer cli_surface.freeArgs(alloc, app.launch_args);
         // The `fx "<prompt>"` prompt is the first instance's.
         app.main_agent.submission.launch_prompt = launch.initial_prompt;
         launch.initial_prompt = null;
@@ -954,6 +967,7 @@ const App = struct {
             },
         );
         errdefer app.deinit();
+        app.launch_permission_override = launch.modifiers.permission_override;
         if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(&app);
         // The first instance is launched; startup opens the rest once the
         // app has its final address.
@@ -1354,6 +1368,12 @@ const App = struct {
         return UpgradeAppRuntime.takeRelaunchForExit(self);
     }
 
+    pub fn takeSessionFolderRelaunch(self: *App) ?app_session_runtime.FolderRelaunch {
+        const relaunch = self.session_folder_relaunch;
+        self.session_folder_relaunch = null;
+        return relaunch;
+    }
+
     /// Native interactive exit. Runs only the work whose effects outlive the
     /// process: restoring the terminal, persisting the session, finishing
     /// durable credential saves, and terminating child processes. Memory and
@@ -1585,6 +1605,10 @@ const App = struct {
             target.deinit(self.alloc);
             self.requested_resume = null;
         }
+        if (self.session_folder_relaunch) |*relaunch| relaunch.deinit(self.alloc);
+        self.session_folder_relaunch = null;
+        cli_surface.freeArgs(self.alloc, self.launch_args);
+        self.launch_args = &.{};
         main_agent.session.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
         app_permission_runtime.Runtime(App).deinitSessionGrants(self, main_agent);
@@ -2943,6 +2967,7 @@ const App = struct {
                 "interactive_refresh",
                 self.skills.diagnostics,
             );
+            self.skills.menuTextChanged(self.input_runtime.edit_state.input.items);
         }
         return completion;
     }
@@ -4074,6 +4099,8 @@ const App = struct {
         {
             return;
         }
+        const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
+        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
             const query_result = switch (request) {
@@ -4156,7 +4183,7 @@ const App = struct {
         );
         InstancesAppRuntime.syncRecord(self);
 
-        if (try self.model_cache.pollLoadTransition()) {
+        if (try self.model_cache.pollLoadTransition(self.input_runtime.edit_state.input.items)) {
             TokenPassCheckRuntime.observeCatalog(self);
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -7794,6 +7821,24 @@ test "a hidden instance's prompt that the off-screen pass moved on is counted on
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
 }
 
+/// Accepted-input hooks for a test worker: each prompt the worker takes is kept in the session log, as a real
+/// session's hooks do, so it counts as a queued prompt the person sent.
+const TestAcceptedInput = struct {
+    next_id: u64 = 100,
+
+    fn hooks(self: *TestAcceptedInput) worker_runtime.AcceptedInputHooks {
+        return .{ .ctx = self, .record_accepted = recordAccepted, .record_withdrawn = recordWithdrawn };
+    }
+
+    fn recordAccepted(ctx: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        const self: *TestAcceptedInput = @ptrCast(@alignCast(ctx));
+        self.next_id += 1;
+        return self.next_id;
+    }
+
+    fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+};
+
 test "a close does not count the prompts the off-screen pass already queued as not started" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -7808,6 +7853,8 @@ test "a close does not count the prompts the off-screen pass already queued as n
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
     app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const second = try addTestInstanceAgent(&app, "second");
+    var accepted: TestAcceptedInput = .{};
+    second.agent.worker.setAcceptedInputHooks(accepted.hooks());
     try giveTestAdmittedPrompt(alloc, &second.agent, 1);
     try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
 
@@ -7818,8 +7865,12 @@ test "a close does not count the prompts the off-screen pass already queued as n
 
     try App.AgentsAppRuntime.closeInstance(&app, second);
 
-    // The worker had both prompts, so neither is one that had not started.
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    // The worker had both prompts, so neither is one that had not started, and the close says it had them queued.
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -7838,6 +7889,8 @@ test "/new does not count the prompts the off-screen pass already queued for a s
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
     app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const subagent = try addTestChildAgent(&app, "alpha");
+    var accepted: TestAcceptedInput = .{};
+    subagent.agent.worker.setAcceptedInputHooks(accepted.hooks());
     try giveTestAdmittedPrompt(alloc, &subagent.agent, 1);
     try subagent.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
 
@@ -7847,8 +7900,12 @@ test "/new does not count the prompts the off-screen pass already queued for a s
 
     try app.newSession(app.screenAgent());
 
-    // The subagent's worker had both prompts, so neither is one that had not started.
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    // The subagent's worker had both prompts, so neither is one that had not started, and the new session says
+    // they were queued, as the subagent's.
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -7901,6 +7958,271 @@ test "/new counts a subagent's unsent prompts with the agent's own in one notice
 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last 3 prompts had not started, so they were not sent.") != null);
+}
+
+/// `text` with each run of spaces and line breaks made one space, so a notice the transcript wrapped reads as one
+/// line. The caller owns the result.
+fn joinedLines(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var in_space = false;
+    for (text) |byte| {
+        const space = byte == ' ' or byte == '\n';
+        if (space and in_space) continue;
+        try out.append(alloc, if (space) ' ' else byte);
+        in_space = space;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Gives `agent`'s worker `count` prompts the person sent that wait behind its turn, each kept in the session log.
+fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize) !void {
+    const alloc = std.heap.c_allocator;
+    for (0..count) |index| {
+        try agent.worker.admitInteractivePrompt(alloc, .{
+            .turn_id = 10 + index,
+            .input_id = 10 + index,
+            .author = .user,
+            .prompt = try alloc.dupe(u8, "queued"),
+            .images = &.{},
+            .model = try alloc.dupe(u8, "test-model"),
+            .api_key = try alloc.dupe(u8, "test-key"),
+            .permission_mode = .auto,
+            .history = try alloc.alloc(types.HistoryTurn, 0),
+            .grants = try alloc.alloc(types.PermissionGrant, 0),
+        });
+    }
+}
+
+test "closing an instance says in one notice how many of its prompts had not started and how many its worker had queued" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestUnsentPrompts(alloc, &second.agent, 0);
+    try giveTestQueuedPrompts(&second.agent, 2);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "queued prompt"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
+    // A closed instance's session does not promise them back.
+    try std.testing.expect(std.mem.find(u8, transcript, "comes back") == null and std.mem.find(u8, transcript, "come back") == null);
+}
+
+test "closing the first instance says how many prompts its worker had queued" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    try giveTestQueuedPrompts(&app.main_agent, 1);
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    const transcript = app.shell.notebook.transcript.items;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "1 queued prompt was not sent."));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
+}
+
+test "a batch close of subagents says once how many prompts the whole batch dropped" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const beta = try addTestChildAgent(&app, "beta");
+    try giveTestUnsentPrompts(alloc, &alpha.agent, 0);
+    try giveTestUnsentPrompts(alloc, &beta.agent, 1);
+    try giveTestQueuedPrompts(&alpha.agent, 1);
+
+    // The parent's `close` of both, in one call, leaves both ids with its host. Only the fields that path reads
+    // are set.
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, alpha.id));
+    try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, beta.id));
+    parent_host.closed_waiting.store(true, .release);
+    app.main_agent.session_persistence.subagent_host = &parent_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+
+    try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
+    try std.testing.expect(std.mem.find(u8, transcript, "Your last 3 prompts had not started, so they were not sent. 1 queued prompt was not sent.") != null);
+}
+
+test "/new says in the new session how many prompts its subagents' workers had queued" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestQueuedPrompts(&subagent.agent, 2);
+
+    try app.newSession(app.screenAgent());
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    // A subagent's session does not come back, and its prompts are named as its own.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "come back") == null);
+}
+
+test "/new says in one notice the prompts that had not started, the root's queued ones, then its subagents' queued ones" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    try giveTestQueuedPrompts(&app.main_agent, 2);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestUnsentPrompts(alloc, &subagent.agent, 0);
+    try giveTestQueuedPrompts(&subagent.agent, 1);
+
+    try app.newSession(app.screenAgent());
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen this session. 1 queued subagent prompt was not sent.") != null);
+}
+
+test "/new with only the root's queued prompts says they come back" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    try giveTestQueuedPrompts(&app.main_agent, 1);
+
+    try app.newSession(app.screenAgent());
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent. It comes back when you reopen this session.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "subagent") == null);
+}
+
+/// The notice a batch close of `alpha` (1 prompt not started, 1 queued) and `beta` (2 not started) writes for the
+/// agents that `gone` names.
+fn batchCloseNotice(alpha_gone: bool, beta_gone: bool) ?[]const u8 {
+    if (alpha_gone and beta_gone) return "Your last 3 prompts had not started, so they were not sent. 1 queued prompt was not sent.";
+    if (alpha_gone) return "Your last prompt had not started, so it was not sent. 1 queued prompt was not sent.";
+    if (beta_gone) return "Your last 2 prompts had not started, so they were not sent.";
+    return null;
+}
+
+test "a batch close says the exact total of the prompts it dropped when an allocation fails with the agent list open" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const trace_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "session.log" });
+    defer std.testing.allocator.free(trace_path);
+    var fail_at: usize = 0;
+    var induced_failures: usize = 0;
+    while (fail_at < 400) : (fail_at += 1) {
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "session");
+        var one: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+        const alloc = one.allocator();
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const alpha = try addTestChildAgent(&app, "alpha");
+        const beta = try addTestChildAgent(&app, "beta");
+        const alpha_id = try std.testing.allocator.dupe(u8, alpha.id);
+        defer std.testing.allocator.free(alpha_id);
+        const beta_id = try std.testing.allocator.dupe(u8, beta.id);
+        defer std.testing.allocator.free(beta_id);
+        try giveTestUnsentPrompts(alloc, &alpha.agent, 0);
+        try giveTestQueuedPrompts(&alpha.agent, 1);
+        try giveTestUnsentPrompts(alloc, &beta.agent, 1);
+        // An agent that a failure left open keeps its prompts, which the app's teardown frees as here.
+        defer _ = App.AgentsAppRuntime.discardChildSubmissions(&app);
+        var parent_host: subagent_tool_host.Runtime = undefined;
+        parent_host.alloc = std.testing.allocator;
+        parent_host.admission_mutex = .init;
+        parent_host.closed_unseen = .empty;
+        parent_host.closed_waiting = .init(false);
+        defer {
+            for (parent_host.closed_unseen.items) |id| std.testing.allocator.free(id);
+            parent_host.closed_unseen.deinit(std.testing.allocator);
+        }
+        try parent_host.closed_unseen.append(std.testing.allocator, try std.testing.allocator.dupe(u8, alpha.id));
+        try parent_host.closed_unseen.append(std.testing.allocator, try std.testing.allocator.dupe(u8, beta.id));
+        parent_host.closed_waiting.store(true, .release);
+        // The list opens before the host is set: the test host has only the fields a close reads.
+        try App.AgentsAppRuntime.openMenu(&app);
+        app.main_agent.session_persistence.subagent_host = &parent_host;
+        defer app.main_agent.session_persistence.subagent_host = null;
+
+        one.fail_index = one.index + fail_at;
+        // The one allocation the test refuses is the only way the close can fail.
+        if (App.AgentsAppRuntime.dropClosedSubagents(&app)) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        const alpha_gone = App.AgentsAppRuntime.findChild(&app, alpha_id) == null;
+        const beta_gone = App.AgentsAppRuntime.findChild(&app, beta_id) == null;
+        const transcript = try joinedLines(std.testing.allocator, app.shell.notebook.transcript.items);
+        defer std.testing.allocator.free(transcript);
+        const trace = switch (io_mod.readRegularFile(std.testing.allocator, trace_path, 64 * 1024)) {
+            .bytes => |bytes| bytes,
+            else => try std.testing.allocator.dupe(u8, ""),
+        };
+        defer std.testing.allocator.free(trace);
+        if (batchCloseNotice(alpha_gone, beta_gone)) |expected| {
+            // The one notice says the exact total, or, when its own write was the allocation that failed, the
+            // trace says so with the same counts.
+            const unsent: usize = (if (alpha_gone) @as(usize, 1) else 0) + (if (beta_gone) @as(usize, 2) else 0);
+            const queued: usize = if (alpha_gone) 1 else 0;
+            var prompts_buf: [64]u8 = undefined;
+            var queued_buf: [64]u8 = undefined;
+            const prompts_text = try std.mem.print(&prompts_buf, "prompts={d} ", .{unsent});
+            const queued_text = try std.mem.print(&queued_buf, " queued={d} err=OutOfMemory", .{queued});
+            const said = std.mem.count(u8, transcript, expected) == 1 and std.mem.count(u8, transcript, "* session:") == 1;
+            const traced = std.mem.find(u8, trace, "unstarted prompt notice dropped") != null and
+                std.mem.find(u8, trace, prompts_text) != null and std.mem.find(u8, trace, queued_text) != null;
+            if (!said and !traced) {
+                std.debug.print("fail_at={d} induced={} alpha_gone={} beta_gone={} transcript=<<{s}>>\n", .{ fail_at, one.induced, alpha_gone, beta_gone, transcript });
+                return error.TestPromptsDroppedSilently;
+            }
+        } else {
+            try std.testing.expect(std.mem.find(u8, transcript, "had not started") == null);
+        }
+        if (!one.induced) break;
+        induced_failures += 1;
+    }
+    try std.testing.expect(induced_failures > 0);
+    try std.testing.expect(fail_at < 400);
 }
 
 test "closing an instance whose subagent also holds prompts says once how many the close dropped" {
@@ -9213,6 +9535,40 @@ test "a transcript's owed resumed rows stay with it through a visit and while an
     try std.testing.expect(shown == child);
     try std.testing.expect(owed_off_screen);
     try std.testing.expect(app.shell.installed_flow_unwritten);
+}
+
+test "a picker list Esc hid stays with its own agent's draft, and another agent's list shows at the same count of edits" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    const input = &app.input_runtime;
+
+    // Esc hides main's slash list after one edit of main's text.
+    try input.edit_state.setText(alloc, "/mo");
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
+    try std.testing.expect(input.picker.isInlinePickerDismissed(&input.edit_state));
+
+    // The subagent's own draft reaches the same count of edits: its list
+    // shows, and Enter would not send its text as typed.
+    try App.AgentsAppRuntime.show(&app, child);
+    try input.edit_state.setText(alloc, "/help");
+    const child_hidden = input.picker.isInlinePickerHidden(&input.edit_state);
+    const child_dismissed = input.picker.isInlinePickerDismissed(&input.edit_state);
+
+    // Back on main, its own list is still hidden until main's next edit.
+    try App.AgentsAppRuntime.show(&app, null);
+    try std.testing.expect(!child_hidden);
+    try std.testing.expect(!child_dismissed);
+    try std.testing.expectEqualStrings("/mo", input.edit_state.input.items);
+    try std.testing.expect(input.picker.isInlinePickerDismissed(&input.edit_state));
+    try input.insertionState().insertSlice(alloc, "d");
+    try std.testing.expect(!input.picker.isInlinePickerHidden(&input.edit_state));
 }
 
 test "the tick visits only the child agents with work waiting" {
@@ -14771,15 +15127,25 @@ test "a typed query menu's query never becomes the draft when another surface re
                     try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
                 },
-                .skills_command => {
-                    try app.handleCommand("/skills");
-                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
-                    try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
+                .skills_command, .resume_command => {
+                    // These menus search with the composer, so each opens
+                    // with an empty query and sets a kept draft aside until
+                    // it closes, as help does.
+                    try app.handleCommand(if (opener == .skills_command) "/skills" else "/resume");
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+                    if (kept) {
+                        const draft = &app.input_runtime.query_menu_draft.?;
+                        try std.testing.expectEqualStrings(query, draft.edit.input.items);
+                        try std.testing.expectEqual(@as(usize, 1), draft.entities.pasted_blocks.items.len);
+                    } else {
+                        try std.testing.expect(app.input_runtime.query_menu_draft == null);
+                    }
                 },
-                .resume_command, .fork_command => {
+                .fork_command => {
                     // `/fork` has no saved session here, so it shows a notice
                     // after the other menus closed.
-                    try app.handleCommand(if (opener == .resume_command) "/resume" else "/fork");
+                    try app.handleCommand("/fork");
                     try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
                 },

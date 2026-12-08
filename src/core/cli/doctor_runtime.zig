@@ -353,6 +353,13 @@ fn appendUnknownSettingChecksFor(
     for (unknown) |key| {
         try appendCheckPrintedFix(checks, alloc, .config, .warn, try settings_messages.formatUnknownSetting(alloc, key, display_path), "rename or remove that key in {s}", .{display_path});
     }
+    // An older name keeps working forever, so it is a note, not a warning.
+    const older = try settings_keys.findOlderNames(alloc, parsed.value, file);
+    defer alloc.free(older);
+    for (older) |entry| {
+        try appendCheckOwned(checks, alloc, .config, .ok, try settings_messages.formatOlderName(alloc, entry, display_path));
+        try appendBadOlderSwitches(checks, alloc, entry, display_path);
+    }
     if (parsed.value != .object) return;
     try appendOldYolo(checks, alloc, parsed.value.object, null, display_path);
     if (file != .profile) return;
@@ -361,6 +368,24 @@ fn appendUnknownSettingChecksFor(
     var iterator = workspaces.object.iterator();
     while (iterator.next()) |entry| {
         if (entry.value_ptr.* == .object) try appendOldYolo(checks, alloc, entry.value_ptr.object, entry.key_ptr.*, display_path);
+    }
+}
+
+/// Warns about each switch of a group saved under its older name that fx
+/// ignores because it isn't true or false. A child the current group sets is
+/// not reported: the current value wins, and the next save drops the older one.
+fn appendBadOlderSwitches(checks: *std.ArrayList(Check), alloc: Allocator, entry: settings_keys.OlderName, display_path: []const u8) !void {
+    if (entry.value != .object) return;
+    const key = settings_keys.find(entry.older).?;
+    var children = entry.value.object.iterator();
+    while (children.next()) |child| {
+        const name = child.key_ptr.*;
+        if (entry.shadow) |shadow| {
+            if (shadow.contains(name)) continue;
+        }
+        if (!settings_keys.badOlderSwitch(key, name, child.value_ptr.*)) continue;
+        // The name is one of the key's listed children, so it is safe to print.
+        try appendCheckPrintedFix(checks, alloc, .config, .warn, try settings_messages.formatBadOlderSwitch(alloc, entry, name, child.value_ptr.*, display_path), "set {s}.{s} to true or false in {s}", .{ entry.current, name, display_path });
     }
 }
 
@@ -915,7 +940,12 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     if (comptime build_options.libfx) return;
     // While mods are off, only the user's own theme files are checked.
     const mods_on = experiments.on(.mods);
-    const fx_dir = home_fx_dir orelse return;
+    const fx_dir = home_fx_dir orelse {
+        // With no profile folder there are no theme files to read, and the
+        // area the person named still gets its line.
+        if (areas.contains(.themes)) try appendCheckOwnedStaticFix(checks, alloc, .themes, .warn, try alloc.dupe(u8, "not checked: " ++ io_mod.no_home_dir_reason), "set HOME, then " ++ Area.again(.themes));
+        return;
+    };
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);
     const home_agents = if (io_mod.homeDir()) |h| try profile_paths.agentsDir(alloc, h) else null;

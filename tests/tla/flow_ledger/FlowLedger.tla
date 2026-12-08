@@ -135,6 +135,15 @@
 \*                                whole (CutDeferPaintTop) counts as one that
 \*                                painted nothing, so the next frame scrolls
 \*                                that half-painted row from the progress.
+\*   "mutant_shadow_lost_trusted"  as #4787: a deferred paint the terminal took
+\*                                whole while fx's shadow failed to follow it
+\*                                (ShadowLostPaint) keeps the screen top it
+\*                                had, so the next frame scrolls the view's top
+\*                                row from the progress.
+\*   "mutant_rebase_keeps_top"     as #4787: a retention rebase while fx
+\*                                recovers (RetainWhileRecovering) moves every
+\*                                row of the receipt but the screen top, whose
+\*                                old row can then pass for the progress's.
 \*
 \* Keys: with Keys = TRUE, the person presses keys; fx reads them between
 \* frames, so a key waits for at most one frame, and a frame writes at most
@@ -197,7 +206,9 @@ VARIABLES
     screenTop,  \* what the area's top row shows: "progress", the row after the
                 \* ledger; "view", a row of the view a deferred frame painted; or
                 \* "cut_view", one a deferred frame cut in its paint left there;
-                \* or "cut_top", a row such a cut left half painted.
+                \* "cut_top", a row such a cut left half painted; or "unknown",
+                \* a screen the shadow could not follow. The mutants alone use
+                \* "lost_as_progress" and "stale_as_progress".
                 \* Every paint sets it (`ScreenTop` in
                 \* `src/ui/transcript/runtime.zig`).
     grown,      \* the area grew back after a deferred paint
@@ -339,6 +350,8 @@ ScrollsAfterDeferral ==
          [] Variant = "mutant_scroll_after_growback" -> screenTop = "view" /\ grown
          [] Variant = "mutant_cut_defer_trusted" -> screenTop = "cut_view"
          [] Variant = "mutant_cut_top_trusted" -> screenTop = "cut_top"
+         [] Variant = "mutant_shadow_lost_trusted" -> screenTop = "lost_as_progress"
+         [] Variant = "mutant_rebase_keeps_top" -> screenTop = "stale_as_progress"
          [] OTHER -> FALSE
 
 \* fx knows the screen's top row does not follow its progress: in the design
@@ -346,9 +359,9 @@ ScrollsAfterDeferral ==
 \* after a cut below the area's top row, and in mutant_cut_top_trusted not
 \* after a cut in that row.
 ScreenOffProgress ==
-    screenTop \in CASE Variant = "mutant_cut_defer_trusted" -> {"view", "cut_top"}
-                   [] Variant = "mutant_cut_top_trusted" -> {"view", "cut_view"}
-                   [] OTHER -> {"view", "cut_view", "cut_top"}
+    screenTop \in CASE Variant = "mutant_cut_defer_trusted" -> {"view", "cut_top", "unknown"}
+                   [] Variant = "mutant_cut_top_trusted" -> {"view", "cut_view", "unknown"}
+                   [] OTHER -> {"view", "cut_view", "cut_top", "unknown"}
 
 \* A recovery frame that keeps the receipt it started from: it paints the
 \* live view, writes nothing, and stays recovering.
@@ -562,7 +575,7 @@ BusyFrame ==
 \* still move it to the view by scrolling; a deferred frame paints the view
 \* without those rows, so from then they are owed behind the live view, and
 \* the frames after it write them from the ledger as slices, as WholeFrame
-\* and BusyFrame do (`view_painted_past_progress` in
+\* and BusyFrame do (`ScreenTop` in
 \* `src/ui/transcript/runtime.zig`). Rows keep their identity, so the
 \* model's view, which ends at the flow's last row, does not change. Only
 \* the busy-terminal configs (Take > 0) and mutant_defer_forever take this
@@ -581,7 +594,7 @@ AreaShrink ==
 \* The first frame after the area got shorter defers its projection: it
 \* paints the view, which moved past rows no progress counts, and writes
 \* nothing. Those rows are then on no screen, so the frames after it write
-\* them from the ledger, as slices (`view_painted_past_progress` in
+\* them from the ledger, as slices (`ScreenTop` in
 \* `src/ui/transcript/runtime.zig`), whether or not the view fits again.
 \* Its commit asks for no further frame, so the next one runs for a change
 \* or for debt it can move.
@@ -644,6 +657,22 @@ CutDeferPaintTop ==
                    changes, phase, key>>
     /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, base, shrunk, grown>>
 
+\* As DeferPaint, but fx's shadow fails to follow the frame the terminal
+\* took whole, so fx does not know what the screen shows: no row is known at
+\* the area's top (`ScreenTop.unknown`).
+ShadowLostPaint ==
+    /\ AreaShrinks /\ Variant # "mutant_defer_forever"
+    /\ recovering /\ shrunk /\ screenTop = "progress"
+    /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ screen' = PaintFrom(screen, pres, ViewFlow)
+    /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
+    /\ keyWork' = IF key THEN keyWork ELSE 0
+    /\ idle' = idle + 1
+    /\ screenTop' = IF Variant = "mutant_shadow_lost_trusted" THEN "lost_as_progress" ELSE "unknown"
+    /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
+                   changes, phase, key>>
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, cut, base, shrunk, grown>>
+
 ScrollFromProgress ==
     /\ ScrollsAfterDeferral /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
     /\ pres < S /\ Gap > 0
@@ -667,7 +696,7 @@ DeferFrame ==
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>> /\ UNCHANGED recoveryVars
 
-Frame == WholeFrame \/ BusyFrame \/ DeferFrame \/ DeferPaint \/ CutDeferPaint \/ CutDeferPaintTop \/ ScrollFromProgress
+Frame == WholeFrame \/ BusyFrame \/ DeferFrame \/ DeferPaint \/ CutDeferPaint \/ CutDeferPaintTop \/ ShadowLostPaint \/ ScrollFromProgress
 
 LiveChange(l2, f2, rebase) ==
     /\ phase = "run" /\ changes < MaxChanges
@@ -804,6 +833,21 @@ KeyHandled == key /\ key' = FALSE /\ keyWork' = 0
                    gen, alt, framed, written, prepared, resets, changes, idle, phase>>
     /\ UNCHANGED recoveryVars
 
+\* Retention drops rows before the progress from the flow while fx recovers.
+\* Every visual row of the receipt moves with them (`receipt_rebase` in
+\* `src/ui/transcript/runtime.zig`), so each fact about the screen holds;
+\* the model's rows keep their identity, so nothing else changes. Only a
+\* screen top off the progress can be told apart from a stale one.
+RetainWhileRecovering ==
+    /\ AreaShrinks
+    /\ phase = "run" /\ ~alt /\ recovering /\ changes < MaxChanges
+    /\ screenTop \in {"view", "cut_view", "cut_top", "unknown"}
+    /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
+    /\ screenTop' = IF Variant = "mutant_rebase_keeps_top" THEN "stale_as_progress" ELSE screenTop
+    /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
+                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, cut, base, shrunk, grown>>
+
 Quit == phase = "run" /\ phase' = "quit"
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, framed, written, prepared, resets, changes, idle>> /\ UNCHANGED keyVars
@@ -856,13 +900,13 @@ Settled(A) == launch # "asking" /\ A /\ UNCHANGED launchVars
 
 Next == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
-     \/ ResizeCut \/ ResetResend \/ AreaShrink \/ GrowBack)
+     \/ ResizeCut \/ ResetResend \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 \* Quit and ResizeCut, which end fx, are left out of the fair spec, so
 \* liveness reads "while fx runs".
 FairNext == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled
-     \/ AreaShrink \/ GrowBack)
+     \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 Spec == Init /\ [][Next]_vars
 FairSpec == Init /\ [][FairNext]_vars /\ SF_vars(Settled(Frame)) /\ WF_vars(Settled(CtrlOClose))
@@ -922,5 +966,5 @@ TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in 
           /\ key \in BOOLEAN /\ keyWork \in Nat
           /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN
           /\ resetting \in BOOLEAN /\ cut \in BOOLEAN /\ base \in Nat /\ shrunk \in BOOLEAN
-          /\ screenTop \in {"progress", "view", "cut_view", "cut_top"} /\ grown \in BOOLEAN
+          /\ screenTop \in {"progress", "view", "cut_view", "cut_top", "unknown", "lost_as_progress", "stale_as_progress"} /\ grown \in BOOLEAN
 =============================================================================

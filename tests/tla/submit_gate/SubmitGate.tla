@@ -94,7 +94,7 @@ Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "drop_held_on_cancel", "no_cap", "close_silently",
             "promote_on_sign_in_cancel", "switch_misses_child_prompts", "no_clear",
             "clear_after_hook_return",
-            "clear_only_on_tick"}
+            "clear_only_on_tick", "misses_queued_prompts"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -132,12 +132,13 @@ VARIABLES
   configured,     \* the prompt's provider is a configured connection
   hiddenTicked,   \* a tick visited the agent since it left the screen
   childHeld,      \* prompts a hidden subagent waits to send, before its worker
-  childSent       \* prompts that subagent's worker got
+  childQueued,    \* prompts that subagent's worker has and has not started
+  childSent       \* prompts that subagent's worker started
 
 promptVars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                 arrived, accounted, cancelledSignIn>>
 screenVars == <<shown, admitted, credServes, foreign, hookPending, configured, hiddenTicked>>
-childVars == <<childHeld, childSent>>
+childVars == <<childHeld, childQueued, childSent>>
 vars == <<promptVars, screenVars, childVars>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
@@ -161,6 +162,7 @@ Init ==
   /\ configured \in BOOLEAN
   /\ hiddenTicked = FALSE
   /\ childHeld = {}
+  /\ childQueued = {}
   /\ childSent = {}
 
 (* ------------------------------ The prompt ------------------------------ *)
@@ -388,17 +390,24 @@ SaysDrop == Design = "design" /\ Mutant # "drop_silently"
 
 (* The waiting prompt and the ones held behind it leave, with a notice     *)
 (* when `says`, and so do the hidden subagent's, counted in it when        *)
-(* `saysChild`.                                                            *)
-DropWaiting(says, saysChild) ==
+(* `saysChild`. The subagent's worker stops, and the prompts it had not    *)
+(* started leave with it, counted in the same notice when `saysQueued`:    *)
+(* a subagent's session does not come back.                                *)
+DropWaiting(says, saysChild, saysQueued) ==
   /\ phase' = "idle"
   /\ pendingCount' = 0
   /\ pendingId' = 0
   /\ heldPrompts' = <<>>
-  /\ silentDrop' = (silentDrop \/ (phase \in BeforeWorker /\ ~says) \/ (childHeld # {} /\ ~saysChild))
+  /\ silentDrop' = \/ silentDrop
+                   \/ phase \in BeforeWorker /\ ~says
+                   \/ childHeld # {} /\ ~saysChild
+                   \/ childQueued # {} /\ ~saysQueued
   /\ accounted' = accounted
                     \cup (IF phase \in BeforeWorker /\ says THEN {pendingId} \cup Range(heldPrompts) ELSE {})
                     \cup (IF saysChild THEN childHeld ELSE {})
+                    \cup (IF saysQueued THEN childQueued ELSE {})
   /\ childHeld' = {}
+  /\ childQueued' = {}
   /\ UNCHANGED childSent
   /\ admitted' = FALSE
   /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, shown, credServes, foreign, hookPending,
@@ -409,7 +418,11 @@ DropWaiting(says, saysChild) ==
 (* then clears the transcript, so the new session counts only the agent's. *)
 SaysSwitchChildDrop == SaysDrop /\ Mutant # "switch_misses_child_prompts"
 
-EnterSessionChange == shown /\ Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop)
+(* The planted bug counts the prompts a stopped subagent waited to send,   *)
+(* but not the ones its worker had queued, as fx did before.               *)
+SaysQueuedDrop(base) == base /\ Mutant # "misses_queued_prompts"
+
+EnterSessionChange == shown /\ Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop, SaysQueuedDrop(SaysSwitchChildDrop))
 
 (* /close, or the close of the first instance while another runs, takes    *)
 (* the agent's waiting prompt and the ones held behind it, and the agent   *)
@@ -417,24 +430,34 @@ EnterSessionChange == shown /\ Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitch
 (* Enter. Before this, the close freed them with only a trace line.        *)
 SaysCloseDrop == Design = "design" /\ Mutant # "close_silently"
 
-EnterClose == shown /\ Routes(phase) /\ DropWaiting(SaysCloseDrop, SaysCloseDrop)
+EnterClose == shown /\ Routes(phase) /\ DropWaiting(SaysCloseDrop, SaysCloseDrop, SaysQueuedDrop(SaysCloseDrop))
 
 (* The person sends a prompt on the hidden subagent's screen: the screen   *)
 (* shows one agent, so this agent is hidden then. The prompt waits before  *)
-(* that subagent's worker, or the worker gets it.                          *)
+(* that subagent's worker, then the worker gets it and queues it behind    *)
+(* its turn, and then starts it.                                           *)
 EnterChildPrompt ==
   /\ ~shown
   /\ sent < MaxSent
   /\ sent' = sent + 1
   /\ childHeld' = childHeld \cup {sent + 1}
   /\ UNCHANGED <<phase, pendingCount, held, silentDrop, pendingId, heldPrompts, arrived,
-                 accounted, cancelledSignIn, childSent>>
+                 accounted, cancelledSignIn, childQueued, childSent>>
+  /\ UNCHANGED screenVars
+
+ChildPromptQueued ==
+  /\ \E id \in childHeld :
+       /\ childHeld' = childHeld \ {id}
+       /\ childQueued' = childQueued \cup {id}
+  /\ UNCHANGED childSent
+  /\ UNCHANGED promptVars
   /\ UNCHANGED screenVars
 
 ChildPromptStarts ==
-  /\ \E id \in childHeld :
-       /\ childHeld' = childHeld \ {id}
+  /\ \E id \in childQueued :
+       /\ childQueued' = childQueued \ {id}
        /\ childSent' = childSent \cup {id}
+  /\ UNCHANGED childHeld
   /\ UNCHANGED promptVars
   /\ UNCHANGED screenVars
 
@@ -489,6 +512,7 @@ Next ==
   \/ PendingLeaves
   \/ SignInCancelled
   \/ EnterChildPrompt
+  \/ ChildPromptQueued
   \/ ChildPromptStarts
   \/ EnterPrompt
   \/ EnterLocalCommand
@@ -515,6 +539,7 @@ PromptKept ==
     \/ id \in Range(arrived)
     \/ id \in accounted
     \/ id \in childHeld
+    \/ id \in childQueued
     \/ id \in childSent
 
 InOrder ==
@@ -549,5 +574,6 @@ TypeOK ==
   /\ configured \in BOOLEAN
   /\ hiddenTicked \in BOOLEAN
   /\ childHeld \subseteq 1..MaxSent
+  /\ childQueued \subseteq 1..MaxSent
   /\ childSent \subseteq 1..MaxSent
 =============================================================================

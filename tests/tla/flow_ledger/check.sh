@@ -63,6 +63,8 @@ FlowLedger mutant-scroll-after-deferral ScrollbackOrdered
 FlowLedger mutant-scroll-after-growback ScrollbackOrdered
 FlowLedger mutant-cut-defer-trusted ScrollbackOrdered
 FlowLedger mutant-cut-top-trusted ScrollbackOrdered
+FlowLedger mutant-shadow-lost-trusted ScrollbackOrdered
+FlowLedger mutant-rebase-keeps-top ScrollbackOrdered
 FlowLedger launch-design -
 FlowLedger launch-main NoInventedRows
 FlowLedger mutant-launch-silent NoInventedRows

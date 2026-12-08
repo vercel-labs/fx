@@ -1280,12 +1280,40 @@ test "active inline skill query accepts root empty and embedded tokens" {
     defer terminated.deinit(std.testing.allocator);
     try terminated.textReplacementState().replace(std.testing.allocator, "explain $man ");
     try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), terminated.picker.activeInlineSkillQuery(&terminated.edit_state));
+}
 
-    var mid_cursor = InputRuntime{};
-    defer mid_cursor.deinit(std.testing.allocator);
-    try mid_cursor.textReplacementState().replace(std.testing.allocator, "explain $managed later");
-    mid_cursor.edit_state.cursor = "explain $man".len;
-    try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), mid_cursor.picker.activeInlineSkillQuery(&mid_cursor.edit_state));
+test "active inline skill query reads the $ word at the cursor, as the @ query does" {
+    const Case = struct { text: []const u8, cursor: usize, query: []const u8, dollar_offset: usize };
+    const cases = [_]Case{
+        .{ .text = "$z fix this", .cursor = "$z".len, .query = "z", .dollar_offset = 0 },
+        .{ .text = "$ fix this", .cursor = "$".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "explain $managed later", .cursor = "explain $man".len, .query = "man", .dollar_offset = "explain ".len },
+        .{ .text = "a $one b $two", .cursor = "a $one".len, .query = "one", .dollar_offset = "a ".len },
+    };
+    for (cases) |case| {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(std.testing.allocator);
+        try runtime.textReplacementState().replace(std.testing.allocator, case.text);
+        runtime.edit_state.cursor = case.cursor;
+        const query = runtime.picker.activeInlineSkillQuery(&runtime.edit_state) orelse return error.TestExpectedSkillQuery;
+        try std.testing.expectEqualStrings(case.query, query.query);
+        try std.testing.expectEqual(case.dollar_offset, query.dollar_offset);
+        try std.testing.expectEqual(picker_state.InlinePickerKind.skill, runtime.picker.inlinePickerTriggerKind(&runtime.edit_state).?);
+    }
+
+    // The cursor after the word's space, or before its `$`, is not in it.
+    const outside = [_]Case{
+        .{ .text = "$zig fix", .cursor = "$zig ".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "fix $zig", .cursor = "fix ".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "@src/$x later", .cursor = "@src/$x".len, .query = "", .dollar_offset = 0 },
+    };
+    for (outside) |case| {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(std.testing.allocator);
+        try runtime.textReplacementState().replace(std.testing.allocator, case.text);
+        runtime.edit_state.cursor = case.cursor;
+        try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), runtime.picker.activeInlineSkillQuery(&runtime.edit_state));
+    }
 }
 
 test "active inline slash query recognizes a later whitespace-delimited prefix" {
@@ -3429,7 +3457,7 @@ test "Esc hides the model and file lists until the next edit that keeps their ki
 
     runtime.inputResetState().clearCurrent(alloc);
     try runtime.insertionState().insertSlice(alloc, "/");
-    try std.testing.expect(runtime.picker.hidden_list == null);
+    try std.testing.expect(!runtime.picker.isInlinePickerHidden(&runtime.edit_state));
 }
 
 test "registered paste skill and image spans are atomic editor boundaries" {
