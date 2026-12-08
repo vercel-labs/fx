@@ -4779,6 +4779,28 @@ describe("MCP login", () => {
     }, 120_000);
   }
 
+  // Another fx logs out of a login that asked for more access. The shell signs out too, and needs no login it
+  // knows of yet, so `/mcp show` shows the server ready with its tools, as its status says
+  // (`Runtime.needsLoginAfterPickUp`), not an empty list for a login it doesn't need.
+  test.skipIf(!tmuxAvailable())("a login that asked for more access, then another fx logged out of it, still shows the server's tools in /mcp show", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const call = await shellWithCalls(root, env, 2);
+    await call(1);
+    auth.askForMoreScopes("tools.write");
+    await call(2);
+    await tui!.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    await tui!.waitForComposer(5_000);
+    await tui!.sendText("/mcp show fixture");
+    const shown = await tui!.waitForText(/tools +1\n/, 15_000);
+    expect(shown).toMatch(/status +ready/);
+    expect(shown).toMatch(/\becho\b/);
+  }, 120_000);
+
   // A login that drops while the shell runs: one notice in the transcript, a status line hint that
   // stays until the login is fixed, and `/mcp`, Enter, Enter to log in again. No browser opens unasked.
   test.skipIf(!tmuxAvailable())("a login dropped mid-session says so once, keeps its hint, and is first in /mcp", async () => {
