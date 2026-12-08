@@ -492,6 +492,8 @@ pub const Auth = struct {
         a.dropTokens();
         a.rejection_status = 0;
         a.refusal = null;
+        // With no login, the next 401 asks for a sign-in again.
+        a.announced = .none;
         try a.actions.append(a.gpa, .save);
         try a.stepFlow(.signed_out);
         try a.stepGate(.signed_out);
@@ -504,6 +506,7 @@ pub const Auth = struct {
         a.dropTokens();
         a.rejection_status = 0;
         a.refusal = null;
+        a.announced = .none;
         try a.stepFlow(.signed_out);
         try a.stepGate(.signed_out);
     }
@@ -1202,7 +1205,6 @@ test "a sign-out, or a discarded login, forgets the refused refresh before it" {
         try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
         // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
         a.actions.clearRetainingCapacity();
-        a.announced = .none;
         try a.announce(false);
         const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
@@ -1507,6 +1509,39 @@ test "a login that asked for more scopes and then drops asks for a sign-in again
     try a.announce(false);
     try a.announce(true);
     try testing.expect(neededSignIn(&a) == null);
+}
+
+test "a sign-out, or a discarded login, after a drop asks for a sign-in again at the next 401" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const login = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    var key: u64 = 0;
+    for ([_]bool{ false, true }) |discard| {
+        try testing.expect(try a.restore(login));
+        // The token stops working and its refresh is refused: the drop asks for a sign-in.
+        key += 1;
+        try a.beforeSend(key);
+        a.actions.clearRetainingCapacity();
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+        a.refresh_due = false;
+        a.refresh_key = a.newKey();
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        try testing.expect(neededSignIn(&a) != null);
+        if (discard) try a.discardLogin() else try a.signOut();
+        // The next request goes out with no login, and its 401 asks for a sign-in again.
+        a.actions.clearRetainingCapacity();
+        key += 1;
+        try a.beforeSend(key);
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "Bearer" } });
+        const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+        try testing.expect(!asked.step_up);
+        try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
+    }
 }
 
 test "a saved credential whose endpoints discovery may not reach is ignored" {
