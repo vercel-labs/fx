@@ -1008,10 +1008,14 @@ pub fn activeEmailInto(alloc: Allocator, out: []u8) ?[]const u8 {
     return out[0..safe.bytes.len];
 }
 
+/// `expected_subject` is the account the caller holds; a load that would
+/// refresh or adopt another account fails with `error.GoogleAccountChanged`.
+/// Null takes the active account.
 pub fn loadAccess(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     mode: RefreshMode,
+    expected_subject: ?[]const u8,
 ) !?Access {
     if (mode == .stored) {
         var account = (try google_session.loadActiveAccount(alloc)) orelse return null;
@@ -1031,7 +1035,7 @@ pub fn loadAccess(
         .replace_rejected => |token| token,
     };
 
-    switch (google_refresh.decide(active.asSavedAccess(), rejected, now_s)) {
+    switch (google_refresh.decideForAccount(active.subject, active.asSavedAccess(), expected_subject, rejected, now_s)) {
         .account_changed => {
             debug_trace.logf("auth", "Google refresh refused: the active account is not the one this login holds", .{});
             return error.GoogleAccountChanged;
@@ -2414,7 +2418,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         }
     };
     var nonce_probe = NonceProbe{};
-    var access = (try loadAccess(alloc, .{ .context = &nonce_probe, .execute_fn = NonceProbe.execute }, .if_needed)).?;
+    var access = (try loadAccess(alloc, .{ .context = &nonce_probe, .execute_fn = NonceProbe.execute }, .if_needed, null)).?;
     defer access.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), nonce_probe.calls);
     try testing.expect(nonce_probe.saw_nonce_on_second);
@@ -2426,7 +2430,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     // 2. 503 keeps the saved account.
     try testing.expectError(
         error.GoogleOAuthRequestFailed,
-        loadAccess(alloc, FixedResponseTransport(503, "{}").provider(), .force),
+        loadAccess(alloc, FixedResponseTransport(503, "{}").provider(), .force, null),
     );
     var kept = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedKeptGoogleAccount;
     kept.deinit(alloc);
@@ -2434,7 +2438,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     // 3. invalid_grant removes the account and returns GoogleSignInRequired.
     try testing.expectError(
         error.GoogleSignInRequired,
-        loadAccess(alloc, FixedResponseTransport(400, "{\"error\":\"invalid_grant\"}").provider(), .force),
+        loadAccess(alloc, FixedResponseTransport(400, "{\"error\":\"invalid_grant\"}").provider(), .force, null),
     );
     try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
 
@@ -2449,7 +2453,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         });
         try testing.expectError(
             error.InvalidGoogleSession,
-            loadAccess(alloc, oauth_transport.unavailable_provider, .if_needed),
+            loadAccess(alloc, oauth_transport.unavailable_provider, .if_needed, null),
         );
         try tmp_fx.deleteFile(testing.io, google_session.auth_file_name);
     }
@@ -2482,7 +2486,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         }
     };
     var clock_probe = ClockProbe{};
-    var clock_access = (try loadAccess(alloc, .{ .context = &clock_probe, .execute_fn = ClockProbe.execute }, .if_needed)).?;
+    var clock_access = (try loadAccess(alloc, .{ .context = &clock_probe, .execute_fn = ClockProbe.execute }, .if_needed, null)).?;
     defer clock_access.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), clock_probe.calls);
     try testing.expect(clock_probe.saw_server_iat);
@@ -2536,7 +2540,7 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            if (loadAccess(std.testing.allocator, self.transport, .if_needed)) |maybe_access| {
+            if (loadAccess(std.testing.allocator, self.transport, .if_needed, null)) |maybe_access| {
                 if (maybe_access) |access_val| {
                     var owned = access_val;
                     self.token = std.testing.allocator.dupe(u8, owned.access_token) catch null;

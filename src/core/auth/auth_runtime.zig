@@ -313,24 +313,10 @@ pub fn refreshCredentialForAccount(
 ) !?credentials.Credential {
     if (!credentials.sourceRefreshable(source)) return null;
 
-    if (mode != .stored and source == .google_subscription) {
-        if (expected_account_id) |expected| {
-            if (try credentials.loadStoredSource(alloc, source)) |stored_val| {
-                var stored = stored_val;
-                defer stored.deinit(alloc);
-                const actual = stored.accountId() orelse {
-                    debug_trace.logf("auth", "credential refresh rejected stage=account_missing source={t}", .{source});
-                    return error.GoogleAccountChanged;
-                };
-                if (!std.mem.eql(u8, expected, actual)) {
-                    debug_trace.logf("auth", "credential refresh rejected stage=account_changed source={t}", .{source});
-                    return error.GoogleAccountChanged;
-                }
-            }
-        }
-    }
-
-    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token) catch |err| {
+    // A Google login checks `expected_account_id` on the record it reads
+    // inside google-auth.lock, before any token request, never on a read taken
+    // before the lock (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem).
+    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token, expected_account_id) catch |err| {
         // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
         if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
@@ -438,6 +424,7 @@ fn loadCredentialForRefresh(
     source: credentials.Source,
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
+    expected_account_id: ?[]const u8,
 ) !?credentials.Credential {
     return switch (source) {
         .fx_login => switch (mode) {
@@ -456,8 +443,8 @@ fn loadCredentialForRefresh(
             .stored => credentials.loadStoredSource(alloc, source),
         },
         .google_subscription => switch (mode) {
-            .if_needed, .reload => credentials.loadSource(alloc, transport, host.unavailable_secret_store, source),
-            .force => credentials.refreshGoogleCredential(alloc, transport, rejected_token),
+            .if_needed, .reload => credentials.loadGoogleCredentialForAccount(alloc, transport, expected_account_id),
+            .force => credentials.refreshGoogleCredential(alloc, transport, rejected_token, expected_account_id),
             .stored => credentials.loadStoredSource(alloc, source),
         },
         else => null,
@@ -5302,6 +5289,116 @@ test "auth runtime refuses google_subscription refresh when active Google accoun
         refreshCredentialForAccount(transport, alloc, .google_subscription, .force, "sub-expected", "ya29.rejected"),
     );
     try std.testing.expectEqual(@as(usize, 0), trap.calls);
+}
+
+test "a Google refresh for one account never redeems another account another fx made active while the refresh waited for google-auth.lock" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const dpop = @import("dpop.zig");
+    const google_session = @import("google_session.zig");
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:1/token");
+    try env_map.put("FX_TEST_GOOGLE_CLIENT_ID", "test-client-id");
+    try env_map.put("FX_TEST_GOOGLE_CLIENT_SECRET", "test-client-secret");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x52);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(seed));
+    defer secret.zeroAndFree(alloc, dpop_key);
+    const Accounts = struct {
+        fn input(sub: []const u8, refresh_token: []const u8, access_token: []const u8, access_expires_at_s: i64, key: []const u8, now: i64) google_session.AccountInput {
+            return .{
+                .subject = sub,
+                .email = "person@example.com",
+                .client_id = "test-client-id",
+                .refresh_token = refresh_token,
+                .refresh_token_expires_at_s = now + 7 * std.time.s_per_day,
+                .access_token = access_token,
+                .access_token_expires_at_s = access_expires_at_s,
+                .dpop_private_key = key,
+                .granted_scopes = &.{google_oauth.required_scope},
+            };
+        }
+    };
+    const Probe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        sent_refresh_b: std.atomic.Value(bool) = .init(false),
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            if (std.mem.find(u8, request.payload orelse "", "fxsentinel-w1-refresh-B") != null) self.sent_refresh_b.store(true, .seq_cst);
+            return error.TestUnexpectedSend;
+        }
+    };
+    const Refresh = struct {
+        transport: oauth_transport.Provider,
+        mode: CredentialRefreshMode,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            var credential = (refreshCredentialForAccount(self.transport, std.testing.allocator, .google_subscription, self.mode, "sub-A", "fxsentinel-w1-access-A") catch |err| {
+                self.err = err;
+                return;
+            }) orelse return;
+            credential.deinit(std.testing.allocator);
+        }
+    };
+
+    // Every mode a caller with an expected account refreshes in.
+    for ([_]CredentialRefreshMode{ .force, .reload, .if_needed }) |mode| {
+        {
+            var mutation = try google_session.beginMutation(alloc);
+            defer mutation.deinit(alloc);
+            var record = google_session.Record{};
+            defer record.deinit(alloc);
+            try record.upsertAccount(alloc, Accounts.input("sub-A", "fxsentinel-w1-refresh-A", "fxsentinel-w1-access-A", now_s + 3600, dpop_key, now_s), true);
+            try mutation.save(alloc, record);
+        }
+        var probe: Probe = .{};
+        var refresh: Refresh = .{ .transport = .{ .context = &probe, .execute_fn = Probe.execute }, .mode = mode };
+
+        // Another fx holds google-auth.lock while it makes sub-B, whose access
+        // token is due, the active account.
+        var other_fx = (try google_session.beginExistingMutation(alloc)).?;
+        var other_fx_holds = true;
+        defer if (other_fx_holds) other_fx.deinit(alloc);
+        var refresh_waits: std.Io.Event = .unset;
+        leased_lock.test_busy_event.store(&refresh_waits, .release);
+        defer leased_lock.test_busy_event.store(null, .release);
+        const thread = try std.Thread.spawn(.{}, Refresh.run, .{&refresh});
+        {
+            defer thread.join();
+            // Lets the refresh go on every way out, before the join.
+            defer if (other_fx_holds) {
+                other_fx.deinit(alloc);
+                other_fx_holds = false;
+            };
+            try std.testing.expect(testing_event.setInTime(&refresh_waits));
+            const record = &(other_fx.record orelse return error.TestExpectedSavedRecord);
+            try record.upsertAccount(alloc, Accounts.input("sub-B", "fxsentinel-w1-refresh-B", "fxsentinel-w1-access-B", now_s - 10, dpop_key, now_s), true);
+            try other_fx.save(alloc, record.*);
+        }
+
+        try std.testing.expectEqual(false, probe.sent_refresh_b.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), probe.calls.load(.seq_cst));
+        try std.testing.expectEqual(@as(?anyerror, error.GoogleAccountChanged), refresh.err);
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try std.testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try std.testing.expectEqualStrings("fxsentinel-w1-refresh-A", saved.findAccount("sub-A").?.refresh_token);
+        try std.testing.expectEqualStrings("fxsentinel-w1-refresh-B", saved.findAccount("sub-B").?.refresh_token);
+    }
 }
 
 test "auth failure snapshot names every selected source without exposing styling" {
