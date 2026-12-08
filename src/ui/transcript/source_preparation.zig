@@ -1744,6 +1744,13 @@ fn buildCommandOutputOverridesInterruptible(
         });
     }
 
+    if (self.notebook.command_output_blocks.items.len == 0) return overrides;
+    var process_index = try command_output_runtime.ProcessPresentationIndex.build(
+        alloc,
+        self.notebook.tool_details.items,
+        checkpoint,
+    );
+    defer process_index.deinit(alloc);
     for (self.notebook.command_output_blocks.items) |block| {
         try build_checkpoint.poll(checkpoint);
         var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
@@ -1751,7 +1758,7 @@ fn buildCommandOutputOverridesInterruptible(
             block,
             self.command_output_render,
             self.layout.cols,
-            command_output_runtime.processPresentationForBlock(self, block),
+            process_index.forBlock(block),
         );
         defer projection.deinit(alloc);
         for (projection.entries.items) |entry| {
@@ -2106,4 +2113,105 @@ test "minimal projection does not take ownership of command output overrides" {
     const bytes = try renderCompactTranscriptBytes(&source, alloc);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "replacement") != null);
+}
+
+const FinishedCommandsSource = struct {
+    notebook: struct {
+        entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+        tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+        command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
+        command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+    } = .{},
+    layout: struct { cols: u16 = 80 } = .{},
+    command_output_render: command_output_runtime.CommandOutputRenderPolicy = .{},
+
+    /// Adds `count` finished commands: for each, its output entry, its
+    /// output block, and its tool detail with exit code `index + 1`.
+    fn init(alloc: Allocator, count: usize) !FinishedCommandsSource {
+        var source: FinishedCommandsSource = .{};
+        errdefer source.deinit(alloc);
+        for (0..count) |index| {
+            const output_entry_id: u32 = @intCast(index + 1);
+            try source.addOutputEntry(alloc, output_entry_id);
+            try source.addOutputBlock(alloc, output_entry_id, index);
+            try source.addDetail(alloc, output_entry_id, index);
+        }
+        return source;
+    }
+
+    fn deinit(self: *FinishedCommandsSource, alloc: Allocator) void {
+        for (self.notebook.entries.items) |*entry| entry.deinit(alloc);
+        self.notebook.entries.deinit(alloc);
+        for (self.notebook.tool_details.items) |*detail| detail.deinit(alloc);
+        self.notebook.tool_details.deinit(alloc);
+        for (self.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        self.notebook.command_output_blocks.deinit(alloc);
+    }
+
+    fn addOutputEntry(self: *FinishedCommandsSource, alloc: Allocator, entry_id: u32) !void {
+        try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
+        const bytes = try alloc.dupe(u8, "output\n");
+        self.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = entry_id, .bytes = bytes } });
+    }
+
+    fn addOutputBlock(self: *FinishedCommandsSource, alloc: Allocator, entry_id: u32, index: usize) !void {
+        try self.notebook.command_output_blocks.ensureUnusedCapacity(alloc, 1);
+        var block = command_output_runtime.CommandOutputBlock{ .entry_id = entry_id };
+        errdefer block.deinit(alloc);
+        block.lifecycle_id = .{ .turn_id = 1, .call_id = try alloc.print("call-{d}", .{index}) };
+        try block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, "output\n"),
+            .entry_id = entry_id,
+            .terminated = true,
+        });
+        block.total_lines = 1;
+        block.retained_text_bytes = "output\n".len;
+        self.notebook.command_output_blocks.appendAssumeCapacity(block);
+    }
+
+    fn addDetail(self: *FinishedCommandsSource, alloc: Allocator, output_entry_id: u32, index: usize) !void {
+        try self.notebook.tool_details.ensureUnusedCapacity(alloc, 1);
+        const tool_name = try alloc.dupe(u8, "run_command");
+        errdefer alloc.free(tool_name);
+        const call_id = try alloc.print("call-{d}", .{index});
+        self.notebook.tool_details.appendAssumeCapacity(.{
+            .entry_id = 100_000 + output_entry_id,
+            .tool_name = tool_name,
+            .captured_command = true,
+            .lifecycle_id = .{ .turn_id = 1, .call_id = call_id },
+            .command_output_entry_id = output_entry_id,
+            .command_process_presentation = .{ .exit_code = @intCast(index + 1) },
+        });
+    }
+};
+
+test "the overrides build reads each tool detail a bounded number of times" {
+    const alloc = std.testing.allocator;
+    const command_count = 500;
+    var source = try FinishedCommandsSource.init(alloc, command_count);
+    defer source.deinit(alloc);
+
+    command_output_runtime.process_detail_reads_for_test = 0;
+    var overrides = try buildCommandOutputOverrides(&source, alloc);
+    defer overrides.deinit(alloc);
+
+    const last = overrides.items.items[overrides.items.items.len - 1];
+    try std.testing.expectEqual(@as(u32, command_count), last.entry_id);
+    try std.testing.expect(std.mem.find(u8, last.bytes, "exit code 500") != null);
+    try std.testing.expect(command_output_runtime.process_detail_reads_for_test < 4 * (2 * command_count));
+}
+
+test "a command block sync reads each tool detail a bounded number of times" {
+    const alloc = std.testing.allocator;
+    const command_count = 500;
+    var source = try FinishedCommandsSource.init(alloc, command_count);
+    defer source.deinit(alloc);
+
+    command_output_runtime.process_detail_reads_for_test = 0;
+    try std.testing.expect(try command_output_runtime.syncCommandOutputBlockEntries(&source, alloc));
+
+    const last = source.notebook.entries.items[command_count - 1].raw_bytes;
+    try std.testing.expect(std.mem.find(u8, last.bytes, "exit code 500") != null);
+    try std.testing.expect(command_output_runtime.process_detail_reads_for_test < 4 * (2 * command_count));
 }

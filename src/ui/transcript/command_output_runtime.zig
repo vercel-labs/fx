@@ -14,6 +14,7 @@
 //   pruneOrphanedCommandStateAndReport
 
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -21,6 +22,8 @@ const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const render_engine = @import("../render_engine.zig");
 const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -1828,6 +1831,11 @@ fn appendCompactTerminalRows(
     }
 }
 
+/// Tool details that a lookup of a block's process state has read, in test
+/// builds, so a test can check that a pass over every block reads each
+/// detail a fixed number of times.
+pub var process_detail_reads_for_test: usize = 0;
+
 pub fn processPresentationForBlock(
     shell: anytype,
     block: CommandOutputBlock,
@@ -1835,6 +1843,7 @@ pub fn processPresentationForBlock(
     const Shell = @TypeOf(shell.*);
     if (comptime !hasNotebookField(Shell, "tool_details")) return null;
     for (shell.notebook.tool_details.items) |detail| {
+        if (builtin.is_test) process_detail_reads_for_test += 1;
         if (!detail.isCapturedCommand()) continue;
         if (detail.lifecycle_id != null and block.lifecycle_id != null and
             sameLifecycleId(detail.lifecycle_id, block.lifecycle_id))
@@ -1848,6 +1857,154 @@ pub fn processPresentationForBlock(
         }
     }
     return null;
+}
+
+/// Finds a command block's process state in two lookups, where
+/// `processPresentationForBlock` scans every tool detail, and gives the same
+/// answer: the first captured command detail that names the block by its
+/// lifecycle id or by its output entry id. It borrows `details`, which must
+/// not change while it is in use.
+pub const ProcessPresentationIndex = struct {
+    details: []const transcript_blocks.ToolDetailRecord,
+    first_by_lifecycle: LifecycleDetailIndex = .empty,
+    first_by_output_entry: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+
+    pub fn build(
+        alloc: Allocator,
+        details: []const transcript_blocks.ToolDetailRecord,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !ProcessPresentationIndex {
+        var index: ProcessPresentationIndex = .{ .details = details };
+        errdefer index.deinit(alloc);
+        for (details, 0..) |detail, detail_index| {
+            try build_checkpoint.tick(checkpoint);
+            if (builtin.is_test) process_detail_reads_for_test += 1;
+            if (!detail.isCapturedCommand()) continue;
+            if (detail.lifecycle_id) |lifecycle_id| {
+                const first = try index.first_by_lifecycle.getOrPut(alloc, lifecycle_id);
+                if (!first.found_existing) first.value_ptr.* = detail_index;
+            }
+            if (detail.command_output_entry_id) |entry_id| {
+                const first = try index.first_by_output_entry.getOrPut(alloc, entry_id);
+                if (!first.found_existing) first.value_ptr.* = detail_index;
+            }
+        }
+        return index;
+    }
+
+    pub fn deinit(self: *ProcessPresentationIndex, alloc: Allocator) void {
+        self.first_by_lifecycle.deinit(alloc);
+        self.first_by_output_entry.deinit(alloc);
+        self.* = undefined;
+    }
+
+    pub fn forBlock(
+        self: *const ProcessPresentationIndex,
+        block: CommandOutputBlock,
+    ) ?types.CommandProcessPresentation {
+        const by_lifecycle = if (block.lifecycle_id) |id| self.first_by_lifecycle.get(id) else null;
+        const by_output_entry = if (block.entry_id) |id| self.first_by_output_entry.get(id) else null;
+        const detail_index = earlierIndex(by_lifecycle, by_output_entry) orelse return null;
+        if (builtin.is_test) process_detail_reads_for_test += 1;
+        return self.details[detail_index].command_process_presentation;
+    }
+};
+
+const LifecycleIdContext = struct {
+    pub fn hash(_: LifecycleIdContext, id: types.ToolLifecycleId) u64 {
+        return std.hash.Wyhash.hash(id.turn_id, id.call_id);
+    }
+
+    pub fn eql(_: LifecycleIdContext, lhs: types.ToolLifecycleId, rhs: types.ToolLifecycleId) bool {
+        return sameLifecycleId(lhs, rhs);
+    }
+};
+
+const LifecycleDetailIndex = std.HashMapUnmanaged(
+    types.ToolLifecycleId,
+    usize,
+    LifecycleIdContext,
+    std.hash_map.default_max_load_percentage,
+);
+
+fn earlierIndex(lhs: ?usize, rhs: ?usize) ?usize {
+    const left = lhs orelse return rhs;
+    const right = rhs orelse return left;
+    return @min(left, right);
+}
+
+test "a block's process state from the index matches the scan over every detail" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5016);
+    const random = prng.random();
+    for (0..2000) |_| {
+        var shell: struct {
+            notebook: struct {
+                tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            } = .{},
+        } = .{};
+        defer shell.notebook.tool_details.deinit(alloc);
+        for (0..random.uintAtMost(usize, 8)) |detail_index| {
+            try shell.notebook.tool_details.append(alloc, .{
+                .entry_id = @intCast(detail_index),
+                .tool_name = @constCast(if (random.boolean()) "run_command" else "read_file"),
+                .captured_command = random.uintLessThan(u8, 4) == 0,
+                .lifecycle_id = randomLifecycleId(random),
+                .command_output_entry_id = randomEntryId(random),
+                .command_process_presentation = if (random.boolean()) .{ .exit_code = @intCast(detail_index) } else null,
+            });
+        }
+        var index = try ProcessPresentationIndex.build(alloc, shell.notebook.tool_details.items, null);
+        defer index.deinit(alloc);
+        for (0..8) |_| {
+            const block: CommandOutputBlock = .{
+                .entry_id = randomEntryId(random),
+                .lifecycle_id = randomLifecycleId(random),
+            };
+            try std.testing.expectEqual(processPresentationForBlock(&shell, block), index.forBlock(block));
+        }
+    }
+}
+
+test "a process state index that runs out of memory frees what it built" {
+    const Sweep = struct {
+        fn run(alloc: Allocator, details: []const transcript_blocks.ToolDetailRecord) !void {
+            var index = try ProcessPresentationIndex.build(alloc, details, null);
+            index.deinit(alloc);
+        }
+    };
+    var details: [40]transcript_blocks.ToolDetailRecord = undefined;
+    for (&details, 0..) |*detail, index| detail.* = .{
+        .entry_id = @intCast(index),
+        .tool_name = @constCast("run_command"),
+        .lifecycle_id = .{ .turn_id = index, .call_id = "call" },
+        .command_output_entry_id = @intCast(index),
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{@as([]const transcript_blocks.ToolDetailRecord, &details)});
+}
+
+fn randomLifecycleId(random: std.Random) ?types.ToolLifecycleId {
+    const call_ids = [_][]const u8{ "a", "b", "c" };
+    if (random.uintLessThan(u8, 4) == 0) return null;
+    return .{
+        .turn_id = random.uintAtMost(u64, 1),
+        .call_id = call_ids[random.uintLessThan(usize, call_ids.len)],
+    };
+}
+
+fn randomEntryId(random: std.Random) ?u32 {
+    if (random.uintLessThan(u8, 4) == 0) return null;
+    return random.uintAtMost(u32, 3);
+}
+
+/// The index over `shell`'s tool details, empty when it keeps none.
+fn processPresentationIndexOf(shell: anytype, alloc: Allocator) !ProcessPresentationIndex {
+    const Shell = @TypeOf(shell.*);
+    if (comptime !hasNotebookField(Shell, "tool_details")) return .{ .details = &.{} };
+    return ProcessPresentationIndex.build(alloc, shell.notebook.tool_details.items, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
 }
 
 fn commandOutputLineEntryId(block: CommandOutputBlock, index: usize) ?u32 {
@@ -2356,13 +2513,15 @@ pub fn syncCommandOutputBlockEntries(shell: anytype, alloc: Allocator) !bool {
         const result = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
         if (!result.found_existing) result.value_ptr.* = index;
     }
+    var process_index = try processPresentationIndexOf(shell, alloc);
+    defer process_index.deinit(alloc);
     for (shell.notebook.command_output_blocks.items) |block| {
         var projection = try renderCompactCommandOutputWithProcessPresentation(
             alloc,
             block,
             shell.command_output_render,
             cols,
-            processPresentationForBlock(shell, block),
+            process_index.forBlock(block),
         );
         defer projection.deinit(alloc);
         for (block.lines.items, 0..) |_, line_index| {
