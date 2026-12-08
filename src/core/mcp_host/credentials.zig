@@ -217,26 +217,24 @@ pub const Store = struct {
 
     /// Deletes the credential saved under `key` only if it is `own`, the
     /// digest of the one this process had, so one another fx saved since
-    /// stays. False when none was deleted. When no login is saved under
-    /// `key` after it, `why` the login was dropped is recorded in the same
-    /// step (`dropped_logins`, `tests/tla/mcp_host/SharedLogins.tla`
-    /// `DroppedOnlyWhileNoLogin`); a reason that drops no login records
-    /// nothing.
+    /// stays. False when none was deleted. When it deletes this process's
+    /// own, `why` the login was dropped is recorded in the same step
+    /// (`dropped_logins`, `tests/tla/mcp_host/SharedLogins.tla`
+    /// `DroppedOnlyWhileNoLogin`). Nothing is recorded when the login was
+    /// gone already, as after a logout, so the logout stays one
+    /// (`LogoutLeavesNoRecord`), nor for a reason that drops no login.
     pub fn removeIfSame(s: Store, alloc: Allocator, key: Key, own: [32]u8, why: login_words.Reason) !bool {
         var locked = try s.lock();
         defer locked.release();
         var doc = try s.read(alloc, &locked);
         defer doc.deinit(alloc);
-        var removed = false;
-        if (doc.find(key)) |i| {
-            if (!std.mem.eql(u8, &digest(doc.entries.items[i].credential), &own)) return false;
-            var entry = doc.entries.orderedRemove(i);
-            entry.deinit(alloc);
-            try s.write(alloc, &locked, doc);
-            removed = true;
-        }
+        const i = doc.find(key) orelse return false;
+        if (!std.mem.eql(u8, &digest(doc.entries.items[i].credential), &own)) return false;
+        var entry = doc.entries.orderedRemove(i);
+        entry.deinit(alloc);
+        try s.write(alloc, &locked, doc);
         if (dropped_logins.Record.of(dropped_logins.keyHex(keyDigest(key)), why)) |record| recordDropped(alloc, &locked.dir, record);
-        return removed;
+        return true;
     }
 
     /// The refresh lock of the login saved under `key`, or null while another
@@ -1129,9 +1127,19 @@ test "a dropped login's reason is kept in a private file while no login is saved
         defer saved.deinit(alloc);
         try testing.expect(saved.dropped.find(dropped_logins.keyHex(keyDigest(key))) == null);
     }
-    // With none saved, a drop records why; a logout or a removed server clears it, saved login or not.
+    // A logout removed the login before this fx's refused refresh came back: the drop records nothing,
+    // so the logout stays a logout (`tests/tla/mcp_host/SharedLogins.tla` LogoutLeavesNoRecord).
     _ = try store.remove(alloc, key);
     try testing.expect(!try store.removeIfSame(alloc, key, digest(credential), refused));
+    {
+        var saved = try store.snapshot(alloc);
+        defer saved.deinit(alloc);
+        try testing.expect(saved.droppedReason(key) == null);
+        try testing.expect(saved.dropped.find(dropped_logins.keyHex(keyDigest(key))) == null);
+    }
+    // A logout or a removed server clears a record, saved login or not.
+    try store.put(alloc, key, credential);
+    try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
     {
         var saved = try store.snapshot(alloc);
         defer saved.deinit(alloc);
@@ -1145,7 +1153,8 @@ test "a dropped login's reason is kept in a private file while no login is saved
     }
     // One read of the record, for a fx that has just seen no login saved: the credentials aren't read,
     // so a store that can't be read doesn't hide the record.
-    _ = try store.removeIfSame(alloc, key, digest(credential), refused);
+    try store.put(alloc, key, credential);
+    try testing.expect(try store.removeIfSame(alloc, key, digest(credential), refused));
     const stored = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
     defer alloc.free(stored);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = "not json" });
@@ -1154,7 +1163,8 @@ test "a dropped login's reason is kept in a private file while no login is saved
     try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = stored });
     _ = try store.remove(alloc, key);
     // A reason that drops no login records nothing.
-    _ = try store.removeIfSame(alloc, key, digest(credential), .{ .kind = .more_scopes, .at_ms = 1 });
+    try store.put(alloc, key, credential);
+    try testing.expect(try store.removeIfSame(alloc, key, digest(credential), .{ .kind = .more_scopes, .at_ms = 1 }));
     {
         var saved = try store.snapshot(alloc);
         defer saved.deinit(alloc);
