@@ -120,10 +120,7 @@ pub const Client = struct {
     }
 
     fn now(c: *const Client) i64 {
-        if (comptime builtin.is_test) {
-            if (owner_test_controls.now_ms_hook) |hook| return hook();
-        }
-        return std.Io.Clock.awake.now(c.io).toMilliseconds();
+        return nowMs(c.io);
     }
 
     fn sleepBackoff(c: *Client, pause_ms: u64) std.Io.Cancelable!void {
@@ -189,7 +186,7 @@ pub const Client = struct {
 
     /// Waits for the connect task, which keeps the startup deadline it was
     /// started with, and takes its outcome; null when none was started.
-    pub fn awaitConnect(c: *Client) ?ConnectOutcome {
+    fn awaitConnect(c: *Client) ?ConnectOutcome {
         if (c.inline_outcome) |outcome| {
             c.inline_outcome = null;
             return outcome;
@@ -365,9 +362,10 @@ pub const Client = struct {
     }
 
     /// Connects, sends hello, and checks the owner's welcome version. The
-    /// welcome is read only once `poll` says the socket has bytes, each wait
-    /// bounded by `deadline`: a peer that accepts the connection and never
-    /// answers ends as `SharingUnavailable` instead of hanging the session.
+    /// welcome is read as every owner frame is (`readOwnerFrame`): a peer
+    /// that accepts the connection and never answers ends as
+    /// `SharingUnavailable` at `deadline`, or as `Canceled` once the connect
+    /// task is cancelled, instead of holding the session.
     fn connect(c: *Client, deadline: i64) !void {
         const address = std.Io.net.UnixAddress.init(c.socket_path) catch return error.SharingUnavailable;
         // The door holds a connect from a close's save, as it holds a child's
@@ -394,23 +392,11 @@ pub const Client = struct {
         c.write_mutex.unlock(c.io);
         try sent;
         // The welcome names the owner, and its version must match ours.
-        var header: [wire.header_bytes]u8 = undefined;
-        try c.waitReadable(stream, deadline);
-        readExact(c.io, stream, &header) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
-        const length = wire.readLength(&header) catch return error.SharingUnavailable;
-        var buffer: [1024]u8 = undefined;
-        if (length > buffer.len) return error.SharingUnavailable;
-        try c.waitReadable(stream, deadline);
-        readExact(c.io, stream, buffer[0..length]) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
-        const message = wire.decode(arena.allocator(), buffer[0..length]) catch return error.SharingUnavailable;
-        switch (message) {
-            .owner => |welcome| switch (welcome) {
-                .welcome => {},
-                else => return error.SharingUnavailable,
-            },
-            .client => return error.SharingUnavailable,
+        switch (try readOwnerFrame(c.io, arena.allocator(), stream, deadline)) {
+            .welcome => {},
+            else => return error.SharingUnavailable,
         }
         // Under the lock: the runtime's thread reads `closed` while the
         // connect task runs.
@@ -422,8 +408,10 @@ pub const Client = struct {
             // A connection with no reader could only wait for frames that
             // never come: say so, and let the session run every server itself.
             debug_trace.logf("mcp-owner", "owner reader not started socket={s} err={s}", .{ c.socket_path, @errorName(err) });
+            c.mutex.lockUncancelable(c.io);
             c.stream = null;
             c.closed = true;
+            c.mutex.unlock(c.io);
             return error.SharingUnavailable;
         };
         c.mutex.lockUncancelable(c.io);
@@ -432,25 +420,15 @@ pub const Client = struct {
         debug_trace.logf("mcp-owner", "owner connected socket={s}", .{c.socket_path});
     }
 
-    /// Waits until the socket has bytes to read or `deadline` passes.
-    fn waitReadable(c: *Client, stream: std.Io.net.Stream, deadline: i64) !void {
-        while (true) {
-            const left = deadline - c.now();
-            if (left <= 0) return error.SharingUnavailable;
-            var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            const outcome = poll_once.pollOnce(&fds, left) catch return error.SharingUnavailable;
-            if (outcome == .ready) return;
-        }
-    }
-
     /// Writes one message. The caller has called `ensureReady`.
     pub fn send(c: *Client, message: wire.ClientMessage) Error!void {
         c.write_mutex.lockUncancelable(c.io);
         defer c.write_mutex.unlock(c.io);
-        // A connection the reader saw end carries nothing more: saying so here
-        // lets the session take the close in now, not after a write that never
-        // lands.
-        if (c.isClosed() or c.isConnecting()) return error.Closed;
+        // While the connect task runs, the connection is the task's: nothing
+        // here reads it. A connection the reader saw end carries nothing
+        // more: saying so here lets the session take the close in now, not
+        // after a write that never lands.
+        if (c.isConnecting() or c.isClosed()) return error.Closed;
         const stream = c.stream orelse return error.Closed;
         return c.sendOn(stream, message);
     }
@@ -586,21 +564,21 @@ fn readerTask(c: *Client, stream: std.Io.net.Stream) std.Io.Cancelable!void {
 
 pub const Peeked = @FieldType(wire.OwnerMessage, "peeked");
 
-/// The most bytes a frame that answers a peek takes: a welcome, a refusal, or
-/// one key's answer.
-const max_peek_frame_bytes = 4096;
+/// The most bytes an owner frame that `readOwnerFrame` reads takes: a
+/// welcome, a refusal, or one key's answer to a peek.
+const max_reply_frame_bytes = 4096;
 
 /// What the owner of this build runs for `keys`, asked on a connection of its
 /// own (`fx mcp list`): it starts no owner, registers nothing, starts no
 /// task, and gives up at `timeout_ms`. One answer per key, in any order; past
 /// `wire.max_peek_keys` the keys are not asked. The answers live in `arena`.
-pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const share_key.Key, timeout_ms: u32) Error![]Peeked {
+pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const share_key.Key, timeout_ms: u32) (Error || std.Io.Cancelable)![]Peeked {
     const asked = keys[0..@min(keys.len, wire.max_peek_keys)];
     if (asked.len == 0) return &.{};
     const socket_path = try std.Io.Dir.path.join(arena, &.{ fx_home, owner.run_dir_name, &owner.names().socket });
     if (socket_path.len > max_socket_path) return error.SharingUnavailable;
     const address = std.Io.net.UnixAddress.init(socket_path) catch return error.SharingUnavailable;
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+    const deadline = nowMs(io) + timeout_ms;
     // Through the door, as every connection to the owner: none opens once
     // fx's end began, and a close's pass shuts this one down too.
     process_group.beginConnection() catch return error.SharingUnavailable;
@@ -645,16 +623,18 @@ fn sendMessage(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, message:
     writer.interface.flush() catch return error.SharingUnavailable;
 }
 
-/// One small owner frame, each read bounded by `deadline`.
-fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadline: i64) Error!wire.OwnerMessage {
+/// One small owner frame, the only way this file reads one before a reader
+/// task runs: the welcome a connect waits for and each answer to a peek.
+/// Each read waits as `waitReadable` does. The message lives in `arena`.
+fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadline: i64) (Error || std.Io.Cancelable)!wire.OwnerMessage {
     var header: [wire.header_bytes]u8 = undefined;
-    try waitReadableUntil(io, stream, deadline);
-    readExact(io, stream, &header) catch return error.SharingUnavailable;
+    try waitReadable(io, stream, deadline);
+    try readReply(io, stream, &header);
     const length = wire.readLength(&header) catch return error.SharingUnavailable;
-    if (length > max_peek_frame_bytes) return error.SharingUnavailable;
+    if (length > max_reply_frame_bytes) return error.SharingUnavailable;
     const payload = try arena.alloc(u8, length);
-    try waitReadableUntil(io, stream, deadline);
-    readExact(io, stream, payload) catch return error.SharingUnavailable;
+    try waitReadable(io, stream, deadline);
+    try readReply(io, stream, payload);
     const message = wire.decode(arena, payload) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.SharingUnavailable,
@@ -665,14 +645,36 @@ fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadl
     };
 }
 
-fn waitReadableUntil(io: std.Io, stream: std.Io.net.Stream, deadline: i64) Error!void {
+/// `readExact` for a reply: a cancel stays a cancel, and any other end of
+/// the read means the peer is no owner to talk to.
+fn readReply(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) (Error || std.Io.Cancelable)!void {
+    readExact(io, stream, buffer) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
+}
+
+/// Waits until `stream` has bytes to read or `deadline` passes, the one wait
+/// for an owner's reply. It polls in slices of `cancel_check_ms` and looks
+/// for a cancel before each, so a cancel of the connect task ends it within
+/// one slice, and a signal that cuts a slice short never stretches the wait
+/// past its deadline. With no task to cancel, as in `peek`, only the
+/// deadline ends it.
+fn waitReadable(io: std.Io, stream: std.Io.net.Stream, deadline: i64) (Error || std.Io.Cancelable)!void {
     while (true) {
-        const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        try io.checkCancel();
+        const left = deadline - nowMs(io);
         if (left <= 0) return error.SharingUnavailable;
         var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        const outcome = poll_once.pollOnce(&fds, left) catch return error.SharingUnavailable;
+        const outcome = poll_once.pollOnce(&fds, @min(left, cancel_check_ms)) catch return error.SharingUnavailable;
         if (outcome == .ready) return;
     }
+}
+
+/// The awake clock in milliseconds, which a test may set
+/// (`owner_test_controls.now_ms_hook`).
+fn nowMs(io: std.Io) i64 {
+    if (comptime builtin.is_test) {
+        if (owner_test_controls.now_ms_hook) |hook| return hook();
+    }
+    return std.Io.Clock.awake.now(io).toMilliseconds();
 }
 
 fn readExact(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) !void {
@@ -1144,6 +1146,141 @@ test "closing a client whose connect task waits for an owner returns at once" {
     client.close();
     try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - started < 1_000);
     try testing.expect(!client.isConnecting());
+}
+
+/// A peer that takes the client's hello and then says nothing, so the client
+/// waits for a welcome that never comes. It sets `listening` once its socket
+/// is open and `heard` once the hello came, and holds the connection until
+/// the client closes its end. `hello` says the hello really came: on a
+/// failure the events are set too, so the test never hangs on them.
+const MutePeer = struct {
+    listening: std.Io.Event = .unset,
+    heard: std.Io.Event = .unset,
+    hello: std.atomic.Value(bool) = .init(false),
+
+    fn run(p: *MutePeer, io: std.Io, path: []const u8) void {
+        defer {
+            p.listening.set(io);
+            p.heard.set(io);
+        }
+        const address = std.Io.net.UnixAddress.init(path) catch return;
+        var server = address.listen(io, .{}) catch return;
+        defer server.deinit(io);
+        p.listening.set(io);
+        const stream = server.accept(io) catch return;
+        defer stream.close(io);
+        var header: [wire.header_bytes]u8 = undefined;
+        readExact(io, stream, &header) catch return;
+        p.hello.store(true, .release);
+        p.heard.set(io);
+        var rest: [256]u8 = undefined;
+        while (true) {
+            var data = [_][]u8{&rest};
+            const result = stream.readWithControl(io, &data, &.{}) catch return;
+            if (result.data_len == 0) return;
+        }
+    }
+};
+
+/// The longest a close may take while its connect task waits on a peer. The
+/// wait looks for a cancel every `cancel_check_ms`, so a close takes about one
+/// slice; the bound leaves room for a loaded runner and stays far below the
+/// startup deadline that a wait with no cancel check would hold the close for.
+const close_budget_ms = 1_000;
+
+test "closing a client whose connect task waits for a welcome that never comes returns within a cancel check" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "mute");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
+    defer alloc.free(run);
+    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var peer: MutePeer = .{};
+    const peer_thread = try std.Thread.spawn(.{}, MutePeer.run, .{ &peer, testing.io, path });
+    defer peer_thread.join();
+    peer.listening.waitUncancelable(testing.io);
+
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    // The startup wait a session gives an owner, so a close that waits it
+    // out shows here as a close of seconds.
+    client.startConnect(3_000);
+    peer.heard.waitUncancelable(testing.io);
+    try testing.expect(peer.hello.load(.acquire));
+    const started_ms = io_mod.milliTimestamp();
+    client.close();
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    testing.expect(elapsed_ms < close_budget_ms) catch |err| {
+        std.debug.print("the close took {d} ms against its {d} ms budget\n", .{ elapsed_ms, close_budget_ms });
+        return err;
+    };
+    try testing.expect(!client.isConnecting());
+    try testing.expect(client.stream == null);
+}
+
+/// Welcomes the first client and holds its connection until the client
+/// closes it; sets `listening` once its socket is open.
+fn welcomeOnce(io: std.Io, path: []const u8, listening: *std.Io.Event) void {
+    defer listening.set(io);
+    const address = std.Io.net.UnixAddress.init(path) catch return;
+    var server = address.listen(io, .{}) catch return;
+    defer server.deinit(io);
+    listening.set(io);
+    const stream = server.accept(io) catch return;
+    defer stream.close(io);
+    var storage: [256]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+    const frame = wire.encode(fixed.allocator(), @as(wire.OwnerMessage, .{ .welcome = .{ .owner = 1 } })) catch return;
+    writeRaw(io, stream.socket.handle, frame);
+    var rest: [256]u8 = undefined;
+    while (true) {
+        var data = [_][]u8{&rest};
+        const result = stream.readWithControl(io, &data, &.{}) catch return;
+        if (result.data_len == 0) return;
+    }
+}
+
+test "a connection whose reader cannot start closes under the lock, and a send on it is refused" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "noreader");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    const run = try std.Io.Dir.path.join(alloc, &.{ home, owner.run_dir_name });
+    defer alloc.free(run);
+    try std.Io.Dir.cwd().createDir(testing.io, run, .fromMode(0o700));
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    var listening: std.Io.Event = .unset;
+    const peer = try std.Thread.spawn(.{}, welcomeOnce, .{ testing.io, path, &listening });
+    defer peer.join();
+    listening.waitUncancelable(testing.io);
+
+    // One task at a time: the connect task takes it, so the reader that the
+    // welcome starts cannot.
+    var threaded: std.Io.Threaded = .init(alloc, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    client.startConnect(300);
+    try testing.expect(client.isConnecting());
+    // The runtime's thread sends while the task connects, as a call does:
+    // it never touches the connection the task sets up.
+    while (client.takeConnect() == null) {
+        try testing.expectError(error.Closed, client.send(.bye));
+    }
+    try testing.expect(client.stream == null);
+    try testing.expect(client.isClosed());
+    try testing.expectError(error.Closed, client.send(.bye));
 }
 
 test "a peek with no owner is sharing unavailable, and an owner that holds no slot for a key answers not held" {
@@ -1679,6 +1816,6 @@ test "the wait for the owner's welcome keeps its deadline while signals interrup
     try storm.start();
     defer storm.stop();
     const started_ms = io_mod.milliTimestamp();
-    try testing.expectError(error.SharingUnavailable, client.waitReadable(stream, client.now() + 300));
+    try testing.expectError(error.SharingUnavailable, waitReadable(testing.io, stream, client.now() + 300));
     try expectStormWaitEnded(started_ms, "welcome wait");
 }
