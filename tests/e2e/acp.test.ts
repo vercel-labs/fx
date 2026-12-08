@@ -1489,7 +1489,7 @@ test("configured provider ACP takes a session's model from the settings of the w
 test("configured provider ACP under --provider starts a session that saves that connection", async () => {
   const fixture = createConfiguredProviderFixture();
   try {
-    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: fixture.env });
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
     try {
       await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
       const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
@@ -1506,7 +1506,7 @@ test("configured provider ACP under --provider starts a session that saves that 
     expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
 
     // A --provider no connection or built-in provider answers to is refused at initialize.
-    const unknown = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "missing"], env: fixture.env });
+    const unknown = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "missing"], env: { ...fixture.env, FX_MODEL: "remote-model" } });
     try {
       const initialized = await unknown.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
       expect(initialized.error?.code).toBe(-32602);
