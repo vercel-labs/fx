@@ -79,6 +79,20 @@ pub const ChangeTracker = struct {
         try self.stack.append(alloc, op);
     }
 
+    /// Moves the resumed paths of `from`, which no other thread uses, to the
+    /// end of this tracker's, keeping the newest `max_stack_size`.
+    pub fn adoptResumedPaths(self: *ChangeTracker, alloc: Allocator, from: *ChangeTracker) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (from.resumed_paths.items) |path| {
+            if (self.resumed_paths.items.len == max_stack_size) alloc.free(self.resumed_paths.orderedRemove(0));
+            // A path that cannot be kept is dropped: the picker then lists
+            // that file in its usual place.
+            self.resumed_paths.append(alloc, path) catch alloc.free(path);
+        }
+        from.resumed_paths.clearRetainingCapacity();
+    }
+
     /// Writes the paths of the resumed edits, then the absolute paths of the
     /// tracked ones, oldest first, to `out`, and keeps the tracker locked so
     /// they stay valid until `unlockPaths`.
@@ -297,6 +311,27 @@ test "lockPaths lists resumed edits before tracked ones, and clear drops both" {
     tracker.clear(alloc);
     try std.testing.expectEqual(@as(usize, 0), tracker.lockPaths(&storage).len);
     tracker.unlockPaths();
+}
+
+test "adoptResumedPaths moves another tracker's resumed paths after its own" {
+    const alloc = std.testing.allocator;
+    var tracker: ChangeTracker = .{};
+    defer tracker.deinit(alloc);
+    var opening: ChangeTracker = .{};
+    defer opening.deinit(alloc);
+    try tracker.recordResumedEdit(alloc, "kept.zig");
+    try opening.recordResumedEdit(alloc, "a.zig");
+    try opening.recordResumedEdit(alloc, "b.zig");
+
+    tracker.adoptResumedPaths(alloc, &opening);
+    var storage: [ChangeTracker.max_listed_paths][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), opening.lockPaths(&storage).len);
+    opening.unlockPaths();
+    const paths = tracker.lockPaths(&storage);
+    defer tracker.unlockPaths();
+    try std.testing.expectEqual(@as(usize, 3), paths.len);
+    try std.testing.expectEqualStrings("kept.zig", paths[0]);
+    try std.testing.expectEqualStrings("b.zig", paths[2]);
 }
 
 test "lockPaths reads whole paths while another thread pushes past the cap" {

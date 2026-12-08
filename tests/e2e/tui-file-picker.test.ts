@@ -674,6 +674,62 @@ describe("@ file picker", () => {
   );
 
   tmuxTest(
+    "lists the edits of a chat opened with /resume, and not the edits of the chat before",
+    async () => {
+      const current = createFixture("fx-file-picker-recent-resume-");
+      for (const name of ["AGENTS.md", "README.md", "zz.md"]) writeFileSync(join(current.workspace, name), "x\n");
+      const first = await startMockFx(
+        current,
+        [
+          fakeGatewayToolCall("write_alpha", "write_file", { path: "alpha_edit.txt", content: "a\n" }),
+          fakeGatewayFinalText("ALPHA_DONE"),
+        ],
+        0,
+        { FX_PERMISSION_MODE: "full-access" },
+      );
+      await first.sendText("make alpha now please");
+      await first.waitForReplyAndTurnEnd("ALPHA_DONE", TIMEOUT);
+      await first.sendText("/quit");
+      expect(await first.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      gateway?.stop();
+
+      const active = await startMockFx(
+        current,
+        [
+          fakeGatewayToolCall("write_beta", "write_file", { path: "beta_edit.txt", content: "b\n" }),
+          fakeGatewayFinalText("BETA_DONE"),
+        ],
+        0,
+        { FX_PERMISSION_MODE: "full-access" },
+      );
+      await active.sendText("make beta now please");
+      await active.waitForReplyAndTurnEnd("BETA_DONE", TIMEOUT);
+      await active.sendLiteral("@");
+      await active.waitForPane((pane) => pickerChoices(pane)[0] === "beta_edit.txt", TIMEOUT);
+      await clearComposer(active);
+
+      // The picker leaves out the open chat, so the earlier one is its only row.
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("make alpha now please"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForText("ALPHA_DONE", TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendLiteral("@");
+      await active.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 2).join("|") === "alpha_edit.txt|AGENTS.md",
+        TIMEOUT,
+      );
+      await clearComposer(active);
+      expectCleanRuntime(current, active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
     "opens and selects a file while a turn is in flight",
     async () => {
       const current = createFixture("fx-file-picker-in-flight-");
