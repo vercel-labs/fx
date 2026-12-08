@@ -18,6 +18,7 @@ const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const file_mutation = @import("../../core/tooling/file_mutation.zig");
 const subagent_domain = @import("../../core/subagent/domain.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
@@ -3018,6 +3019,9 @@ const StoryRow = struct {
     diff: DiffTotals = .{},
     /// How many of an `.edit` row's calls were writes.
     writes: usize = 0,
+    /// How many failed changes of an `.edit` row's file folded into it
+    /// (`StoryRetries.folded_changes`).
+    failed_changes: usize = 0,
     /// The paths an `.edit` row's calls named the file by, each once.
     named_paths: std.ArrayList([]const u8) = .empty,
     /// The file an `.edit` row's latest completed call changed, as core
@@ -5593,14 +5597,22 @@ fn editRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Sto
 const PhrasePath = struct { label: []const u8, path: []const u8 };
 
 /// The label and path of a phrase that ends with the file a call named:
-/// `path`, which core wrote as `shown`, or the absolute path core named the
-/// file by instead. Core names a file outside the project by its resolved
-/// path, so a link cannot make it look like one inside, such as
-/// "/private/tmp/notes.md" for a call that named "/tmp/notes.md"; the row
-/// then names it that way too. Null when the phrase ends with neither.
+/// `path`, which core wrote as `shown`, the end of it from the workspace
+/// down, or the absolute path core named the file by instead. Core names a
+/// file the permission review saw from the workspace, as in "Failed
+/// src/main.zig" for a call that named "/w/src/main.zig". It names a file
+/// outside the project by its resolved path, so a link cannot make it look
+/// like one inside, such as "/private/tmp/notes.md" for a call that named
+/// "/tmp/notes.md"; the row then names it that way too. Null when the phrase
+/// ends with none of them.
 fn phrasePath(phrase: []const u8, path: []const u8, shown: []const u8) ?PhrasePath {
     if (shown.len > 0 and phrase.len > shown.len and std.mem.endsWith(u8, phrase, shown) and phrase[phrase.len - shown.len - 1] == ' ')
         return .{ .label = phrase[0 .. phrase.len - shown.len], .path = path };
+    if (findByte(phrase, ' ')) |space| {
+        const tail = phrase[space + 1 ..];
+        if (tail.len > 0 and shown.len > tail.len and std.mem.endsWith(u8, shown, tail) and shown[shown.len - tail.len - 1] == '/')
+            return .{ .label = phrase[0 .. space + 1], .path = path };
+    }
     const start = (std.mem.find(u8, phrase, " /") orelse return null) + 1;
     if (std.Io.Dir.path.basename(phrase[start..]).len == 0) return null;
     return .{ .label = phrase[0..start], .path = phrase[start..] };
@@ -6465,7 +6477,14 @@ const StoryRetries = struct {
     /// The call that completed after such failures, by entry id, and which
     /// try it was.
     tries: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    /// Failed edits and writes that a later change of the same file in the
+    /// group completed, by entry id, with the path they named the file by.
+    /// They count on that file's row (`StoryRow.failed_changes`) instead of
+    /// a row of their own, since the file was changed after all.
+    folded_changes: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
 };
+
+const FailedChange = struct { entry_id: u32, path: []const u8 };
 
 fn collectStoryRetries(
     scratch: std.mem.Allocator,
@@ -6477,6 +6496,7 @@ fn collectStoryRetries(
     var retries: StoryRetries = .{};
     var failed_run: std.ArrayList(u32) = .empty;
     var run_key: []const u8 = "";
+    var failed_changes: std.ArrayList(FailedChange) = .empty;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
@@ -6488,6 +6508,28 @@ fn collectStoryRetries(
         };
         // A call held for project instructions has no row.
         if (record.outcome == .deferred) continue;
+        // The next edit of a file can make another change than the one that
+        // failed, so a failed change is not fixed by it, only counted on the
+        // file's row once any later change of the file lands.
+        if (try fileChangeOf(scratch, detail)) |change| {
+            failed_run.clearRetainingCapacity();
+            const path = try normalizedPath(scratch, jsonArgString(scratch, change.arguments, "path") orelse continue);
+            if (storyCallFailed(detail)) {
+                try failed_changes.append(scratch, .{ .entry_id = entry_id, .path = path });
+            } else if (record.outcome == .completed) {
+                var kept: usize = 0;
+                for (failed_changes.items) |failed| {
+                    if (std.mem.eql(u8, failed.path, path)) {
+                        try retries.folded_changes.put(scratch, failed.entry_id, path);
+                    } else {
+                        failed_changes.items[kept] = failed;
+                        kept += 1;
+                    }
+                }
+                failed_changes.shrinkRetainingCapacity(kept);
+            }
+            continue;
+        }
         // A shell call repeats by its steps, and only one that never ran
         // starts a run of failures: a command that ran and failed stays, as
         // "passed on the 3rd run".
@@ -6570,8 +6612,10 @@ fn collectStoryRows(
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id, null);
         if (statusNamesAsk(entry, detail) or focused_entry_id == entry_id) continue;
-        // A failure the model fixed at once shows as the try that worked.
-        if (retries.fixed.contains(entry_id)) continue;
+        // A failure the model fixed at once shows as the try that worked,
+        // and a failed change of a file that a later change changed counts
+        // on that file's row.
+        if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id)) continue;
         // A call held for project instructions has not run. The call that
         // runs once they load shows instead, so the hold gets no row; Ctrl+O
         // still shows it.
@@ -6680,6 +6724,13 @@ fn collectStoryRows(
             try StoryTally.addDistinct(&target.named_paths, scratch, identity.alias);
         }
     }
+    var folded = retries.folded_changes.valueIterator();
+    while (folded.next()) |path| for (rows.items) |*row| {
+        if (row.identity.kind == .edit and namedFileBefore(row, path.*)) {
+            row.failed_changes += 1;
+            break;
+        }
+    };
     for (rows.items) |*row| {
         row.launch_command = sessionLaunchCommand(scratch, details, row.detail);
         if (row.detail) |record| if (isSessionCheck(scratch, record)) {
@@ -6973,12 +7024,18 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     // next call, so the row says only that it failed; Ctrl+O shows the
     // error. A command or a subagent says why, since how it ended is part of
     // the story, and so does a failure the turn ended on.
+    // A failed change says why too, since the change it meant may be
+    // missing: one whose file a later change changed folds into that file's
+    // row instead (`StoryRetries.folded_changes`).
+    const failed_change = storyCallFailed(row.detail) and try fileChangeOf(scratch, row.detail) != null;
     const says_why = if (row.detail) |record|
-        isShellCommandCall(scratch, record) or record.activity_kind == .subagent or row.ends_turn
+        isShellCommandCall(scratch, record) or record.activity_kind == .subagent or row.ends_turn or failed_change
     else
         false;
     const reason = if (!says_why)
         ""
+    else if (failed_change)
+        try changeFailureReason(scratch, row.detail, split_failure)
     else if (split_failure) |split|
         try storySafeLine(scratch, firstSentence(split.reason), story_reason_max_bytes)
     else
@@ -7015,7 +7072,8 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         // A row of reopened records says how many it holds in its phrase.
         .single, .subagent, .subagent_wait, .commands, .reopened => "",
     };
-    const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else suffix;
+    const failed_note = if (row.failed_changes > 0) try countNote(scratch, " · ", row.failed_changes, " failed") else "";
+    const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else try std.mem.concat(scratch, u8, &.{ suffix, failed_note });
     return .{
         .display = if (tail.len == 0) display else try std.mem.concat(scratch, u8, &.{ display, tail }),
         .body = display,
@@ -7546,6 +7604,14 @@ fn commandMessage(line: []const u8) []const u8 {
     return rest;
 }
 
+/// Why a change failed: in the edit tool's plain words when it has them
+/// (`file_mutation.plainEditFailure`), otherwise as any failed call says it.
+fn changeFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord, split: ?SplitFailure) ![]const u8 {
+    const failure = if (split) |found| found.reason else try storyFailureReason(scratch, detail) orelse return "";
+    if (try file_mutation.plainEditFailure(scratch, failure)) |words| return words;
+    return if (split != null) try storySafeLine(scratch, firstSentence(failure), story_reason_max_bytes) else failure;
+}
+
 /// The first sentence of an error, which says what went wrong. What follows
 /// it, such as how to retry, is for the model.
 fn firstSentence(text: []const u8) []const u8 {
@@ -7801,9 +7867,10 @@ fn writeGroupBlock(
         const detail = detailForEntry(details, detail_indices, entry_id, null);
         if (statusNamesAsk(entry, detail)) continue;
         if (focused_entry_id == entry_id) focused_in_group = true;
-        // A failure the model fixed at once is not counted as a failure, and
-        // a call with no row yet is not counted at all.
-        if (retries.fixed.contains(entry_id) or unshown.contains(entry_id)) continue;
+        // A failure the model fixed at once is not counted as a failure, a
+        // folded change counts on its file's row, and a call with no row yet
+        // is not counted at all.
+        if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id) or unshown.contains(entry_id)) continue;
         try tally.observe(scratch, entry, detail);
     }
     try tally.subagent_rows.note(scratch, rows.items);
@@ -11103,6 +11170,109 @@ test "collapsed tool group keeps diff counts when the path is clipped" {
     }
 }
 
+test "a failed change names its file and says why in a few words, also mid-turn" {
+    const alloc = std.testing.allocator;
+    const read_args = "{\"path\":\"/w/bench/notes.md\"}";
+    const edit_args = "{\"path\":\"/w/bench/evals/export.py\",\"old_string\":\"a\",\"new_string\":\"b\"}";
+    const not_found = "edit_file failed: old_string not found in file; the closest match is line 2.\nIt currently reads:\nb = 2\nIf the change is already applied, do not retry this edit.";
+    const not_unique = "edit_file failed: old_string is not unique (found 3 occurrences, on lines 1, 2, 3), provide more context";
+    const cases = [_]struct { status: []const u8, result: []const u8, row: []const u8 }{
+        // In auto mode core names the file from the workspace, in full
+        // access by the path the call named.
+        .{ .status = "● Failed bench/evals/export.py\n", .result = not_found, .row = "└ Couldn't edit export.py · text not found" },
+        .{ .status = "● Failed /w/bench/evals/export.py\n", .result = not_found, .row = "└ Couldn't edit export.py · text not found" },
+        .{ .status = "● Failed bench/evals/export.py: old_string not found in file\n", .result = not_found, .row = "└ Couldn't edit export.py · text not found" },
+        .{ .status = "● Failed bench/evals/export.py\n", .result = not_unique, .row = "└ Couldn't edit export.py · text found 3 times" },
+    };
+    for (cases) |case| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/bench/notes.md\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = case.status, .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .result = @constCast(case.result), .outcome = .failed },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("status {s}group:\n{s}\n", .{ case.status, text });
+        const rows = std.mem.trimEnd(u8, text, "\n");
+        try std.testing.expectEqualStrings(case.row, rows[std.mem.findScalarLast(u8, rows, '\n').? + 1 ..]);
+    }
+}
+
+test "a failed change folds into its file's row once a later change of the file completes" {
+    const alloc = std.testing.allocator;
+    const read_args = "{\"path\":\"/w/bench/export.py\"}";
+    const failed_args = "{\"path\":\"/w/bench/export.py\",\"old_string\":\"r[1]\",\"new_string\":\"r[2]\"}";
+    const export_args = "{\"path\":\"/w/bench/export.py\",\"old_string\":\"r.get(1)\",\"new_string\":\"r.get(2)\"}";
+    const publish_args = "{\"path\":\"/w/bench/publish.py\",\"old_string\":\"x = 1\",\"new_string\":\"x = 2\"}";
+    const not_found = "edit_file failed: old_string not found in file";
+    const read: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed };
+    // Two misses on export.py, one before and one after an edit of another
+    // file, then an edit of export.py that lands: the misses count on its
+    // row, and neither keeps a row of its own.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/bench/export.py\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Failed bench/export.py\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Edited /w/bench/publish.py +1 / -1\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .bytes = "● Failed bench/export.py\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 5, .bytes = "● Edited /w/bench/export.py +1 / -1\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            read,
+            .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(failed_args), .result = @constCast(not_found), .outcome = .failed },
+            .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(publish_args), .outcome = .completed },
+            .{ .entry_id = 4, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(failed_args), .result = @constCast(not_found), .outcome = .failed },
+            .{ .entry_id = 5, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(export_args), .outcome = .completed },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("group:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't") == null);
+        try std.testing.expect(std.mem.find(u8, text, "├ Edited publish.py +1/-1\n") != null);
+        try std.testing.expect(std.mem.find(u8, text, "└ Edited export.py +1/-1 · 2 failed") != null);
+    }
+    // A miss fixed by the next call counts the same way, not as a "2nd try".
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/bench/export.py\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Failed bench/export.py\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Edited /w/bench/export.py +1 / -1\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            read,
+            .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(failed_args), .result = @constCast(not_found), .outcome = .failed },
+            .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(export_args), .outcome = .completed },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("retry:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "try") == null);
+        try std.testing.expect(std.mem.find(u8, text, "└ Edited export.py +1/-1 · 1 failed") != null);
+    }
+    // A miss after the file's last change that landed keeps its row, since
+    // the change it meant may be missing.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/bench/export.py\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Edited /w/bench/export.py +1 / -1\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .bytes = "● Failed bench/export.py\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            read,
+            .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(export_args), .outcome = .completed },
+            .{ .entry_id = 4, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(failed_args), .result = @constCast(not_found), .outcome = .failed },
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("last miss:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "├ Edited export.py +1/-1\n") != null);
+        try std.testing.expect(std.mem.find(u8, text, "└ Couldn't edit export.py · text not found") != null);
+    }
+}
+
 test "a collapsed group's header counts a failure its turn ended on" {
     const alloc = std.testing.allocator;
     const read_args = "{\"path\":\"/w/README.md\"}";
@@ -11131,7 +11301,7 @@ test "a collapsed group's header counts a failure its turn ended on" {
         defer alloc.free(text);
         errdefer std.debug.print("expanded:\n{s}\n", .{text});
         try std.testing.expectEqualStrings("● Read a file", firstLineForTest(text));
-        try std.testing.expect(std.mem.find(u8, text, "└ Couldn't edit README.md · old_string not found in file") != null);
+        try std.testing.expect(std.mem.find(u8, text, "└ Couldn't edit README.md · text not found") != null);
     }
     // A failure the turn went on after stays out of a collapsed header.
     {
@@ -11567,10 +11737,10 @@ test "edit rows name the file, and changes to one file share a row" {
     const trimmed = std.mem.trim(u8, group_text, "\n");
     // Each file shows by its name. The two edits of main.zig share one row
     // with their counts added up; the failed edit keeps its own row, which
-    // says only that it failed.
+    // says why in the edit tool's plain words.
     try std.testing.expect(std.mem.find(u8, trimmed, "├ Edited main.zig +5/-3 · 2 edits\n") != null);
     try std.testing.expect(std.mem.find(u8, trimmed, "├ Wrote notes.md +7\n") != null);
-    try std.testing.expect(std.mem.find(u8, trimmed, "└ Couldn't edit app.zig") != null);
+    try std.testing.expect(std.mem.find(u8, trimmed, "└ Couldn't edit app.zig · text not found") != null);
     try std.testing.expect(std.mem.find(u8, trimmed, "old_string") == null);
     try std.testing.expect(std.mem.find(u8, trimmed, "/Users/example") == null);
     // The name links to the file, as a read row's does.
