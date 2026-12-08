@@ -34,7 +34,9 @@ pub fn parseArgs(args: []const [:0]const u8) error{InvalidThemeArgs}!Options {
     var options: Options = .{};
     var words: [2][]const u8 = undefined;
     var word_count: usize = 0;
-    var parser: cli_flags.Parser = .init(builtin_commands.json_only_options, args);
+    // A theme's name or path may start with a dash, as a value given to
+    // `fx config set` may, such as `-dark`.
+    var parser: cli_flags.Parser = .initDashOperands(builtin_commands.json_only_options, args);
     // `--json` is the only flag.
     while (parser.next() catch return error.InvalidThemeArgs) |item| switch (item) {
         .option => options.format = .json,
@@ -423,6 +425,15 @@ test "fx theme set takes one name and runs the fx config set theme that names it
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "" }));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "geist", "dark" }));
     try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "geist", "--workspace" }));
+
+    try std.testing.expectEqualStrings("-dark", (try parseArgs(&.{ "set", "-dark" })).target);
+    const checked = try parseArgs(&.{ "check", "--json", "-dark" });
+    try std.testing.expectEqualStrings("-dark", checked.target);
+    try std.testing.expectEqual(output_contracts.OutputFormat.json, checked.format);
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{"-dark"}));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "show", "-dark" }));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "-dark", "-x" }));
+    try std.testing.expectError(error.InvalidThemeArgs, parseArgs(&.{ "set", "--dark" }));
 
     for ([_]bool{ false, true }) |json| {
         const theme_args: []const [:0]const u8 = if (json) &.{ "set", "geist", "--json" } else &.{ "set", "geist" };

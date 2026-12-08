@@ -209,6 +209,17 @@ describe("fx theme check", () => {
     expect(gone.stdout).toContain("  error    the file is not there\n");
   });
 
+  test("checks a theme whose name starts with a dash", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.themes, "-dark.json"), JSON.stringify({ type: "dark", colors: { statusLine: "#ff0000" } }));
+    const text = fx(r, ["theme", "check", "-dark"]);
+    expect([text.status, text.stderr]).toEqual([0, ""]);
+    expect(text.stdout).toContain("-dark loads, with 1 warning for keys fx ignores");
+    const json = fx(r, ["theme", "check", "--json", "-dark"]);
+    expect(json.status).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({ target: "-dark", outcome: "loads", warnings: 1 });
+  });
+
   test("an error past the report's limit still fails the check, and fx's own values have no file to check", () => {
     const r = makeRoot();
     const colors: Record<string, string> = {};
@@ -769,6 +780,31 @@ describe("fx theme set", () => {
     expect(viaTheme).toEqual(fx(configRoot, ["config", "set", "theme", "geist"], { FX_THEME: "dark" }));
     expect(viaTheme.status).toBe(0);
     expect(savedFiles(themeRoot)).toEqual(savedFiles(configRoot));
+  });
+
+  test("takes a name that starts with a dash, as fx config set theme takes the value", () => {
+    const [themeRoot, configRoot] = twoRoots(() => ({}), { "-dark.json": { type: "dark" } });
+    const viaTheme = fx(themeRoot, ["theme", "set", "-dark"]);
+    expect(viaTheme).toEqual(fx(configRoot, ["config", "set", "theme", "-dark"]));
+    expect(viaTheme).toEqual({ status: 0, stdout: "theme set to -dark in ~/.fx/settings.json.\n", stderr: "" });
+    expect(savedFiles(themeRoot)).toEqual(savedFiles(configRoot));
+    const json = fx(themeRoot, ["theme", "set", "--json", "-dark"]);
+    expect(json.status).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({ key: "theme", value: "-dark", changed: false });
+
+    // A dash word where no name goes is a wrong word, as in fx config; a long
+    // flag is still read as a flag.
+    for (const args of [["theme", "-dark"], ["theme", "set", "-dark", "-x"], ["theme", "show", "-dark"]]) {
+      const wrong = fx(themeRoot, args);
+      expect([wrong.status, wrong.stdout]).toEqual([2, ""]);
+      expect(wrong.stderr).toBe("usage: fx theme [list|show|check <name|path>|set <name>|schema] [--json]\n");
+      const json = fx(themeRoot, [...args, "--json"]);
+      expect([json.status, json.stderr]).toEqual([2, ""]);
+      expect(JSON.parse(json.stdout)).toMatchObject({ kind: "theme", code: "InvalidThemeArgs" });
+    }
+    expect(fx(themeRoot, ["theme", "set", "--dark"]).stderr).toStartWith("fx theme: unknown flag --dark\n");
+    expect(fx(themeRoot, ["theme", "set", "-h"]).stdout).toStartWith("fx theme\n");
+    expect(JSON.parse(savedFiles(themeRoot)["settings.json"])).toEqual({ theme: "-dark" });
   });
 
   test("takes exactly one name and no scope flag, and help names it", () => {

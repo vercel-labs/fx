@@ -4907,12 +4907,7 @@ fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: a
 /// Null when the flags are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
-    // `fx session` and `fx config` read operands that may start with a dash,
-    // such as an ID or `-5`; report what their parsers hit.
-    const parser: cli_flags.Parser = switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
-        else => .init(docs, args),
-    };
+    const parser = commandParser(kind, docs, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -5025,10 +5020,17 @@ fn writeWorkspaceIndeterminateError(
 
 fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
     const docs = parsedOptions(kind) orelse return false;
-    return cli_flags.hasJsonFlag(switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
+    return cli_flags.hasJsonFlag(commandParser(kind, docs, args));
+}
+
+/// The parser a command reads its words with, so a usage error reports what
+/// that parser hit. `fx session`, `fx config`, and `fx theme` take operands
+/// that may start with a dash, such as an ID, `-5`, or a theme named `-dark`.
+fn commandParser(kind: TopLevelKind, docs: command_specs.PackedOptionList, args: []const [:0]const u8) cli_flags.Parser {
+    return switch (kind) {
+        .session, .config, .theme => .initDashOperands(docs, args),
         else => .init(docs, args),
-    });
+    };
 }
 
 test "argsContainJson uses cli_flags and skips flag values and operands after --" {
