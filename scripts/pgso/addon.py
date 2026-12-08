@@ -800,9 +800,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (PgsoError, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
-        # way: one escaped line, not a traceback.
+        # way: one escaped line on stderr, not a traceback.
         # emit_progress makes the message safe to show, as for every caller.
-        emit_progress(f"error: {error_with_notes(error)}")
+        emit_progress(f"error: {error_with_notes(error)}", sink=sys.stderr)
         return 1
 
 

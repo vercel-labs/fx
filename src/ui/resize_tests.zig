@@ -34,6 +34,7 @@ const transcript_painter = @import("transcript/painter.zig");
 const transcript_io = @import("transcript/io.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const resume_projection = @import("transcript/resume_projection.zig");
+const source_preparation = @import("transcript/source_preparation.zig");
 const full_transcript_screen = @import("full_transcript_screen.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
@@ -11942,12 +11943,9 @@ fn toolGroupRowGrew(written: []const u8, now: []const u8) bool {
         std.mem.eql(u8, written["└".len..], now["├".len..]);
 }
 
-fn expectFillScrollbackIsStore(h: *Harness, screen: *FillScrollback, markers: []const u32) !void {
+/// The store's own rows: its flow at this width, fed to a fresh terminal.
+fn fillStoreRows(h: *Harness) !std.ArrayList([]u8) {
     const alloc = h.alloc;
-    var actual = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
-    defer freeFillRows(alloc, &actual);
-
-    // The store's own rows: its flow at this width, fed to a fresh terminal.
     var source = try h.shell.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     var fresh = try FillScrollback.init(h.shell.layout.cols, 4);
@@ -11959,7 +11957,14 @@ fn expectFillScrollbackIsStore(h: *Harness, screen: *FillScrollback, markers: []
         try flow.append(alloc, byte);
     }
     try fresh.feed(flow.items);
-    var expected = try fresh.allRows(alloc, 4);
+    return fresh.allRows(alloc, 4);
+}
+
+fn expectFillScrollbackIsStore(h: *Harness, screen: *FillScrollback, markers: []const u32) !void {
+    const alloc = h.alloc;
+    var actual = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &actual);
+    var expected = try fillStoreRows(h);
     defer freeFillRows(alloc, &expected);
 
     var same = actual.items.len == expected.items.len;
@@ -12556,6 +12561,13 @@ const FillStepAt = struct {
     full_transcript: ?bool = null,
     /// The anchor is invalidated, as a rewrite that cannot keep it does.
     invalidate: bool = false,
+    /// A line that lands as the replaceable last row, as a status line does.
+    tail_append: ?[]const u8 = null,
+    /// The replaceable last row's new text, replaced in place.
+    tail: ?[]const u8 = null,
+    /// The step's change lands while the anchor still holds a published
+    /// projection, which a receipt releases after it.
+    published: bool = false,
     cut: ?PartialFrameSink = null,
 };
 
@@ -12568,6 +12580,71 @@ fn fillRowsOwedBehindView(h: *const Harness) bool {
             anchor.visual_offset > anchor.history_visual_offset,
         .invalid, .recovering => false,
     };
+}
+
+fn committedRetentionIdentityForTest(h: *Harness) ?*source_preparation.RetentionIdentity {
+    return switch (h.shell.transcript_commit_state) {
+        .stable => |*anchor| &anchor.retention_identity,
+        .recovering => |*receipt| &receipt.retention_identity,
+        .invalid => null,
+    };
+}
+
+/// Marks the store's last entry as published on the committed anchor, as a
+/// projection that no receipt has released yet is.
+fn publishLastEntryForTest(h: *Harness) !void {
+    const entries = h.shell.notebook.entries.items;
+    try std.testing.expect(entries.len > 0);
+    const identity = committedRetentionIdentityForTest(h) orelse return error.TestNoCommittedAnchor;
+    h.alloc.free(identity.publication_entries);
+    identity.publication_entries = &.{};
+    identity.publication_entries = try h.alloc.dupe(u32, &.{entries[entries.len - 1].id()});
+}
+
+/// Releases what `publishLastEntryForTest` published, as a receipt does.
+fn releasePublishedForTest(h: *Harness) void {
+    const identity = committedRetentionIdentityForTest(h) orelse return;
+    h.alloc.free(identity.publication_entries);
+    identity.publication_entries = &.{};
+}
+
+/// The screen's transcript rows are the store's last rows, with at most the
+/// cursor's blank row below them, and fill every row above the footer. A
+/// frame that holds the view on rows above the store's end shows fewer rows,
+/// with the footer moved up under them or blank rows below them
+/// (`tests/tla/flow_ledger/FlowLedger.tla` LiveShown).
+fn expectFillLiveViewShown(h: *Harness, screen: *FillScrollback, frame: usize) !void {
+    const alloc = h.alloc;
+    var expected = try fillStoreRows(h);
+    defer freeFillRows(alloc, &expected);
+    const area = h.shell.committed_frame_layout.transcript_area;
+    var shown: std.ArrayList([]u8) = .empty;
+    defer freeFillRows(alloc, &shown);
+    var row: u16 = area.top;
+    while (row != 0 and row <= area.bottom) : (row += 1) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try screen.grid.rowTextTrimmed(row, &text);
+        try shown.append(alloc, try alloc.dupe(u8, text.items));
+    }
+    var blank_below: usize = 0;
+    while (shown.items.len > 0 and shown.items[shown.items.len - 1].len == 0) {
+        alloc.free(shown.pop().?);
+        blank_below += 1;
+    }
+    var store_end = shown.items.len <= expected.items.len;
+    if (store_end) {
+        for (shown.items, expected.items[expected.items.len - shown.items.len ..]) |a, e| {
+            if (!std.mem.eql(u8, a, e)) store_end = false;
+        }
+    }
+    const full_area = area.bottom >= h.shell.layout.content_bottom or expected.items.len < h.shell.layout.content_bottom;
+    if (store_end and blank_below <= 1 and full_area) return;
+    std.debug.print("fill steps: frame {d} hides the live view: {d} rows shown, {d} blank below, store end shown={}, transcript rows {d}-{d} of {d}; {any}\n", .{ frame, shown.items.len, blank_below, store_end, area.top, area.bottom, h.shell.layout.content_bottom, h.shell.transcriptCommitDiagnostic() });
+    for (shown.items, 0..) |text, index| std.debug.print("  screen {d}: [{s}]\n", .{ index, text });
+    const tail_from = expected.items.len -| 4;
+    for (expected.items[tail_from..], tail_from..) |text, index| std.debug.print("  store {d}: [{s}]\n", .{ index, text });
+    return error.TestLiveViewHidden;
 }
 
 /// Runs a resumed fill with `steps`, frame by frame as fx's event loop does,
@@ -12619,12 +12696,23 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
             }
             if (step.full_transcript) |open| h.shell.full_transcript.depth = if (open) .full else .inline_mode;
             const owed_before = fillRowsOwedBehindView(&h);
+            if (step.published) try publishLastEntryForTest(&h);
             switch (step.cancel) {
                 .none => {},
                 .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics),
                 .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
+            if (step.tail_append) |text| _ = try h.shell.appendReplaceableTranscriptLine(alloc, &h.metrics, text);
+            if (step.tail) |text| try std.testing.expect(try h.shell.replaceTrailingTranscriptLine(alloc, &h.metrics, text));
+            if (step.published) {
+                // A rewrite that a published projection holds defers its
+                // invalidation, and the deferral keeps the rows owed behind
+                // the view owed too (`tests/tla/flow_ledger/FlowLedger.tla`
+                // LiveShown, Completes).
+                if (owed_before) try std.testing.expect(fillRowsOwedBehindView(&h));
+                releasePublishedForTest(&h);
+            }
             // A change while the full transcript is open keeps the rows owed
             // behind the view owed and takes no recovery, so the live view
             // shows again once it closes (`tests/tla/flow_ledger/FlowLedger.tla`
@@ -12659,6 +12747,9 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
             std.debug.print("fill steps: frame {d} failed: {s}; {any}\n", .{ frames, @errorName(err), h.shell.transcriptCommitDiagnostic() });
             return err;
         };
+        // The rows owed behind the view are on no screen, so the view can
+        // always show the store's last rows.
+        if (!h.shell.fullTranscriptActive() and fillRowsOwedBehindView(&h)) try expectFillLiveViewShown(&h, &screen, frames);
         // A frame that leaves a recovery as it was moved nothing, so it must
         // not ask for another frame: one that does spins.
         const after = h.shell.transcriptCommitDiagnostic();
@@ -12902,6 +12993,62 @@ test "Esc's Cancelled while the full transcript is open keeps every owed row and
         .{ .frame = 2, .full_transcript = true, .invalidate = true },
         .{ .frame = 2, .full_transcript = false },
     });
+}
+
+test "a tall replaceable tail replaced by a short one while rows are owed: the next frame shows the live view" {
+    // From #4724's second review: the rewrite keeps the rows owed behind the
+    // view, and the view moves up by the rows the tail lost. The history
+    // floor held the view at the anchor's offset, as if the rows above it
+    // were in scrollback, so the frame drew blank rows under the new tail.
+    // Rows owed behind the view are on no screen, so the view moves up as
+    // far as the rows scrollback holds.
+    const tall = "status 1\nstatus 2\nstatus 3\nstatus 4\nstatus 5\nstatus 6\n";
+    for ([_]usize{ 120, 400 }) |history| {
+        try expectFillStepsOver(history, &.{
+            .{ .frame = 1, .tail_append = tall },
+            .{ .frame = 2, .tail = "status done\n" },
+        });
+        try expectFillStepsOver(history, &.{
+            .{ .frame = 1, .live_rows = 2 },
+            .{ .frame = 2, .tail_append = tall },
+            .{ .frame = 3, .tail = "status done\n" },
+            .{ .frame = 4, .live_rows = 1 },
+        });
+    }
+}
+
+test "a replaceable tail rewritten to a longer one that starts with it, while rows are owed: every row lands once" {
+    // From #4724's second review: the new flow starts with the one the
+    // anchor committed, and the rewrite still keeps the rows owed behind the
+    // view; the next frame repaints the view.
+    for ([_]usize{ 120, 400 }) |history| {
+        try expectFillStepsOver(history, &.{
+            .{ .frame = 1, .tail_append = "status 1\n" },
+            .{ .frame = 2, .tail = "status 1\nstatus 2\nstatus 3\n" },
+        });
+        try expectFillStepsOver(history, &.{
+            .{ .frame = 1, .tail_append = "status 1\n" },
+            .{ .frame = 2, .tail = "status 1\nstatus 2\nstatus 3\n" },
+            .{ .frame = 3, .live_rows = 1 },
+        });
+    }
+}
+
+test "Esc's Cancelled while a published projection holds the anchor keeps every owed row owed" {
+    // From #4724's second review: a rewrite that a published projection
+    // holds does not keep the anchor itself but defers the invalidation, as
+    // every rewrite then does, and the deferral keeps the rows owed behind
+    // the view owed instead of taking a recovery.
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    try expectFillSteps(&.{
+        .{ .frame = 1, .cancel = .cancelling },
+        .{ .frame = 2, .cancel = .cancelled, .published = true },
+    });
+    var events: [diagnostics.render_ring_capacity]diagnostics.RenderEvent = undefined;
+    for (events[0..diagnostics.snapshotRenderEvents(&events)]) |*event| {
+        try std.testing.expect(!(event.kind == .source_rewrite and std.mem.startsWith(u8, event.detail(), "action=keep_owed ")));
+    }
 }
 
 test "a frame cut inside its history append keeps every owed row owed" {

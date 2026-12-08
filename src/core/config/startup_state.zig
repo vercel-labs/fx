@@ -520,6 +520,7 @@ pub fn loadLibfxStartupState(
         .configured_model = configured_model,
         .seed_provider = .gateway,
         .seed_model = seed_model,
+        .default_model = default_model,
         .permission_mode = .auto,
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
@@ -998,6 +999,14 @@ pub fn loadSavedPermissionMode(alloc: Allocator, home_dir: ?[]const u8, workspac
     var settings = try config_runtime.loadStartupStatusSettingsFromPaths(alloc, paths);
     defer settings.deinit(alloc);
     return loadPermissionMode(settings.permission_mode);
+}
+
+test "a libfx startup gives a session that saved no model fx's own AI Gateway model" {
+    const alloc = std.testing.allocator;
+    var state = try loadLibfxStartupState(alloc, "/", "env/model", "fx/default", 10);
+    defer state.deinit(alloc);
+    try std.testing.expectEqualStrings("fx/default", try state.settingsModelFor(.gateway));
+    try std.testing.expectError(error.CodexModelNotSelected, state.settingsModelFor(.codex));
 }
 
 test "loadSavedPermissionMode reads the mode saved after startup" {

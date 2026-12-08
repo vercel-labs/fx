@@ -1066,8 +1066,31 @@ print('{{}}')""",
         for log in ("outline-drops-round-2", "dropped-outputs-drops-round-2", "no-outline-drops-round-1"):
             self.assertTrue((self.paths.logs / f"{log}.json").is_file(), log)
 
+    def test_outlining_stops_immediately_when_first_round_is_clean(self) -> None:
+        lines, _widened = self.outline_with_drops([[]])
+
+        self.assertEqual(1, sum(line.startswith("opt ") for line in lines))
+        self.assertEqual(0, sum(" no-outline " in line for line in lines))
+        self.assertTrue(lines[-1].endswith(f"check-outlined {self.paths.outlined_bitcode}"))
+        rounds = json.loads((self.paths.logs / "outline-rounds-drops.json").read_text())
+        self.assertEqual([], rounds["excluded"])
+        self.assertEqual([1], [entry["round"] for entry in rounds["rounds"]])
+
+    def test_outlining_converges_in_five_rounds_and_stops_at_once(self) -> None:
+        drops = [[f"caller.{number}"] for number in range(4)] + [[]]
+        lines, _widened = self.outline_with_drops(drops)
+
+        self.assertEqual(5, sum(line.startswith("opt ") for line in lines))
+        self.assertEqual(4, sum(" no-outline " in line for line in lines))
+        self.assertTrue(lines[-1].endswith(f"check-outlined {self.paths.outlined_bitcode}"))
+        rounds = json.loads((self.paths.logs / "outline-rounds-drops.json").read_text())
+        self.assertEqual(["caller.0", "caller.1", "caller.2", "caller.3"], rounds["excluded"])
+        self.assertEqual([1, 2, 3, 4, 5], [entry["round"] for entry in rounds["rounds"]])
+        self.assertEqual([], rounds["rounds"][-1]["dropped_outputs"])
+
     def test_outlining_fails_closed_when_outputs_are_still_dropped_after_the_last_round(self) -> None:
-        drops = [[f"caller.{number}"] for number in range(IR_OUTLINER_ROUNDS)]
+        self.assertEqual(8, IR_OUTLINER_ROUNDS)
+        drops = [[f"caller.{number}"] for number in range(9)]
 
         with self.assertRaisesRegex(PgsoError, "failed with exit code 1"):
             self.outline_with_drops(drops)
@@ -1079,7 +1102,7 @@ print('{{}}')""",
         rounds = json.loads((self.paths.logs / "outline-rounds-drops.json").read_text())
         self.assertEqual([f"caller.{number}" for number in range(IR_OUTLINER_ROUNDS - 1)], rounds["excluded"])
         self.assertEqual([], rounds["rounds"][-1]["excluded"])
-        self.assertEqual(["caller.3"], rounds["rounds"][-1]["dropped_outputs"][0]["callers"])
+        self.assertEqual([f"caller.{IR_OUTLINER_ROUNDS - 1}"], rounds["rounds"][-1]["dropped_outputs"][0]["callers"])
 
     def test_outlining_rejects_a_dropped_outputs_result_it_cannot_read(self) -> None:
         opt = self.write_executable(
@@ -2260,6 +2283,90 @@ print('{{"pass": "merge-similar-cold"}}')""",
             )
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
+
+    def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        cases = (
+            ("aarch64-linux", linux.ARM64, "fx", True),
+            ("aarch64-linux", linux.ARM64, "unit_tests", True),
+            ("aarch64-linux", linux.ARM64, "ui_activity", False),
+            ("x86_64-linux", linux.X86_64, "fx", False),
+            ("aarch64-macos", macos, "fx", False),
+        )
+        for target, plat, selector, expected in cases:
+            with self.subTest(target=target, selector=selector):
+                actions = self.root / f"sched-actions-{target}-{selector}"
+                paths = PipelinePaths.create(self.root / f"sched-{target}-{selector}", selector=selector)
+                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                toolchain = dataclasses.replace(
+                    self.profile_use_toolchain(actions),
+                    target=target,
+                    platform=plat,
+                )
+                rewrite_sparse_constants(toolchain, paths)
+                lines = actions.read_text().splitlines()
+                ran = any("cold-arm64-scheduling " in line for line in lines)
+                self.assertEqual(expected, ran, lines)
+                self.assertEqual(expected, (paths.logs / "cold-arm64-scheduling.json").is_file())
+                self.assertFalse(
+                    paths.profile_use_bitcode.with_name(
+                        paths.profile_use_bitcode.name + ".cold-sched"
+                    ).exists()
+                )
+
+    def test_apply_profile_passes_startup_order_to_cold_arm64_scheduling(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        actions = self.root / "sched-startup-actions.log"
+        paths = PipelinePaths.create(self.root / "sched-startup-fx", selector="fx")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+        paths.merged_profile.write_bytes(b"profile")
+        startup_order = paths.startup_order
+        startup_order.write_text("main\nstartup.shared\n", encoding="utf-8")
+        toolchain = dataclasses.replace(
+            self.profile_use_toolchain(actions),
+            target="aarch64-linux",
+            platform=linux.ARM64,
+        )
+        apply_profile(
+            toolchain,
+            paths,
+            sha256_file(paths.bitcode),
+            no_outline_functions=startup_order,
+        )
+        sched_lines = [line for line in actions.read_text().splitlines() if "cold-arm64-scheduling " in line]
+        self.assertEqual(1, len(sched_lines), sched_lines)
+        self.assertIn(f"--exclude-functions {startup_order}", sched_lines[0])
+
+        # Without a startup-order list (for example unit_tests), no exclude list is passed.
+        ut_actions = self.root / "sched-startup-ut-actions.log"
+        ut_paths = PipelinePaths.create(self.root / "sched-startup-ut", selector="unit_tests")
+        ut_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+        ut_paths.merged_profile.write_bytes(b"profile")
+        ut_toolchain = dataclasses.replace(
+            self.profile_use_toolchain(ut_actions),
+            target="aarch64-linux",
+            platform=linux.ARM64,
+        )
+        apply_profile(ut_toolchain, ut_paths, sha256_file(ut_paths.bitcode))
+        ut_sched_lines = [line for line in ut_actions.read_text().splitlines() if "cold-arm64-scheduling " in line]
+        self.assertEqual(1, len(ut_sched_lines), ut_sched_lines)
+        self.assertNotIn("--exclude-functions", ut_sched_lines[0])
+
+        # Missing exclude list fails cleanly.
+        missing_paths = PipelinePaths.create(self.root / "sched-missing-excl", selector="fx")
+        missing_paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+        missing_list = self.root / "missing-startup-order.txt"
+        with self.assertRaises(PgsoError) as raised:
+            rewrite_sparse_constants(
+                toolchain,
+                missing_paths,
+                exclude_cold_scheduling_functions=missing_list,
+            )
+        self.assertIn("cold-arm64-scheduling exclude function list is missing or empty", str(raised.exception))
 
     def test_no_merge_functions_collects_benchmark_and_startup_profiles_and_forwards_flag(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions

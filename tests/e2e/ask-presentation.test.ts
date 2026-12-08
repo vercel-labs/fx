@@ -2560,6 +2560,96 @@ describe("fx ask presentation", () => {
     );
   }
 
+  // A profile that serves the MCP fixture under each name in `servers`,
+  // with that server's own variables.
+  function writeNamedMcpServers(root: { root: string; home: string }, servers: Record<string, Record<string, string>>): void {
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({}));
+    const mcp = Object.fromEntries(Object.entries(servers).map(([name, environment], index) => [name, {
+      type: "local",
+      command: [process.execPath, MCP_FIXTURE],
+      enabled: true,
+      environment: { FX_MCP_WIRE_LOG: join(root.root, `mcp-wire-${index}.jsonl`), ...environment },
+    }]));
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+  }
+
+  // The rows fx ask draws on a terminal, from the first marker on.
+  function askRows(screen: string): string[] {
+    return screen.split("\n").map((line) => line.trim()).filter((line) => /^[●├└▪] /.test(line));
+  }
+
+  const echoTool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask on a terminal names MCP tools by the catalog's names, for an alias that took a _2 and a server whose name has a _",
+    async () => {
+      const root = createRoot();
+      // get.item and get_item both spell mcp_fixture_get_item, so the second
+      // in the list is mcp_fixture_get_item_2. my_srv's echo could be my's
+      // srv_echo, so only the catalog says which it is.
+      const list = { resultType: "complete", tools: [echoTool("get.item"), echoTool("get_item")], ttlMs: 60_000, cacheScope: "public" };
+      writeNamedMcpServers(root, { fixture: { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` }, my_srv: {} });
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("open_item", "toolbox", { open: "mcp_fixture_get_item_2" }),
+        fakeGatewayToolCall("run_item", "toolbox", { run: "mcp_fixture_get_item_2", arguments: { text: "hello" } }),
+        fakeGatewayToolCall("open_echo", "toolbox", { open: "mcp_my_srv_echo" }),
+        fakeGatewayToolCall("run_echo", "toolbox", { run: "mcp_my_srv_echo", arguments: { text: "hello" } }),
+        fakeGatewayFinalText("NAMED_MCP_ROWS_DONE\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Use the MCP tools."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
+        width: 120,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+      // Each row without its marker, which says where it sits in its group.
+      const rows = askRows(await session.captureFullScrollback()).map((line) => line.slice(2));
+      expect(rows).toContain("Used Fixture to get item");
+      expect(rows).toContain("Used My_srv to echo");
+      expect(rows.filter((line) => line.includes("get item 2") || line.includes("an MCP tool") || line.includes("mcp_"))).toEqual([]);
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask on a terminal names an MCP tool the request didn't send by the catalog's names when the model calls it directly",
+    async () => {
+      const root = createRoot();
+      writeNamedMcpServers(root, { my_srv: {} });
+      const gateway = startFakeGateway([
+        // The search loads my_srv's list, so the catalog knows its tool.
+        fakeGatewayToolCall("search_echo", "toolbox", { search: "echo", server: "my_srv" }),
+        fakeGatewayToolCall("direct_echo", "mcp_my_srv_echo", { text: "hello" }),
+        fakeGatewayFinalText("UNSELECTED_MCP_DONE\n"),
+      ], { models: [{ id: MCP_MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--auto", "--no-save", "Echo hello."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), FX_MODEL: MCP_MODEL, NO_COLOR: undefined },
+        width: 160,
+        height: 40,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
+      const rows = askRows(await session.captureFullScrollback());
+      expect(rows.some((line) => line.includes("My_srv to echo wasn't in this request's tools, so fx didn't run it"))).toBe(true);
+      expect(rows.filter((line) => line.includes("an MCP tool") || line.includes("An MCP tool") || line.includes("mcp_"))).toEqual([]);
+    },
+    90_000,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "a titled MCP choice lists each option with one number and reviews its title",
     async () => {

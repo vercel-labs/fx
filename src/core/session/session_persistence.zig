@@ -1208,12 +1208,15 @@ pub const FolderRelaunch = struct {
     }
 
     /// The restarted fx's flags: this launch's own (`launch_args`, such as
-    /// `--ask` or `--model=x`), then the permission mode the person works in
-    /// now, which wins. A restart then never trades a stricter mode, from a
-    /// flag or from this session, for a saved or inherited one. Caller owns
-    /// the words.
-    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8, mode: types.PermissionMode) ![][]u8 {
-        const words = try alloc.alloc([]u8, launch_args.len + 1);
+    /// `--ask` or `--model=x`), then `chosen_mode`, the mode the person
+    /// chose in this run, which wins. A chosen mode then survives the
+    /// restart. When the person chose none, the restart names none, and the
+    /// new fx takes the mode as `fx --resume <id>` there would, with the
+    /// session's own profile: a mode fx only started in never overrides
+    /// that profile's. Caller owns the words.
+    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8, chosen_mode: ?types.PermissionMode) ![][]u8 {
+        const mode_words: usize = if (chosen_mode != null) 1 else 0;
+        const words = try alloc.alloc([]u8, launch_args.len + mode_words);
         var filled: usize = 0;
         errdefer {
             for (words[0..filled]) |word| alloc.free(word);
@@ -1223,8 +1226,10 @@ pub const FolderRelaunch = struct {
             words[filled] = try alloc.dupe(u8, arg);
             filled += 1;
         }
-        words[filled] = try std.mem.concat(alloc, u8, &.{ "--permission-mode=", mode.label() });
-        filled += 1;
+        if (chosen_mode) |mode| {
+            words[filled] = try std.mem.concat(alloc, u8, &.{ "--permission-mode=", mode.label() });
+            filled += 1;
+        }
         return words;
     }
 
@@ -1266,7 +1271,7 @@ test "the folder restart waits for no work: it is refused while another instance
     try std.testing.expectError(error.NameTooLong, FolderRelaunch.init(&long, "abc123"));
 }
 
-test "the folder restart starts fx with the launch's flags and the permission mode in use now, which wins (D112)" {
+test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
     const alloc = std.testing.allocator;
     var relaunch = try FolderRelaunch.init("/a/b", "abc123");
     defer relaunch.deinit(alloc);
@@ -1277,15 +1282,15 @@ test "the folder restart starts fx with the launch's flags and the permission mo
     try std.testing.expectEqual(expected.len, argv.len);
     for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
 
-    // A launch with no flags still names the mode, so a saved full access
-    // never replaces the ask the person works in.
+    // A mode the person did not choose is not named, so the session's own
+    // profile decides it in the new fx, as `fx --resume <id>` there would.
     var bare = try FolderRelaunch.init("/a/b", "abc123");
     defer bare.deinit(alloc);
-    bare.args = try FolderRelaunch.restartArgs(alloc, &.{}, .auto);
+    bare.args = try FolderRelaunch.restartArgs(alloc, &.{}, null);
     const bare_argv = try bare.argv(alloc, "/bin/fx");
     defer alloc.free(bare_argv);
-    try std.testing.expectEqual(@as(usize, 4), bare_argv.len);
-    try std.testing.expectEqualStrings("--permission-mode=auto", bare_argv[1]);
+    try std.testing.expectEqual(@as(usize, 3), bare_argv.len);
+    try std.testing.expectEqualStrings("--resume", bare_argv[1]);
 }
 
 pub const TitleGenerationLoad = struct {

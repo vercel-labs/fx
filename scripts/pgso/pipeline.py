@@ -105,7 +105,7 @@ IR_OUTLINER_FLAGS = (
 # nothing reaches them (`ir_size.py dropped-outputs`). Each round marks the
 # callers of such functions `nooutline` and outlines again from the same
 # input; a function still found after this many rounds fails the build.
-IR_OUTLINER_ROUNDS = 4
+IR_OUTLINER_ROUNDS = 8
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
@@ -825,6 +825,7 @@ def rewrite_sparse_constants(
     paths: PipelinePaths,
     *,
     no_merge_functions: pathlib.Path | None = None,
+    exclude_cold_scheduling_functions: pathlib.Path | None = None,
 ) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
@@ -963,6 +964,34 @@ def rewrite_sparse_constants(
         _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
         cleanup_input.unlink()
         cleanup_input = merged_similar
+    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
+        cold_sched = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-sched"
+        )
+        sched_options: tuple[str, ...] = ()
+        if exclude_cold_scheduling_functions is not None:
+            _require_nonempty_file(
+                exclude_cold_scheduling_functions,
+                "cold-arm64-scheduling exclude function list",
+            )
+            sched_options = ("--exclude-functions", str(exclude_cold_scheduling_functions))
+        run_checked(
+            ir_size_argv(
+                toolchain,
+                "cold-arm64-scheduling",
+                cleanup_input,
+                cold_sched,
+                sched_options,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-arm64-scheduling.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
+        cleanup_input.unlink()
+        cleanup_input = cold_sched
     run_checked(
         (
             str(toolchain.opt),
@@ -1644,7 +1673,11 @@ def apply_profile(
             paths.profile_use_bitcode,
             "profile-use",
         )
-        rewrite_sparse_constants(toolchain, paths)
+        rewrite_sparse_constants(
+            toolchain,
+            paths,
+            exclude_cold_scheduling_functions=no_outline_functions,
+        )
         return paths.profile_use_bitcode
 
     original_symbols = _defined_external_symbols(
@@ -1668,7 +1701,12 @@ def apply_profile(
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    rewrite_sparse_constants(toolchain, paths, no_merge_functions=no_merge_functions)
+    rewrite_sparse_constants(
+        toolchain,
+        paths,
+        no_merge_functions=no_merge_functions,
+        exclude_cold_scheduling_functions=no_outline_functions,
+    )
     outlined_symbols = _defined_external_symbols(
         toolchain,
         paths.profile_use_bitcode,

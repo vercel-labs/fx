@@ -1182,16 +1182,26 @@ fn traceLateLifecycleEvent(id: types.ToolLifecycleId, event_kind: []const u8) vo
     );
 }
 
+/// A call's line until core's own line arrives, which can wait on an
+/// approval. An MCP tool's call names it in words: from `mcp_tool`, the names
+/// a host gave the start, which say it runs an MCP tool, so its alias never
+/// shows (`tool_words.words`). With no names the name is only what the model
+/// sent, which may be no tool fx has, so one that reads as no alias shows as
+/// typed (`tool_words.guess`). The activity kind can't tell them apart: any
+/// `mcp_` name fx doesn't hold has the MCP kind.
 fn lifecycleStartLine(
     alloc: Allocator,
     tool_name: ?[]const u8,
+    mcp_tool: ?types.McpToolName,
 ) ![]u8 {
-    // An MCP tool's call names it in words until core's own line arrives,
-    // which can wait on an approval.
     if (tool_name) |name| if (types.isMcpToolName(name)) {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        if (try mcp_tool_words.words(scratch.allocator(), name, null, "")) |words| {
+        const shown = if (mcp_tool != null)
+            try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
+        else
+            try mcp_tool_words.guess(scratch.allocator(), name, "");
+        if (shown) |words| {
             return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
         }
     };
@@ -1209,12 +1219,68 @@ fn lifecycleStartLine(
 
 test "an MCP call's line names its tool in words before core's line arrives" {
     const alloc = std.testing.allocator;
-    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo");
+    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo", null);
     defer alloc.free(mcp);
     try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
-    const builtin_line = try lifecycleStartLine(alloc, "read_file");
+    // Names a host gave the start say it runs an MCP tool, so even an alias
+    // that spells no server, as a unicode server's does, never shows.
+    const named = try lifecycleStartLine(alloc, "mcp___n___echo", .{ .server = "ünï", .tool = "echo" });
+    defer alloc.free(named);
+    try std.testing.expect(std.mem.startsWith(u8, named, "● Using ünï to echo"));
+    const unsure = try lifecycleStartLine(alloc, "mcp___n___echo", .{ .server = "", .tool = "echo" });
+    defer alloc.free(unsure);
+    try std.testing.expect(std.mem.startsWith(u8, unsure, "● Using an MCP tool"));
+    // With no names the name is only what the model sent: one that reads as
+    // no alias, as another program's mcp__server__tool, may be no tool fx
+    // has, so it shows as typed until core's line, which knows, arrives.
+    const unknown = try lifecycleStartLine(alloc, "mcp__x__y", null);
+    defer alloc.free(unknown);
+    try std.testing.expect(std.mem.startsWith(u8, unknown, "● mcp__x__y"));
+    const builtin_line = try lifecycleStartLine(alloc, "read_file", null);
     defer alloc.free(builtin_line);
     try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
+}
+
+test "a direct MCP call's start names its tool by the names its event carries, and keeps a name fx doesn't know" {
+    const alloc = std.testing.allocator;
+    const Case = struct { provisional: bool, tool: []const u8, mcp_tool: ?types.McpToolName, line: []const u8 };
+    const cases = [_]Case{
+        .{ .provisional = false, .tool = "mcp___n___echo", .mcp_tool = .{ .server = "ünï", .tool = "echo" }, .line = "● Using ünï to echo" },
+        .{ .provisional = true, .tool = "mcp___n___echo", .mcp_tool = .{ .server = "ünï", .tool = "echo" }, .line = "● Using ünï to echo" },
+        // Any mcp_ name fx doesn't hold has the MCP kind, so only names say
+        // fx knows the tool.
+        .{ .provisional = false, .tool = "mcp__x__y", .mcp_tool = null, .line = "● mcp__x__y" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("tool: {s} provisional: {}\n", .{ case.tool, case.provisional });
+        var runtime = TranscriptRuntime{ .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        } };
+        defer runtime.deinit(alloc);
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "mcp-1" };
+        if (case.provisional) {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .tool_name = case.tool, .activity_kind = .mcp, .mcp_tool = case.mcp_tool } });
+        } else {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = case.tool,
+                .activity_kind = .mcp,
+                .arguments_json = "{}",
+                .mcp_tool = case.mcp_tool,
+            } });
+        }
+        const entries = runtime.notebook.entries.items;
+        const line = entries[entries.len - 1].raw_bytes.bytes;
+        try std.testing.expect(std.mem.startsWith(u8, line, case.line));
+        if (case.mcp_tool != null) try std.testing.expect(std.mem.find(u8, line, case.tool) == null);
+    }
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -6645,6 +6711,7 @@ pub const TranscriptRuntime = struct {
                 provisional.tool_name,
                 provisional.activity_kind,
                 provisional.arguments_json,
+                provisional.mcp_tool,
             ),
             .authoritative_started => |started| self.applyAuthoritativeLifecycle(
                 alloc,
@@ -6659,6 +6726,7 @@ pub const TranscriptRuntime = struct {
                 started.own_arguments_json orelse started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
+                started.mcp_tool,
             ),
             .progress => |progress| self.applyProgressLifecycle(
                 alloc,
@@ -7124,6 +7192,7 @@ pub const TranscriptRuntime = struct {
         tool_name: ?[]const u8,
         activity_kind: types.ToolActivityKind,
         arguments_json: ?[]const u8,
+        mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
@@ -7144,7 +7213,7 @@ pub const TranscriptRuntime = struct {
             detail_start.streaming = true;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
-            const line = try lifecycleStartLine(alloc, name);
+            const line = try lifecycleStartLine(alloc, name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7179,6 +7248,7 @@ pub const TranscriptRuntime = struct {
             tool_name,
             activity_kind,
             .provisional,
+            mcp_tool,
         );
         self.commitLifecycleToolDetailStart(alloc, id, entry_id, &detail_start);
         self.commitToolPresentationGroup(entry_id, id, presentation_group_id);
@@ -7196,6 +7266,7 @@ pub const TranscriptRuntime = struct {
         arguments_json: ?[]const u8,
         place_after_current_transcript: bool,
         command_placement: ?types.CommandPlacement,
+        mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
 
@@ -7246,7 +7317,7 @@ pub const TranscriptRuntime = struct {
                 if (keeps_row) {
                     traceLateLifecycleEvent(alias, "authoritative_started");
                 } else {
-                    const line = try lifecycleStartLine(alloc, tool_name);
+                    const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
                     defer alloc.free(line);
                     if (!try self.replacePinnedLifecycleStatus(
                         alloc,
@@ -7291,7 +7362,7 @@ pub const TranscriptRuntime = struct {
             detail_start.command_placement = command_placement;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
-            const line = try lifecycleStartLine(alloc, tool_name);
+            const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7334,6 +7405,7 @@ pub const TranscriptRuntime = struct {
             tool_name,
             activity_kind,
             .authoritative,
+            mcp_tool,
         );
         self.commitLifecycleToolDetailStart(alloc, id, entry_id, &detail_start);
         self.commitToolPresentationGroup(entry_id, id, presentation_group_id);
@@ -7680,6 +7752,7 @@ pub const TranscriptRuntime = struct {
         tool_name: ?[]const u8,
         activity_kind: types.ToolActivityKind,
         phase: activity_runtime.ToolLifecyclePhase,
+        mcp_tool: ?types.McpToolName,
     ) !u32 {
         try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
         const owned_call_id = try alloc.dupe(u8, id.call_id);
@@ -7689,7 +7762,7 @@ pub const TranscriptRuntime = struct {
         else
             null;
         errdefer if (owned_tool_name) |name| alloc.free(name);
-        const line = try lifecycleStartLine(alloc, tool_name);
+        const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
         defer alloc.free(line);
         const entry_id = try transcript_store.appendPinnedToolStatusAtomic(
             self,
@@ -10423,33 +10496,10 @@ pub const TranscriptRuntime = struct {
                             return;
                         }
                     }
-                    if (force_rebase and historyOwedBehindView(anchor.*)) {
-                        if (self.owedRowsRewriteBlocker(anchor.*, rendered_flow)) |blocker| {
-                            debug_trace.logf(
-                                "scroll",
-                                "transcript_anchor_rewrite_cannot_keep_owed_rows owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
-                                .{ anchor.visual_offset - anchor.history_visual_offset, anchor.history_visual_offset, blocker, reason },
-                            );
-                        } else {
-                            debug_trace.logf(
-                                "scroll",
-                                "transcript_anchor_live_rewrite_keeps_owed_rows stable_start={d} visual_offset={d} history_visual_offset={d} reason={s}",
-                                .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, reason },
-                            );
-                            // The `/trace` report shows each outcome of a
-                            // rewrite: a preserve and a reset record theirs too.
-                            diagnostics.recordRenderEvent(
-                                .source_rewrite,
-                                "action=keep_owed reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
-                                .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, anchor.visual_offset - anchor.history_visual_offset, anchor.selection.start_line },
-                            );
-                            // The rewritten entry's bytes on screen are no
-                            // longer the flow's, even when the new flow
-                            // starts with the old one, so no frame appends to
-                            // them; the next painted frame sets this again.
-                            anchor.flow_materialized = false;
-                            return;
-                        }
+                    if (force_rebase and historyOwedBehindView(anchor.*) and
+                        self.keepOwedRowsThroughRewrite(anchor, rendered_flow, reason))
+                    {
+                        return;
                     }
                     self.invalidateTranscriptAnchor(reason);
                 }
@@ -10494,26 +10544,59 @@ pub const TranscriptRuntime = struct {
         }
     }
 
-    /// Why an entry rewritten in place cannot keep the rows `anchor` owes
-    /// behind its view, or null when it can, as when Esc's "Cancelled"
-    /// replaces "Cancelling…" during a resumed fill. Written rows are final
-    /// (the finality floor), so the rewrite changes the owed rows or the live
-    /// view only. The owed rows are on no screen, and a frame writes them
-    /// only after it finds every byte up to them as the anchor committed
-    /// (`compatibleCommittedHistoryReplayRange`), so the anchor keeps its
-    /// debt and the frame repaints the live view
-    /// (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace). A reset would
-    /// count every row above the view as written.
+    /// Keeps `anchor` and the rows it owes behind its view through a forced
+    /// rewrite of an entry, as when Esc's "Cancelled" replaces "Cancelling…"
+    /// during a resumed fill, and returns true; returns false when
+    /// `owedRowsRewriteBlocker` refuses. A reset would count every row above
+    /// the view as written.
+    fn keepOwedRowsThroughRewrite(
+        self: *const TranscriptRuntime,
+        anchor: *CommittedTranscriptAnchor,
+        rendered_flow: []const u8,
+        reason: []const u8,
+    ) bool {
+        const owed_rows = anchor.visual_offset - anchor.history_visual_offset;
+        if (self.owedRowsRewriteBlocker(anchor.*, rendered_flow)) |blocker| {
+            debug_trace.logf(
+                "scroll",
+                "transcript_anchor_rewrite_cannot_keep_owed_rows owed_rows={d} history_visual_offset={d} blocker={s} reason={s}",
+                .{ owed_rows, anchor.history_visual_offset, blocker, reason },
+            );
+            return false;
+        }
+        debug_trace.logf(
+            "scroll",
+            "transcript_anchor_live_rewrite_keeps_owed_rows stable_start={d} visual_offset={d} history_visual_offset={d} reason={s}",
+            .{ anchor.selection.start_line, anchor.visual_offset, anchor.history_visual_offset, reason },
+        );
+        // The `/trace` report shows each outcome of a rewrite: a preserve and
+        // a reset record theirs too.
+        diagnostics.recordRenderEvent(
+            .source_rewrite,
+            "action=keep_owed reason={s} old_bytes={d} new_bytes={d} view={d} history={d} owed={d} start={d}",
+            .{ reason, anchor.flow.len, rendered_flow.len, anchor.visual_offset, anchor.history_visual_offset, owed_rows, anchor.selection.start_line },
+        );
+        // The rewritten entry's bytes on screen are no longer the flow's, even
+        // when the new flow starts with the old one, so no frame appends to
+        // them; the next painted frame sets this again.
+        anchor.flow_materialized = false;
+        return true;
+    }
+
+    /// Why a forced rewrite cannot keep the rows `anchor` owes behind its
+    /// view, or null when it can. Written rows are final, so the rewrite
+    /// changes only owed rows or the live view: the next frame repaints the
+    /// view, also after the full transcript closes, and the history replay
+    /// writes owed rows only once every byte before them is as the anchor
+    /// committed (`compatibleCommittedHistoryReplayRange`;
+    /// `tests/tla/flow_ledger/FlowLedger.tla` LiveReplace). A published
+    /// projection refuses, so `invalidateTranscriptAnchor` defers the
+    /// invalidation and restores the projection.
     fn owedRowsRewriteBlocker(
         self: *const TranscriptRuntime,
         anchor: CommittedTranscriptAnchor,
         rendered_flow: []const u8,
     ) ?[]const u8 {
-        // A published projection defers the invalidation instead
-        // (`invalidateTranscriptAnchor`). The full transcript does not: the
-        // rewrite changes only the live view, which the next frame after it
-        // closes repaints (`tests/tla/flow_ledger/FlowLedger.tla` LiveReplace,
-        // which replaces while the full transcript is open).
         if (anchor.retention_identity.publication_entries.len > 0) return "publication";
         return self.structuredRewritePreserveBlocker(anchor, rendered_flow);
     }
@@ -11569,7 +11652,13 @@ pub const TranscriptRuntime = struct {
         if (target.visual_offset < target.history_visual_offset) {
             return target.history_visual_offset;
         }
-        const committed_offset = committedProjectionVisualOffset(anchor);
+        // Rows owed behind the live view are on no screen, so the view may
+        // move up to the rows scrollback holds, as `paintedStableTargetWouldRewind`
+        // counts them (`tests/tla/flow_ledger/FlowLedger.tla` LiveShown).
+        const committed_offset = if (historyOwedBehindView(anchor))
+            anchor.history_visual_offset
+        else
+            committedProjectionVisualOffset(anchor);
         if (!scroll_facts.source_compatible and
             target.visual_offset < committed_offset and
             target.total_visual_rows > committed_offset)

@@ -913,13 +913,13 @@ fn resolveToolDispatchPrelude(
     )) {
         .registered => |tool| .{ .registered_dynamic = tool },
         .not_selected => .{ .completed = semanticFailureTexts(
-            try tool_mcp_runtime.notSelectedOutputTexts(arena, call.name),
+            try tool_mcp_runtime.notSelectedOutputTexts(arena, call.name, try tool_mcp_runtime.callToolName(mcp_runtime, arena, call)),
         ) },
         .unsupported => .{ .completed = semanticFailureTexts(
             if (call.carried_by == null)
                 try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name)
             else
-                try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by),
+                try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by, call.mcp_tool),
         ) },
     };
 }
@@ -990,7 +990,7 @@ fn executeRegisteredTool(
         .authorized_image_catalog = authorized_image_catalog,
     };
     var mcp_call_bridge = McpCallBridgeState{ .runtime = ctx };
-    var toolbox_run = ToolboxRunState{ .runtime = ctx };
+    var toolbox_run = ToolboxRunState{ .runtime = ctx, .mcp_tool = call.mcp_tool };
     var dispatch_ctx = typedDispatchContextForCall(ctx, arena, call);
     dispatch_metadata.attach(&dispatch_ctx);
     var result_commit_token: ?result_commit.Token = null;
@@ -1307,6 +1307,9 @@ fn retainSuggestedNestedGrants(
 /// while the call runs (`tool_dispatch.ToolboxRun`).
 const ToolboxRunState = struct {
     runtime: Context,
+    /// The names a host gave the MCP tool the run carries (`ToolCall.mcp_tool`),
+    /// so a refusal of a tool that went away names it for the person.
+    mcp_tool: ?types.McpToolName = null,
 
     fn capability(self: *ToolboxRunState) tool_dispatch.ToolboxRun {
         return .{
@@ -1387,16 +1390,17 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
         .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
             staleViewRefusalTexts(arena, tool)
         else
-            missingToolTexts(arena, tool),
+            missingToolTexts(arena, tool, state.mcp_tool),
     };
 }
 
 /// Why a run of `tool` didn't run when fx holds no tool by that name: the
-/// model hears where to look, and the person reads the tool in words.
-fn missingToolTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+/// model hears where to look, and the person reads the tool in words, from
+/// `mcp_tool` when a host named it.
+fn missingToolTexts(arena: Allocator, tool: []const u8, mcp_tool: ?types.McpToolName) Allocator.Error!model_context_encoding.ModelAndDisplay {
     const model = try model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)});
     const display = if (types.isMcpToolName(tool))
-        try mcp_tool_words.missingText(arena, tool)
+        try mcp_tool_words.missingText(arena, tool, mcp_tool)
     else
         try arena.print("fx has no tool named {f}.", .{text_utils.terminalSafe(tool)});
     return .{ .model = model.model, .display = display };
@@ -1478,7 +1482,7 @@ const BridgeCallRow = struct {
         // The row only shows the call; when its words cannot be built, it
         // names "an MCP tool" and the call itself goes on.
         const name = tool_mcp_runtime.callToolName(mcpRuntimeCapabilities(ctx), arena, .{ .id = request_id, .name = tool, .arguments_json = "{}" }) catch null;
-        const words = (mcp_tool_words.words(arena, tool, name, "") catch null) orelse mcp_tool_words.unnamed;
+        const words = mcp_tool_words.words(arena, tool, name, "") catch mcp_tool_words.unnamed;
         const row: BridgeCallRow = .{
             .publisher = publisher,
             .id = .{ .turn_id = parent.turn_id, .call_id = request_id },
@@ -2125,16 +2129,17 @@ fn lookupToolboxMcpTool(ctx: Context, arena: Allocator, name: []const u8) !Toolb
 /// The result of an MCP call refused because the tool's definition changed
 /// between admission and execution. A sent tool gets its current schema in
 /// the next request; a toolbox run's (`call.carried_by`) schema never joins
-/// the tools, so its result says how to see the current arguments instead. The
-/// name is the model's, so a run's result writes it as visible text.
+/// the tools, so its result says how to see the current arguments instead,
+/// while the person reads the tool in words, never its alias or the toolbox.
+/// The name is the model's, so a run's result writes it as visible text.
 fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolExecutionResult {
     const name = call.name;
     const toolbox_run = call.carried_by != null;
     const shown = model_context_encoding.scalar(name);
-    const unavailable_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run)
-        try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", .{shown})
-    else
-        .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution and is no longer available. Search for current tools.") };
+    const unavailable_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run) .{
+        .model = (try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", .{shown})).model,
+        .display = try changedMcpToolDisplay(ctx, arena, call, " changed before it ran and is no longer available, so fx didn't run it."),
+    } else .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution and is no longer available. Search for current tools.") };
     var unavailable_output: []const u8 = unavailable_texts.model;
     var unavailable_display: ?[]const u8 = unavailable_texts.display;
     var notice: ?[]const u8 = null;
@@ -2147,10 +2152,10 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
             .selected => |payload| {
                 const selected = try arena.alloc(tool_mcp_runtime.SelectedTool, 1);
                 selected[0] = .{ .name = name, .schema_json = payload.model_output, .mcp_binding = payload.mcp_binding };
-                const changed_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run)
-                    try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: \"{f}\" and those arguments.", .{ shown, shown })
-                else
-                    .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution. Its current schema is loaded; review it before issuing a new call.") };
+                const changed_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run) .{
+                    .model = (try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: \"{f}\" and those arguments.", .{ shown, shown })).model,
+                    .display = try changedMcpToolDisplay(ctx, arena, call, " changed before it ran, so fx didn't run it."),
+                } else .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution. Its current schema is loaded; review it before issuing a new call.") };
                 return .{
                     .status = .failure,
                     .model_output = changed_texts.model,
@@ -2185,6 +2190,16 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
     };
 }
 
+/// A person's line for a toolbox run that `refreshChangedMcpTool` refused:
+/// the MCP tool in words (`src/core/mcp/tool_words.zig`), from the names
+/// the call or the catalog gives, then `what`. Lives in `arena`.
+fn changedMcpToolDisplay(ctx: Context, arena: Allocator, call: ToolCall, comptime what: []const u8) ![]u8 {
+    const words = try mcp_tool_words.words(arena, call.name, try tool_mcp_runtime.callToolName(mcpRuntimeCapabilities(ctx), arena, call), "");
+    const display = try arena.print("{s}" ++ what, .{words});
+    display[0] = std.ascii.toUpper(display[0]);
+    return display;
+}
+
 fn changedMcpSchema(_: *anyopaque, arena: Allocator, _: []const u8, _: types.PermissionRuleSet, _: context_limits.Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!?tool_mcp_runtime.ToolSchemaResult {
     return .{ .selected = .{ .model_output = try arena.dupe(u8, "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\"}") } };
 }
@@ -2216,6 +2231,40 @@ test "a toolbox run whose MCP definition changed before it ran says to open it a
     rt.mcp_tool_schema = goneMcpSchema;
     const gone = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "3", .name = "mcp_fixture_echo", .arguments_json = "{}", .carried_by = "toolbox" });
     try std.testing.expectEqualStrings("mcp_fixture_echo's definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", gone.model_output);
+}
+
+test "a call's dispatch carries the names a host gave its MCP tool" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    const dispatch = typedDispatchContextForCall(rt.context(), arena_state.allocator(), .{ .id = "1", .name = "mcp_my_srv_echo", .arguments_json = "{}", .carried_by = "toolbox", .mcp_tool = .{ .server = "my_srv", .tool = "echo" } });
+    try std.testing.expectEqualStrings("my_srv", dispatch.tool_call_mcp_tool.?.server);
+    try std.testing.expectEqualStrings("echo", dispatch.tool_call_mcp_tool.?.tool);
+}
+
+test "a toolbox run whose MCP definition changed tells the person in words, never by its alias or the toolbox" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = changedMcpSchema };
+    defer rt.deinit(std.testing.allocator);
+
+    const changed = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "1", .name = "mcp_fixture_echo", .arguments_json = "{}", .carried_by = "toolbox" });
+    try std.testing.expectEqualStrings("Fixture to echo changed before it ran, so fx didn't run it.", changed.display_output.?);
+    // The names a host gave the call say which tool an alias the guess can't
+    // be sure of is.
+    const named = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "2", .name = "mcp_my_srv_echo", .arguments_json = "{}", .carried_by = "toolbox", .mcp_tool = .{ .server = "my_srv", .tool = "echo" } });
+    try std.testing.expectEqualStrings("My_srv to echo changed before it ran, so fx didn't run it.", named.display_output.?);
+
+    rt.mcp_tool_schema = goneMcpSchema;
+    const gone = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "3", .name = "mcp_fixture_echo", .arguments_json = "{}", .carried_by = "toolbox" });
+    try std.testing.expectEqualStrings("Fixture to echo changed before it ran and is no longer available, so fx didn't run it.", gone.display_output.?);
+    const unsure = try refreshChangedMcpTool(rt.context(), arena, .{ .id = "4", .name = "mcp___n___echo", .arguments_json = "{}", .carried_by = "toolbox" });
+    try std.testing.expectEqualStrings("An MCP tool changed before it ran and is no longer available, so fx didn't run it.", unsure.display_output.?);
+    // The model keeps its own words, with the alias it called.
+    try std.testing.expect(std.mem.startsWith(u8, unsure.model_output, "mcp___n___echo's definition changed before it ran"));
 }
 
 fn accessAlwaysChanged(_: *anyopaque, _: tool_mcp_runtime.Access) bool {
@@ -2543,6 +2592,7 @@ fn typedDispatchContextForCall(
     dispatch.tool_call_id = call.id;
     dispatch.tool_call_name = call.name;
     dispatch.tool_call_carried_by = call.carried_by;
+    dispatch.tool_call_mcp_tool = call.mcp_tool;
     return dispatch;
 }
 

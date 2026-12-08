@@ -840,9 +840,15 @@ def _execute_scenario(
         if tmux_dir is not None:
             try:
                 _cleanup_tmux(environment, tmux_dir)
-            except Exception:
+            except Exception as cleanup_error:
                 if primary_error is None:
                     raise
+                # The scenario's own error stays the one raised; a cleanup
+                # that failed too, such as a tmux server it could not stop,
+                # is noted on it instead of being dropped.
+                primary_error.add_note(f"the tmux cleanup also failed: {cleanup_error}")
+                for note in getattr(cleanup_error, "__notes__", ()):
+                    primary_error.add_note(note)
 
 
 def _reset_failed_tmux_e2e_attempt(
@@ -949,14 +955,20 @@ def _run_scenarios(
                             elapsed_seconds
                         ),
                         raw_profiles=0,
-                        error=str(error),
+                        error=error_with_notes(error),
                     )
                 )
                 result = _result(results, merged_raw_profiles)
-                raise CorpusRunError(
+                corpus_error = CorpusRunError(
                     f"{failure_label} scenario failed: {scenario.name}: {error}",
                     result,
-                ) from error
+                )
+                # The scenario error's notes, such as a tmux folder that could
+                # not be removed, go with it: error_with_notes reads only this
+                # error's own notes.
+                for note in getattr(error, "__notes__", ()):
+                    corpus_error.add_note(note)
+                raise corpus_error from error
 
             results.append(
                 ScenarioResult(

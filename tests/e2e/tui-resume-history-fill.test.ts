@@ -175,6 +175,18 @@ describe("the harness reads tmux only while fx owes the terminal nothing", () =>
     expect(paintedRead(pane, cutTurnEnd, cutTurnEnd, turnEnded)).toBe(false);
   });
 
+  test("a cut whose cleanup is owed and drains while tmux answers does not count", () => {
+    // A cut that falls back to an owed cleanup (no frame tail) traces
+    // `cleanup=owed`, not `frame owed bytes=`; fx's tty writer still traces
+    // the cleanup it owes, and then the drain.
+    const after = drained +
+      "2 [frame_commit] wire_frame bytes=3712 accepted_bytes=1024 applied_scroll_rows=1 cleanup=owed err=WouldBlock\n" +
+      "2 [terminal] terminal_state owed_bytes=48 blocked=true\n" +
+      "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
+    expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
+    expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
+  });
+
   test("a frame cut and drained while tmux answered does not count either", () => {
     const after = cutTurnEnd + "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
     expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
@@ -218,9 +230,13 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   }, TIMEOUT * 6);
 
   test("Esc and a second prompt during the fill: both prompts land once, after the history", async () => {
-    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true });
+    // A small budget keeps the fill going until Esc's "Cancelled" lands, so
+    // the rewrite meets rows the fill still owes. With the default budget a
+    // fast build wrote every row first and never met them.
+    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true, sliceBytes: 4096 });
     expectFacts(result, 3000);
     expect(result.second_rows).toBe(1);
+    expect(result.kept_owed_rewrites).toBeGreaterThan(0);
   }, TIMEOUT * 6);
 
   test("a busy terminal stopped at fx's start: the unsent tail of the partial frame is owed, drains in order, and the fill finishes once", async () => {

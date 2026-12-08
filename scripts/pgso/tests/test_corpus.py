@@ -1012,6 +1012,62 @@ class PgsoCorpusTests(unittest.TestCase):
         # test run's own stderr.
         self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails\n", stderr.getvalue())
 
+    def test_a_tmux_cleanup_note_reaches_the_corpus_error(self) -> None:
+        # The deep review of #4968: _cleanup_tmux noted that the tmux folder
+        # could not be removed, but _run_scenarios raised a new CorpusRunError
+        # from str(error), so the note never reached the person.
+        from scripts.pgso.runner import error_with_notes
+
+        scenario = self.make_scenario("tui-cleanup", requires_tmux=True)
+        corpus = self.make_corpus(scenario)
+        binary = self.root / "cleanup-candidate-fx"
+        binary.write_bytes(b"candidate")
+
+        def command_runner(*_args, **_kwargs):
+            return CommandResult(argv=("bun",), returncode=0, stdout="ok\n", stderr="", elapsed_seconds=0.25)
+
+        def cleanup_tmux(_environment, tmux_dir):
+            tmux_dir.rmdir()
+            error = PgsoError(f"could not read tmux directory: {tmux_dir}: Permission denied")
+            error.add_note(f"the tmux directory {tmux_dir} could not be removed")
+            raise error
+
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), self.assertRaises(CorpusRunError) as raised:
+            run_behavior_corpus(corpus, binary, self.root / "cleanup-behavior-output", command_runner=command_runner)
+        shown = error_with_notes(raised.exception)
+        self.assertIn("behavior corpus scenario failed: tui-cleanup: could not read tmux directory:", shown)
+        self.assertRegex(shown, r"\nthe tmux directory \S+ could not be removed$")
+        recorded = raised.exception.result.results[-1].error
+        self.assertIn("could not be removed", recorded)
+
+    def test_a_tmux_cleanup_that_fails_after_the_scenario_failed_is_noted(self) -> None:
+        # The deep review of #4968 (follow-up): when the scenario itself
+        # failed, a cleanup that failed too was dropped without a word.
+        from scripts.pgso.runner import error_with_notes
+
+        scenario = self.make_scenario("tui-both", requires_tmux=True)
+        corpus = self.make_corpus(scenario)
+        binary = self.root / "both-candidate-fx"
+        binary.write_bytes(b"candidate")
+
+        def command_runner(*_args, **_kwargs):
+            raise PgsoError("scenario boom")
+
+        def cleanup_tmux(_environment, tmux_dir):
+            tmux_dir.rmdir()
+            error = PgsoError("could not read tmux directory: locked")
+            error.add_note("the tmux directory locked could not be removed")
+            raise error
+
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), self.assertRaises(CorpusRunError) as raised:
+            run_behavior_corpus(corpus, binary, self.root / "both-behavior-output", command_runner=command_runner)
+        self.assertEqual(
+            "behavior corpus scenario failed: tui-both: scenario boom\n"
+            "the tmux cleanup also failed: could not read tmux directory: locked\n"
+            "the tmux directory locked could not be removed",
+            error_with_notes(raised.exception),
+        )
+
     def test_non_tmux_e2e_failure_is_not_retried(self) -> None:
         scenario = dataclasses_replace_test_file(
             self.make_scenario("plain-e2e"),
@@ -1689,11 +1745,36 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
     @staticmethod
     def alive(pid: int) -> bool:
+        """Whether `pid` still runs. A zombie does not: under a subreaper,
+        such as a container's init or a tool that runs this test, a stopped
+        tmux server stays a zombie until the test command ends, and
+        os.kill(pid, 0) still succeeds for it (the deep review of #4971)."""
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        return True
+        return PgsoTmuxCleanupTests.process_state(pid) not in (None, "Z")
+
+    @staticmethod
+    def is_zombie(pid: int) -> bool:
+        """Whether `pid` has exited and waits to be reaped."""
+        return PgsoTmuxCleanupTests.process_state(pid) == "Z"
+
+    @staticmethod
+    def process_state(pid: int) -> str | None:
+        """The state letter of `pid`, from /proc/<pid>/stat on Linux or from
+        `ps` where there is no /proc, or None when the process is gone. It
+        can be reaped between os.kill(pid, 0) and this read, so a missing
+        record means gone, never running."""
+        if pathlib.Path("/proc/self/stat").exists():
+            try:
+                record = pathlib.Path(f"/proc/{pid}/stat").read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+            # The state follows the last ")", since the name can hold one.
+            return record.rsplit(")", 1)[1].split()[0]
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        return state.stdout.strip()[:1] or None
 
     def stop_own_server(self, socket_path: pathlib.Path, pid: int) -> None:
         """Stops this test's own server if the cleanup left it, by its own
@@ -1704,16 +1785,73 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
         if not self.alive(pid):
             return
+        # Only this test's own folders: for a socket directly in tmux_dir,
+        # the parent's parent is /tmp itself (the deep review of #4971).
+        tmux_dir = next(folder for folder in socket_path.parents if folder.name.startswith("fxp-tmux-"))
         for folder in (socket_path.parent.parent, socket_path.parent):
-            if folder.exists():
+            if (folder == tmux_dir or tmux_dir in folder.parents) and folder.exists():
                 folder.chmod(0o700)
         if not socket_path.exists():
             socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.kill(pid, signal.SIGUSR1)
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                return  # it ended on its own after the check above
             deadline = time.monotonic() + 3
             while not socket_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.own_tmux(socket_path, "kill-server")
+
+    def test_an_exited_process_that_is_not_reaped_is_not_alive(self) -> None:
+        # The deep review of #4971: alive() took a zombie for a running
+        # server, so the cleanup test failed under a Linux subreaper.
+        import time
+
+        child = subprocess.Popen(["true"])
+        try:
+            deadline = time.monotonic() + 10
+            while not self.is_zombie(child.pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(self.is_zombie(child.pid), "the child did not become a zombie")
+            self.assertFalse(self.alive(child.pid))
+        finally:
+            child.wait()
+        self.assertTrue(self.alive(os.getpid()))
+
+    def test_a_process_reaped_after_the_signal_check_is_not_alive(self) -> None:
+        # The ship gate of #5000: the process can be reaped between
+        # os.kill(pid, 0) and the state read. Then the state cannot be read,
+        # and the process is gone, not running.
+        child = subprocess.Popen(["true"])
+        child.wait()
+        with mock.patch.object(os, "kill"):
+            self.assertIsNone(self.process_state(child.pid))
+            self.assertFalse(self.alive(child.pid))
+        self.assertNotIn(self.process_state(os.getpid()), (None, "Z"))
+        self.assertTrue(self.alive(os.getpid()))
+
+    def test_stopping_an_own_server_never_changes_a_folder_outside_the_tmux_folder(self) -> None:
+        # The deep review of #4971: for a socket directly in tmux_dir, the
+        # helper changed the mode of the parent's parent, which is /tmp.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        socket_path = tmux_dir / "server"
+        socket_path.write_text("", encoding="utf-8")
+        changed: list[pathlib.Path] = []
+        real_chmod = pathlib.Path.chmod
+
+        def chmod(path, mode, *args, **kwargs):
+            changed.append(pathlib.Path(path))
+            if pathlib.Path(path) == tmux_dir:
+                return real_chmod(path, mode, *args, **kwargs)
+            return None
+
+        with mock.patch.object(pathlib.Path, "chmod", chmod), mock.patch.object(self, "own_tmux"):
+            self.stop_own_server(socket_path, os.getpid())
+        self.assertNotIn(tmux_dir.parent, changed)
+        self.assertEqual([tmux_dir], changed)
 
     @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
     def test_the_cleanup_stops_servers_under_locked_and_other_folders(self) -> None:
