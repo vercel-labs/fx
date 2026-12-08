@@ -3127,12 +3127,17 @@ fn handleKernelSteer(
 /// Records that the input a prompt carried never ran, for a prompt that ends
 /// before its turn starts.
 fn withdrawUnstartedInput(state: *ServerState, input_id: ?u64) void {
-    const id = input_id orelse return;
     const active_session = if (state.active_session) |*session| session else return;
-    if (!active_session.sink.keeps(.inputs)) return;
-    active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer active_session.session_write_mutex.unlock(io_mod.getIo());
-    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+    withdrawUnusedV2Input(active_session, input_id);
+}
+
+/// Records that `session`'s input `maybe_id` never ran.
+pub fn withdrawUnusedV2Input(session: *ActiveSessionState, maybe_id: ?u64) void {
+    const id = maybe_id orelse return;
+    if (!session.sink.keeps(.inputs)) return;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
         debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
     };
 }
