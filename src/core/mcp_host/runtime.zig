@@ -3307,7 +3307,13 @@ pub const Runtime = struct {
         if (taken != .taken) {
             // No login to take. With none saved, one another fx dropped says why, when this fx doesn't know yet.
             if (whyFromRecord(taken, r.flags[i].login.kind)) {
-                if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| r.flags[i].login.set(record.reason());
+                if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| {
+                    r.flags[i].login.set(record.reason());
+                    // No request goes out to leave an event with this reason, so `/trace` would
+                    // name the older one. A reload, and a refresh that finds the login gone, send
+                    // one, and its 401 leaves it.
+                    sign_in_events.record(s.name, .needs_login, .{ .login = record.reason().kind });
+                }
             }
             return false;
         }

@@ -7,8 +7,8 @@
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
-import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
-import { tmuxAvailable } from "./tmux-helpers";
+import { DONE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, owesTerminal, paintedRead, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
+import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
 /// minutes, and the resize one reports numbers rather than checking them.
@@ -74,6 +74,51 @@ describe("the harness reads only what fx traces after the stop", () => {
     const last = trace.lastIndexOf("transcript_transition_commit state=");
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+
+  // The reader stops only where fx owes the terminal nothing: stopped while a
+  // cut frame's tail is owed, fx writes nothing more, so no refusal follows.
+  test("fx owes the terminal from a cut until it traces the drain", () => {
+    expect(owesTerminal(beforeStop)).toBe(false);
+    expect(owesTerminal(beforeStop + owed("4"))).toBe(true);
+    expect(owesTerminal(beforeStop + owed("4") + "5 [terminal] owed bytes sent bytes=2048 remaining=111952\n")).toBe(true);
+    expect(owesTerminal(beforeStop + owed("4") + "5 [terminal] owed bytes drained\n")).toBe(false);
+  });
+
+  test("a progress report the terminal has not taken is owed too", () => {
+    expect(owesTerminal(beforeStop + "4 [terminal] progress owed bytes=71 owed_total=71 owed_progress=1 owed_titles=0\n")).toBe(true);
+  });
+});
+
+describe("the harness reads tmux only while fx owes the terminal nothing", () => {
+  // The turn's end is one synchronized frame: it clears the status row and
+  // writes the reply's end, then repaints the rows above it. A busy terminal
+  // took only its first 1024 bytes, which end inside a reply row, and fx owed
+  // the rest for 15 ms. The pane already showed the turn's end then.
+  const turnEnded = (pane: string) => pane.includes(DONE) && turnSettled(pane);
+  const pane = [
+    "  reply row 03976 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    "  reply row 03977 alpha beta gamma delta alpha beta gamma delta alph",
+    "  reply row 03978 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    `  ${DONE}`,
+    "",
+    "┃",
+  ].join("\n");
+  const drained = "1 [terminal] owed bytes drained\n";
+  const cutTurnEnd = drained +
+    "2 [terminal] frame owed bytes=2688\n" +
+    "2 [frame_commit] wire_frame bytes=3712 accepted_bytes=1024 applied_scroll_rows=1 cleanup=none err=WouldBlock owed_bytes=2688\n";
+
+  test("a turn's end in a cut frame does not count as painted, though the pane shows it", () => {
+    expect(turnEnded(pane)).toBe(true);
+    expect(paintedRead(pane, drained, cutTurnEnd, turnEnded)).toBe(false);
+    expect(paintedRead(pane, cutTurnEnd, cutTurnEnd, turnEnded)).toBe(false);
+  });
+
+  test("a frame cut and drained while tmux answered does not count either", () => {
+    const after = cutTurnEnd + "3 [terminal] owed bytes drained\n";
+    expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
+    expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
   });
 });
 
@@ -141,11 +186,15 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // The turn's tool rows and the first lines of its reply arrive while the
     // terminal is stopped and a frame tail is owed; once the owed tail drains,
     // the next frame paints them cleanly on top of the post-tail shadow.
+    // The stop must come while the history is still being written, or no
+    // write is refused: in 16 KiB slices, 6,000 lines were written whole
+    // before the turn started on the macOS arm64 PGSO build. 4 KiB slices make
+    // the fill four times longer, so it outlasts the turn's start.
     const result = await resumeWithLiveTurn({
       lines: 6000,
       send: "launch",
       busyTerminal: true,
-      sliceBytes: 16 * 1024,
+      sliceBytes: 4 * 1024,
       stopReader: "after_turn_starts",
       toolWhileStopped: true,
       textWhileStopped: "reply line one\nreply line two\nreply line three\n",
@@ -250,11 +299,17 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // terminal needs only the newest, so a report that waits whole gives way
     // to the next one, and the queue of bytes fx owes stays small however
     // long the stall (`tests/tla/flow_ledger/OwedQueue.tla` ProgressBounded).
+    // The stop needs a write the terminal refuses. Since a cut frame's tail is
+    // owed instead of repainted (#4942), the turn's small frames alone may not
+    // fill the stopped terminal within the wait (the Linux arm64 PGSO build did
+    // not), so a reply streams right after the stop and its rows make the
+    // refusal certain. The reply stays open, so the turn keeps reporting.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
       busyTerminal: true,
       stopReader: "after_turn_starts",
+      replyWhileStopped: 1500,
       progressWhileStopped: { reports: 11 },
     });
     expect(result.progress!.owed_reports).toBeGreaterThanOrEqual(11);

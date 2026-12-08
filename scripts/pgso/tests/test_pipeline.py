@@ -87,6 +87,17 @@ class PgsoPipelineTests(unittest.TestCase):
         ordered, _ = map_temporal_symbols("# Ordered 1 functions\nname with spaces\n", "l_name with spaces t 0 0\n")
         self.assertEqual(("l_name with spaces",), ordered)
 
+    def test_temporal_order_leaves_out_names_the_linker_cannot_match(self) -> None:
+        # The v0.0.19 release run ordered a cold_blob symbol whose name holds
+        # raw blob bytes; Apple ld placed it last and the order check failed.
+        blob = 'LazyPack("browser_callback","\u008dV[o\u00db6")'
+        ordered, evidence = map_temporal_symbols(
+            f"# Ordered 3 functions\nalpha\n{blob}\nbeta\n",
+            f"_alpha T 0 0\nl_{blob} t 8 0\nl_beta t 10 0\n",
+        )
+        self.assertEqual(("_alpha", "l_beta"), ordered)
+        self.assertEqual([f"l_{blob}"], evidence["unorderable_symbols"])
+
     def test_outlined_helpers_follow_profile_rank_in_one_dense_cluster(self) -> None:
         ir = self.root / "outlined.ll"
         ir.write_text(
@@ -689,6 +700,92 @@ print('{}')""",
 
         compiles = [line for line in actions.read_text().splitlines() if line.startswith("zig build-exe ")]
         self.assertEqual(2, len(compiles))
+
+    def test_the_kept_unoptimized_bitcode_copies_name_their_side(self) -> None:
+        # The deep review of #4931, FOLLOW-UP 2: both copies of the kept
+        # module used shutil.copyfile, which raised raw.
+        import re
+
+        from scripts.pgso.tests.test_unreadable_paths import full_disk, mode_holds, refused_open
+
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=self.write_unreproducible_zig(self.root / "emit-kept"),
+            ir_size=self.write_passthrough_ir_size(),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+        kept_folder = self.paths.ir_cache / "pgso-unoptimized"
+
+        def staged_kept(path: pathlib.Path) -> bool:
+            return path.parent == kept_folder and path.name.endswith(".bc.staged")
+
+        with self.subTest(case="keep the module"):
+            with full_disk(staged_kept), self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths)
+            self.assertRegex(
+                str(raised.exception),
+                rf"^could not write kept unoptimized bitcode: {re.escape(str(kept_folder))}/[0-9a-f]{{64}}\.bc\.staged: No space left on device$",
+            )
+            self.assertEqual([], list(kept_folder.iterdir()))
+        digest = emit_bitcode(toolchain, self.spec, self.paths)
+        (kept,) = kept_folder.iterdir()
+        message = f"could not read kept unoptimized bitcode: {kept}: Permission denied"
+        with self.subTest(case="use the kept module"):
+            with refused_open(kept), self.assertRaises(PgsoError) as raised:
+                emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+            self.assertEqual(message, str(raised.exception))
+        kept.chmod(0)
+        try:
+            if mode_holds(lambda: kept.open("rb").close()):
+                with self.subTest(case="a real mode 000 kept module"):
+                    with self.assertRaises(PgsoError) as raised:
+                        emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            kept.chmod(0o644)
+        self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
+
+    def test_a_kept_unoptimized_bitcode_that_cannot_be_checked_is_not_skipped(self) -> None:
+        # The deep review of #4954: the bare kept.is_file() raised a raw
+        # PermissionError on Python 3.12 and 3.13, and on 3.14 it was False,
+        # so the module compiled again with no word.
+        import os
+
+        from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds, unsearchable_on_3_14
+
+        actions = self.root / "emit-kept-check"
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=self.write_unreproducible_zig(actions),
+            ir_size=self.write_passthrough_ir_size(),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+        kept_folder = self.paths.ir_cache / "pgso-unoptimized"
+        digest = emit_bitcode(toolchain, self.spec, self.paths)
+        (kept,) = kept_folder.iterdir()
+        message = f"could not read kept unoptimized bitcode: {kept}: Permission denied"
+
+        def compiles() -> int:
+            return sum(line.startswith("zig build-exe ") for line in actions.read_text().splitlines())
+
+        for name, patch in (("is_file", lambda: denied("is_file", kept)), ("3.14", lambda: unsearchable_on_3_14(kept))):
+            with self.subTest(case=name):
+                with patch(), self.assertRaises(PgsoError) as raised:
+                    emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+                self.assertEqual(message, str(raised.exception))
+                self.assertEqual(1, compiles())
+        kept_folder.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(kept)):
+                with self.subTest(case="a real mode 000 kept folder"):
+                    with self.assertRaises(PgsoError) as raised:
+                        emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+                    self.assertEqual(message, str(raised.exception))
+                    self.assertEqual(1, compiles())
+        finally:
+            kept_folder.chmod(0o755)
+        self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
+        self.assertEqual(1, compiles())
 
     def test_unoptimized_bitcode_argv_reruns_the_one_printed_compile(self) -> None:
         bitcode = pathlib.Path("/tmp/out/fx.bc")
@@ -1675,6 +1772,24 @@ print('{{}}')""",
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
+        # The deep review of #4931, FOLLOW-UP 2: the copy of the profile
+        # before the exemption used shutil.copy2, which raised raw. A copy
+        # that fails names its side and leaves the merged profile as it was.
+        from scripts.pgso.tests.test_unreadable_paths import full_disk
+
+        original = self.paths.profiles / "merged-before-startup-exemption.profdata"
+        merged = self.paths.merged_profile.read_bytes()
+        with full_disk(original), self.assertRaises(PgsoError) as raised:
+            exempt_cold_startup_functions(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                ("direct-help", "direct-version"),
+                benchmark_profiles=(benchmark_profile,),
+            )
+        self.assertEqual(f"could not write profile before startup exemption: {original}: No space left on device", str(raised.exception))
+        self.assertFalse(original.exists())
+        self.assertEqual(merged, self.paths.merged_profile.read_bytes())
 
     def test_apply_profile_marks_exempt_startup_functions_optsize_and_leaves_macos_unchanged(self) -> None:
         actions = self.root / "optsize-actions.log"
@@ -1724,6 +1839,52 @@ print('{{}}')""",
         self.assertIn(str(mac_paths.bitcode), mac_lines[0].split())
         self.assertFalse(any("opt-size" in line for line in mac_lines))
         self.assertFalse(any("no-outline" in line for line in mac_lines))
+
+    def test_apply_profile_names_a_staged_opt_size_module_it_cannot_remove(self) -> None:
+        # The deep review of #4954: staged_opt_size.exists() was False on
+        # Python 3.14 for a path it could not check, so the module was left
+        # with no word, and an unlink that failed raised raw, in place of
+        # the profile-use error when there was one.
+        from scripts.pgso import pipeline
+        from scripts.pgso.tests.test_unreadable_paths import denied, unsearchable_on_3_14
+
+        toolchain = self.profile_use_toolchain(self.root / "optsize-remove-actions.log")
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_text("startup.cold\n")
+        staged = self.paths.candidate / f"{self.paths.binary_name}.opt-size.bc"
+
+        def apply() -> None:
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                opt_size_functions=self.paths.startup_exempt,
+            )
+
+        with self.subTest(case="a refused removal"):
+            with denied("unlink", staged), self.assertRaises(PgsoError) as raised:
+                apply()
+            self.assertEqual(f"could not remove staged opt-size bitcode: {staged}: Permission denied", str(raised.exception))
+            self.assertTrue(staged.exists())
+        with self.subTest(case="a path 3.14 cannot check"):
+            with unsearchable_on_3_14(staged):
+                apply()
+            self.assertFalse(staged.exists())
+        failed = mock.patch.object(pipeline, "check_profile_use_stderr", side_effect=PgsoError("profile use failed"))
+        with self.subTest(case="a failed profile use and a refused removal"):
+            with failed, denied("unlink", staged), self.assertRaises(PgsoError) as raised:
+                apply()
+            self.assertEqual("profile use failed", str(raised.exception))
+            self.assertEqual([f"the staged opt-size bitcode {staged} could not be removed"], raised.exception.__notes__)
+            self.assertTrue(staged.exists())
+        with self.subTest(case="a failed profile use"):
+            failed_again = mock.patch.object(pipeline, "check_profile_use_stderr", side_effect=PgsoError("profile use failed"))
+            with failed_again, self.assertRaises(PgsoError) as raised:
+                apply()
+            self.assertEqual("profile use failed", str(raised.exception))
+            self.assertFalse(hasattr(raised.exception, "__notes__"))
+            self.assertFalse(staged.exists())
 
     def test_apply_profile_refuses_an_opt_size_list_that_is_not_utf_8(self) -> None:
         # The deep review of #4691: the list was read as UTF-8 with no

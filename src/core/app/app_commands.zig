@@ -1377,7 +1377,7 @@ pub fn Handlers(comptime App: type) type {
                         // aside first and comes back when the menu closes.
                         setDraftAsideForQueryMenu(app);
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
-                        app.skills.openMenuWithQuery(.command, null, name);
+                        app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
                         app.shell.render_requests.request(.footer);
                         return;
                     },
@@ -1445,13 +1445,13 @@ pub fn Handlers(comptime App: type) type {
                 .open_menu => {
                     closeFooterMenus(app);
                     setDraftAsideForQueryMenu(app);
-                    app.skills.openMenu();
+                    app.skills.openMenu(app.input_runtime.edit_state.input.items);
                     app.shell.render_requests.request(.footer);
                 },
                 .focus_menu => |name| {
                     closeFooterMenus(app);
                     setDraftAsideForQueryMenu(app);
-                    if (app.skills.openMenuFocusedByName(name)) {
+                    if (app.skills.openMenuFocusedByName(name, app.input_runtime.edit_state.input.items)) {
                         app.shell.render_requests.request(.footer);
                     } else {
                         _ = giveBackQueryMenuDraft(app, "menu_not_opened");
@@ -2482,7 +2482,12 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
             // The list also holds files whose name /theme cannot take.
             const broken: ?themes.Broken = switch (result) {
                 .broken => |found| found,
-                else => if (list.find(parsed.named)) |entry| themes.brokenOf(entry) else null,
+                else => broken: {
+                    // The list keeps such a name escaped.
+                    const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.named)});
+                    defer app.alloc.free(escaped);
+                    break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
+                },
             };
             var body: std.Io.Writer.Allocating = .init(app.alloc);
             defer body.deinit();
@@ -3459,7 +3464,7 @@ test "help command opens the catalog without writing transcript output" {
     const alloc = std.testing.allocator;
     var app = SkillsInstallReplayApp{ .alloc = alloc };
     defer app.deinit();
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
 
     try Handlers(SkillsInstallReplayApp).commandShowHelp(@ptrCast(&app));
 
@@ -3559,7 +3564,7 @@ test "skills show focuses matching menu row without transcript body" {
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, app.skills.menu.source_filter);
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.selected_index);
-    try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill(app.input_runtime.edit_state.input.items).?.name);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
@@ -3587,11 +3592,11 @@ test "skills show exposes duplicate rows without focusing a precedence winner" {
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
     try std.testing.expectEqual(@as(usize, 0), app.write_count);
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expectEqualStrings("review", app.skills.menu.query());
+    try std.testing.expectEqualStrings("review", app.skills.menu.query(app.input_runtime.edit_state.input.items));
     try std.testing.expectEqualStrings("review", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(
         @as(usize, 2),
-        app.skills.menu.filteredItemCount(app.skills.items),
+        app.skills.menu.filteredItemCount(app.skills.items, app.input_runtime.edit_state.input.items),
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
