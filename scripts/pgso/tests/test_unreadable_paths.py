@@ -652,6 +652,7 @@ class UnreadablePathTests(unittest.TestCase):
         source, output = str(self.root / "in.bc"), str(self.root / "out.bc")
         for label, run, flag in (
             ("ir_size", lambda: ir_size.main(["--libllvm", "/x", "no-outline", source, output, "--functions", str(listed)]), "--functions"),
+            ("ir_size", lambda: ir_size.main(["--libllvm", "/x", "cold-arm64-scheduling", source, output, "--exclude-functions", str(listed)]), "--exclude-functions"),
             ("ir_merge_similar", lambda: ir_merge_similar.main(["--libllvm", "/x", "--exclude-functions", str(listed), source, output]), "--exclude-functions"),
         ):
             stderr = io.StringIO()

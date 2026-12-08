@@ -2107,6 +2107,58 @@ print('{{"pass": "merge-similar-cold"}}')""",
                     ).exists()
                 )
 
+    def test_apply_profile_passes_startup_order_to_cold_arm64_scheduling(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        actions = self.root / "sched-startup-actions.log"
+        paths = PipelinePaths.create(self.root / "sched-startup-fx", selector="fx")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+        paths.merged_profile.write_bytes(b"profile")
+        startup_order = paths.startup_order
+        startup_order.write_text("main\nstartup.shared\n", encoding="utf-8")
+        toolchain = dataclasses.replace(
+            self.profile_use_toolchain(actions),
+            target="aarch64-linux",
+            platform=linux.ARM64,
+        )
+        apply_profile(
+            toolchain,
+            paths,
+            sha256_file(paths.bitcode),
+            no_outline_functions=startup_order,
+        )
+        sched_lines = [line for line in actions.read_text().splitlines() if "cold-arm64-scheduling " in line]
+        self.assertEqual(1, len(sched_lines), sched_lines)
+        self.assertIn(f"--exclude-functions {startup_order}", sched_lines[0])
+
+        # Without a startup-order list (for example unit_tests), no exclude list is passed.
+        ut_actions = self.root / "sched-startup-ut-actions.log"
+        ut_paths = PipelinePaths.create(self.root / "sched-startup-ut", selector="unit_tests")
+        ut_paths.bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+        ut_paths.merged_profile.write_bytes(b"profile")
+        ut_toolchain = dataclasses.replace(
+            self.profile_use_toolchain(ut_actions),
+            target="aarch64-linux",
+            platform=linux.ARM64,
+        )
+        apply_profile(ut_toolchain, ut_paths, sha256_file(ut_paths.bitcode))
+        ut_sched_lines = [line for line in ut_actions.read_text().splitlines() if "cold-arm64-scheduling " in line]
+        self.assertEqual(1, len(ut_sched_lines), ut_sched_lines)
+        self.assertNotIn("--exclude-functions", ut_sched_lines[0])
+
+        # Missing exclude list fails cleanly.
+        missing_paths = PipelinePaths.create(self.root / "sched-missing-excl", selector="fx")
+        missing_paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+        missing_list = self.root / "missing-startup-order.txt"
+        with self.assertRaises(PgsoError) as raised:
+            rewrite_sparse_constants(
+                toolchain,
+                missing_paths,
+                exclude_cold_scheduling_functions=missing_list,
+            )
+        self.assertIn("cold-arm64-scheduling exclude function list is missing or empty", str(raised.exception))
+
     def test_no_merge_functions_collects_benchmark_and_startup_profiles_and_forwards_flag(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions
 
