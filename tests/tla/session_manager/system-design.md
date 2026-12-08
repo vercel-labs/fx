@@ -2737,7 +2737,10 @@ not drop the cached prompt):
   flags, such as `--ask`, `--model`, or `--add-dir` (made absolute), but not
   `--instances`, and names the permission mode in use last, so a restart
   never trades a stricter mode for a saved or inherited full access
-  (`FolderRelaunch.restartArgs`).
+  (`FolderRelaunch.restartArgs`). A mode the launch names wins over an
+  agent profile's own, the launch profile's and the one a resumed session
+  restores, as `--model` wins over a profile's model
+  (`app_profile_runtime` `applyLaunchMode`).
 
   A terminal launch that names a session (`fx --resume <id>`, `fx -r <id>`,
   `fx session resume <id>`, or `fx -r <folder>` once it names an id) reads
