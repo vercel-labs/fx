@@ -27,7 +27,7 @@
   { "file": "mcp-legacy-remote.test.ts", "weight": 90 },
   { "file": "mcp-stdio.test.ts", "weight": 494 },
   { "file": "toolbox.test.ts", "weight": 1 },
-  { "file": "mcp-verbs.test.ts", "weight": 142 },
+  { "file": "mcp-verbs.test.ts", "weight": 147 },
   { "file": "mcp-subagent-bridge.test.ts", "weight": 14 },
   { "file": "mcp-shared.test.ts", "weight": 23 },
   { "file": "hooks-cli.test.ts", "weight": 1 },

@@ -8,7 +8,7 @@ import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 
 // `fx mcp`. Sign-in is covered in mcp-auth.test.ts.
 
@@ -1523,7 +1523,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Escape");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("fix"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("fix"), 5_000);
 
     // Ctrl+C closes the menu from a server's screen, without arming the exit.
     await tui.sendText("/mcp");
@@ -1536,7 +1536,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Right");
     await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
     await tui.sendKeys("C-c");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("esc back"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("esc back"), 5_000);
     expect(await tui.capturePane()).not.toContain("press ctrl+c again to exit");
 
     // A choice that changes something asks first; anything but Enter is no.
