@@ -73,6 +73,7 @@ import {
   startLegacyHttpSseFixture,
   startLegacyStreamableHttpFixture,
 } from "./fixtures/mcp-legacy-remote";
+import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
 const LIVE_TIMEOUT = 120_000;
@@ -813,7 +814,7 @@ class AcpClient {
         inheritedEnv[key] = value;
       }
     }
-    const proc = nodeSpawn(FX_BIN, args, {
+    const proc = spawnFx(args, {
       env: localCreditsEnv({
         ...inheritedEnv,
         NO_COLOR: "1",
@@ -1769,6 +1770,58 @@ test("ACP session/load sends the toolbox menu the session sent first and notes a
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90000);
+
+test("ACP rebound folder: the first prompt sees its skills, and the launch folder's finished scan is never adopted", async () => {
+  const root = createIsolatedRoot("fx-acp-skill-rebind-");
+  const projectB = join(root.root, "projectB");
+  const tracePath = join(root.root, "skills-trace.log");
+  // A skill with no name is reported by discovery, and the report names its
+  // path in the trace only when its folder's catalog is adopted.
+  const writeSkill = (folder: string, name: string, valid: boolean) => {
+    const dir = join(folder, ".fx", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "SKILL.md"),
+      valid ? `---\nname: ${name}\ndescription: The ${name} steps.\n---\n\n# ${name}\n` : "---\ndescription: No name.\n---\n",
+    );
+  };
+  writeSkill(root.workspace, "launch-marker-skill", true);
+  writeSkill(root.workspace, "bad-launch-skill", false);
+  writeSkill(projectB, "project-b-marker-skill", true);
+  writeSkill(projectB, "bad-project-b-skill", false);
+  const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+  const gateway = startDynamicFakeGateway(() => finalText("ACP_REBIND_OK"));
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" },
+    });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    // The launch folder's scan ends, and no request takes its result.
+    await waitForCondition("the launch folder's scan ended", () => readTrace().includes("refresh scan ended"), 10_000);
+    const created = await client.request("session/new", { cwd: projectB, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const answered = await runPrompt(client, "Which skills do you have?", TIMEOUT);
+    expect(answered.promptResult.result.stopReason).toBe("end_turn");
+
+    // The turn's model request, not a side request such as the title's.
+    const body = gateway.requests
+      .map((request) => request.body)
+      .find((candidate) => candidate.includes("Which skills do you have?") && candidate.includes("\"tools\""));
+    if (!body) throw new Error("no model request carried the prompt");
+    expect(body).toContain("project-b-marker-skill");
+    expect(body).not.toContain("launch-marker-skill");
+    const trace = readTrace();
+    expect(trace).toContain("bad-project-b-skill");
+    expect(trace).not.toContain("bad-launch-skill");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60000);
 
 test("ACP shell output after a yielded call keeps the run card completed", async () => {
   // The command blocks on this FIFO until the test writes to it, so its output
@@ -5954,7 +6007,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6014,7 +6067,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6120,7 +6173,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -6202,7 +6255,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // `fx ask` saves the request's record, then dies, so the continuation resumes that request.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -6972,7 +7025,7 @@ describe("acp: model-independent", () => {
       let client: AcpClient | null = null;
       try {
         // The first death: `fx ask` saves the request's record, then dies.
-        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+        const ask = spawnFx(["ask", prompt], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
           stdio: ["ignore", "ignore", "ignore"],
@@ -7055,15 +7108,15 @@ describe("acp: model-independent", () => {
         if (body.includes(prompt) || body.includes(notice)) return new Promise<Response>(() => {});
         return finalText("UNRELATED");
       });
-      const spawnFx = () => {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const launchAcp = () => {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         return { proc, client: new AcpClient(proc) };
       };
-      type Launch = ReturnType<typeof spawnFx>;
+      type Launch = ReturnType<typeof launchAcp>;
       const killFx = async (launch: Launch) => {
         const exited = launch.client.waitForExit();
         launch.proc.kill("SIGKILL");
@@ -7071,7 +7124,7 @@ describe("acp: model-independent", () => {
         expect(launch.proc.signalCode).toBe("SIGKILL");
       };
       const restartFx = async (sessionId: string, id: number) => {
-        const launch = spawnFx();
+        const launch = launchAcp();
         await launch.client.request("initialize", { protocolVersion: 1 }, id);
         const loaded = await launch.client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, id + 1) as any;
         expect(loaded.error).toBeUndefined();
@@ -7085,7 +7138,7 @@ describe("acp: model-independent", () => {
           params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
         });
       };
-      let launch = spawnFx();
+      let launch = launchAcp();
       try {
         const sessionId = await startAutoSession(launch.client);
         sendPrompt(launch.client, 40, prompt);
@@ -7142,7 +7195,7 @@ describe("acp: model-independent", () => {
       });
       let client: AcpClient | null = null;
       try {
-        const proc = nodeSpawn(FX_BIN, ["acp"], {
+        const proc = spawnFx(["acp"], {
           cwd: root.workspace,
           env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
           stdio: ["pipe", "pipe", "pipe"],
@@ -7312,7 +7365,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -7437,7 +7490,7 @@ describe("acp: model-independent", () => {
         held.response,
         finalText(replacementText),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -8107,6 +8160,8 @@ describe("acp: model-independent", () => {
         expect(toolCall("select_http")?._meta.fx.toolCall).toEqual({ internal: true });
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
+        // An open names the tool by its server and name, never its alias.
+        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
@@ -15156,7 +15211,7 @@ describe("acp: model-independent", () => {
         { id: "google/gemini-2.5-flash", type: "language", tags: ["vision", "file-input", "tool-use"] },
       ],
     });
-    const proc = nodeSpawn(FX_BIN, ["acp"], {
+    const proc = spawnFx(["acp"], {
       cwd: root.workspace,
       env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
       stdio: ["pipe", "pipe", "pipe"],
@@ -18675,7 +18730,7 @@ describe("acp: model-independent", () => {
         finalText("ACP_KILL_THREE"),
         finalText("ACP_KILL_FOUR"),
       ]);
-      const proc = nodeSpawn(FX_BIN, ["acp"], {
+      const proc = spawnFx(["acp"], {
         cwd: root.workspace,
         env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" }),
         stdio: ["pipe", "pipe", "pipe"],
@@ -25479,6 +25534,9 @@ test(
       { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
       { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
       { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
+      // A url that is not a string shows none of it (FXC-3432).
+      { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
+      { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: unreadable },
       // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
       // a `&` never show their secret (FXC-3429).
       { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
@@ -25619,4 +25677,147 @@ test(
     }
   },
   TIMEOUT,
+);
+
+// History pages (src/acp/history_pages.zig): a client that asks for them gets
+// the newest page of a saved chat, then the pages above it on request.
+
+/// Repeats the chat's turns `times` more times after its last turn, numbered
+/// on, as a long chat holds many turns.
+function repeatChatTurns(home: string, sessionId: string, times: number) {
+  const turnKinds = new Set(["turn_started", "item", "turn_committed", "turn_interrupted"]);
+  const lines = endedLogLines(home, sessionId) as any[];
+  // Each copy keeps its keys in order; rebuildLog numbers the lines again.
+  const turnLines = lines.filter((line) => turnKinds.has(line.kind)).map(({ crc: _crc, ...line }) => line);
+  const lastTurn = Math.max(...turnLines.map((line) => line.turn ?? 0));
+  const lastCommit = turnLines.filter((line) => line.kind === "turn_committed").length;
+  let commits = 0;
+  rebuildLog(home, sessionId, (line) => {
+    if (line.kind !== "turn_committed" || ++commits !== lastCommit) return line;
+    const copies = [];
+    for (let copy = 1; copy <= times; copy++) {
+      for (const turnLine of turnLines) copies.push({ ...turnLine, turn: turnLine.turn + copy * lastTurn });
+    }
+    return [line, ...copies];
+  });
+}
+
+/// The updates a `session/load` of `sessionId` sends, from a fresh `fx acp`:
+/// the whole history, or, with `paged`, every page from the newest to the
+/// top joined oldest first, each read row's rename applied and each cut
+/// message joined under its first id, as the client joins them.
+async function loadedHistory(cwd: string, env: Record<string, string>, sessionId: string, paged: boolean) {
+  const client = await AcpClient.create({ cwd, env });
+  try {
+    const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1) as any;
+    expect(init.result.agentCapabilities._meta.fx.historyPages).toBe(true);
+    const start = client.rawLines.length;
+    const params: Record<string, unknown> = { sessionId, cwd, mcpServers: [] };
+    if (paged) params._meta = { fx: { historyPages: true } };
+    const loaded = await client.request("session/load", params, 2) as any;
+    expect(loaded.error).toBeUndefined();
+    const sent = client.rawLines.slice(start).map((line) => JSON.parse(line)).filter((message) => message.method === "session/update").map((message) => message.params);
+    const tail = new Set(["session_info_update", "available_commands_update"]);
+    if (!paged) {
+      expect(loaded.result._meta?.fx?.historyCursor).toBeUndefined();
+      expect(sent.some((params) => params._meta?.fx?.historyNewestEnd)).toBe(false);
+      return { updates: sent.filter((params) => !tail.has(params.update.sessionUpdate)), pages: 1, newest: sent.length };
+    }
+    const marker = sent.findIndex((params) => params._meta?.fx?.historyNewestEnd === true);
+    expect(marker).toBeGreaterThan(0);
+    expect(sent[marker].update).toEqual({ sessionUpdate: "session_info_update" });
+    const newest = sent.slice(0, marker);
+    const renames = sent.slice(marker + 1).filter((params) => !tail.has(params.update.sessionUpdate));
+    // Newest first, each with whether its last message goes on in the page below it.
+    const pages: { updates: any[]; continues: boolean }[] = [{ updates: newest, continues: false }];
+    let cursor = loaded.result._meta.fx.historyCursor ?? null;
+    expect(JSON.stringify(cursor).length).toBeLessThanOrEqual(1024);
+    let id = 3;
+    while (cursor !== null) {
+      const page = await client.request("_fx/session/history", { sessionId, cursor }, id++) as any;
+      expect(page.error).toBeUndefined();
+      expect(page.result.damaged).toBe(false);
+      expect(page.result.updates.length).toBeGreaterThan(0);
+      for (const params of page.result.updates) expect(params.sessionId).toBe(sessionId);
+      pages.push({ updates: page.result.updates, continues: page.result.continues });
+      cursor = page.result.cursor;
+    }
+    for (let older = pages.length - 1; older > 0; older--) {
+      if (!pages[older]!.continues) continue;
+      const head = pages[older]!.updates.at(-1).update.messageId;
+      const newer = pages[older - 1]!.updates;
+      const first = newer[0].update.messageId;
+      for (const params of newer) {
+        if (params.update.messageId !== first) break;
+        params.update.messageId = head;
+      }
+    }
+    const joined = pages.reverse().flatMap((page) => page.updates);
+    for (const rename of renames) {
+      expect(Object.keys(rename.update).sort()).toEqual(["sessionUpdate", "title", "toolCallId"]);
+      for (const params of joined) {
+        if (params.update.sessionUpdate === "tool_call" && params.update.toolCallId === rename.update.toolCallId) params.update.title = rename.update.title;
+      }
+    }
+    expect(client.stderr).toBe("");
+    return { updates: joined, pages: pages.length, newest: newest.length };
+  } finally {
+    await client.close();
+  }
+}
+
+/// Each update as JSON, its message ids numbered in order: every load names each message afresh.
+function withNumberedMessages(updates: any[]): string[] {
+  const ids = new Map<string, number>();
+  return updates.map((params) => {
+    const copy = structuredClone(params);
+    const id = copy.update.messageId;
+    if (typeof id === "string") {
+      if (!ids.has(id)) ids.set(id, ids.size);
+      copy.update.messageId = ids.get(id);
+    }
+    return JSON.stringify(copy);
+  });
+}
+
+test(
+  "ACP history pages: a long chat opens at its newest page, and its pages joined to the top are the whole load",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-history-pages-");
+    writeFileSync(join(root.workspace, "notes.md"), "notes the chat reads\n");
+    let requests = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      requests += 1;
+      return requests % 2 === 1 ? fakeGatewayToolCall(`notes_${requests}`, "read_file", { path: "notes.md" }) : finalText(`answer ${requests}`);
+    }, { titleResponses: [() => finalText("Pages chat")] });
+    const env = { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } as Record<string, string>;
+    try {
+      const writer = await AcpClient.create({ cwd: root.workspace, env });
+      let sessionId = "";
+      try {
+        writer.setPermissionOption("allow_once");
+        await writer.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const created = await writer.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        sessionId = created.result.sessionId;
+        for (const text of ["read the notes", "read them again", "and once more"]) {
+          const result = await runPrompt(writer, text, TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+        }
+      } finally {
+        await writer.close();
+      }
+      repeatChatTurns(root.home, sessionId, 120);
+
+      const whole = await loadedHistory(root.workspace, env, sessionId, false);
+      const paged = await loadedHistory(root.workspace, env, sessionId, true);
+      expect(whole.updates.length).toBeGreaterThan(1000);
+      expect(paged.newest).toBeLessThanOrEqual(256);
+      expect(paged.pages).toBeGreaterThan(3);
+      expect(withNumberedMessages(paged.updates)).toEqual(withNumberedMessages(whole.updates));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  LIVE_TIMEOUT,
 );

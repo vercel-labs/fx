@@ -13,6 +13,7 @@ import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./sav
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
+import { bunSpawnFx } from "./fx-spawn";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -855,7 +856,7 @@ describe("configured providers", () => {
     for (const [key, value] of Object.entries(f.env)) {
       if (value === undefined) delete env[key]; else env[key] = value;
     }
-    const child = Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const child = bunSpawnFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
     let forced = false;
     const timer = setTimeout(() => { forced = true; child.kill("SIGKILL"); }, 8000);
@@ -1057,7 +1058,7 @@ describe("configured providers", () => {
       expect(ask.code).toBe(1);
       expect(ask.stderr).toBe(`fx ask: ${help}\n`);
       expect(f.requests).toHaveLength(0);
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain(help);
       expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in ~/.fx/settings.json");
     } finally { f.close(); }
@@ -1644,7 +1645,7 @@ describe("custom connection limits", () => {
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       const session = JSON.parse(first.stdout).session_id;
       const env = Object.fromEntries(Object.entries(fxChildEnv(f.env)).filter(([, value]) => value !== undefined)) as Record<string, string>;
-      const child = Bun.spawn([FX_BIN, "ask", "--json", "--resume", session, "second step"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const child = bunSpawnFx(["ask", "--json", "--resume", session, "second step"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const deadline = Date.now() + 15_000;
       while (f.requests.length < 2 && Date.now() < deadline) await Bun.sleep(20);
       expect(f.requests).toHaveLength(2);
@@ -1851,7 +1852,7 @@ describe("custom connection errors name the setting", () => {
     try {
       metadata(f).request = { messages: [] };
       f.save();
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const doctor = await runFx(["doctor", "config"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(doctor.stdout).toContain(`  \u2717 config     failed to load config: ${settingsFile}: providers.local.model_metadata.local-model.request.messages: ${owned}`);
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
@@ -2328,7 +2329,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], {
         cwd: f.workspace,
         env: fxChildEnv(f.env),
         stdin: "ignore",
@@ -2383,7 +2384,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [helper] };
       f.save();
 
-      const okDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const okDoctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(okDoctor.code).toBe(0);
       expect(okDoctor.stdout).toContain(`uses auth type command (${helper}, executable)`);
 
@@ -2391,7 +2392,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [missing] };
       f.save();
 
-      const failDoctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      const failDoctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(failDoctor.code).not.toBe(0);
       expect(failDoctor.stdout).toContain(`uses auth type command (${missing}, not found or not executable)`);
       expect(failDoctor.stdout).toContain("providers.local.auth.command");
@@ -2446,7 +2447,7 @@ describe("custom connection command auth", () => {
       f.save();
 
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], {
         cwd: f.workspace,
         env,
         stdin: "ignore",
@@ -2500,7 +2501,7 @@ describe("custom connection command auth", () => {
       f.save();
 
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], {
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], {
         cwd: f.workspace,
         env,
         stdin: "ignore",
@@ -2545,7 +2546,7 @@ describe("custom connection command auth", () => {
       connection(f).auth = { type: "command", command: [installChildStartingHelper(f.home, pids)] };
       f.save();
       const env = Object.fromEntries(Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined));
-      const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const child = bunSpawnFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 
       expect(await waitForHelperPids(pids, 5000)).toBe(true);
       // `fx ask` closes on SIGHUP: the closer stops the helper's group, and

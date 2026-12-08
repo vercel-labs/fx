@@ -1931,4 +1931,15 @@ test "a typed login links its address only when its link fits what a terminal gr
     try std.testing.expect(std.mem.find(u8, text, "\x1b]8;") == null);
     try std.testing.expect(std.mem.find(u8, text, "If it didn't open, go to:") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, fits ++ "x"));
+    // An address that can't be a link target shows as text too, however
+    // short it is, and its escapes show as text.
+    for ([_][]const u8{ "", head ++ "a b", head ++ "a\x1b\\\x1b]8;;https://evil.example\x1b\\", head ++ "a\x07", head ++ "\xc3\xa9" }) |odd| {
+        const shown = try State.HostSink.signInText(alloc, arena.allocator(), "linear", odd);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "If it didn't open, go to:") != null);
+        try std.testing.expect(std.mem.findAny(u8, shown, "\x1b\x07") == null);
+    }
+    const escaped = try State.HostSink.signInText(alloc, arena.allocator(), "linear", head ++ "a\x1b]8;;https://evil.example\x07");
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.endsWith(u8, escaped, head ++ "a\\x1b]8;;https://evil.example\\x07"));
 }

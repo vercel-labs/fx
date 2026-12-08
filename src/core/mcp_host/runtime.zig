@@ -2513,7 +2513,7 @@ pub const Runtime = struct {
             const removed = r.ensureCredentialStore().removeIfSame(r.gpa, s.credentialKey(), own, why) catch |err| {
                 return debug_trace.logf("mcp", "MCP credential not removed server={s} err={s}", .{ s.name, @errorName(err) });
             };
-            debug_trace.logf("mcp", "MCP login dropped server={s} saved={s}", .{ s.name, if (removed) "removed" else "kept, another fx saved a newer one" });
+            debug_trace.logf("mcp", "MCP login dropped server={s} saved={s}", .{ s.name, if (removed) "removed" else "not removed, another fx saved a newer one or logged out" });
         }
     }
 
@@ -2769,7 +2769,8 @@ pub const Runtime = struct {
 
     /// A server a reload added signs in with the login saved for it, as
     /// `restoreCredentials` does at the start, and a store that can't be
-    /// read is noted in `store_unread` the same way.
+    /// read is noted in `store_unread` the same way. With no login saved, the
+    /// record of a drop says why it needs one, and its server isn't asked.
     fn adoptSaved(r: *Runtime, i: usize) void {
         const s = r.resolved.servers[i];
         if (s.url == null) return;
@@ -2778,7 +2779,12 @@ pub const Runtime = struct {
             return debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
         };
         r.store_unread = null;
-        const saved = found orelse return;
+        const saved = found orelse {
+            const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey()) orelse return;
+            r.flags[i].needs_login = true;
+            r.flags[i].login.set(record.reason());
+            return;
+        };
         defer secret.zeroAndFree(r.gpa, saved);
         r.engine.restoreCredential(s.name, saved) catch |err| {
             return debug_trace.logf("mcp", "MCP credential not loaded server={s} err={s}", .{ s.name, @errorName(err) });
@@ -3266,9 +3272,10 @@ pub const Runtime = struct {
         // Only HTTP servers sign in, and a shared server is stdio: the
         // transport decides first, so this is never an assert.
         if (s.transport != .http or s.held != null or r.loginFor(i) != null) return false;
-        if (!try r.takeSaved(i)) {
-            // No login to take. One another fx dropped says why, when this fx doesn't know yet.
-            if (r.flags[i].login.kind == .none) {
+        const taken = try r.takeSaved(i);
+        if (taken != .taken) {
+            // No login to take. With none saved, one another fx dropped says why, when this fx doesn't know yet.
+            if (whyFromRecord(taken, r.flags[i].login.kind)) {
                 if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| r.flags[i].login.set(record.reason());
             }
             return false;
@@ -3423,23 +3430,40 @@ pub const Runtime = struct {
         };
     }
 
-    /// The login another fx saved under server `i`'s key, given to it; false
-    /// when there is none, it's one `i` had or tried already, or the server
-    /// can't use it.
-    fn takeSaved(r: *Runtime, i: usize) !bool {
+    /// What `takeSaved` found under a server's key.
+    const Taken = enum {
+        /// The saved login, given to the server.
+        taken,
+        /// No login is saved: only then can the record of a drop say why.
+        none_saved,
+        /// A login is saved, but it's one the server had or tried already, or can't use.
+        kept_out,
+        /// The store couldn't be read.
+        unread,
+    };
+
+    /// The login another fx saved under server `i`'s key, given to it when
+    /// it's one `i` hasn't had or tried and can use.
+    fn takeSaved(r: *Runtime, i: usize) !Taken {
         const s = r.resolved.servers[i];
         const saved = r.ensureCredentialStore().lookup(r.gpa, s.credentialKey()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
                 if (r.store_unread != null) r.store_unread = err;
-                return false;
+                return .unread;
             },
         };
         r.store_unread = null;
-        const c = saved orelse return false;
+        const c = saved orelse return .none_saved;
         defer secret.zeroAndFree(r.gpa, c);
-        return r.take(i, c);
+        return if (try r.take(i, c)) .taken else .kept_out;
+    }
+
+    /// Whether a server that took no saved login reads why from the record of
+    /// a drop: only when no login is saved, and this fx doesn't know why yet.
+    fn whyFromRecord(taken: Taken, known: login_words.Reason.Kind) bool {
+        return taken == .none_saved and known == .none;
     }
 
     /// `saved` given to server `i`, as `takeSaved` does.
@@ -5543,6 +5567,51 @@ test "a login another fx dropped, with the record of why, needs a login and says
     try testing.expect(try r.loginReason(a, "none") == null);
     // Its tools wait for a login: the request ends at once, with nothing sent to an address that never answers.
     try testing.expect((try r.tools(a, "web", null)) == .needs_login);
+}
+
+test "a server a reload adds, with no saved login and a record of why the last was dropped, needs a login and says why, and its server is not asked" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const credential = "{\"access\":\"w1\"}";
+    try store.put(testing.allocator, key, credential);
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try testing.expect(try store.removeIfSame(testing.allocator, key, credentials.digest(credential), refused));
+    const before = [_]mcp_contract.McpServerConfig{.{ .name = "none", .transport = .http, .url = "https://none.example.invalid/mcp" }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try r.statuses(a);
+
+    const after = [_]mcp_contract.McpServerConfig{
+        .{ .name = "none", .transport = .http, .url = "https://none.example.invalid/mcp" },
+        .{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" },
+    };
+    _ = try r.reload(&after, &f.inherited);
+    const got = try r.statuses(a);
+    try testing.expectEqualStrings("web", got[1].name);
+    try testing.expect(got[1].needs_login and !got[1].signed_in);
+    try testing.expectEqual(login_words.Reason.Kind.refresh_refused, got[1].reason.kind);
+    try testing.expectEqualStrings("The sign-in server refused to renew the saved login (invalid_grant) on Dec 6 at 18:20.", got[1].last_error.?);
+    try testing.expect(!got[0].needs_login);
+    // Its tools wait for a login: the request ends at once, with nothing sent to an address that never answers.
+    try testing.expect((try r.tools(a, "web", null)) == .needs_login);
+}
+
+test "only a server with no saved login takes the reason from the record of a drop" {
+    // A saved login it doesn't use, or a store it can't read, says nothing of a drop: the record
+    // is read only right after the store said no login is saved (`credentials.Store.droppedRecord`).
+    try testing.expect(Runtime.whyFromRecord(.none_saved, .none));
+    try testing.expect(!Runtime.whyFromRecord(.kept_out, .none));
+    try testing.expect(!Runtime.whyFromRecord(.unread, .none));
+    try testing.expect(!Runtime.whyFromRecord(.taken, .none));
+    // A reason this fx saw itself stays.
+    try testing.expect(!Runtime.whyFromRecord(.none_saved, .login_refused));
 }
 
 test "a login another fx logged out of leaves a server signed out, and one it dropped needs a login and says why" {

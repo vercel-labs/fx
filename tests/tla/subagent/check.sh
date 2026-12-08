@@ -314,9 +314,11 @@ QuestionRoute question-route-mutation-idle-only temporal
 # copy outliving its wait), a breaks NoStalePrompt (the call frees its review).
 # a2, b and c must pass; c is the code in this change (the prompt owns its
 # copy, so NoStalePrompt holds by construction).
-# lend_routed, free_anyway, note_typed and screen_worker each break the rule
-# named on its row. screen_worker is a screen that cannot open, submitting its
-# deny through the screen's own worker instead of the request's owner.
+# lend_routed, free_anyway, note_typed, screen_worker and flag_left_behind each
+# break the rule named on its row. screen_worker is a screen that cannot open,
+# submitting its deny through the screen's own worker instead of the request's
+# owner. flag_left_behind reads the mark that keeps a command's fx mcp call
+# with the person from the kid's own prompt, which a lend empties.
 # Two defects have no config because they cannot fail: no_withdraw (one request
 # per kid) and b_note_keeps_prompt (b's free guard waits on the prompt).
 # The simulate pair runs under ideal and non-ideal conditions.
@@ -333,6 +335,7 @@ TuiParentApproval tui-approval-mutant-lend-routed NoPersonPromptForParentRouted
 TuiParentApproval tui-approval-mutant-free-anyway NoStalePrompt
 TuiParentApproval tui-approval-mutant-note-typed TypedStaysWithPerson
 TuiParentApproval tui-approval-mutant-screen-worker NoAnswerToNonOwner
+TuiParentApproval tui-approval-mutant-flag-left-behind BlockedWhileShown
 TuiParentApproval tui-approval-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 # The ViewWaits configs:

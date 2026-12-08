@@ -17,6 +17,7 @@ const input_watch = @import("input_watch.zig");
 const catalog_update = @import("catalog_update.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
+const history_pages = @import("history_pages.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
@@ -39,7 +40,7 @@ const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig")
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -108,6 +109,7 @@ const AcpMethod = enum {
     libfx_journal_open,
     libfx_journal_images,
     mcp_message,
+    fx_session_history,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -135,6 +137,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_open")) return .libfx_journal_open;
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
+        if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
         return .unknown;
     }
 
@@ -154,6 +157,8 @@ const AcpMethod = enum {
             .libfx_handoff,
             .libfx_yield,
             .libfx_follow_up,
+            // A page reads saved lines only, so it is answered while a turn runs.
+            .fx_session_history,
             => false,
             .session_list,
             .session_remove,
@@ -1194,16 +1199,35 @@ fn destroyActiveSession(state: *ServerState) void {
 }
 
 pub fn enableSubagentHost(state: *ServerState) void {
+    enableSubagentHostResuming(state, .now);
+}
+
+/// When a new host posts the reports a restart left owed.
+pub const OwedReports = enum {
+    now,
+    /// The caller posts them with `postOwedReports`: a paged load, once its
+    /// newest page is sent, since finding them reads the whole log.
+    later,
+};
+
+pub fn enableSubagentHostResuming(state: *ServerState, owed: OwedReports) void {
     if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
     const children = subagent_child_state.V2Children.forSink(state.alloc, active.sink, active.workspace_root) orelse return;
-    enableSubagentHostV2(state, active, children);
+    enableSubagentHostV2(state, active, children, owed);
+}
+
+/// Posts the reports the active session's log still owes, for a host enabled
+/// with `.later`. They wait for the session's next prompt either way.
+pub fn postOwedReports(state: *ServerState) void {
+    if (state.subagent_host == null) return;
+    resumeOwedReports(state, state.subagent_v2_children orelse return);
 }
 
 /// Subagents on v2 keep their state in the session's log (D22). A host that
 /// cannot start leaves them off and says why, as on v1.
-fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children) void {
+fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children, owed: OwedReports) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         return;
@@ -1224,9 +1248,14 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_v2_children = children;
-    // What a restart left owed reaches the session as its next turns. The
-    // notice of a subagent the host left out is held until the open sends
-    // it after the history it replays (`prompt.sendHeldStoreNotices`).
+    // What a restart left owed reaches the session as its next turns.
+    if (owed == .now) resumeOwedReports(state, children);
+}
+
+/// Posts the reports the log behind `children` still owes. The notice of a
+/// subagent the host left out is held until the open sends it after the
+/// history it replays (`prompt.sendHeldStoreNotices`).
+fn resumeOwedReports(state: *ServerState, children: *subagent_child_state.V2Children) void {
     state.clearStoreNotices();
     state.subagent_host.?.resumeReportsWithNotice(children, .{ .context = state, .emit = holdStoreNotice });
 }
@@ -2155,6 +2184,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
+        .fx_session_history => history_pages.handleHistory(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -4370,6 +4400,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
+        .history_pages = session_sink.hostReadsHistoryPages(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -6654,11 +6685,38 @@ test "a session whose skills load cannot start gets its own folder's skills at t
     // The session folder's load cannot start a thread, at the rebind or when
     // the first prompt starts it; the prompt that sees that may fail.
     skill_runtime.failNextRefreshStartForTest();
+    defer skill_runtime.resetRefreshStartFailureForTest();
     startSkillsLoad(&state, state.workspace_root) catch {}; // The prompt below must recover either way.
     awaitSkills(&state) catch {}; // Only the next prompt's skills are checked.
     try awaitSkills(&state);
     try std.testing.expect(hasSkillForTest(&state, "session-skill"));
     try std.testing.expect(!hasSkillForTest(&state, "launch-skill"));
+}
+
+test "startSkillsLoad under the minimal kernel starts no load and touches no skills" {
+    const alloc = std.testing.allocator;
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    try home.dir.createDirPath(io_mod.getIo(), "session/.fx/skills");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, home.dir, ".");
+    defer alloc.free(home_path);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "session"),
+    };
+    defer state.deinit();
+    state.cfg.minimal_kernel = true;
+
+    try startSkillsLoad(&state, state.workspace_root);
+    try std.testing.expect(!state.skills.refreshActive());
+    try std.testing.expectEqual(@as(usize, 0), state.skills.dir.len);
 }
 
 test "ACP initialize reads the fx login once when settings prefer a sign-in of another provider" {

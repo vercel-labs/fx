@@ -164,7 +164,7 @@ pub const Catalog = struct {
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
         const ops = Operations(Catalog);
-        return .{ .context = c, .has_tool = ops.hasTool, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
+        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
     /// Points a tool context's MCP operations at this catalog. Every surface
@@ -183,6 +183,7 @@ pub const Catalog = struct {
         const ops = Operations(Source);
         tc.mcp_ctx = source;
         tc.mcp_has_tool = ops.hasTool;
+        tc.mcp_tool_name = ops.toolName;
         tc.mcp_access_changed = ops.accessChanged;
         tc.mcp_validate_tool = ops.validateTool;
         tc.mcp_call_tool = ops.callTool;
@@ -1066,6 +1067,15 @@ fn Operations(comptime Source: type) type {
             return c.hasTool(name, access);
         }
 
+        fn toolName(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return null;
+            defer source.releaseCatalog(c);
+            const identity = try c.toolIdentity(alloc, name) orelse return null;
+            if (identity.title) |title| alloc.free(title);
+            return .{ .server = identity.server, .tool = identity.tool };
+        }
+
         fn accessChanged(raw: *anyopaque, access: Access) bool {
             const source = sourceOf(raw);
             const c = source.acquireCatalog() orelse return false;
@@ -1646,7 +1656,7 @@ test "what the model got before stays the same: an error without data, a -32042,
     try testing.expectEqualStrings("{\"server\":\"srv\",\"tool\":\"mcp_srv_tool\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false}}", ok.model_output);
 }
 
-/// The bridge's limit on one result (`src/core/tooling/mcp_call_capability.zig` `max_result_bytes`).
+/// The bridge's limit on one result (`src/core/tool_bridge/capability.zig` `max_result_bytes`).
 const command_result_bytes: usize = 16 * 1024 * 1024;
 
 const CommandCase = struct {

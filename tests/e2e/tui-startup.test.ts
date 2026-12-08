@@ -31,6 +31,7 @@ import {
 import { ignoresFileModes } from "./file-modes";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { catalogMenuItemCount } from "./tui-render-assertions";
+import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
@@ -288,7 +289,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
 
-      const version = execFileSync(FX_BIN, ["--version"], { encoding: "utf8" }).trim();
+      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
       const banner = `𝒇x v${version} · Run /help for commands`;
 
       try {
@@ -348,7 +349,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "session.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFileSync(FX_BIN, ["--version"], { encoding: "utf8" }).trim();
+      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
       const banner = `𝒇x v${version} · Run /help for commands`;
 
       try {
@@ -385,7 +386,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(priorNotice).not.toContain("Commands 1");
         expect(priorNotice).not.toContain("run /login ·");
         expect(await session.capturePane()).not.toContain("* allowlist:");
-        const replay = JSON.parse(execFileSync(FX_BIN, ["replay", tapePath, "--json"], { encoding: "utf8" }));
+        const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -408,7 +409,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIXTURE_REPLY_OK"));
-      const version = execFileSync(FX_BIN, ["--version"], { encoding: "utf8" }).trim();
+      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
       const banner = `𝒇x v${version} · Run /help for commands`;
 
       try {
@@ -586,7 +587,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "resize.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFileSync(FX_BIN, ["--version"], { encoding: "utf8" }).trim();
+      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
       const banner = `𝒇x v${version} · Run /help for commands`;
 
       try {
@@ -640,7 +641,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         await session.sendText("/allowlist");
         await session.waitForPane((pane) => pane.includes("* allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
-        const replay = JSON.parse(execFileSync(FX_BIN, ["replay", tapePath, "--json"], { encoding: "utf8" }));
+        const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
       } finally {
         if (session) {

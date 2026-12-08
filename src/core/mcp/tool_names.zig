@@ -5,6 +5,9 @@ const Allocator = std.mem.Allocator;
 const collections = @import("../shared/collections.zig");
 const core_types = @import("../shared/types.zig");
 const max_mcp_tool_tags: usize = 16;
+/// The most bytes in an alias; a longer one is cut here, so it may lose the
+/// end of its tool's name.
+pub const max_alias_bytes = 64;
 
 /// One alias authority for a session. Retired names remain reserved so a later
 /// catalog cannot silently assign an advertised name to a different tool.
@@ -116,7 +119,7 @@ fn writeSanitizedSegment(writer: *std.Io.Writer, segment: []const u8) !void {
 }
 
 fn candidateWithSuffix(alloc: Allocator, base: []const u8, suffix_index: ?usize) ![]u8 {
-    const max_name_len = 64;
+    const max_name_len = max_alias_bytes;
     if (suffix_index) |index| {
         const suffix = try fmt_rt.allocPrint(alloc, "_{d}", .{index});
         defer alloc.free(suffix);

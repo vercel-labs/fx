@@ -13130,8 +13130,11 @@ fn processQueuedPromptLoop(
             output_limit_cuts += 1;
             // A cut reply skips the language check a finished one gets, so
             // text held for that check shows now, before the notice; a short
-            // part would otherwise never show.
+            // part would otherwise never show. The stream was flushed before
+            // the text came out of the hold, so it is flushed again here.
             try stream_ctx.accept_staged_response_language();
+            try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+            try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
         }
         if (output_limit_action) |action| if (action != .end_turn) {
             const calls = cut_reply.?;

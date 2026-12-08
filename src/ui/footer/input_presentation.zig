@@ -311,7 +311,7 @@ pub fn cappedInputRows(total_rows: usize, content_bottom: u16, input_visible: bo
 }
 
 pub fn slashCompletionPickerPrefix(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) ?[]const u8 {
-    if (ctx.input.picker.isInlinePickerSuppressed(.slash) or modal_active or show_model_query or show_file_query) return null;
+    if (ctx.input.picker.isInlinePickerHidden(&ctx.input.edit_state) or modal_active or show_model_query or show_file_query) return null;
     if (ctx.input.picker.inlinePickerTriggerKind(&ctx.input.edit_state) != .slash) return null;
     // Mid-turn bare `/model` owns the footer slot before the staged picker opens.
     if (ctx.stream.active and ctx.input.picker.isModelShapedInput(&ctx.input.edit_state)) return null;
@@ -1682,7 +1682,7 @@ test "footer slash completion projection honors dismissed input state" {
     input.edit_state.cursor = input.edit_state.input.items.len;
 
     try std.testing.expect(slashCompletionPickerCount(testRenderContext(&input), false, false, false) > 0);
-    input.picker.dismissInlinePicker(.slash);
+    input.picker.dismissInlinePicker(&input.edit_state, .slash);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 
     const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
@@ -1697,11 +1697,11 @@ test "footer does not reinterpret dismissed model or file input as slash complet
     defer input.deinit(alloc);
 
     try input.textReplacementState().replace(alloc, "/model ");
-    input.picker.dismissInlinePicker(.model);
+    input.picker.dismissInlinePicker(&input.edit_state, .model);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 
     try input.textReplacementState().replace(alloc, "/help @src");
-    input.picker.dismissInlinePicker(.file);
+    input.picker.dismissInlinePicker(&input.edit_state, .file);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 }
 

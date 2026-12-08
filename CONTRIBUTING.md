@@ -245,7 +245,7 @@ When the detector can't read the change, the `macOS arm64` check fails instead o
 
 The `TLA+ MCP engine models and driver`, `TLA+ MCP host SignIn model`, `TLA+ MCP host other models` and `TLA+ MCP host drivers` jobs run in parallel, take 7 to 28 minutes, and run their checks when the change touches:
 
-- `src/mcp/`, `src/core/mcp_host/`, or `src/core/mcp/`
+- `src/mcp/`, `src/core/mcp_host/`, `src/core/mcp/`, or `src/core/tool_bridge/`
 - The models in `tests/tla/mcp/` or `tests/tla/mcp_host/`, or their drivers in `tests/tla/drivers/mcp/`, `tests/tla/drivers/mcp_host/`, or `tests/tla/drivers/lib/`
 - The shared TLC code in `tests/tla/lib/`, which the MCP driver's bridge runs
 - The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, `tests/e2e/render-lab/tape.ts`, `tests/e2e/mcp-rules-paths.ts`, and `tests/e2e/conditional-guidance-oracle.ts`

@@ -68,6 +68,7 @@ import {
   writeGrokLogin,
   writeUsageClock,
 } from "./usage-fakes";
+import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 /** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
 function turnOnGoogle(home: string): void {
@@ -150,10 +151,10 @@ function sourceVersion(): string {
 
 function doctorSessionDiagnosticsLimit(): number {
   const source = readFileSync(
-    join(REPO_ROOT, "src/core/cli/doctor_runtime.zig"),
+    join(REPO_ROOT, "src/core/cli/doctor_areas.zig"),
     "utf8",
   );
-  const match = source.match(/const default_session_diagnostics_limit: usize = (\d+);/);
+  const match = source.match(/pub const sessions_checked_max: usize = (\d+);/);
   if (!match) throw new Error("doctor session diagnostics limit not found");
   return Number(match[1]);
 }
@@ -1946,7 +1947,7 @@ describe("cli: closed terminal", () => {
         const before = profileFiles(home);
         const run = runInPty({
           mode: "wait_needle",
-          argv: ["doctor"],
+          argv: ["doctor", "auth"],
           cwd: home,
           needle: "NEVER-PRINTED",
           stdinDevNull: true,
@@ -2058,7 +2059,7 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
-  /** Old side folders whose session is gone, one in each root `fx doctor --fix` sweeps. */
+  /** Old side folders whose session is gone, one in each root `fx doctor sessions --fix` sweeps. */
   function writeOrphanFolders(home: string): string[] {
     const twoDaysAgo = (Date.now() - 2 * 24 * 3600 * 1000) / 1000;
     const orphans = [join(home, ".fx", "terminal", "OldOrphan0001"), join(home, ".fx", "session-files", "OldOrphan0002")];
@@ -2070,7 +2071,7 @@ describe("cli: closed terminal", () => {
     return orphans;
   }
 
-  for (const argv of [["doctor", "--fix"], ["doctor", "--deep", "--fix"]]) {
+  for (const argv of [["doctor", "auth", "sessions", "--fix"], ["doctor", "auth", "sessions", "--deep", "--fix"]]) {
     test.skipIf(!Bun.which("python3"))(
       `fx ${argv.join(" ")} whose terminal closed before it started exits 129 and removes nothing`,
       async () => {
@@ -2114,7 +2115,7 @@ describe("cli: closed terminal", () => {
   }
 
   test.skipIf(!Bun.which("python3"))(
-    "fx doctor --fix on a working terminal removes old side folders whose session is gone",
+    "fx doctor sessions --fix on a working terminal removes old side folders whose session is gone",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-doctor-pty-fix-open-")));
       const vercel = Bun.serve({
@@ -2132,7 +2133,7 @@ describe("cli: closed terminal", () => {
         const orphans = writeOrphanFolders(home);
         const result = await runInPty({
           mode: "open",
-          argv: ["doctor", "--fix"],
+          argv: ["doctor", "sessions", "--fix"],
           cwd: home,
           env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
         });
@@ -2147,7 +2148,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "fx doctor --fix whose terminal closes just before its session check exits 129 and removes nothing",
+    "fx doctor sessions --fix whose terminal closes just before its session check exits 129 and removes nothing",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-doctor-pty-fix-held-")));
       const vercel = Bun.serve({
@@ -2167,7 +2168,7 @@ describe("cli: closed terminal", () => {
         const orphans = writeOrphanFolders(home);
         const run = runInPty({
           mode: "wait_needle",
-          argv: ["doctor", "--fix"],
+          argv: ["doctor", "sessions", "--fix"],
           cwd: home,
           needle: "NEVER-PRINTED",
           stdinDevNull: true,
@@ -3797,7 +3798,7 @@ describe("cli: closed terminal", () => {
     }
     const stderrFd = openSync("/dev/full", "w");
     try {
-      const proc = Bun.spawn([FX_BIN, ...argv], { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
+      const proc = bunSpawnFx(argv, { cwd, env: childEnv, stdin: "ignore", stdout: "pipe", stderr: stderrFd });
       const stdout = await new Response(proc.stdout).text();
       return { status: await proc.exited, stdout };
     } finally {
@@ -4022,7 +4023,7 @@ describe("cli: closed terminal", () => {
         writeSeededFxAuth(home, "team_old", base);
         const run = runInPty({
           mode: "wait_needle",
-          argv: ["doctor"],
+          argv: ["doctor", "mcp"],
           cwd: home,
           needle: "NEVER-PRINTED",
           stdinDevNull: true,
@@ -4073,6 +4074,62 @@ describe("cli: closed terminal", () => {
         expect(result).toEqual({ status: 129, stderr: "" });
       } finally {
         issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  // RULES.md R4.8: a redirect's body is not the issuer's answer, so an
+  // authorization_pending in it must not make fx send the device code again.
+  test(
+    "fx login vercel stops at its first device code poll when the token endpoint answers with a redirect",
+    async () => {
+      const home = createIsolatedTestHome();
+      const polls: string[] = [];
+      const reachedTarget: string[] = [];
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          const base = `http://127.0.0.1:${issuer.port}`;
+          if (url.pathname === "/.well-known/openid-configuration") {
+            return Response.json({ issuer: base, device_authorization_endpoint: `${base}/oauth/device`, token_endpoint: `${base}/oauth/token` });
+          }
+          if (url.pathname === "/oauth/device") {
+            return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${base}/verify`, expires_in: 5, interval: 1 });
+          }
+          if (url.pathname === "/oauth/token") {
+            polls.push(await request.text());
+            return Response.json({ error: "authorization_pending" }, { status: 307, headers: { location: `${base}/elsewhere` } });
+          }
+          if (url.pathname === "/elsewhere") reachedTarget.push(await request.text());
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const fx = bunSpawnFx(["login", "vercel"], {
+          cwd: home,
+          env: {
+            HOME: home,
+            PATH: "/usr/bin:/bin",
+            TERM: "xterm-256color",
+            FX_SOUND: "0",
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}`,
+          },
+          stdin: new Response(""),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const code = await fx.exited;
+        expect({ code, polls: polls.length, reachedTarget: reachedTarget.length }).toEqual({ code: 1, polls: 1, reachedTarget: 0 });
+        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      } finally {
+        issuer.stop(true);
         cleanupIsolatedTestHome(home);
       }
     },
@@ -4349,7 +4406,7 @@ describe("cli: closed terminal", () => {
       for (const [key, value] of Object.entries(fxChildEnv(own))) {
         if (value !== undefined) env[key] = value;
       }
-      const fx = Bun.spawn([FX_BIN, "login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const fx = bunSpawnFx(["login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
       try {
         const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
         await untilChangeWithin(home, openedLine, 6000, "fx to open the Grok sign-in page");
@@ -4555,8 +4612,9 @@ describe("cli: status", () => {
 
         const statusText = await runFx(["status"], { cwd, env });
         const statusJsonResult = await runFx(["status", "--json"], { cwd, env });
-        const doctorText = await runFx(["doctor"], { cwd, env });
-        const doctorJsonResult = await runFx(["doctor", "--json"], { cwd, env });
+        const doctorText = await runFx(["doctor", "mcp"], { cwd, env });
+        // The whole report, so its fail count says the MCP error is the only failure.
+        const doctorJsonResult = await runFx(["doctor", "--all", "--json"], { cwd, env });
         const ask = await runFx(
           ["ask", "--json", "--no-save", "Do nothing."],
           { cwd, env },
@@ -4585,9 +4643,10 @@ describe("cli: status", () => {
         ).toEqual([
           {
             name: "mcp_config",
+            area: "mcp",
             status: "fail",
             detail: "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
-            fix: "fix or remove ~/.fx/mcp.json, then run fx doctor again",
+            fix: "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again",
           },
         ]);
         expect(ask.code).toBe(1);
@@ -4607,7 +4666,7 @@ describe("cli: status", () => {
           { mode: 0o600 },
         );
         const warningStatus = await runFx(["status", "--json"], { cwd, env });
-        const warningDoctor = await runFx(["doctor", "--json"], { cwd, env });
+        const warningDoctor = await runFx(["doctor", "mcp", "--json"], { cwd, env });
         expect(JSON.parse(warningStatus.stdout)).toMatchObject({
           mcp_config_warning: {
             cause: "suspicious_server_key",
@@ -4624,15 +4683,16 @@ describe("cli: status", () => {
         writeFileSync(join(fxDir, "mcp.json"), '{"mcp":{}}\n', { mode: 0o600 });
         const validBefore = snapshotTree(home);
         const validStatus = await runFx(["status", "--json"], { cwd, env });
-        const validDoctor = await runFx(["doctor", "--json"], { cwd, env });
+        const validDoctor = await runFx(["doctor", "mcp", "--json"], { cwd, env });
         expect(validStatus.code).toBe(0);
         expect(validDoctor.code).toBe(0);
         expect(JSON.parse(validStatus.stdout)).not.toHaveProperty("mcp_config_error");
+        // A named area always gets a line: with no server configured, its one line is ok.
         expect(
-          JSON.parse(validDoctor.stdout).checks.some(
+          JSON.parse(validDoctor.stdout).checks.filter(
             (check: { name: string }) => check.name === "mcp_config",
           ),
-        ).toBe(false);
+        ).toEqual([{ name: "mcp_config", area: "mcp", status: "ok", detail: "no MCP server is configured" }]);
         expect(gateway.requestCount()).toBe(0);
         expect(snapshotTree(home)).toEqual(validBefore);
       } finally {
@@ -4674,13 +4734,13 @@ describe("cli: status", () => {
         };
         const statusText = await runFx(["status"], { cwd: workspace, env });
         const statusJson = await runFx(["status", "--json"], { cwd: workspace, env });
-        const doctorText = await runFx(["doctor"], { cwd: workspace, env });
-        const doctorJson = await runFx(["doctor", "--json"], { cwd: workspace, env });
+        const doctorText = await runFx(["doctor", "mcp"], { cwd: workspace, env });
+        const doctorJson = await runFx(["doctor", "mcp", "--json"], { cwd: workspace, env });
 
         // The reason is the URL's own, so a person knows what to change. Another URL fault keeps the generic words.
         const web = ".mcp.json server 'web' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https.";
         const odd = ".mcp.json server 'odd' was skipped: its \"url\" isn't valid.";
-        const fix = "\n               fix: fix .mcp.json, then run fx doctor again\n";
+        const fix = "\n               fix: fix .mcp.json, then run fx doctor mcp again\n";
 
         expect(statusText.code, statusText.stderr).toBe(0);
         expect(statusText.stdout).toContain(`[status] mcp_configuration_issue=${web}\n`);
@@ -4742,11 +4802,11 @@ describe("cli: status", () => {
         };
         const statusText = await runFx(["status"], { cwd: workspace, env });
         const statusJson = await runFx(["status", "--json"], { cwd: workspace, env });
-        const doctorText = await runFx(["doctor"], { cwd: workspace, env });
-        const doctorJson = await runFx(["doctor", "--json"], { cwd: workspace, env });
+        const doctorText = await runFx(["doctor", "mcp"], { cwd: workspace, env });
+        const doctorJson = await runFx(["doctor", "mcp", "--json"], { cwd: workspace, env });
 
         const note = "~/.fx/mcp.json server 'bad' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https.";
-        const fix = "fix ~/.fx/mcp.json, then run fx doctor again";
+        const fix = "fix ~/.fx/mcp.json, then run fx doctor mcp again";
         const named = (stdout: string) =>
           (JSON.parse(stdout).mcp.servers as { name: string; source: string }[]).map((server) => `${server.source}:${server.name}`).sort();
 
@@ -4771,7 +4831,7 @@ describe("cli: status", () => {
         expect(doctor.mcp.configuration_issues).toEqual([note]);
         expect(doctor.mcp.inspection_error).toBeNull();
         const configChecks = doctor.checks.filter((check: { name: string }) => check.name === "mcp_config");
-        expect(configChecks).toEqual([{ name: "mcp_config", status: "fail", detail: note, fix }]);
+        expect(configChecks).toEqual([{ name: "mcp_config", area: "mcp", status: "fail", detail: note, fix }]);
         expect(doctorJson.code, doctorJson.stderr).toBe(1);
         expect(doctorText.stdout).toContain(`  \u2717 mcp_config ${note}\n               fix: ${fix}\n`);
         expect(doctorText.stdout).not.toContain("failed to load");
@@ -4857,7 +4917,8 @@ describe("cli: status", () => {
         writeFileSync(join(cwd, ".fx.json"), JSON.stringify({ $schema: "https://fx.sh/schemas/fx.json", max_agent_step: 5 }) + "\n");
         const env = { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
 
-        const doctor = await runFx(["doctor", "--json"], { cwd, env });
+        // No credential here, so the auth check fails.
+        const doctor = await runFx(["doctor", "config", "auth", "--json"], { cwd, env });
         expect(doctor.code).toBe(1);
         const warnings = JSON.parse(doctor.stdout)
           .checks.filter((check: { name: string; status: string }) => check.name === "config" && check.status === "warn")
@@ -5128,7 +5189,7 @@ describe("cli: status", () => {
           expect(savedTheme()).toBe("geist");
         }
 
-        const doctor = await runFx(["doctor"], { cwd, env });
+        const doctor = await runFx(["doctor", "themes"], { cwd, env });
         expect(doctor.stdout).toContain("~/.fx/themes/half.json is not valid JSON, so /theme can't use it");
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -5266,7 +5327,7 @@ describe("cli: status", () => {
           FX_DISABLE_KEYCHAIN: "1",
         };
         const status = await runFx(["status", "--json"], { env });
-        const doctor = await runFx(["doctor", "--json"], { env });
+        const doctor = await runFx(["doctor", "auth", "--json"], { env });
 
         expect(status.code).toBe(0);
         expect(doctor.code).toBe(1);
@@ -5284,6 +5345,7 @@ describe("cli: status", () => {
         });
         expect(doctorJson.checks).toContainEqual({
           name: "auth",
+          area: "auth",
           status: "fail",
           detail: MISSING_AUTH_MESSAGE,
           fix: "fx login",
@@ -5328,8 +5390,9 @@ describe("cli: status", () => {
           };
 
           for (const command of ["status", "doctor"]) {
-            const text = await runFx([command], options);
-            const json = await runFx([command, "--json"], options);
+            const argv = command === "doctor" ? ["doctor", "auth"] : [command];
+            const text = await runFx(argv, options);
+            const json = await runFx([...argv, "--json"], options);
             expect(text.code).toBe(command === "doctor" ? 1 : 0);
             expect(json.code).toBe(command === "doctor" ? 1 : 0);
             expect(text.stderr).toBe("");
@@ -5342,7 +5405,7 @@ describe("cli: status", () => {
               expect(value.auth_help).toBe(scenario.help);
             } else {
               expect(value.checks).toContainEqual({
-                name: "auth", status: "fail", detail: scenario.help, fix: scenario.fix ?? "fx login",
+                name: "auth", area: "auth", status: "fail", detail: scenario.help, fix: scenario.fix ?? "fx login",
               });
             }
           }
@@ -5384,14 +5447,15 @@ describe("cli: status", () => {
         },
       };
       const skillChecks = async () => {
-        const doctor = await runFx(["doctor", "--json"], options);
+        const doctor = await runFx(["doctor", "skills", "--json"], options);
         expect(doctor.stderr).toBe("");
         return JSON.parse(doctor.stdout).checks.filter((check: { name: string }) => check.name === "skills");
       };
       const skills = join(real, "profile", "skills");
+      const allLoad = [{ name: "skills", area: "skills", status: "ok", detail: "every skill file loads" }];
 
       // A new profile has no skills folder yet, and that is not a problem.
-      expect(await skillChecks()).toEqual([]);
+      expect(await skillChecks()).toEqual(allLoad);
 
       // A skill in the profile's own folder loads without a warning.
       mkdirSync(join(skills, "linked-home"), { recursive: true });
@@ -5399,7 +5463,7 @@ describe("cli: status", () => {
         join(skills, "linked-home", "SKILL.md"),
         "---\nname: linked-home\ndescription: skill under a linked FX_HOME\n---\n\nBody\n",
       );
-      expect(await skillChecks()).toEqual([]);
+      expect(await skillChecks()).toEqual(allLoad);
 
       // A skills path fx cannot read still warns, and names the resolved path.
       rmSync(skills, { recursive: true });
@@ -5407,6 +5471,7 @@ describe("cli: status", () => {
       expect(await skillChecks()).toEqual([
         {
           name: "skills",
+          area: "skills",
           status: "warn",
           detail: `${skills} could not be read, so some skills may be missing`,
           fix: "fix access to that folder",
@@ -5574,8 +5639,8 @@ describe("cli: status", () => {
 
         const statusText = await runFx(["status"], { cwd, env });
         const statusJsonResult = await runFx(["status", "--json"], { cwd, env });
-        const doctorText = await runFx(["doctor"], { cwd, env });
-        const doctorJsonResult = await runFx(["doctor", "--json"], { cwd, env });
+        const doctorText = await runFx(["doctor", "auth"], { cwd, env });
+        const doctorJsonResult = await runFx(["doctor", "auth", "--json"], { cwd, env });
 
         expect(statusText.code).toBe(0);
         expect(statusJsonResult.code).toBe(0);
@@ -5633,7 +5698,7 @@ describe("cli: status", () => {
         const cwd = realpathSync(workspace);
 
         const status = await runFx(["status", "--json"], { cwd, env });
-        const doctor = await runFx(["doctor", "--json"], { cwd, env });
+        const doctor = await runFx(["doctor", "auth", "--json"], { cwd, env });
 
         expect(status.code).toBe(0);
         expect(doctor.code).toBe(0);
@@ -5670,7 +5735,7 @@ describe("cli: status", () => {
         };
 
         const status = await runFx(["status", "--json"], { env });
-        const doctor = await runFx(["doctor", "--json"], { env });
+        const doctor = await runFx(["doctor", "auth", "--json"], { env });
 
         const expectedAuth = {
           auth: "AI_GATEWAY_API_KEY",
@@ -5925,7 +5990,8 @@ describe("cli: status", () => {
         expect(status.code).toBe(0);
         expect(JSON.parse(status.stdout.trim()).agent_step_limit).toBe(3);
 
-        const doctor = await runFx(["doctor", "--json"], {
+        // No credential here, so the auth check fails.
+        const doctor = await runFx(["doctor", "config", "auth", "--json"], {
           cwd: realpathSync(workspace),
           env,
           timeoutMs: TIMEOUT,
@@ -6148,7 +6214,7 @@ describe("cli: fx ask --resume works in the session's folder", () => {
       FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     });
     const raw: RawRun = async (cwd, args, extraEnv = {}) => {
-      const proc = Bun.spawn([FX_BIN, ...args], { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const proc = bunSpawnFx(args, { cwd, env: { ...env, ...extraEnv }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
       return { code: await proc.exited, stdout, stderr };
     };
@@ -6185,6 +6251,26 @@ describe("cli: fx ask --resume works in the session's folder", () => {
   );
 
   test(
+    "a resume reads no session folder through a profile whose .fx is a link (D67)",
+    () =>
+      withProject(
+        async ({ first, other, ask, raw }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          // Another home whose .fx is a link to the profile that holds the session.
+          const linkedHome = join(other, "linked-home");
+          mkdirSync(linkedHome);
+          symlinkSync(join(first, "..", ".fx"), join(linkedHome, ".fx"));
+          const resumed = await raw(other, ["ask", "--json", "--full-access", "--resume", created.session_id, "Where are you?"], { HOME: linkedHome });
+          expect(resumed.code).toBe(1);
+          expect(resumed.stderr).not.toContain("fx ask: working in");
+          expect(resumed.stderr).not.toContain(first);
+        },
+        [replyText("started")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
     "a resume whose folder is gone opens in this folder and warns with both folders",
     () =>
       withProject(
@@ -6196,6 +6282,27 @@ describe("cli: fx ask --resume works in the session's folder", () => {
           expect(resumed.stderr).toContain(`fx ask: ${first} no longer exists · this session now works in ${other}`);
         },
         [replyText("started"), fakeShellRun("pwd_1", "pwd"), replyText("done")],
+      ),
+    TIMEOUT,
+  );
+
+  test(
+    "a session moved out of its removed folder still lists that folder as its origin (D113)",
+    () =>
+      withProject(
+        async ({ first, other, ask, fx }) => {
+          const created = JSON.parse((await ask(first, ["Start here."])).stdout) as { session_id: string };
+          rmSync(first, { recursive: true, force: true });
+          await ask(other, ["--resume", created.session_id, "Go on."]);
+          type Listed = { id: string; workspace_root: string; origin_workspace_root: string };
+          const listed = JSON.parse((await fx(other, ["sessions", "--all", "--json"])).stdout) as { sessions: Listed[] };
+          expect(listed.sessions.map((session) => [session.id, session.workspace_root, session.origin_workspace_root])).toEqual([
+            [created.session_id, other, first],
+          ]);
+          const last = JSON.parse((await fx(other, ["session", "last", "--json"])).stdout) as Listed;
+          expect([last.id, last.workspace_root, last.origin_workspace_root]).toEqual([created.session_id, other, first]);
+        },
+        [replyText("started"), replyText("done")],
       ),
     TIMEOUT,
   );
@@ -6343,7 +6450,7 @@ describe("cli: resumed token calibration", () => {
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       const ask = async (args: string[], prompt: string) => {
-        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
           cwd: workspace,
           env,
           stdin: "ignore",
@@ -6424,7 +6531,7 @@ describe("cli: resumed token calibration", () => {
         FX_TRACE_LOG: tracePath,
         FX_TRACE_SCOPES: "context_compaction",
       });
-      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+      const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
         cwd: workspace,
         env,
         stdin: "ignore",
@@ -6471,7 +6578,7 @@ describe("cli: resumed token calibration", () => {
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       const ask = async (args: string[], prompt: string) => {
-        const proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", ...args, prompt], {
+        const proc = bunSpawnFx(["ask", "--json", "--auto", ...args, prompt], {
           cwd: workspace,
           env,
           stdin: "ignore",
@@ -7106,7 +7213,7 @@ describe("cli: permissions", () => {
 
 describe("cli: doctor", () => {
   test(
-    "fx doctor --json returns valid doctor JSON",
+    "fx doctor --all --json returns valid doctor JSON",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-doctor-json-"));
       try {
@@ -7115,7 +7222,7 @@ describe("cli: doctor", () => {
         mkdirSync(home);
         mkdirSync(workspace);
 
-        const r = await runFx(["doctor", "--json"], {
+        const r = await runFx(["doctor", "--all", "--json"], {
           cwd: realpathSync(workspace),
           env: {
             ...NO_GATEWAY_AUTH,
@@ -7133,6 +7240,7 @@ describe("cli: doctor", () => {
         expect(json).toHaveProperty("fail_count");
         expect(json.checks).toContainEqual({
           name: "auth",
+          area: "auth",
           status: "fail",
           detail: MISSING_AUTH_MESSAGE,
           fix: "fx login",
@@ -7151,7 +7259,7 @@ describe("cli: doctor", () => {
   );
 
   test(
-    "fx doctor --json leaves an empty home unchanged",
+    "fx doctor --all --json leaves an empty home unchanged",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-doctor-no-create-"));
       try {
@@ -7160,7 +7268,7 @@ describe("cli: doctor", () => {
         mkdirSync(home);
         mkdirSync(workspace);
 
-        const r = await runFx(["doctor", "--json"], {
+        const r = await runFx(["doctor", "--all", "--json"], {
           cwd: realpathSync(workspace),
           env: {
             ...NO_GATEWAY_AUTH,
@@ -7181,7 +7289,7 @@ describe("cli: doctor", () => {
   );
 
   test(
-    "fx doctor --json bounds diagnostics while reporting the cache-free session count",
+    "fx doctor sessions --json bounds diagnostics while reporting the cache-free session count",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-doctor-bounded-"));
       try {
@@ -7203,7 +7311,8 @@ describe("cli: doctor", () => {
 
         expect(existsSync(join(home, ".fx", "sessions", "summary.json"))).toBe(false);
 
-        const r = await runFx(["doctor", "--json"], {
+        // No credential here, so the auth check fails.
+        const r = await runFx(["doctor", "auth", "sessions", "--json"], {
           cwd: workspaceRoot,
           env: {
             ...NO_GATEWAY_AUTH,
@@ -7501,7 +7610,7 @@ describe("cli: logout", () => {
         const apiEnv = { ...env, VERCEL_OIDC_TOKEN: undefined };
         const apiStatus = await runFx(["status", "--json"], { env: apiEnv });
         // Doctor asks the provider; a refused local port keeps it offline.
-        const doctor = await runFx(["doctor", "--json"], {
+        const doctor = await runFx(["doctor", "auth", "--json"], {
           env: { ...apiEnv, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models" },
         });
         expect(JSON.parse(oidcStatus.stdout)).toMatchObject({
@@ -7892,7 +8001,7 @@ describe("cli: read-only no-create matrix", () => {
     { args: ["sessions", "--json"], code: 0, kind: "sessions", count: 0 },
     { args: ["session", "last", "--json"], code: 1, error: "no saved sessions" },
     { args: ["session", "--id", "missing.valid-id", "--json"], code: 1, error: "record not found" },
-    { args: ["doctor", "--json"], code: 1, kind: "doctor" },
+    { args: ["doctor", "--all", "--json"], code: 1, kind: "doctor" },
   ] as const;
 
   for (const probe of probes) {
@@ -8039,7 +8148,7 @@ describe("cli: missing durable home", () => {
           );
         }
 
-        const doctor = await runFx(["doctor", "--json"], {
+        const doctor = await runFx(["doctor", "--all", "--json"], {
           cwd,
           env,
           timeoutMs: TIMEOUT,
@@ -8456,7 +8565,7 @@ describe("cli: sessions", () => {
         const failure = JSON.parse(detail.stdout);
         expect(failure.code).toBe("InvalidSessionFormat");
         expect(failure.error).toContain("AccessDenied");
-        expect(failure.error).toContain("run `fx doctor`");
+        expect(failure.error).toContain("run `fx doctor sessions`");
         expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
         // Their event logs cannot be read, so whether each is a child's
         // cannot be told: they are listed, and nothing is written back.
@@ -9067,6 +9176,72 @@ describe("cli: models", () => {
     TIMEOUT,
   );
 
+  // The Gateway reads another provider's sign-in as no preference, so the key
+  // it signs in with is the automatic one, which may fall back; only a key the
+  // person chose keeps the refusal.
+  for (const scenario of [
+    { source: "chatgpt_subscription", fallsBack: true },
+    { source: "ai_gateway_api_key", fallsBack: false },
+  ]) {
+    test(
+      `fx models with the Gateway and a ${scenario.source} preference ${scenario.fallsBack ? "falls back to" : "keeps away from"} the public catalog when its key is rejected`,
+      async () => {
+        for (const rejectedStatus of [401, 403]) {
+          const home = createIsolatedTestHome();
+          const tracePath = join(home, "catalog-trace.log");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          writeFileSync(
+            join(home, ".fx", "settings.json"),
+            JSON.stringify({ provider: "gateway", credential_source: scenario.source }),
+          );
+          const gateway = startFakeGateway([], {
+            models(request) {
+              if (request.headers.get("authorization")) {
+                return Response.json({ error: "rejected" }, { status: rejectedStatus });
+              }
+              return [{ id: "public/fallback", type: "language", tags: ["tool-use"] }];
+            },
+          });
+
+          try {
+            const result = await runFx(["models", "--json"], {
+              env: {
+                ...modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`),
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "catalog",
+              },
+            });
+
+            expect(gateway.modelRequests[0]!.headers.get("authorization")).toBe(`Bearer ${SEEDED_GATEWAY_TOKEN}`);
+            if (scenario.fallsBack) {
+              expect(JSON.parse(result.stdout.trim())).toMatchObject({
+                kind: "models",
+                private_models_hidden: true,
+                ids: ["public/fallback"],
+              });
+              expect(result.code).toBe(0);
+              expect(result.stderr).toBe("");
+              expect(gateway.modelRequests).toHaveLength(2);
+              expect(gateway.modelRequests[1]!.headers.get("authorization")).toBeNull();
+              expect(gateway.modelRequests[1]!.headers.get("x-vercel-ai-gateway-team")).toBeNull();
+              const events = catalogTraceEvents(readFileSync(tracePath, "utf8"));
+              expect(events).toHaveLength(1);
+              expect(events[0]).toContain("anonymous_fallback=true outcome=loaded");
+            } else {
+              expect(JSON.parse(result.stdout.trim())).toMatchObject({ kind: "models", code: "AuthenticationRejected" });
+              expect(result.code).toBe(1);
+              expect(gateway.modelRequests).toHaveLength(1);
+            }
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "fx models --json describes each Gateway model's name, efforts, and speed lanes",
     async () => {
@@ -9279,7 +9454,7 @@ describe("cli: models", () => {
       const gateway = startFakeGateway([], {
         models: () => new Promise<Response>(() => {}),
       });
-      const proc = Bun.spawn([FX_BIN, "models", "--json"], {
+      const proc = bunSpawnFx(["models", "--json"], {
         cwd: REPO_ROOT,
         env: fxChildEnv(modelsGatewayEnv(home, `${gateway.baseUrl}/coding-agent/v1/models`)),
         stdout: "pipe",
@@ -10550,7 +10725,7 @@ describe("cli: ask input validation", () => {
   }, 180_000);
 
   test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
-    const version = spawnSync(FX_BIN, ["--version"], { encoding: "utf8" }).stdout.trim();
+    const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
@@ -10690,7 +10865,7 @@ describe("cli: session", () => {
   // Starts fx without waiting, so a test can work while it runs. The caller
   // owns `proc` and must end it.
   function startFx(args: string[], env: Record<string, string | undefined>, cwd: string) {
-    const proc = Bun.spawn([FX_BIN, ...args], {
+    const proc = bunSpawnFx(args, {
       cwd,
       env: Object.fromEntries(
         Object.entries({ ...env, NO_COLOR: "1", FX_SOUND: "0", PATH: process.env.PATH })
@@ -13057,12 +13232,13 @@ describe("cli: MCP profile", () => {
       expect(listed.stdout).toMatch(/fixture +~\/\.fx\/mcp\.json +stdio +idle · starts on demand$/m);
       expect(existsSync(pidPath)).toBe(false);
 
-      // Doctor checks each server in its own `fx mcp show` child.
-      const doctor = await runFx(["doctor", "--json"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+      // Doctor checks each server in its own `fx mcp show` child. No
+      // credential here, so the auth check fails.
+      const doctor = await runFx(["doctor", "auth", "mcp", "--json"], { cwd: workspace, env, timeoutMs: TIMEOUT });
       expect(doctor.code).toBe(1);
       const doctorJson = JSON.parse(doctor.stdout.trim());
       expect(doctorJson.mcp.connection_check).toBe("checked");
-      expect(doctorJson.checks).toContainEqual({ name: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
+      expect(doctorJson.checks).toContainEqual({ name: "mcp", area: "mcp", status: "ok", detail: "fixture ready · 1 tool" });
       expect(existsSync(pidPath)).toBe(true);
 
       const shown = await runFx(
@@ -13711,7 +13887,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(issuer.revocations).toEqual([]);
 
       // The next sign-in that completes revokes the kept grant and saves its own.
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env,
         stdin: new Response("2\n"),
@@ -13735,7 +13911,7 @@ describe("fx login team picker on a hung-up terminal", () => {
     const gateway = startLoginGateway();
     const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
     try {
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
         stdin: new Response("2\n"),
@@ -13759,7 +13935,7 @@ describe("fx login team picker on a hung-up terminal", () => {
     const gateway = startLoginGateway();
     const issuer = startTeamPickerIssuer([PICKER_TEAMS[0]], () => {});
     try {
-      const fx = Bun.spawn([FX_BIN, "login", "vercel"], {
+      const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl),
         stdin: new Response(""),
@@ -14831,8 +15007,8 @@ describe("cli: ask stream events", () => {
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
       ]);
-      const proc = Bun.spawn(
-        [FX_BIN, "ask", "--stream-events", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run sleep 10"],
+      const proc = bunSpawnFx(
+        ["ask", "--stream-events", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run sleep 10"],
         {
           cwd: workspace,
           env: fxChildEnv({
