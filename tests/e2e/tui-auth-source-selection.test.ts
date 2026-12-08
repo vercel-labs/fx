@@ -5749,7 +5749,7 @@ test("Codex refresh save failure retires the consumed session", async () => {
   expect(gateway.requests).toHaveLength(0);
 });
 
-test("Grok refresh save failure retires the consumed session", async () => {
+test("Grok refresh save failure keeps the saved login and says it could not be saved", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-grok-refresh-save-failure-"));
   gateway = startFakeGateway([]);
   const authPath = join(home, ".fx", "grok-auth.json");
@@ -5783,7 +5783,12 @@ test("Grok refresh save failure retires the consumed session", async () => {
       result.code,
       `signal: ${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
     ).toBe(1);
-    expect(existsSync(authPath)).toBe(false);
+    expect(JSON.parse(result.stdout).error).toBe("CredentialRefreshPersistenceUncertain");
+    // The read-only file refused the refreshed login and the kept one with the
+    // rotated token, so the saved login is as it was.
+    const saved = JSON.parse(readFileSync(authPath, "utf8"));
+    expect(saved.refresh_token).toBe("grok-refresh");
+    expect(saved.access_token).toBe(grok.initialAccessToken);
     expect(gateway.requests).toHaveLength(0);
   } finally {
     grok.stop();
@@ -7495,7 +7500,8 @@ async function runGrokTeamRefreshRefusal(refreshTeamPrincipalId: string | null):
     expect(ask.code, `stdout: ${ask.stdout}\nstderr: ${ask.stderr}`).toBe(1);
     expect(ask.stdout).toContain("Grok subscription authentication failed");
     expect(ask.stdout).not.toContain("GROK_DIRECT_RESPONSE");
-    expect(readFileSync(tracePath, "utf8")).toContain("reason=GrokAccountChanged");
+    // The person sees only the failed request, so the trace tells why the login went.
+    expect(readFileSync(tracePath, "utf8")).toContain("Grok refresh failed reason=account_changed saved_login=clear");
 
     const refreshes = grok.requests.filter((request) =>
       request.path === "/oauth2/token" && new URLSearchParams(request.body ?? "").get("grant_type") === "refresh_token"
@@ -7514,7 +7520,7 @@ async function runGrokTeamRefreshRefusal(refreshTeamPrincipalId: string | null):
 }
 
 test(
-  "a Grok Team login whose refresh returns another Team is refused, and its saved login is retired",
+  "a Grok Team login whose refresh returns another Team is refused, and its saved login is deleted",
   async () => {
     await runGrokTeamRefreshRefusal("team_grok_other");
   },
@@ -7522,7 +7528,7 @@ test(
 );
 
 test(
-  "a Grok Team login whose refresh returns a personal account is refused, and its saved login is retired",
+  "a Grok Team login whose refresh returns a personal account is refused, and its saved login is deleted",
   async () => {
     await runGrokTeamRefreshRefusal(null);
   },
@@ -11011,7 +11017,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "refresh save failure retires the session and starts a fresh sign-in",
+  "a refresh save failure keeps the saved login and starts no sign-in it cannot save",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-refresh-save-failure-"));
     stderrPath = join(home, "stderr.log");
@@ -11039,11 +11045,15 @@ tmuxTest(
       TIMEOUT,
     );
     await session.sendKeys("Enter");
-    await session.waitForText("Waiting for authorization", TIMEOUT);
+    // The kept login's file is still read-only, so a new sign-in could not be saved either.
+    await session.waitForText("fx login: Saved credential storage is unavailable. Check the saved credential, then retry.", TIMEOUT);
 
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
-    expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(1);
-    expect(existsSync(authPath)).toBe(false);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(0);
+    // Both saves failed, the refreshed login's and the kept one's with the rotated token.
+    const saved = JSON.parse(readFileSync(authPath, "utf8"));
+    expect(saved.refresh_token).toBe("seeded-refresh-token");
+    expect(saved.access_token).toBe(LOGIN_TOKEN);
     expect(gateway.requests).toHaveLength(0);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -11360,7 +11370,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "an immediately expired prewarm retires the login and keeps model discovery anonymous",
+  "an immediately expired refresh keeps the login with the rotated token and keeps model discovery anonymous",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-expired-refresh-models-"));
     stderrPath = join(home, "stderr.log");
@@ -11388,18 +11398,23 @@ tmuxTest(
 
     const firstPrompt = "prompt blocked by an immediately expired refresh";
     await session.sendText(firstPrompt);
+    // A lifetime of zero is no usable reply, so the refresh failed for now
+    // and the login keeps the token the issuer rotated.
     const firstFailure = await session.waitForPane(
       (pane) =>
         pane.includes(firstPrompt) &&
-        pane.includes("fx login sign-in expired.") &&
-        pane.includes("press enter to sign in again.") &&
+        pane.includes("fx login credential refresh failed.") &&
+        pane.includes("press enter to retry.") &&
         !pane.includes("Model provider"),
       TIMEOUT,
     );
     expect(firstFailure).not.toContain("Choose another source");
+    expect(firstFailure).not.toContain("sign in again");
     expect(gateway.requests).toHaveLength(0);
     expect(gateway.modelRequests).toHaveLength(1);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    const kept = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+    expect(kept.refresh_token).toBe("acquired-refresh-token");
+    expect(kept.access_token).toBe(LOGIN_TOKEN);
     expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
       "GET /.well-known/openid-configuration",
       "POST /oauth/token",

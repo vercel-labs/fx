@@ -2212,18 +2212,21 @@ for (const provider of ["codex", "grok"] as const) {
 }
 
 // A refresh reply that rotates the refresh token but gives a lifetime fx
-// can't use is a malformed reply: Grok keeps the login, and Codex, which does
-// not decide through src/core/auth/plan.zig yet, retires it. fx used to free
-// the rotated token twice here.
+// can't use is a malformed reply: Grok keeps the login with the rotated token,
+// the only one xAI still takes, and the next ask refreshes with it. Codex,
+// which does not decide through src/core/auth/plan.zig yet, retires it. fx
+// used to free the rotated token twice here.
 const unusableLifetimes = [
   { provider: "codex", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
   { provider: "grok", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
   { provider: "grok", lifetime: "no", extra: "" },
+  { provider: "grok", lifetime: "a zero", extra: ',"expires_in":0' },
+  { provider: "grok", lifetime: "a negative", extra: ',"expires_in":-1' },
 ] as const;
 for (const { provider, lifetime, extra } of unusableLifetimes) {
   const keepsLogin = provider === "grok";
   test(
-    `a ${provider} refresh that rotates the token with ${lifetime} lifetime ${keepsLogin ? "keeps" : "retires"} the login`,
+    `a ${provider} refresh that rotates the token with ${lifetime} lifetime ${keepsLogin ? "keeps the login with the rotated token" : "retires the login"}`,
     async () => {
       const home = tempHome(`fx-auth-refresh-lifetime-${provider}-e2e-`);
       const fresh = subscriptionAccessToken(provider, "fresh");
@@ -2257,6 +2260,26 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
         expect(fake.modelRequests).toEqual([]);
         expect(gateway.requests).toHaveLength(0);
         expect(existsSync(subscriptionAuthPath(home, provider))).toBe(keepsLogin);
+        if (!keepsLogin) return;
+        expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
+        const kept = JSON.parse(readFileSync(subscriptionAuthPath(home, provider), "utf8"));
+        expect(kept.refresh_token).toBe(`${provider}-refresh-next`);
+        expect(kept.access_token).toBe(subscriptionAccessToken(provider, "stale"));
+
+        // The next ask refreshes with the rotated token and answers.
+        const next = startFakeSubscription(provider, fresh, async () => {});
+        try {
+          const second = await runFx(["ask", "--json", "--no-save", "refresh again"], {
+            env: subscriptionEnv(home, gateway, next.env),
+            timeoutMs: TIMEOUT,
+          });
+          expect(second.code, `stdout: ${second.stdout}\nstderr: ${second.stderr}`).toBe(0);
+          expect(JSON.parse(second.stdout).output).toContain("SUBSCRIPTION_ASK_DONE");
+          expect(next.tokenBodies).toHaveLength(1);
+          expect(next.tokenBodies[0]).toContain(`refresh_token=${provider}-refresh-next`);
+        } finally {
+          next.stop();
+        }
       } finally {
         gateway.stop();
         fake.stop();
