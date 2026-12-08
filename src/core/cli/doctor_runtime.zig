@@ -940,7 +940,12 @@ fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx
     if (comptime build_options.libfx) return;
     // While mods are off, only the user's own theme files are checked.
     const mods_on = experiments.on(.mods);
-    const fx_dir = home_fx_dir orelse return;
+    const fx_dir = home_fx_dir orelse {
+        // With no profile folder there are no theme files to read, and the
+        // area the person named still gets its line.
+        if (areas.contains(.themes)) try appendCheckOwnedStaticFix(checks, alloc, .themes, .warn, try alloc.dupe(u8, "not checked: " ++ io_mod.no_home_dir_reason), "set HOME, then " ++ Area.again(.themes));
+        return;
+    };
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);
     const home_agents = if (io_mod.homeDir()) |h| try profile_paths.agentsDir(alloc, h) else null;
