@@ -2560,7 +2560,7 @@ tmuxTest(
         const status = await runFx(["status", "--json"], { env });
         expect(status.code).toBe(0);
         expect(JSON.parse(status.stdout).auth_help).toContain("Saved credential storage is unavailable");
-        const doctor = await runFx(["doctor", "--json"], { env });
+        const doctor = await runFx(["doctor", "auth", "--json"], { env });
         expect(doctor.timedOut).toBe(false);
         expect(doctor.stdout).toContain("Saved credential storage is unavailable");
         const ask = await runFx(["ask", "--json", "--no-save", "do not use another account"], { env });

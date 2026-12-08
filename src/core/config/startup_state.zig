@@ -147,6 +147,9 @@ pub const StartupState = struct {
     experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
     theme: ?[]const u8 = null,
+    /// Where the settings set `theme`: `user_global`, `user_workspace`, or
+    /// `compiled_default` when none does.
+    theme_setting_source: config_runtime.ConfigSource = .compiled_default,
     /// `shortcuts` from the profile, read by the same settings load as the rest.
     /// Heap-allocated only when the profile defines shortcuts so `StartupState`
     /// stays ~1 KiB instead of embedding a 38 KiB map. Owned by `StartupState`
@@ -908,6 +911,7 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.rex_resume_rule = settings.rex_resume_rule orelse true;
     state.update_channel = settings.update_channel orelse .stable;
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
+    state.theme_setting_source = detailed.sources.theme;
     state.effort = settings.effort orelse .auto;
     state.review_model = try alloc.dupe(u8, settings.review_model orelse "");
     state.first_call_tool_choice = settings.first_call_tool_choice orelse .auto;

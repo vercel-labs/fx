@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -7348,6 +7347,32 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       TEST_TIMEOUT,
     );
   }
+
+  test(
+    "typed fast on openai/ultra-only highlights ultrafast, and Tab and Enter take it",
+    async () => {
+      const { fixture, session: open } = await startColumns();
+      const typedFast = `/model openai/ultra-only default fast`;
+      await open.sendLiteralText("/model openai/ultra-only");
+      await open.waitForPane((pane) => hasRow(pane, "openai/ultra-only"), 5_000);
+      await open.sendKeys("Enter");
+      await open.waitForPane((pane) => composerContains(pane, "/model openai/ultra-only default") && hasRow(pane, "ultrafast"), 5_000);
+      await open.sendLiteralText("fast");
+      await open.waitForPane((pane) => composerContains(pane, typedFast) && hasRow(pane, "ultrafast") && !hasRow(pane, "normal"), 5_000);
+      await waitForHighlight(open, ["ultrafast"], "ultrafast");
+
+      await open.sendKeys("Tab");
+      await open.waitForPane((pane) => composerContains(pane, "/model openai/ultra-only default ultrafast"), 5_000);
+
+      for (let erased = 0; erased < "ultrafast".length; erased += 1) await open.sendKeys("BSpace");
+      await open.sendLiteralText("fast");
+      await open.waitForPane((pane) => composerContains(pane, typedFast) && hasRow(pane, "ultrafast"), 5_000);
+      await open.sendKeys("Enter");
+      await open.waitForText("Switched to openai/ultra-only (effort: default, speed: ultrafast)", 5_000);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
 
   test(
     "a typed /effort starts on the session's level, as Tab on /effort does",

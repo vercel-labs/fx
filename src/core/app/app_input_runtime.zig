@@ -8196,7 +8196,13 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
     var projected: [32][]const u8 = undefined;
     const model_column = columns.modelColumn(&app, "", &projected);
     try std.testing.expectEqual(@as(usize, 6), model_column.index);
-    try std.testing.expectEqual(@as(usize, 1), model_column.window_start);
+    // The footer fits the stored first row to the rows it draws.
+    try std.testing.expectEqual(@as(usize, 1), list_window.updateEdgeStart(
+        model_column.window_start,
+        model_column.rows.len,
+        model_column.index,
+        list_window.default_max_picker_rows,
+    ));
     try std.testing.expectEqualStrings(current_model, app.selected_model.items);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), app.agent().effort);
     try std.testing.expect(!app.fast_mode);
@@ -8958,6 +8964,146 @@ test "app_input_runtime model picker window moves up before reverse scrolling" {
     try Runtime(RoutingFakeApp).navigateModelPicker(&app, -1, list_window.default_max_picker_rows);
     try std.testing.expectEqual(@as(usize, 5), modelColumnForTest(&app).index);
     try std.testing.expectEqual(@as(usize, 1), modelColumnForTest(&app).window_start);
+}
+
+test "app_input_runtime model and effort columns on a short terminal scroll up without jumping" {
+    const alloc = std.testing.allocator;
+    const model = "provider/model-7";
+    const completions: []const []const u8 = &.{
+        "provider/model-0", "provider/model-1", "provider/model-2", "provider/model-3",
+        "provider/model-4", "provider/model-5", "provider/model-6", model,
+    };
+    const efforts = [_]types.ReasoningEffort{
+        types.ReasoningEffort.literal("low"),  types.ReasoningEffort.literal("medium"),
+        types.ReasoningEffort.literal("high"), types.ReasoningEffort.literal("xhigh"),
+    };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    // 8 rows leave each picker three rows.
+    app.shell.layout.rows = 8;
+    app.model_completion_values = completions;
+    app.setGatewayControls(model, &efforts, false);
+
+    // Past the rows a six-row list would hold, Up stays inside the drawn rows.
+    try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+    for (0..6) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
+    try std.testing.expectEqual(@as(usize, 6), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_window_start);
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+    try std.testing.expectEqual(@as(usize, 5), modelColumnForTest(&app).index);
+    try std.testing.expectEqual(@as(usize, 4), app.input_runtime.picker.model_completion_window_start);
+    // The footer gets the same first row, and fits it to the rows it draws.
+    try std.testing.expectEqual(@as(usize, 4), modelColumnForTest(&app).window_start);
+
+    // The effort column lists five rows: default and four levels.
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+    for (0..4) |_| try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_window_start);
+    try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .up, -1, false, false);
+    try std.testing.expectEqualStrings("high", app.input_runtime.picker.effort_highlight.?.displayLabel());
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.model_picker_effort_window_start);
+    const effort_column = input_completion_runtime.CompletionRuntime(RoutingFakeApp).effortColumn(&app, modelPickerQueryForTest(&app).?);
+    try std.testing.expectEqual(@as(usize, 2), effort_column.window_start);
+}
+
+test "app_input_runtime Enter, Tab, and the status line take the highlighted row over an exact typed match" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.8";
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("high"), types.ReasoningEffort.literal("xhigh") };
+    {
+        // Down to xhigh, then type high: xhigh stays highlighted, and Tab writes it.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, false);
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 2, list_window.default_max_picker_rows);
+        try app.input_runtime.insertionState().insertSlice(alloc, "high");
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model " ++ model ++ " xhigh", app.input_runtime.edit_state.input.items);
+    }
+    {
+        // /effort high, then Down: Tab writes the highlighted xhigh.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &efforts, false);
+        app.selected_model.clearRetainingCapacity();
+        try app.selected_model.appendSlice(alloc, model);
+        try app.input_runtime.textReplacementState().replace(alloc, "/effort high");
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/effort xhigh", app.input_runtime.edit_state.input.items);
+    }
+    {
+        // A typed model id that another id extends: Down, then Tab, writes the longer one.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.model_completion_values = &.{ "openai/gpt-5", "openai/gpt-5-mini" };
+        try app.input_runtime.textReplacementState().replace(alloc, "/model openai/gpt-5");
+        try std.testing.expectEqualStrings("openai/gpt-5", modelColumnForTest(&app).rows[modelColumnForTest(&app).index]);
+        try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model openai/gpt-5-mini", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "app_input_runtime typed fast on an ultrafast-only model takes the ultrafast row the footer shows" {
+    const alloc = std.testing.allocator;
+    const model = "openai/ultra-only";
+    const text = "/model " ++ model ++ " default fast";
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model " ++ model ++ " default ultrafast", app.input_runtime.edit_state.input.items);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(model, app.selected_model.items);
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        try std.testing.expectEqualStrings("Switched to " ++ model ++ " (effort: default, speed: ultrafast)", app.notice_body.items);
+    }
+}
+
+test "app_input_runtime an edit of the effort word in place makes the pick the person's own" {
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-opus-4.7";
+    // The model lists low and high, so the saved xhigh runs at high.
+    const efforts = [_]types.ReasoningEffort{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") };
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.setGatewayControls(model, &efforts, true);
+    app.model_completion_values = &.{model};
+    app.agent().effort = types.ReasoningEffort.literal("xhigh");
+    try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " ");
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqualStrings("/model " ++ model ++ " high ", app.input_runtime.edit_state.input.items);
+
+    // high -> hgh -> high, with the cursor inside the word.
+    const after_hi = ("/model " ++ model ++ " hi").len;
+    _ = app.input_runtime.edit_state.setCursor(after_hi);
+    try std.testing.expect(app.input_runtime.deletionState(null).delete(alloc, .character_left));
+    try app.input_runtime.insertionState().insertSlice(alloc, "i");
+    try std.testing.expectEqualStrings("/model " ++ model ++ " high ", app.input_runtime.edit_state.input.items);
+    _ = app.input_runtime.edit_state.setCursor(app.input_runtime.edit_state.input.items.len);
+
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("high", app.agent().effort.displayLabel());
 }
 
 test "app_input_runtime model picker on a short terminal moves up without jumping" {
@@ -18619,6 +18765,138 @@ test "app_input_runtime a session command after an image is refused on a subagen
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
 }
 
+/// An image staged with a snapshot file at `dir`/`name`, as an attached image is.
+fn appendOwnedPendingImageWithSnapshot(app: *FakeSubmitApp, id: usize, dir: []const u8, name: []const u8) ![]u8 {
+    const snapshot = try std.Io.Dir.path.join(app.alloc, &.{ dir, name });
+    errdefer app.alloc.free(snapshot);
+    var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), snapshot, .{});
+    file.close(io_mod.getIo());
+    try appendOwnedPendingImage(app, id, snapshot);
+    const images = agents.screenAgentOf(app).pending_images.items;
+    images[images.len - 1].snapshot_path = try app.alloc.dupe(u8, snapshot);
+    return snapshot;
+}
+
+fn snapshotExists(path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
+    return true;
+}
+
+test "app_input_runtime a session command before an image is refused on a subagent's screen, and the image leaves with it" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const input = "/clear [Image #1]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, "/clear ".len);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    // The image's placeholder left the composer, so the image is gone too.
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
+
+    // An Enter on the empty composer sends nothing.
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expect(app.last_prompt == null);
+    try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+}
+
+test "app_input_runtime a session command between images is refused on a subagent's screen, and only the image before it stays" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const input = "[Image #1] /clear [Image #2]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    const kept = try appendOwnedPendingImageWithSnapshot(&app, 1, dir, "kept.png");
+    defer alloc.free(kept);
+    const dropped = try appendOwnedPendingImageWithSnapshot(&app, 2, dir, "dropped.png");
+    defer alloc.free(dropped);
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
+    try appendImageTokenForPlaceholderAt(&app, 2, "[Image #1] /clear ".len);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items[0].id);
+    // The image whose placeholder left goes with its snapshot; the one that stays keeps it.
+    try std.testing.expect(snapshotExists(kept));
+    try std.testing.expect(!snapshotExists(dropped));
+}
+
+test "app_input_runtime a pasted session command refused on a subagent's screen leaves no pasted block behind" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc, .on_subagent_screen = true };
+    defer app.deinit();
+    const placeholder = "[Pasted text #7, 1 line]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, placeholder);
+    app.input_runtime.edit_state.cursor = placeholder.len;
+    const filler: [1200]u8 = @splat('x');
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 7,
+        .text = try std.mem.concat(alloc, u8, &.{ "/clear ", &filler }),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = placeholder.len },
+    });
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+}
+
+test "app_input_runtime a command between images keeps only the image before it" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    const input = "[Image #1] /help [Image #2]";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try appendOwnedPendingImage(&app, 1, "/tmp/first.png");
+    try appendOwnedPendingImage(&app, 2, "/tmp/second.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
+    try appendImageTokenForPlaceholderAt(&app, 2, "[Image #1] /help ".len);
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    // The command runs with its text as typed; the placeholder after it
+    // leaves the composer, and its image goes with it.
+    try std.testing.expectEqualStrings("/help [Image #2]", app.last_command.?);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+}
+
+test "app_input_runtime an Enter with no text sends nothing, and drops an image the composer does not show" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().worker.hold_available = true;
+    // Every image shows as its placeholder in the composer's text, so an
+    // image without one is left from a path that lost its placeholder.
+    try appendOwnedPendingImage(&app, 1, "/tmp/orphan.png");
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expect(app.last_prompt == null);
+    try std.testing.expectEqual(@as(usize, 0), app.queue_accept_count);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
 test "app_input_runtime a prompt sent with the full transcript open while another waits is held, not sent ahead of it" {
     const alloc = std.testing.allocator;
     var app = FakeSubmitApp{ .alloc = alloc };
@@ -18648,14 +18926,16 @@ test "app_input_runtime images alone sent while a prompt waits for a sign-in are
     try Runtime(FakeSubmitApp).submit(&app, 100);
     app.agent().submission.pending.?.phase = .awaiting_auth;
 
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]");
+    app.input_runtime.edit_state.cursor = "[Image #1]".len;
     try appendOwnedPendingImage(&app, 1, "/tmp/held-image.png");
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.preflight_count);
     try std.testing.expectEqual(input_submit_runtime.PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
-    try std.testing.expectEqualStrings("", app.agent().submission.held.items[0].prompt);
+    try std.testing.expectEqualStrings("[Image #1]", app.agent().submission.held.items[0].prompt);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items[0].images.len);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
@@ -19139,7 +19419,8 @@ test "a submit on a subagent's screen opens its turn's work only once the prompt
     const alloc = std.testing.allocator;
     const Submit = struct { text: bool, image: bool, credential: bool = true, queue: bool = true };
     const cases = [_]struct { submit: Submit, opened: usize }{
-        // Text, or an image with no text, is queued and opens one work.
+        // Text, or an image alone, which shows as its placeholder, is
+        // queued and opens one work.
         .{ .submit = .{ .text = true, .image = false }, .opened = 1 },
         .{ .submit = .{ .text = false, .image = true }, .opened = 1 },
         // A prompt that isn't queued, for want of a credential or because
@@ -19161,7 +19442,9 @@ test "a submit on a subagent's screen opens its turn's work only once the prompt
         defer app.deinit();
         if (case.submit.text) try app.input_runtime.edit_state.input.appendSlice(alloc, "check the parser");
         if (case.submit.image) {
+            try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]");
             try appendOwnedPendingImage(&app, 1, "/tmp/only.png");
+            try appendImageTokenForPlaceholderAt(&app, 1, 0);
             app.next_image_id_counter = 2;
         }
         try Runtime(FakeSubmitApp).submit(&app, 100);
@@ -19447,12 +19730,15 @@ test "app_input_runtime idle image-only prompt enters the pending acknowledgemen
     var app = FakeSubmitApp{ .alloc = alloc };
     defer app.deinit();
     app.agent().worker.hold_available = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "[Image #1]");
+    app.input_runtime.edit_state.cursor = "[Image #1]".len;
     try appendOwnedPendingImage(&app, 1, "/tmp/image.png");
+    try appendImageTokenForPlaceholderAt(&app, 1, 0);
 
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
     try std.testing.expect(app.last_prompt == null);
-    try std.testing.expectEqualStrings("", app.agent().submission.pending.?.draft.prompt);
+    try std.testing.expectEqualStrings("[Image #1]", app.agent().submission.pending.?.draft.prompt);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.pending.?.draft.images.len);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expect(app.shell.render_requests.hasReason(.transcript));

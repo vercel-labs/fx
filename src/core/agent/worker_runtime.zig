@@ -220,6 +220,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
+    .{ .field = "theme_setting_source", .reason = "where the theme preference is set, for fx theme show" },
     .{ .field = "theme_notice", .reason = "a terminal notice" },
 };
 
@@ -2660,6 +2661,16 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
+    /// Whether a turn's finish the worker pushed is still waiting for the
+    /// main loop to commit or drop it, so that turn's end is not in its
+    /// session's log yet. Always false without the commit gate, which alone
+    /// counts finishes.
+    pub fn hasUnsavedFinish(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.commit_gate and self.unacknowledged_finishes > 0;
+    }
+
     fn noteFinishPushedLocked(self: *WorkerRuntime) void {
         self.unacknowledged_finishes +|= 1;
     }
@@ -4486,11 +4497,22 @@ pub const WorkerRuntime = struct {
         self.pending_permission_any_time = any_time;
 
         if (observer) |value| {
-            value.observe_fn(
-                value.context,
-                self,
-                self.pending_permission_request_shared.?.view(),
-            ) catch |err| {
+            // The observer tells whoever answers the request, such as a
+            // subagent's note to its parent, and that takes the parent host's
+            // locks. The parent's close holds them while it cancels this
+            // turn, which takes this lock, so the observer runs with it free.
+            // The request already waits: an answer or a stop that lands
+            // meanwhile stays for the wait below. Only this call frees the
+            // request while it waits, so the view stays valid.
+            const request_view = self.pending_permission_request_shared.?.view();
+            self.worker_mutex.unlock(io_mod.getIo());
+            const observed = value.observe_fn(value.context, self, request_view);
+            self.worker_mutex.lockUncancelable(io_mod.getIo());
+            observed catch |err| {
+                if (self.pending_permission_response) |response| {
+                    self.discardPermissionResponse(response, "observer_failed");
+                }
+                self.pending_permission_response = null;
                 self.pending_permission_waiting = false;
                 self.pending_permission_any_time = false;
                 self.pending_permission_request_shared.?.deinit(alloc);
@@ -4523,9 +4545,8 @@ pub const WorkerRuntime = struct {
     }
 
     /// Whether a turn of this worker waits for the answer to a permission
-    /// request, and has not been stopped. It reads under the lock a request
-    /// holds while its observer registers it, so a request that is being
-    /// registered counts once it is.
+    /// request, and has not been stopped. A request waits from before its
+    /// observer registers it, so one that is being registered counts.
     pub fn permissionWaiting(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -9502,6 +9523,119 @@ test "permission capacity rejection removes the unpublished waiter" {
     try std.testing.expect(runtime.pending_permission_request_shared == null);
     try std.testing.expect(runtime.pending_permission_review == null);
     try std.testing.expect(runtime.pending_permission_response == null);
+}
+
+// A subagent's observer posts its approval note to the parent, which takes
+// the parent host's admission lock. The parent's close holds that lock while
+// it cancels the subagent's turn, which takes this worker's lock. So the
+// observer must run with the worker's lock free, or the two wait on each
+// other for ever and the screen freezes with them.
+test "a permission request's observer runs without the worker's lock, so a close's cancel does not wait on it" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    const Close = struct {
+        runtime: *WorkerRuntime,
+        // Stands for the parent host's admission lock.
+        host_lock: std.Io.Mutex = .init,
+        holding: std.Io.Event = .unset,
+        cancelled: std.Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            self.host_lock.lockUncancelable(io_mod.getIo());
+            defer self.host_lock.unlock(io_mod.getIo());
+            self.holding.set(io_mod.getIo());
+            self.runtime.requestTurnCancel();
+            self.cancelled.set(io_mod.getIo());
+        }
+    };
+    const Note = struct {
+        close: *Close,
+        thread: ?std.Thread = null,
+        cancel_waited: bool = false,
+
+        fn observe(
+            raw: *anyopaque,
+            _: *WorkerRuntime,
+            _: permission_request.PermissionRequest,
+        ) error{
+            OutOfMemory,
+            PermissionRegistrationFailed,
+            PermissionCapacityExceeded,
+        }!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.thread = std.Thread.spawn(.{}, Close.run, .{self.close}) catch return error.PermissionRegistrationFailed;
+            self.close.holding.waitUncancelable(io_mod.getIo());
+            // The note would take the host's lock here; the close holds it
+            // until its cancel returns.
+            self.close.cancelled.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+                self.cancel_waited = true;
+            };
+        }
+    };
+    var close = Close{ .runtime = &runtime };
+    var note = Note{ .close = &close };
+    var response = try runtime.requestPermissionBlockingObserved(
+        alloc,
+        .{ .id = 12, .label = "action a parent must approve" },
+        null,
+        .{ .context = &note, .observe_fn = Note.observe },
+    );
+    defer response.deinit();
+    if (note.thread) |thread| thread.join();
+    try std.testing.expect(!note.cancel_waited);
+    // The close's cancel declined the request.
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, response.decision);
+    try std.testing.expect(!runtime.pending_permission_waiting);
+    try std.testing.expect(runtime.pending_permission_request_shared == null);
+}
+
+// The observer runs with the worker's lock free, so an answer can land while
+// it posts the note. When the note then fails, the request is refused with the
+// observer's error, the answer is dropped and freed, and nothing waits.
+test "an answer that lands while the observer runs is dropped when the observer fails" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    const AnswerThenFail = struct {
+        result: ?PermissionSubmissionResult = null,
+
+        fn observe(
+            raw: *anyopaque,
+            worker: *WorkerRuntime,
+            request: permission_request.PermissionRequest,
+        ) error{
+            OutOfMemory,
+            PermissionRegistrationFailed,
+            PermissionCapacityExceeded,
+        }!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const feedback = try std.testing.allocator.dupe(u8, "allowed while the note was posted");
+            self.result = worker.submitPermissionResponse(
+                request.id,
+                permission_request.OwnedPermissionResponse.init(std.testing.allocator, .once, feedback),
+            );
+            return error.PermissionRegistrationFailed;
+        }
+    };
+    var observer = AnswerThenFail{};
+    try std.testing.expectError(
+        error.PermissionRegistrationFailed,
+        runtime.requestPermissionBlockingObserved(
+            alloc,
+            .{ .id = 13, .label = "action whose note fails" },
+            null,
+            .{ .context = &observer, .observe_fn = AnswerThenFail.observe },
+        ),
+    );
+    try std.testing.expectEqual(@as(?PermissionSubmissionResult, .accepted), observer.result);
+    try std.testing.expect(runtime.pending_permission_response == null);
+    try std.testing.expect(!runtime.pending_permission_waiting);
+    try std.testing.expect(runtime.pending_permission_request_shared == null);
 }
 
 test "waitAndTakeNextPrompt emits bound skill prompt event when queued prompt has bindings" {

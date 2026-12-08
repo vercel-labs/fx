@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT_MS = 30_000;
@@ -1139,7 +1139,7 @@ describe("mod providers", () => {
       expect(ask.stderr).toBe(`fx ask: ${help}\n`);
       expect(f.requests).toHaveLength(0);
 
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "auth"], { cwd: f.workspace, env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain(help);
       expect(doctor.stdout + doctor.stderr).toContain("check the connection's auth in mod glm");
 
@@ -1248,7 +1248,7 @@ describe("mod providers", () => {
       expect((await fxMod(f, ["add", "--yes", b])).code).toBe(0);
 
       expect((await askGlm(f, "hello")).code).not.toBe(0);
-      const doctor = await runFx(["doctor"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      const doctor = await runFx(["doctor", "config"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
       expect(doctor.stdout + doctor.stderr).toContain("provider glm is defined by both mod alpha and mod beta; neither loaded.");
     } finally { f.close(); }
   }, 60000);
@@ -1614,8 +1614,8 @@ function spawnAsk(f: Fixture) {
   return runFx(["ask", "--json", "--provider", "local", "--model", "local-model", "run helper"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
 }
 
-function doctorJson(f: Fixture) {
-  return runFx(["doctor", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+function doctorJson(f: Fixture, areas: string[]) {
+  return runFx(["doctor", ...areas, "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
 }
 
 /** The theme escapes of a one-line `fx ask` run in a terminal that accepts colors. */
@@ -1699,7 +1699,7 @@ describe("mod clashes and order", () => {
       expect(sentSince(f, 0)).toContain("is defined by multiple mods (alpha, beta)");
       expect(sentSince(f, 0)).not.toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("BETA_HELPER_MARKER");
-      const doctor = await doctorJson(f);
+      const doctor = await doctorJson(f, ["config"]);
       expect(doctor.stdout).toContain("profile 'helper' is defined by multiple mods (alpha, beta), so neither loads");
 
       expect((await fxMod(f, ["off", "beta"])).code).toBe(0);
@@ -1708,7 +1708,7 @@ describe("mod clashes and order", () => {
       expect(loaded.code, loaded.stderr).toBe(0);
       expect(sentSince(f, before)).toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, before)).not.toContain("BETA_HELPER_MARKER");
-      expect((await doctorJson(f)).stdout).not.toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).not.toContain("is defined by multiple mods");
     } finally {
       f.close();
     }
@@ -1729,7 +1729,7 @@ describe("mod clashes and order", () => {
       expect(sentSince(f, 0)).toContain("HOME_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("ALPHA_HELPER_MARKER");
       expect(sentSince(f, 0)).not.toContain("PROJECT_HELPER_MARKER");
-      expect((await doctorJson(f)).stdout).not.toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).not.toContain("is defined by multiple mods");
 
       rmSync(join(f.home, ".fx", "agents", "helper"), { recursive: true });
       const before = f.requests.length;
@@ -1754,7 +1754,7 @@ describe("mod clashes and order", () => {
       expect(escapes).toContain("themed");
       expect(escapes).not.toContain("38;2;255;0;0");
       expect(escapes).not.toContain("38;2;0;255;0");
-      const doctor = await doctorJson(f);
+      const doctor = await doctorJson(f, ["themes"]);
       expect(doctor.stdout).toContain("theme 'clash' is defined by multiple mods (alpha, beta), so neither loads");
     } finally {
       f.close();
@@ -1774,7 +1774,7 @@ describe("mod clashes and order", () => {
       expect(escapes).toContain("38;2;0;0;255");
       expect(escapes).not.toContain("38;2;255;0;0");
       expect(escapes).not.toContain("38;2;0;255;0");
-      expect((await doctorJson(f)).stdout).not.toContain("theme 'clash' is defined by multiple mods");
+      expect((await doctorJson(f, ["themes"])).stdout).not.toContain("theme 'clash' is defined by multiple mods");
     } finally {
       f.close();
     }
@@ -1973,7 +1973,7 @@ describe("mods change a running fx", () => {
   // while fx runs, so a first turn asks about them and keeps them; the next
   // refresh pins them under the held locks. Returns once that turn ended.
   // The fixture answers through `answerKeepTurn`.
-  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
+  async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined> } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
     const mods: Array<{ link: string; target: string; pin: string }> = [];
     for (let i = 1; i <= 4; i++) {
       const name = `locked-${i}`;
@@ -1987,7 +1987,7 @@ describe("mods change a running fx", () => {
     let session: TmuxSession | null = null;
     try {
       for (const mod of mods) rmSync(mod.link);
-      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, ...options.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40, remainOnExit: options.remainOnExit });
       await session.waitForComposer(TIMEOUT_MS);
       for (const mod of mods) symlinkSync(mod.target, mod.link);
       await session.sendText(KEEP_PROMPT);
@@ -2214,6 +2214,49 @@ describe("mods change a running fx", () => {
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh reaches the model while another instance is on screen", async () => {
+    // The hidden instance's prompt goes on without its screen once its refresh finishes
+    // (`src/core/app/input_submit_runtime.zig` collectHiddenPendingSubmissionFacts). It runs on AI Gateway: a
+    // configured connection's credential does not say which connection it is for, so that prompt waits for its
+    // screen (`src/core/app/app_auth_runtime.zig` credentialCheckHolds).
+    const f = fixture();
+    // The launch's keep turn gets KEPT_REPLY; the test's own prompt gets the gateway's reply.
+    const gateway = startDynamicFakeGateway(body => fakeGatewayFinalText(body.includes(KEEP_PROMPT) && !body.includes("first on the first instance") ? KEPT_REPLY : "gateway reply"));
+    const tracePath = join(f.home, "fx-trace.log");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: {
+          FX_PROVIDER: "gateway",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          AI_GATEWAY_API_KEY: "mods-gateway-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+        },
+      });
+      const session = held.session;
+      const sentBefore = gateway.requestCount();
+      await sendAndWaitForAdoption(session, tracePath, "first on the first instance");
+      await session.sendText("/launch");
+      await waitForPane(session, p => p.includes("fx 2/2"));
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(gateway.requestCount()).toBe(sentBefore);
+
+      held.locks.release();
+      expect(await waitForCondition(() => gateway.requests.some(request => request.body.includes("first on the first instance")), TIMEOUT_MS)).toBe(true);
+      expect(await session.capturePane()).toContain("fx 2/2");
+      expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_queued turn_id=\d+/);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
       f.close();
     }
   }, 90000);
@@ -2759,8 +2802,8 @@ describe("mod MCP servers", () => {
       expect(servers.find(s => s.name === "prof_wins")).toMatchObject({ source: "profile" });
       expect(servers.find(s => s.name === "clash_srv")).toBeUndefined();
 
-      // `fx doctor` warns on the cross-mod clash under `mcp`.
-      const doc = await doctorJson(f);
+      // `fx doctor mcp` warns on the cross-mod clash under `mcp`.
+      const doc = await doctorJson(f, ["mcp"]);
       const docParsed = JSON.parse(doc.stdout);
       expect(docParsed.checks.some((c: any) => c.name === "mcp" && c.status === "warn" && String(c.detail).includes("clash_srv"))).toBe(true);
 
@@ -3709,7 +3752,7 @@ describe("with experimental.mods off", () => {
       expect((await run(["mcp", "list"])).stdout).toContain("modsrv");
       const modConnections = async () => (JSON.parse((await run(["models", "ls", "--json"])).stdout).connections ?? []).filter((c: any) => c.source === "mod");
       expect((await modConnections()).map((c: any) => c.mod)).toEqual(["glm"]);
-      expect((await doctorJson(f)).stdout).toContain("is defined by multiple mods");
+      expect((await doctorJson(f, ["config"])).stdout).toContain("is defined by multiple mods");
       const themed = await run(["config", "set", "theme", "pack-accent"]);
       expect(themed.code, themed.stderr).toBe(0);
       expect((await run(["config", "unset", "theme"])).code).toBe(0);
@@ -3731,7 +3774,8 @@ describe("with experimental.mods off", () => {
       const servers = await run(["mcp", "list"]);
       expect(servers.stdout + servers.stderr).not.toContain("modsrv");
       expect(await modConnections()).toEqual([]);
-      const doctor = await doctorJson(f);
+      // Every area, so no part of the report names a mod's content.
+      const doctor = await doctorJson(f, ["--all"]);
       expect(doctor.stdout).not.toContain("multiple mods");
       for (const name of ["glm", "twin", "helper", "modsrv", "pack-accent", "pack-review"]) expect(doctor.stdout).not.toContain(name);
       const theme = await run(["config", "set", "theme", "pack-accent"]);

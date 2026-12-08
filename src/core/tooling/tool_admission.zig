@@ -3670,7 +3670,7 @@ fn interactivePermissionRequest(
         .label = label_override orelse try tool_presentation.formatPermissionLabel(
             arena,
             input.tool_registry,
-            call,
+            try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call),
         ),
         .tool_arguments_preview = tool_arguments_preview,
     };

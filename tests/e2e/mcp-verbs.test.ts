@@ -1517,7 +1517,8 @@ describe("/mcp in the shell", () => {
     // A choice that changes something asks first; anything but Enter is no.
     await tui.sendText("/mcp");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
-    await tui.sendKeys("Down Down Enter");
+    // proj needs attention, so the list opens on it, first.
+    await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve proj", 5_000);
     await tui.waitForText("its tools show here once you approve it.", 5_000);
     await tui.sendKeys("Enter");

@@ -8,6 +8,7 @@ sandbox user can read every file."""
 from __future__ import annotations
 
 import contextlib
+import json
 import pathlib
 import tempfile
 import unittest
@@ -31,6 +32,39 @@ def denied(method: str, target: pathlib.Path) -> Iterator[None]:
         return real(path, *args, **kwargs)
 
     with mock.patch.object(pathlib.Path, method, fake):
+        yield
+
+
+@contextlib.contextmanager
+def unsearchable_on_3_14(target: pathlib.Path) -> Iterator[None]:
+    """What Python 3.14 shows for `target` in a folder without search
+    permission: is_file(), is_dir(), exists() and os.access() say False, as if
+    nothing were there, while stat() and listing it raise PermissionError."""
+    import os
+
+    def raising(real):
+        def fake(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+                raise PermissionError(13, "Permission denied", str(target))
+            return real(path, *args, **kwargs)
+
+        return fake
+
+    def false(real):
+        def fake(path, *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+                return False
+            return real(path, *args, **kwargs)
+
+        return fake
+
+    with contextlib.ExitStack() as patches:
+        for method in ("stat", "iterdir"):
+            patches.enter_context(mock.patch.object(pathlib.Path, method, raising(getattr(pathlib.Path, method))))
+        for method in ("is_file", "is_dir", "exists"):
+            patches.enter_context(mock.patch.object(pathlib.Path, method, false(getattr(pathlib.Path, method))))
+        patches.enter_context(mock.patch.object(os, "scandir", raising(os.scandir)))
+        patches.enter_context(mock.patch.object(os, "access", false(os.access)))
         yield
 
 
@@ -200,6 +234,485 @@ class UnreadablePathTests(unittest.TestCase):
             sorted(shard.glob("**/manifest.json")),
             sorted(distributed._artifact_document_paths(self.root)),
         )
+
+    # The gates of #4820 and #4825: the checks before them still said a path
+    # was missing when it was there but could not be read, named the wrong
+    # reason, or skipped a folder without a word.
+
+    def assert_could_not_read(self, raised: BaseException, prefix: str, path: pathlib.Path) -> None:
+        self.assertTrue(str(raised).startswith(prefix), str(raised))
+        self.assert_named_error(raised, path)
+
+    def test_the_path_check_tells_a_missing_path_from_one_it_cannot_read(self) -> None:
+        from scripts.pgso import model
+
+        listed = self.root / "functions.txt"
+        listed.write_text("main\n", encoding="utf-8")
+        for path in (self.root / "missing", listed / "child", self.root / "a\0b"):
+            with self.subTest(path=path):
+                self.assertFalse(model.present(path))
+                self.assertFalse(model.checked_is_file(path))
+                self.assertFalse(model.checked_is_dir(path))
+        self.assertTrue(model.checked_is_file(listed))
+        self.assertFalse(model.checked_is_dir(listed))
+        self.assertTrue(model.checked_is_dir(self.root))
+        self.assertFalse(model.checked_is_file(self.root))
+        for check in (model.present, model.checked_is_file, model.checked_is_dir):
+            with self.subTest(check=check.__name__), unsearchable_on_3_14(listed), self.assertRaises(PermissionError):
+                check(listed)
+
+    def test_guarded_checks_on_python_3_14_say_they_could_not_read(self) -> None:
+        from scripts.pgso import linux, model
+
+        def write(name: str, data: bytes = b"data") -> pathlib.Path:
+            path = self.root / name
+            path.write_bytes(data)
+            return path
+
+        pipeline_paths = pipeline.PipelinePaths.create(self.root / "pipeline")
+        pipeline_paths.bitcode.write_bytes(b"BC\xc0\xdebitcode")
+        pipeline_paths.merged_profile.write_bytes(b"profile")
+        pipeline_paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde")
+        libc = write("libc.a")
+        (pipeline_paths.logs / "control-link.json").write_text(
+            json.dumps({"argv": ["ld.lld"], "zig_object": "fx_zcu.o", "inputs": {str(libc): "0" * 64}}),
+            encoding="utf-8",
+        )
+
+        def run_checked(argv, **_kwargs):
+            for argument in argv:
+                if argument.startswith(str(pipeline_paths.root)) and not pathlib.Path(argument).exists():
+                    pathlib.Path(argument).write_bytes(b"BC\xc0\xde")
+            return mock.Mock(stdout='{"pass": "ok"}', stderr="")
+
+        toolchain = mock.Mock(ir_size="ir_size.py", libllvm="libLLVM")
+        cases = (
+            (write("manifest.json"), "could not read PGSO manifest: ", lambda path: pgso_main.load_read_only_manifest(path.parent)),
+            (write("corpus.json"), "could not read corpus manifest: ", lambda path: corpus.load_corpus(path)),
+            (write("seed.json"), "could not read seed manifest: ", lambda path: distributed._read_json(path, "seed manifest")),
+            (write("merged.profdata"), "could not read merged profile: ", lambda path: pipeline._require_nonempty_file(path, "merged profile")),
+            (write("seed.bc"), "could not read seed bitcode: ", lambda path: distributed._require_hash(path, "0" * 64, "seed bitcode")),
+            (write("profile.profdata"), "could not read profile: ", lambda path: model.profile_evidence(path, merged_raw_profiles=1)),
+            (write("control"), "could not read the file to place at zig-out/bin/fx: ", lambda path: repository_copy.repository_copy(self.root, "test", {"zig-out/bin/fx": path}).__enter__()),
+            (write("opt-size.txt"), "could not read opt-size function list: ", lambda path: pipeline.apply_profile(None, pipeline_paths, model.sha256_file(pipeline_paths.bitcode), opt_size_functions=path)),
+            (write("no-merge.txt"), "could not read no-merge function list: ", lambda path: pipeline.rewrite_sparse_constants(toolchain, pipeline_paths, no_merge_functions=path)),
+            (libc, "could not read control link input: ", lambda path: linux._control_link(pipeline_paths)),
+        )
+        for path, prefix, check in cases:
+            with self.subTest(prefix=prefix):
+                with (
+                    mock.patch.object(pipeline, "run_checked", side_effect=run_checked),
+                    unsearchable_on_3_14(path),
+                    self.assertRaises(PgsoError) as raised,
+                ):
+                    check(path)
+                self.assert_could_not_read(raised.exception, prefix, path)
+
+    def test_a_pipeline_folder_that_cannot_be_read_or_made(self) -> None:
+        root = self.root / "unsearchable\n[pgso] seed"
+        root.mkdir()
+        for name, patch in (("is_dir", denied("is_dir", root)), ("3.14", unsearchable_on_3_14(root))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    pipeline.PipelinePaths.open(root)
+                self.assert_could_not_read(raised.exception, "could not read pipeline output directory: ", root)
+        probe = root / "candidate" / "profile-probe"
+        for name, opened in (("create", pipeline.PipelinePaths.create), ("open", pipeline.PipelinePaths.open)):
+            with self.subTest(case=name):
+                with denied("mkdir", probe), self.assertRaises(PgsoError) as raised:
+                    opened(root)
+                self.assertEqual(
+                    f"could not prepare pipeline output directory: {display(str(root))}: {display(str(probe))}: Permission denied",
+                    str(raised.exception),
+                )
+        (root / "kept").write_text("x", encoding="utf-8")
+        with denied("iterdir", root), self.assertRaises(PgsoError) as raised:
+            pipeline.PipelinePaths.create(root)
+        self.assertEqual(f"could not prepare pipeline output directory: {display(str(root))}: Permission denied", str(raised.exception))
+        with self.assertRaises(PgsoError) as raised:
+            pipeline.PipelinePaths.create(root)
+        self.assertEqual(f"pipeline output directory is not empty: {root}", str(raised.exception))
+        with self.assertRaises(PgsoError) as raised:
+            pipeline.PipelinePaths.open(self.root / "missing")
+        self.assertEqual(f"pipeline output directory does not exist: {self.root / 'missing'}", str(raised.exception))
+
+    def llvm_tree(self) -> pathlib.Path:
+        llvm_bin = self.root / "llvm" / "bin"
+        llvm_bin.mkdir(parents=True)
+        for name in ("opt", "llc", "llvm-profdata", "llvm-ar", "llvm-nm", "llvm-link", "llvm-split", "llvm-dis", "llvm-objdump", "clang"):
+            (llvm_bin / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (llvm_bin / name).chmod(0o755)
+        (self.root / "llvm" / "lib").mkdir()
+        for name in ("libLLVM.dylib", "libLLVM.so"):
+            (self.root / "llvm" / "lib" / name).write_bytes(b"library")
+        return llvm_bin
+
+    def test_an_llvm_folder_tool_or_library_that_cannot_be_read(self) -> None:
+        from scripts.pgso import platforms, toolchain
+
+        llvm_bin = self.llvm_tree()
+        libllvm = self.root / "llvm" / "lib" / "libLLVM.dylib"
+        host = mock.Mock(LIBLLVM_NAME="libLLVM.dylib")
+        host.check_host.return_value = "arm64"
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(platforms, "for_target", return_value=host))
+        patches.enter_context(mock.patch.object(toolchain, "_resolve_executable", return_value=pathlib.Path("/zig")))
+        patches.enter_context(mock.patch.object(toolchain, "_capture", return_value=toolchain.REQUIRED_ZIG_VERSION))
+        patches.enter_context(mock.patch.object(toolchain, "require_llvm_version", return_value=toolchain.REQUIRED_LLVM_VERSION))
+        cases = (
+            ("could not read LLVM bin root: ", llvm_bin, ("is_dir",)),
+            ("could not read LLVM tool: ", llvm_bin / "llc", ("is_file",)),
+            ("could not read LLVM C library: ", libllvm, ("is_file", "stat")),
+        )
+        with patches:
+            for prefix, path, methods in cases:
+                for method in (*methods, "3.14"):
+                    patch = unsearchable_on_3_14(path) if method == "3.14" else denied(method, path)
+                    with self.subTest(prefix=prefix, method=method):
+                        with patch, self.assertRaises(PgsoError) as raised:
+                            toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
+                        self.assert_could_not_read(raised.exception, prefix, path)
+            (llvm_bin / "llc").unlink()
+            with self.assertRaises(PgsoError) as raised:
+                toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
+            self.assertEqual("missing executable: llc", str(raised.exception))
+
+    # The gate of #4879: two checks of the same kind still called a path they
+    # could not read missing on Python 3.14.
+
+    def test_an_llvm_profile_runtime_that_cannot_be_read(self) -> None:
+        from scripts.pgso import toolchain
+
+        resource = self.root / "resource"
+        relative = "triple/libclang_rt.profile.a"
+        runtime = resource / "lib" / relative
+        runtime.parent.mkdir(parents=True)
+        runtime.write_bytes(b"archive")
+        clang = self.root / "clang"
+        with mock.patch.object(toolchain, "_capture", return_value=str(resource)):
+            for name, patch in (("is_file", denied("is_file", runtime)), ("stat", denied("stat", runtime)), ("3.14", unsearchable_on_3_14(runtime))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        toolchain.llvm_profile_runtime(clang, relative)
+                    self.assert_could_not_read(raised.exception, "could not read LLVM profile runtime: ", runtime)
+            self.assertEqual(runtime, toolchain.llvm_profile_runtime(clang, relative))
+            runtime.unlink()
+            with self.assertRaises(PgsoError) as raised:
+                toolchain.llvm_profile_runtime(clang, relative)
+            self.assertEqual(f"missing LLVM profile runtime: {runtime}", str(raised.exception))
+
+    def test_a_linux_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
+        from scripts.pgso import linux
+
+        llvm_bin = self.root / "llvm" / "bin"
+        llvm_bin.mkdir(parents=True)
+        for name in ("clang", "ld.lld", "llvm-readelf"):
+            (llvm_bin / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (llvm_bin / name).chmod(0o755)
+        tool = llvm_bin / "ld.lld"
+
+        def discover() -> object:
+            return linux.discover_tools(self.root / "zig", llvm_bin / "clang", "triple")
+
+        for name, patch in (("is_file", denied("is_file", tool)), ("3.14", unsearchable_on_3_14(tool))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    discover()
+                self.assert_could_not_read(raised.exception, "could not read LLVM tool: ", tool)
+        tool.chmod(0o644)
+        with self.assertRaises(PgsoError) as raised:
+            discover()
+        self.assertEqual("missing executable: ld.lld", str(raised.exception))
+        tool.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            discover()
+        self.assertEqual("missing executable: ld.lld", str(raised.exception))
+
+    def test_a_control_link_input_that_cannot_be_hashed_when_recorded(self) -> None:
+        # The deep review of #4825: record_control_build hashed each input
+        # outside any OSError handler, so only the command's net caught it.
+        import shlex
+
+        from scripts.pgso import linux
+        from scripts.pgso.runner import CommandResult
+
+        paths = pipeline.PipelinePaths.create(self.root / "run")
+        crt1 = self.root / "crt1.o"
+        crt1.write_bytes(b"crt1")
+        libc = self.root / "libc\x1b[2J\u202e.a"
+        libc.write_bytes(b"libc")
+        link = shlex.join(["ld.lld", str(crt1), "/cache/fx_zcu.o", str(libc), "-o", "/cache/fx"])
+        result = CommandResult(argv=("zig", "build"), returncode=0, stdout="", stderr=link + "\n", elapsed_seconds=1.0)
+        with denied("open", libc), self.assertRaises(PgsoError) as raised:
+            linux.record_control_build(None, result, paths)
+        self.assertEqual(f"could not read control link input: {display(str(libc))}: Permission denied", str(raised.exception))
+        self.assertFalse((paths.logs / "control-link.json").exists())
+        linux.record_control_build(None, result, paths)
+        recorded = json.loads((paths.logs / "control-link.json").read_text(encoding="utf-8"))
+        self.assertEqual({str(crt1), str(libc)}, set(recorded["inputs"]))
+
+    def test_an_addon_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
+        import sys
+
+        from scripts.pgso import addon
+
+        llvm_bin = self.llvm_tree()
+        libllvm = self.root / "llvm" / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")
+        for prefix, path, patch in (
+            ("could not read LLVM tool: ", llvm_bin / "llc", unsearchable_on_3_14(llvm_bin / "llc")),
+            ("could not read LLVM C library: ", libllvm, denied("is_file", libllvm)),
+            ("could not read LLVM C library: ", libllvm, unsearchable_on_3_14(libllvm)),
+        ):
+            with self.subTest(prefix=prefix):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    addon.Tools.discover("zig", str(llvm_bin))
+                self.assert_could_not_read(raised.exception, prefix, path)
+        self.assertEqual(libllvm, addon.Tools.discover("zig", str(llvm_bin)).libllvm)
+        (llvm_bin / "llc").unlink()
+        with self.assertRaises(PgsoError) as raised:
+            addon.Tools.discover("zig", str(llvm_bin))
+        self.assertEqual(f"missing LLVM tool: {llvm_bin / 'llc'}", str(raised.exception))
+
+    def test_a_function_list_the_standalone_passes_cannot_read(self) -> None:
+        import io
+
+        from scripts.pgso import ir_merge_similar, ir_size
+
+        listed = self.root / "unreadable\n[pgso] functions.txt"
+        listed.write_text("main\n", encoding="utf-8")
+        with denied("read_text", listed), self.assertRaises(ir_size.PassError) as raised:
+            ir_size._function_names(listed)
+        self.assertEqual(f"could not read --functions list: {listed}: Permission denied", str(raised.exception))
+        with denied("read_text", listed), self.assertRaises(RuntimeError) as raised:
+            ir_merge_similar._read_exclude_functions(listed)
+        self.assertEqual(f"could not read --exclude-functions list: {listed}: Permission denied", str(raised.exception))
+        source, output = str(self.root / "in.bc"), str(self.root / "out.bc")
+        for label, run, flag in (
+            ("ir_size", lambda: ir_size.main(["--libllvm", "/x", "no-outline", source, output, "--functions", str(listed)]), "--functions"),
+            ("ir_merge_similar", lambda: ir_merge_similar.main(["--libllvm", "/x", "--exclude-functions", str(listed), source, output]), "--exclude-functions"),
+        ):
+            stderr = io.StringIO()
+            with self.subTest(label=label):
+                with denied("read_text", listed), mock.patch.object(ir_size, "Llvm"), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(1, run())
+                self.assertEqual(f"{label}: could not read {flag} list: {display(str(listed))}: Permission denied\n", stderr.getvalue())
+
+    def test_a_seed_control_link_record_that_cannot_be_checked(self) -> None:
+        seed_logs = self.root / "seed-logs"
+        logs = self.root / "logs"
+        seed_logs.mkdir()
+        logs.mkdir()
+        record = seed_logs / "control-link.json"
+        distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertFalse((logs / "control-link.json").exists())
+        record.write_text("{}", encoding="utf-8")
+        for name, patch in (("is_file", denied("is_file", record)), ("3.14", unsearchable_on_3_14(record))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    distributed._copy_seed_control_link(seed_logs, logs)
+                self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
+        distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual("{}", (logs / "control-link.json").read_text(encoding="utf-8"))
+
+    def test_a_locked_folder_in_the_shard_root_is_named(self) -> None:
+        import os
+
+        locked = self.root / "shard-2" / "nested\n[pgso] fake"
+        locked.mkdir(parents=True)
+        (self.root / "shard-1").mkdir()
+        (self.root / "shard-1" / "manifest.json").write_text("{}", encoding="utf-8")
+        real = os.scandir
+
+        def scandir(path=".", *args, **kwargs):
+            if pathlib.Path(path) == locked:
+                raise PermissionError(13, "Permission denied", str(locked))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(os, "scandir", scandir), self.assertRaises(PgsoError) as raised:
+            distributed._artifact_document_paths(self.root)
+        self.assertEqual(
+            f"could not read shard artifacts under {display(str(self.root))}: {display(str(locked))}: Permission denied",
+            str(raised.exception),
+        )
+
+    def test_shard_artifacts_on_python_3_14_are_not_called_missing_or_dropped(self) -> None:
+        (self.root / "shard-1").mkdir()
+        (self.root / "shard-1" / "manifest.json").write_text("{}", encoding="utf-8")
+        (self.root / "shard-2").mkdir()
+        (self.root / "shard-2" / "manifest.json").write_text("{}", encoding="utf-8")
+        shard = self.root / "shard-2"
+        # A root in a folder without search permission, and a root that can
+        # be listed but not searched (mode 444), whose shards cannot be
+        # checked: one must not be dropped for it.
+        for locked, failed in ((self.root, ""), (shard, f"{display(str(shard))}: ")):
+            with self.subTest(locked=locked.name):
+                with unsearchable_on_3_14(locked), self.assertRaises(PgsoError) as raised:
+                    distributed._artifact_document_paths(self.root)
+                self.assertEqual(
+                    f"could not read shard artifacts under {display(str(self.root))}: {failed}Permission denied",
+                    str(raised.exception),
+                )
+        with self.assertRaises(PgsoError) as raised:
+            distributed._artifact_document_paths(self.root / "missing")
+        self.assertEqual(f"no shard manifests found under {self.root / 'missing'}", str(raised.exception))
+
+    def test_build_outputs_that_cannot_be_listed_are_not_left_out_of_a_snapshot(self) -> None:
+        import os
+
+        repo = self.root / "repo"
+        snapshot = self.root / "snapshot"
+        outputs = repo / "zig-out"
+        locked = outputs / "lib" / "unsearchable\n[pgso] fake"
+        locked.mkdir(parents=True)
+        (outputs / "bin").mkdir()
+        (outputs / "bin" / "fx-core.wasm").write_bytes(b"wasm")
+        (snapshot / "zig-out" / "lib").mkdir(parents=True)
+        real = os.scandir
+
+        def scandir(path=".", *args, **kwargs):
+            if pathlib.Path(path) == locked:
+                raise PermissionError(13, "Permission denied", str(locked))
+            return real(path, *args, **kwargs)
+
+        with self.subTest(case="a folder inside"):
+            with mock.patch.object(os, "scandir", scandir), self.assertRaises(PgsoError) as raised:
+                repository_copy._link_outputs(repo, snapshot, "zig-out", {("zig-out", "lib", locked.name, "libfx.node")})
+            self.assertEqual(
+                f"could not read build outputs under {display(str(outputs))}: {display(str(locked))}: Permission denied",
+                str(raised.exception),
+            )
+        with self.subTest(case="the outputs folder on 3.14"):
+            with unsearchable_on_3_14(outputs), self.assertRaises(PgsoError) as raised:
+                repository_copy._link_outputs(repo, snapshot, "zig-out", set())
+            self.assertEqual(f"could not read build outputs under {display(str(outputs))}: Permission denied", str(raised.exception))
+        repository_copy._link_outputs(repo, snapshot, "missing", set())
+        self.assertFalse((snapshot / "missing").exists())
+
+    # The deep review of #4820: corpus.load_corpus listed tests/e2e with
+    # Path.glob, which gives no files for a folder it cannot list, and the
+    # scenario and training binary checks called a path they could not read
+    # missing on Python 3.14.
+
+    def corpus_repo(self, *e2e_files: str) -> pathlib.Path:
+        """A repository with tests/e2e and a corpus manifest of the required
+        direct commands and exclusions, plus one scenario for each file in
+        `e2e_files`. Returns the manifest."""
+        e2e = self.root / "tests" / "e2e"
+        e2e.mkdir(parents=True)
+        exclusions = {name: "excluded" for name in corpus.REQUIRED_EXCLUSIONS}
+        for name in (*exclusions, *e2e_files):
+            (e2e / name).write_text("test", encoding="utf-8")
+        direct = [
+            {"name": f"direct-{index}", "argv": ["{binary}", *command], "cwd": ".", "timeout_seconds": 30, "requires_tmux": False}
+            for index, command in enumerate(corpus.REQUIRED_DIRECT_COMMANDS)
+        ]
+        tests = [
+            {"name": f"e2e-{index}", "argv": ["bun", "test", "--max-concurrency", "1", f"./{name}"], "cwd": "tests/e2e", "timeout_seconds": 30, "requires_tmux": False, "test_file": name}
+            for index, name in enumerate(e2e_files)
+        ]
+        manifest = self.root / "corpus.json"
+        manifest.write_text(
+            json.dumps({"version": 1, "intentional_exclusions": exclusions, "scenarios": direct + tests}),
+            encoding="utf-8",
+        )
+        return manifest
+
+    @contextlib.contextmanager
+    def unlistable(self, folder: pathlib.Path) -> Iterator[None]:
+        """`folder` has search but not read permission (mode 111), on every
+        Python: os.scandir raises PermissionError, and Path.glob gives no
+        entries, as it does for a folder it cannot list."""
+        import os
+
+        real_scandir, real_glob = os.scandir, pathlib.Path.glob
+
+        def scandir(path=".", *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder:
+                raise PermissionError(13, "Permission denied", str(folder))
+            return real_scandir(path, *args, **kwargs)
+
+        def glob(path, *args, **kwargs):
+            return iter(()) if path == folder else real_glob(path, *args, **kwargs)
+
+        with mock.patch.object(os, "scandir", scandir), mock.patch.object(pathlib.Path, "glob", glob):
+            yield
+
+    def test_an_e2e_test_folder_that_cannot_be_listed(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        with self.unlistable(e2e), self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(f"could not read E2E test folder: {display(str(e2e))}: Permission denied", str(raised.exception))
+        loaded = corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(["a.test.ts"], [scenario.test_file for scenario in loaded.scenarios if scenario.test_file])
+
+    def test_a_missing_e2e_test_folder_still_has_no_test_files(self) -> None:
+        import shutil
+
+        manifest = self.corpus_repo()
+        shutil.rmtree(self.root / "tests" / "e2e")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("excluded E2E test files do not exist: " + ", ".join(sorted(corpus.REQUIRED_EXCLUSIONS)), str(raised.exception))
+
+    def test_the_e2e_listing_finds_what_glob_found(self) -> None:
+        # Path.glob("*.test.ts") gives every entry directly in the folder
+        # whose name matches, case and all: hidden names, folders, and links,
+        # a broken one too, and nothing in a folder below.
+        e2e = self.root / "e2e"
+        (e2e / "sub").mkdir(parents=True)
+        (e2e / "folder.test.ts").mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        (other / "real.ts").write_text("x", encoding="utf-8")
+        for name in ("a.test.ts", ".hidden.test.ts", "B.TEST.TS", "c.test.tsx", "d.test.ts.bak", " space.test.ts", "line\nfeed.test.ts", "sub/nested.test.ts"):
+            (e2e / name).write_text("x", encoding="utf-8")
+        (e2e / "link.test.ts").symlink_to(other / "real.ts")
+        (e2e / "broken.test.ts").symlink_to(other / "gone.ts")
+        (e2e / "linked-folder.test.ts").symlink_to(other, target_is_directory=True)
+        expected = {"a.test.ts", ".hidden.test.ts", " space.test.ts", "line\nfeed.test.ts", "folder.test.ts", "link.test.ts", "broken.test.ts", "linked-folder.test.ts"}
+        self.assertEqual(expected, {path.name for path in e2e.glob("*.test.ts")})
+        self.assertEqual(expected, corpus._e2e_test_files(e2e))
+        self.assertEqual(set(), corpus._e2e_test_files(self.root / "missing"))
+
+    def test_a_scenario_cwd_or_test_file_that_cannot_be_checked(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        test_file = e2e / "a.test.ts"
+        for prefix, path, method in (
+            ("could not read scenario cwd: ", e2e, "is_dir"),
+            ("could not read E2E test file: ", test_file, "is_file"),
+        ):
+            for name, patch in ((method, denied(method, path)), ("3.14", unsearchable_on_3_14(path))):
+                with self.subTest(prefix=prefix, case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        corpus.load_corpus(manifest, repo_root=self.root)
+                    self.assert_could_not_read(raised.exception, prefix, path)
+        test_file.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("test file does not exist: a.test.ts", str(raised.exception))
+        e2e.rename(self.root / "tests" / "moved")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("scenario cwd does not exist: tests/e2e", str(raised.exception))
+
+    def test_a_training_binary_that_cannot_be_checked(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        for name, patch in (("is_file", denied("is_file", binary)), ("stat", denied("stat", binary)), ("3.14", unsearchable_on_3_14(binary))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        self.assertFalse((self.root / "zig-out").exists())
+        binary.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertEqual(f"training binary is missing or empty: {binary}", str(raised.exception))
 
 
 class CommandSafetyNetTests(unittest.TestCase):
