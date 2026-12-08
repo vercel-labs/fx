@@ -293,6 +293,13 @@
       "cfg": "MCContext.cfg"
     },
     {
+      "id": "S41",
+      "breaks": "A command's end lets its work go but keeps its token in force.",
+      "find": "THEN /\\ registered' = {r \\in registered : r.owner # o}",
+      "replace": "THEN /\\ registered' = registered",
+      "expect": "CommandEndRevokes"
+    },
+    {
       "id": "S42",
       "breaks": "An answered hello also sets its owner's status.",
       "find": "IF op = \"status\" THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
@@ -519,6 +526,13 @@
       "find": "            .deny => {\n                entry.stage = .answering;\n                out.push(.{ .reply = .{ .id = id, .outcome = .denied } });\n            },",
       "replace": "            .deny => {\n                entry.stage = .awaiting_turn;\n            },",
       "expect": "WaitOnlyWithoutTurn"
+    },
+    {
+      "id": "C31",
+      "breaks": "A command's end lets its work go but keeps its token in force.",
+      "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
+      "replace": "    _ = index;\n    abandonWhere(state, &out, owner);",
+      "expect": "CommandEndRevokes"
     }
   ]
 }

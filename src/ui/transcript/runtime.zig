@@ -38,6 +38,7 @@ const transcript_viewport_runtime = @import("viewport_runtime.zig");
 const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const types = @import("../../core/shared/types.zig");
+const mcp_tool_words = @import("../../core/mcp/tool_words.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -530,25 +531,29 @@ fn recoveryOwesRows(receipt: TranscriptRecoveryReceipt, history_visual_offset: u
         history_visual_offset < visual_offset;
 }
 
-/// The top of the transcript area on the terminal. A frame that painted the
-/// area's top row put its own view there; one that did not moved the rows on
-/// screen only by the rows it scrolled. Only while the screen's top row is
-/// the row after the accepted progress do the rows on screen continue the
-/// progress, so only then may a scroll write them to scrollback; a deferred
-/// frame, or a cut in its paint, leaves the rows between on no screen
-/// (`tests/tla/flow_ledger/FlowLedger.tla` ScreenTop, GrowBack,
-/// CutDeferPaint, CutDeferPaintTop).
+/// The top of the transcript area on the terminal, as far as the shadow
+/// proves it (`screenTopAfter`). A scroll writes the screen's rows to
+/// scrollback as the rows after its history, so only while the screen's top
+/// row is the row scrollback is owed next do the rows on screen continue the
+/// progress; a deferred frame, a cut, or rows owed behind the live view
+/// leave the rows between on no screen (`tests/tla/flow_ledger/FlowLedger.tla`
+/// ScreenTop, GrowBack, CutDeferPaint, CutDeferPaintTop, ShadowLostPaint,
+/// RetainWhileRecovering).
 const ScreenTop = union(enum) {
     /// This visual row is at the area's top.
     at: u32,
-    /// A cut in a frame's paint that changed the area's top row but did not
-    /// finish it, or a cut in a replay's band clear, left no known row there
-    /// until a frame paints it.
+    /// No row is proven to be at the area's top until a frame paints it.
     unknown,
 
-    fn followsProgress(self: ScreenTop, accepted_visual_offset: u32) bool {
-        return switch (self) {
-            .at => |row| row == accepted_visual_offset,
+    /// Whether the screen's top row of `receipt` is the row scrollback is
+    /// owed next: the row after the accepted progress, with no row owed
+    /// behind it (`recoveryOwesRows`). A gap between the history and the
+    /// progress that owes nothing, as footer displacement or a measured
+    /// rebase leaves, writes no row out of order.
+    fn followsProgress(receipt: TranscriptRecoveryReceipt) bool {
+        return switch (receipt.screen_top) {
+            .at => |row| row == receipt.accepted_visual_offset and
+                !recoveryOwesRows(receipt, receipt.accepted_history_visual_offset, receipt.accepted_visual_offset),
             .unknown => false,
         };
     }
@@ -612,6 +617,134 @@ const TranscriptRecoveryReceipt = struct {
         self.* = undefined;
     }
 };
+
+/// How a retention rebase moves one field of a recovery receipt. Every field
+/// is listed once in `receipt_rebase`, so no field can be left out of the
+/// rebase, and every visual row moves the same way.
+const ReceiptRebase = union(enum) {
+    /// A visual row of the flow, moved to the retained flow's row
+    /// (`ScreenTop` gets no row when retention removed its line).
+    visual_row,
+    /// The history's visual row, moved as `retainedHistoryOffset` says.
+    history_row,
+    /// A count of rows from the field it names, measured again there.
+    rows_from: []const u8,
+    /// The measured history origin, moved by `rebaseRetentionHistoryOrigin`.
+    history_origin,
+    /// A byte length of the flow.
+    flow_byte,
+    /// The flow itself and what owns it, which the rebase replaces first.
+    flow,
+    /// Rows of the screen, which retention does not move.
+    screen_row,
+    /// Rows of the terminal, not of the flow, such as rows it scrolled that
+    /// no plan asked for; retention does not move them.
+    terminal_rows,
+    /// Rows owed at the attempt's width with no visual row to start from;
+    /// retention removes rows before the progress only, so it leaves them.
+    unanchored_rows,
+    /// Flags and facts that hold no row.
+    kept,
+};
+
+const receipt_rebase = .{
+    .accepted_visual_offset = ReceiptRebase.visual_row,
+    .accepted_history_visual_offset = ReceiptRebase.history_row,
+    .attempt_visual_offset = ReceiptRebase.visual_row,
+    .attempt_total_visual_rows = ReceiptRebase.visual_row,
+    .materialized_visual_offset = ReceiptRebase.visual_row,
+    .materialized_visual_rows = ReceiptRebase{ .rows_from = "materialized_visual_offset" },
+    .materialized_flow_len = ReceiptRebase.flow_byte,
+    .materialized_flow_at_visual_row = ReceiptRebase.kept,
+    .remaining_resize_reflow_rows = ReceiptRebase.unanchored_rows,
+    .remaining_semantic_rows = ReceiptRebase{ .rows_from = "accepted_history_visual_offset" },
+    .remaining_semantic_progress_rows = ReceiptRebase{ .rows_from = "accepted_visual_offset" },
+    .dropped_semantic_rows = ReceiptRebase.unanchored_rows,
+    .remaining_unplanned_scroll_rows = ReceiptRebase.terminal_rows,
+    .attempt_cols = ReceiptRebase.kept,
+    .attempt_resize_history_row_delta = ReceiptRebase.terminal_rows,
+    .attempt_resize_history_committed = ReceiptRebase.kept,
+    .projection_rebase_pending = ReceiptRebase.kept,
+    .tracks_semantic_progress = ReceiptRebase.kept,
+    .flow = ReceiptRebase.flow,
+    .flow_owned = ReceiptRebase.flow,
+    .retention_identity = ReceiptRebase.flow,
+    .cursor_row = ReceiptRebase.screen_row,
+    .cursor_col = ReceiptRebase.kept,
+    .document_append_committed = ReceiptRebase.kept,
+    .measured_history_origin = ReceiptRebase.history_origin,
+    .row_provenance = ReceiptRebase.screen_row,
+    .normal_buffer_recovery_pending = ReceiptRebase.kept,
+    .history_catchup_pending = ReceiptRebase.kept,
+    .history_behind_live_view = ReceiptRebase.kept,
+    .screen_top = ReceiptRebase.visual_row,
+};
+
+comptime {
+    @setEvalBranchQuota(20_000);
+    const receipt = @typeInfo(TranscriptRecoveryReceipt).@"struct";
+    for (receipt.field_names, receipt.field_types) |name, T| {
+        if (!@hasField(@TypeOf(receipt_rebase), name)) {
+            @compileError("TranscriptRecoveryReceipt." ++ name ++ " needs a kind in receipt_rebase");
+        }
+        const kind: ReceiptRebase = @field(receipt_rebase, name);
+        const names_rows = std.mem.find(u8, name, "visual") != null or std.mem.find(u8, name, "row") != null;
+        const holds_number = switch (@typeInfo(T)) {
+            .int => true,
+            .optional => |optional| @typeInfo(optional.child) == .int,
+            else => false,
+        };
+        if (kind == .kept and (T == ScreenTop or (holds_number and names_rows))) {
+            @compileError("TranscriptRecoveryReceipt." ++ name ++ " holds rows, so the rebase must move it");
+        }
+        if (kind == .rows_from and !@hasField(TranscriptRecoveryReceipt, kind.rows_from)) {
+            @compileError("receipt_rebase." ++ name ++ " counts from a field the receipt does not have");
+        }
+    }
+    // Each field once: the loop found every field in the table, so a longer
+    // table lists a name the receipt does not have, and a name twice does
+    // not compile.
+    if (@typeInfo(@TypeOf(receipt_rebase)).@"struct".field_names.len != receipt.field_names.len) {
+        @compileError("receipt_rebase lists a field TranscriptRecoveryReceipt does not have");
+    }
+}
+
+/// Moves every row of `receipt` to the retained flow, field by field as
+/// `receipt_rebase` says. Reads the rows from before the rebase, so a count
+/// is measured from where its row was. The flow fields are replaced first,
+/// by the caller.
+fn rebaseReceiptRows(
+    receipt: *TranscriptRecoveryReceipt,
+    mapping: source_preparation.RetentionRebase,
+    retained_identity: source_preparation.RetentionIdentity,
+) void {
+    const before = receipt.*;
+    inline for (comptime @typeInfo(TranscriptRecoveryReceipt).@"struct".field_names) |name| {
+        const value = @field(before, name);
+        @field(receipt, name) = switch (comptime @as(ReceiptRebase, @field(receipt_rebase, name))) {
+            .visual_row => rebaseVisualRow(mapping, value),
+            .history_row => TranscriptRuntime.retainedHistoryOffset(mapping, retained_identity, value),
+            .rows_from => |from| rows: {
+                const start = @field(before, from);
+                break :rows @intCast(mapping.visual(start +| value) -| mapping.visual(start));
+            },
+            .history_origin => TranscriptRuntime.rebaseRetentionHistoryOrigin(value, mapping),
+            .flow_byte => if (value) |len| mapping.byte(len) else null,
+            .flow, .screen_row, .terminal_rows, .unanchored_rows, .kept => @field(receipt, name),
+        };
+    }
+}
+
+fn rebaseVisualRow(mapping: source_preparation.RetentionRebase, value: anytype) @TypeOf(value) {
+    return switch (@TypeOf(value)) {
+        u32 => mapping.visual(value),
+        ScreenTop => switch (value) {
+            .at => |row| if (mapping.visualKept(row)) |kept| .{ .at = kept } else .unknown,
+            .unknown => .unknown,
+        },
+        else => @compileError("no visual row rebase for " ++ @typeName(@TypeOf(value))),
+    };
+}
 
 const TranscriptCommitState = union(enum) {
     invalid,
@@ -746,6 +879,8 @@ test "retention rebase carries stable and recovering source boundaries" {
                 try std.testing.expectEqual(@as(u32, 3), receipt.attempt_visual_offset);
                 try std.testing.expectEqual(@as(u32, 2), receipt.remaining_semantic_rows);
                 try std.testing.expectEqual(@as(u32, 1), receipt.remaining_semantic_progress_rows);
+                // The screen's top row moves with the progress it showed.
+                try std.testing.expectEqual(ScreenTop{ .at = 2 }, receipt.screen_top);
             },
         }
     }
@@ -840,6 +975,9 @@ test "retention rebase recovery rejects the removed entry partial-row endpoint" 
     try std.testing.expectEqual(@as(u32, 0), receipt.materialized_visual_offset);
     try std.testing.expectEqual(@as(u16, 3), receipt.materialized_visual_rows);
     try std.testing.expectEqual(@as(?usize, null), receipt.materialized_flow_len);
+    // The screen's top row was a row of the removed entry: no row of the
+    // retained flow is known to be there.
+    try std.testing.expectEqual(ScreenTop.unknown, receipt.screen_top);
 }
 
 fn recoveryAppendPrefixMatches(
@@ -857,13 +995,15 @@ fn recoveryAppendPrefixMatches(
 }
 
 pub const TranscriptScrollFacts = struct {
-    publication_hold: enum { none, restore, finality } = .none,
+    // The hold and the row counts have no default: every plan states them,
+    // so none can drop a hold or rows it owes.
+    publication_hold: enum { none, restore, finality },
     source_visual_offset: u32 = 0,
     target_visual_offset: u32 = 0,
-    resize_reflow_rows: u16 = 0,
-    semantic_rows: u32 = 0,
-    semantic_progress_rows: u32 = 0,
-    planned_rows: u16 = 0,
+    resize_reflow_rows: u16,
+    semantic_rows: u32,
+    semantic_progress_rows: u32,
+    planned_rows: u16,
     source_compatible: bool = false,
     geometry_rebase: bool = false,
     recovery_rebase: bool = false,
@@ -912,9 +1052,11 @@ pub const TranscriptTransition = struct {
     history_settle_pending: bool,
     /// Owns `document_append.bytes` when append preparation allocates wire bytes.
     document_append_bytes: []u8 = &.{},
-    resize_reflow_rows: u16 = 0,
-    semantic_rows: u32 = 0,
-    semantic_progress_rows: u32 = 0,
+    // The row counts the receipt's remaining rows are derived from have no
+    // default: every transition states them.
+    resize_reflow_rows: u16,
+    semantic_rows: u32,
+    semantic_progress_rows: u32,
     recovery_rebase: bool = false,
     recovery_progress_compatible: bool = false,
     recovery_tracks_semantic_progress: bool,
@@ -1044,6 +1186,15 @@ fn lifecycleStartLine(
     alloc: Allocator,
     tool_name: ?[]const u8,
 ) ![]u8 {
+    // An MCP tool's call names it in words until core's own line arrives,
+    // which can wait on an approval.
+    if (tool_name) |name| if (types.isMcpToolName(name)) {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        if (try mcp_tool_words.words(scratch.allocator(), name, null, "")) |words| {
+            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
+        }
+    };
     var label_buf: [512]u8 = undefined;
     const label = std.mem.print(
         &label_buf,
@@ -1054,6 +1205,16 @@ fn lifecycleStartLine(
         "{s}{s}\n",
         .{ label, ui_render.reset_style },
     );
+}
+
+test "an MCP call's line names its tool in words before core's line arrives" {
+    const alloc = std.testing.allocator;
+    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo");
+    defer alloc.free(mcp);
+    try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
+    const builtin_line = try lifecycleStartLine(alloc, "read_file");
+    defer alloc.free(builtin_line);
+    try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -5576,6 +5737,7 @@ test "render diagnostic commit skips unchanged same-row paints" {
         .bytes_written = 12,
         .changed_cells = 1,
         .full_repaint = false,
+        .terminal_scroll_rows_committed = 0,
         .committed_cursor_row = 3,
         .committed_cursor_col = 1,
         .shadow_state = .committed,
@@ -6087,6 +6249,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
+        self.terminal_owed.deinit();
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -6964,16 +7127,11 @@ pub const TranscriptRuntime = struct {
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
-            if (record.phase == .terminal) {
+            if (record.showsEnd()) {
                 traceLateLifecycleEvent(id, "provisional");
                 return null;
             }
             const name = tool_name orelse return null;
-            // A row that shows its cancelled end keeps it.
-            if (record.cancellation_presentation == .tool_status) {
-                traceLateLifecycleEvent(id, "provisional");
-                return null;
-            }
             var detail_start = try self.prepareToolDetailStart(
                 alloc,
                 record.entry_id,
@@ -10149,19 +10307,7 @@ pub const TranscriptRuntime = struct {
                 receipt.flow_owned = true;
                 receipt.retention_identity.deinit(alloc);
                 receipt.retention_identity = identity;
-                receipt.remaining_semantic_rows = mapping.visual(receipt.accepted_history_visual_offset +| receipt.remaining_semantic_rows) -|
-                    mapping.visual(receipt.accepted_history_visual_offset);
-                receipt.remaining_semantic_progress_rows = mapping.visual(receipt.accepted_visual_offset +| receipt.remaining_semantic_progress_rows) -|
-                    mapping.visual(receipt.accepted_visual_offset);
-                receipt.materialized_visual_rows = @intCast(mapping.visual(receipt.materialized_visual_offset +| receipt.materialized_visual_rows) -|
-                    mapping.visual(receipt.materialized_visual_offset));
-                receipt.accepted_visual_offset = mapping.visual(receipt.accepted_visual_offset);
-                receipt.accepted_history_visual_offset = retainedHistoryOffset(mapping, retained_identity, receipt.accepted_history_visual_offset);
-                receipt.attempt_visual_offset = mapping.visual(receipt.attempt_visual_offset);
-                receipt.attempt_total_visual_rows = mapping.visual(receipt.attempt_total_visual_rows);
-                receipt.materialized_visual_offset = mapping.visual(receipt.materialized_visual_offset);
-                if (receipt.materialized_flow_len) |len| receipt.materialized_flow_len = mapping.byte(len);
-                receipt.measured_history_origin = rebaseRetentionHistoryOrigin(receipt.measured_history_origin, mapping);
+                rebaseReceiptRows(receipt, mapping, retained_identity);
             },
         }
         if (self.last_viewport_selection) |*selection| {
@@ -10620,6 +10766,11 @@ pub const TranscriptRuntime = struct {
                 .recovery_projection_deferred = false,
                 .history_behind_live_view = false,
                 .finality_hold = false,
+                .publication_hold = .none,
+                .resize_reflow_rows = 0,
+                .semantic_rows = 0,
+                .semantic_progress_rows = 0,
+                .planned_rows = 0,
             };
         }
         const anchor = switch (self.transcript_commit_state) {
@@ -10766,7 +10917,7 @@ pub const TranscriptRuntime = struct {
                 // GrowBack, CutDeferPaint, NoBusyFrames, ScrollbackOrdered).
                 const screen_top_flips = if (@import("builtin").is_test) self.test_screen_top_flips else false;
                 const screen_off_progress = !screen_top_flips and
-                    !receipt.screen_top.followsProgress(receipt.accepted_visual_offset) and
+                    !ScreenTop.followsProgress(receipt) and
                     recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     !receipt.history_behind_live_view;
@@ -10785,11 +10936,15 @@ pub const TranscriptRuntime = struct {
                 // The planted `test_screen_top_flips` bug breaks this on
                 // purpose; its test checks that the busy-frame law sees it.
                 if (@import("builtin").optimize == .debug and !screen_top_flips and semantic_progress_rows > 0 and !recovery_projection_deferred) {
-                    std.debug.assert(receipt.screen_top.followsProgress(receipt.accepted_visual_offset));
+                    std.debug.assert(ScreenTop.followsProgress(receipt));
                 }
-                // The view the rows above it are owed behind is the one the
-                // deferred frame painted, at this frame's target.
-                const source_visual_offset = if (screen_off_progress)
+                // Rows owed behind the live view are on no screen and no
+                // scroll writes them, so the view stays at this frame's
+                // target: after a screen top off the progress, as a
+                // deferred frame paints it, and while the frame recovered
+                // from owed rows behind its view. Its progress need not fit
+                // the area; the view does.
+                const source_visual_offset = if (screen_off_progress or receipt.history_behind_live_view)
                     target_offset
                 else
                     receipt.accepted_visual_offset;
@@ -10845,6 +11000,7 @@ pub const TranscriptRuntime = struct {
                         receipt.attempt_cols == self.layout.cols and
                         self.resize_history_row_delta == null,
                     .finality_hold = false,
+                    .publication_hold = .none,
                 };
             },
             .invalid => {
@@ -10855,6 +11011,11 @@ pub const TranscriptRuntime = struct {
                     .recovery_tracks_semantic_progress = false,
                     .history_behind_live_view = false,
                     .finality_hold = false,
+                    .publication_hold = .none,
+                    .resize_reflow_rows = 0,
+                    .semantic_rows = 0,
+                    .semantic_progress_rows = 0,
+                    .planned_rows = 0,
                 };
             },
         };
@@ -11070,6 +11231,7 @@ pub const TranscriptRuntime = struct {
             .geometry_rebase = geometry_rebase,
             .recovery_rebase = recovery_rebase,
             .finality_hold = finality_hold,
+            .publication_hold = .none,
             .recovery_progress_compatible = !recovery_rebase,
             // Only a frame whose view moves tracks view progress. Rows written
             // behind the live view move no view (`semantic_progress_rows` is
@@ -13112,7 +13274,7 @@ pub const TranscriptRuntime = struct {
                 .history_catchup_pending = transition.history_catchup_pending,
                 .history_behind_live_view = transition.history_behind_live_view,
                 .screen_top = top: {
-                    const after = screenTopAfter(previous_state, transition, result, commit, recovery.accepted_visual_offset);
+                    const after = screenTopAfter(previous_state, transition, result, commit, recovery.accepted_visual_offset, recovery.materialized_cursor_row);
                     if (@import("builtin").is_test and self.test_screen_top_flips) if (previous_state == .recovering) {
                         const before = previous_state.recovering.screen_top;
                         if (std.meta.eql(before, after)) break :top switch (after) {
@@ -13548,7 +13710,12 @@ pub const TranscriptRuntime = struct {
         if (comptime @import("builtin").is_test) {
             if (self.test_frame_sink) |sink| return sink;
         }
-        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink, oweFrameSink);
+        return .{
+            .ctx = @ptrCast(self),
+            .write_frame = writeFrameSink,
+            .owe_bytes = oweFrameSink,
+            .owe_frame_bytes = oweFrameTailSink,
+        };
     }
 
     /// Writes a whole control sequence to the terminal after the bytes it
@@ -13649,8 +13816,16 @@ pub const TranscriptRuntime = struct {
 
     /// Writes what a busy terminal is owed once it takes bytes again, with or
     /// without a frame (`transcript_io.drainOwedBytes`).
-    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) void {
-        transcript_io.drainOwedBytes(self, metrics);
+    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) !void {
+        try transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    pub fn hasOwedBytes(self: *const TranscriptRuntime) bool {
+        return transcript_io.hasOwedBytes(self);
+    }
+
+    pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
+        return transcript_io.hasOwedFrameBytes(self);
     }
 
     /// The terminal the loop watches for room while it holds back owed bytes
@@ -13670,12 +13845,17 @@ pub const TranscriptRuntime = struct {
     /// then does its cursor stand where the committed footer says, so only
     /// then can a cursor report tell that the screen was cleared outside fx.
     pub fn terminalHoldsCommittedFrame(self: *const TranscriptRuntime) bool {
-        return self.transcript_commit_state != .recovering and self.terminal_owed.len == 0;
+        return self.transcript_commit_state != .recovering and !self.terminal_owed.hasOwed();
     }
 
     fn oweFrameSink(ctx: *anyopaque, bytes: []const u8) bool {
         const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
         return transcript_io.oweFrameBytes(self, bytes);
+    }
+
+    fn oweFrameTailSink(ctx: *anyopaque, alloc: Allocator, bytes: []const u8) bool {
+        const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        return transcript_io.oweFrameTail(self, self.shadow_vt_alloc orelse alloc, bytes);
     }
 
     pub fn writeNotificationBell(
@@ -15378,37 +15558,73 @@ const TranscriptRecoveryCommit = struct {
 };
 
 /// The top of the transcript area once a frame that left a recovery
-/// committed (`ScreenTop`). A frame that painted the area's top row put its
-/// own view there: a whole frame, or a cut in its paint below that row. A cut
-/// in its paint inside that row, after the paint changed it, left it part old
-/// row, part view, and a cut in a replay's band clear erased rows the frame
-/// before showed: no row is known there. The paint goes down the screen, so
-/// a cut in it before it changed that row left the row as it was. Otherwise
-/// the rows on screen moved only by the rows the frame scrolled, as its
-/// progress did, so the screen keeps its distance from the progress: none
-/// after a stable anchor, whose view is on screen, or after an invalid state.
+/// committed (`ScreenTop`). Only what the shadow proves names a row there
+/// (`tests/tla/flow_ledger/FlowLedger.tla` ScreenTop):
+///   - the shadow holds the frame's target, or a cut left the target's rows
+///     from the area's top down, so the view's top row is there;
+///   - a cut scrolled only the rows its plan counts (shell rows it
+///     released, resize reflow rows and semantic rows), and its top row is
+///     the row that scroll moved there, so the top keeps its distance from
+///     the progress, as the plan meant. A rebase moves the progress with no
+///     scroll, and only a top on the progress moves with it.
+/// Every other outcome leaves no row known there: a shadow that failed to
+/// follow the terminal, a cut that wrote into the band, such as a replay's
+/// band clear or a half-painted top row, and a screen no row was known on.
+/// Only the top row needs the proof: the next frame resumes at
+/// `endpoint_row`, at or above the first row the cut did not leave whole,
+/// and the rows between the top and that row moved up whole or the
+/// document wrote them whole.
 fn screenTopAfter(
     previous_state: TranscriptCommitState,
     transition: *const TranscriptTransition,
     result: render_engine.terminal_diff.FrameCommitResult,
     commit: TranscriptTransitionCommit,
     accepted_visual_offset: u32,
+    endpoint_row: u16,
 ) ScreenTop {
-    const area_top = transition.target_layout.transcript_area.top;
-    if (commit.complete) return .{ .at = transition.visual_offset };
-    if (result.cut) |cut| {
-        if (cut.phase == .paint) {
-            if (cut.first_row_off_frame > area_top) return .{ .at = transition.visual_offset };
-            if (cut.first_row_off_frame == area_top and cut.first_row_off_frame_painted) return .unknown;
-        }
-        if (cut.phase == .document_clear and transition.document_append.clear == .rows) return .unknown;
+    if (result.is_committed()) return .{ .at = transition.visual_offset };
+    const cut = result.cut orelse return .unknown;
+    if (cut.phase == .paint and cut.first_row_off_frame > transition.target_layout.transcript_area.top) {
+        return .{ .at = transition.visual_offset };
     }
-    return switch (previous_state) {
+    const band_replay_started = !transition.document_append.isEmpty() and transition.document_append.clear == .rows and cut.phase != .before_document_append;
+    if (!cut.top_kept_by_frame or band_replay_started) return .unknown;
+    const top_before: u32, const accepted_before: u32 = switch (previous_state) {
         .recovering => |receipt| switch (receipt.screen_top) {
-            .at => |row| .{ .at = (row +| accepted_visual_offset) -| receipt.accepted_visual_offset },
-            .unknown => .unknown,
+            .at => |row| .{ row, receipt.accepted_visual_offset },
+            .unknown => return .unknown,
         },
-        .stable, .invalid => .{ .at = accepted_visual_offset },
+        .stable => |anchor| .{ anchor.visual_offset, anchor.visual_offset },
+        .invalid => return .unknown,
+    };
+    if (accepted_visual_offset < accepted_before +| commit.accepted.semantic_progress_rows) return .unknown;
+    // Every row the terminal scrolled is one its plan counts: a released
+    // shell row, which moves the area with the screen, a reflow row, or a
+    // semantic row. An unplanned scroll moved the screen past the plan.
+    const released_rows = result.scrollCommit(transition.scroll_plan).accepted_rows.preserved_release_rows;
+    if (@as(u32, cut.scrolled_rows) != @as(u32, released_rows) + commit.accepted.resize_reflow_rows + commit.accepted.semantic_rows) return .unknown;
+    // A rebase moves the progress with no scroll; only a top on the
+    // progress moves with it.
+    const rebased = accepted_visual_offset - accepted_before != commit.accepted.semantic_progress_rows;
+    if (rebased and top_before != accepted_before) return .unknown;
+    if (@import("builtin").optimize == .debug) {
+        if (firstRowNotWhole(cut, transition.target_layout.transcript_area)) |row| std.debug.assert(endpoint_row <= row);
+    }
+    return .{ .at = top_before + (accepted_visual_offset - accepted_before) };
+}
+
+/// The first row a cut frame did not leave whole: the document's row under
+/// the cursor, or the first row of the area the paint changed and left off
+/// the frame, one past the area when it left the area whole. A cut that
+/// wrote no row in part has none.
+fn firstRowNotWhole(cut: render_engine.terminal_diff.FrameCut, area: render_engine.frame_layout.FrameRect) ?u16 {
+    return switch (cut.phase) {
+        .document_append => cut.cursor_row,
+        .paint => if (cut.band_kept_by_paint)
+            null
+        else
+            @min(@max(cut.first_row_off_frame, area.top), area.bottom + 1),
+        .before_document_append, .document_clear, .after_document_append => null,
     };
 }
 
@@ -15476,15 +15692,13 @@ fn resolveRecoveryMaterializedEndpoint(
         // stands, and the receipt owes the rows the scroll did not move.
         .after_document_append => return if (result.document_append_applied()) planned else transition.materialized_without_append,
         // The area holds the frame's rows down to the first that differs
-        // from the frame; the rows below the area are the footer's. The
-        // paint goes down the screen, so a cut before it changed the area's
-        // top row left the area as the frame's movement did: the frame's own
-        // start stands, as after the scroll.
-        .paint => if (cut.first_row_off_frame < area.top or
-            (cut.first_row_off_frame == area.top and !cut.first_row_off_frame_painted))
+        // from the frame; the rows below the area are the footer's. A paint
+        // that changed no row of the band left it as the frame's movement
+        // did, so the frame's own start stands, as after the scroll.
+        .paint => if (cut.band_kept_by_paint)
             return if (result.document_append_applied()) planned else transition.materialized_without_append
         else
-            @min(cut.first_row_off_frame, area.bottom + 1),
+            firstRowNotWhole(cut, area).?,
     };
     if (cut_row < area.top) return transition.materialized_without_append;
     // The append's rows follow those it scrolled into scrollback, which a
@@ -15946,6 +16160,116 @@ test "transition commit snapshot derives accepted rows and stable state from fra
     try std.testing.expect(!deferred.stable);
 }
 
+/// The screen top `screenTopAfter` names after a recovery frame cut in the
+/// scroll after its document append, whose top row holds the row the
+/// scroll moved there. The recovery's top was `top_before` and its
+/// progress `accepted_before`; the frame scrolled `scrolled_rows`, the
+/// terminal took `committed_rows` of the planned scroll as `accepted`, and
+/// the progress is now `accepted_visual_offset`.
+fn screenTopAfterScrollCutForTest(
+    top_before: ScreenTop,
+    accepted_before: u32,
+    accepted_visual_offset: u32,
+    scrolled_rows: u16,
+    committed_rows: u16,
+    accepted: AcceptedTranscriptRows,
+) ScreenTop {
+    const transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_projection_deferred = false,
+        .recovery_tracks_semantic_progress = true,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+        .scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 3),
+        .document_append = .{},
+        .materialized_without_append = .{},
+        .resize_reflow_rows = 0,
+        .semantic_rows = 3,
+        .semantic_progress_rows = 3,
+        .target_flow = &.{},
+        .target_cache = .empty,
+        .folded_summary_indices = &.{},
+        .target_layout = .{
+            .terminal_rows = 8,
+            .terminal_cols = 40,
+            .transcript_area = .{ .top = 1, .bottom = 4 },
+        },
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 4,
+            .start_line = 0,
+            .partial_skip_rows = 0,
+            .line_count = 1,
+        },
+        .visual_offset = accepted_before + 3,
+        .history_visual_offset = accepted_before + 3,
+        .total_visual_rows = accepted_before + 7,
+        .cursor_row = 4,
+        .cursor_col = 1,
+        .replaceable_last_line = false,
+        .replaceable_start = 0,
+        .replaceable_row = 4,
+        .trace_transcript_frame = false,
+        .trace_visible_rows = 4,
+    };
+    var result = testFrameCommitResult(committed_rows, .terminal_partial_write);
+    result.cut = .{
+        .cursor_row = 4,
+        .phase = .after_document_append,
+        .first_row_off_frame = 1,
+        .band_kept_by_paint = true,
+        .scrolled_rows = scrolled_rows,
+        .top_kept_by_frame = true,
+    };
+    const previous_state: TranscriptCommitState = .{ .recovering = .{
+        .accepted_visual_offset = accepted_before,
+        .accepted_history_visual_offset = accepted_before,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 3,
+        .remaining_semantic_progress_rows = 3,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .projection_rebase_pending = false,
+        .tracks_semantic_progress = true,
+        .flow_owned = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
+        .screen_top = top_before,
+    } };
+    const commit: TranscriptTransitionCommit = .{
+        .accepted = accepted,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 3 - accepted.semantic_rows,
+        .remaining_semantic_progress_rows = 3 - accepted.semantic_progress_rows,
+        .remaining_unplanned_scroll_rows = 0,
+        .complete = false,
+        .stable = false,
+        .committed_measured_history_origin = null,
+    };
+    return screenTopAfter(previous_state, &transition, result, commit, accepted_visual_offset, 4);
+}
+
+test "a cut that scrolled a row its plan did not count leaves no row known at the area's top" {
+    const one_row: AcceptedTranscriptRows = .{ .resize_reflow_rows = 0, .semantic_rows = 1, .semantic_progress_rows = 1 };
+    // The terminal scrolled the one row the plan counted, so the top moved
+    // with the progress.
+    try std.testing.expectEqual(ScreenTop{ .at = 5 }, screenTopAfterScrollCutForTest(.{ .at = 4 }, 4, 5, 1, 1, one_row));
+    // A second row the plan did not count moved the screen past the
+    // progress: the top row is not the row the progress names.
+    try std.testing.expectEqual(ScreenTop.unknown, screenTopAfterScrollCutForTest(.{ .at = 4 }, 4, 5, 2, 1, one_row));
+}
+
+test "a rebase moves a screen top with the progress only when the top was on it" {
+    const no_rows: AcceptedTranscriptRows = .{ .resize_reflow_rows = 0, .semantic_rows = 0, .semantic_progress_rows = 0 };
+    // A rebase moved the progress from 4 to 6 with no scroll: a top on the
+    // progress names the same row in the rebased rows.
+    try std.testing.expectEqual(ScreenTop{ .at = 6 }, screenTopAfterScrollCutForTest(.{ .at = 4 }, 4, 6, 0, 0, no_rows));
+    // A top off the progress has no known place in the rebased rows.
+    try std.testing.expectEqual(ScreenTop.unknown, screenTopAfterScrollCutForTest(.{ .at = 3 }, 4, 6, 0, 0, no_rows));
+}
+
 test "resume recovery selects a safe materialized endpoint for every outcome" {
     var target_flow = [_]u8{ 'f', 'i', 'r', 's', 't', '\n', 's', 'e', 'c', 'o', 'n', 'd' };
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 1);
@@ -15972,6 +16296,7 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     };
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
         .history_catchup_pending = false,
@@ -16086,6 +16411,7 @@ test "a partial publication keeps its flow and debt and requests the next frame"
     defer runtime.deinit(alloc);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .history_behind_live_view = false,
         .normal_buffer_recovery_pending = false,
         .history_catchup_pending = false,
@@ -16159,6 +16485,9 @@ test "the first stable commit of an installed flow traces the rows it owes and c
     runtime.installed_flow_unwritten = true;
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -16251,6 +16580,9 @@ fn commitResumeHandoff(
 ) !void {
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -16633,6 +16965,7 @@ test "transition commit keeps unplanned physical scroll as recovery debt" {
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 2);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -17874,6 +18207,11 @@ test "a target between the on-screen history offset and the logical offset is no
     };
     const facts: TranscriptScrollFacts = .{
         .finality_hold = false,
+        .publication_hold = .none,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
+        .planned_rows = 0,
         .source_compatible = true,
         .geometry_rebase = false,
         .target_visual_offset = 28,
@@ -17932,6 +18270,7 @@ test "frame scroll commit consumption releases rows before transition advancemen
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 4, 3, 1);
     var transition = TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,

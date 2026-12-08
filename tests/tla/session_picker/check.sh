@@ -8,7 +8,11 @@
 # current.cfg is fx before: Enter opens, decodes, replays, finalizes, and
 # installs on the UI thread, which breaks UiNeverSlow. design-a.cfg runs the
 # replay on the worker too, where it reads app state the UI thread changes
-# (NoWorkerReadsAppState). Each mutant-*.cfg plants one bug in design-b:
+# (NoWorkerReadsAppState). In design-b a session that last worked in another
+# folder that still exists, and that no other fx has open, asks first: "n"
+# opens it here and moves it, "y" restarts fx in that folder or, while other
+# agents are busy, marks the question refused and keeps it, and Esc or an
+# arrow key drops the question. Each mutant-*.cfg plants one bug in design-b:
 #
 #   install-after-cancel    a finished open installs after Esc     NoHalfOpen
 #   second-enter            Enter while opening starts another     OneOpen
@@ -40,6 +44,15 @@
 #   refuse-after-teardown   the install's checks, such as the
 #                           model of a session that saved none,
 #                           refuse after the old session closed    OldKeptUntilInstall
+#   check-after-open        the read opens the session here, which
+#                           moves it, and asks about its folder
+#                           after                                  NoMoveBeforeAnswer
+#   restart-over-work       "y" restarts fx while another instance
+#                           is open or a turn runs                 NoRestartOverWork
+#   ask-keeps-lock          the read takes the session's lock and
+#                           keeps it while the question shows      AskHoldsNothing
+#   ask-while-held          the read skips the busy check and asks
+#                           about a session another fx holds       AskOnlyWhenFree
 #
 # current.cfg, design-a.cfg, and each mutant check only TypeOK and the rule
 # they must break, so the verdict does not depend on which TLC worker finds a
@@ -74,6 +87,10 @@ SessionOpen mutant-switch-keeps-picker temporal
 SessionOpen mutant-card-keeps-picker temporal
 SessionOpen mutant-footer-keeps-open OpenNeedsPicker
 SessionOpen mutant-refuse-after-teardown OldKeptUntilInstall
+SessionOpen mutant-check-after-open NoMoveBeforeAnswer
+SessionOpen mutant-restart-over-work NoRestartOverWork
+SessionOpen mutant-ask-keeps-lock AskHoldsNothing
+SessionOpen mutant-ask-while-held AskOnlyWhenFree
 SessionOpen simulate-ideal simulate $sim
 SessionOpen simulate-nonideal simulate $sim
 EOF2

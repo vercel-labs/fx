@@ -3,6 +3,7 @@ const command_router = @import("../core/slash_commands/command_router.zig");
 const command_specs = @import("../core/slash_commands/command_specs.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const experiments = @import("../core/config/experiments.zig");
+const doctor_areas = @import("../core/cli/doctor_areas.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -99,10 +100,30 @@ const usage_option_docs = [_]command_specs.OptionDoc{
 /// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
 /// reads this list, so help and parsing can't disagree.
 const doctor_option_docs = [_]command_specs.OptionDoc{
+    .{ .flag = "--all", .description = "Check every area" },
     json_option,
-    .{ .flag = "--fix", .description = "Remove old terminal and side folders whose session is gone" },
-    .{ .flag = "--deep", .description = "Read every saved file of each session checked, with no time limit; slower" },
+    .{ .flag = "--fix", .description = "Check sessions, and remove old terminal and side folders whose session is gone" },
+    .{ .flag = "--deep", .description = "Check sessions, reading every saved file of each one, with no time limit; slower" },
 };
+
+/// The areas `fx doctor` checks, from the table its parser reads.
+const doctor_area_docs = blk: {
+    const areas = std.enums.values(doctor_areas.Area);
+    var docs: [areas.len]command_specs.SubcommandDoc = undefined;
+    for (areas, &docs) |area, *doc| doc.* = .{ .usage = @tagName(area), .description = capitalized(area.summary()), .options = &doctor_option_docs };
+    const final = docs;
+    break :blk final;
+};
+
+/// `text` with its first letter in capitals, as help writes each description.
+fn capitalized(comptime text: []const u8) []const u8 {
+    comptime {
+        var out: [text.len]u8 = text[0..text.len].*;
+        out[0] = std.ascii.toUpper(out[0]);
+        const final = out;
+        return &final;
+    }
+}
 
 const upgrade_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--channel <stable|dev>", .description = "Select and remember the release channel" },
@@ -122,6 +143,7 @@ pub const theme_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the themes /theme offers, with why one does not load (default)", .options = &.{json_option}, .aliases = &.{"ls"} },
     .{ .usage = "show", .description = "Show the theme in use, where it comes from, and its light or dark mode", .options = &.{json_option} },
     .{ .usage = "check <name|path>", .description = "Check a theme's files: every value fx can't use, and every key it ignores", .options = &.{json_option} },
+    .{ .usage = "schema", .description = "Print the JSON Schema for a theme file, with every slot" },
 };
 
 const config_subcommands = [_]command_specs.SubcommandDoc{
@@ -229,7 +251,7 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
 
 /// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
-    .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_option_docs },
+    .{ .usage = "list", .description = "List configured servers; starts none", .options = &mcp_list_option_docs },
     .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_option_docs },
     .{
         .usage = "add NAME URL",
@@ -495,9 +517,14 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .doctor,
         .token = "doctor",
-        .usage = "doctor [--json] [--fix] [--deep]",
+        .usage = "doctor <area...|--all> [--json] [--fix] [--deep]",
         .summary = "Check that fx can work here, with a fix for each problem",
+        .subcommands = &doctor_area_docs,
         .options = &doctor_option_docs,
+        .details = &.{
+            "Doctor checks only the areas you name, so it waits only on what you asked about:",
+            "fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.",
+        },
     },
     .{
         .kind = .teams,
@@ -626,7 +653,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .theme,
         .token = "theme",
-        .usage = "theme [list|show|check <name|path>] [--json]",
+        .usage = "theme [list|show|check <name|path>|schema] [--json]",
         .summary = "List fx's color themes and show the one in use",
         .subcommands = &theme_subcommands,
         .options = &json_only_option_docs,
@@ -634,6 +661,7 @@ const top_level_specs_src = [_]TopLevelSpec{
             "Themes come from fx, from files in ~/.fx/themes, and from enabled mods. Choose one with /theme or fx config set theme <name>.",
             "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
             "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
+            "schema prints a JSON Schema for a theme file, with a line for each slot. A theme whose \"$schema\" names https://fx.sh/schemas/theme.json gets the same check in an editor.",
         },
     },
     command_specs.slack_install_spec,
@@ -672,7 +700,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
     } },
     .{ .entries = &.{
         .{ .kind = .status, .usage = "status" },
-        .{ .kind = .doctor, .usage = "doctor" },
+        .{ .kind = .doctor, .usage = "doctor <area...|--all>" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
         .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },

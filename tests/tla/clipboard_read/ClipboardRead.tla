@@ -69,8 +69,8 @@ PasteKeys == {"paste", "ctrlv"}
 Results == {"image", "no_image", "failed"}
 Agents == [slot: Slots, gen: 0..MaxGen]
 NoAgent == [slot |-> "none", gen |-> 0]
-Outs == {"none", "reading", "busy", "skipped", "inserted", "text", "no_image", "failed",
-         "timed_out", "dropped", "freed"}
+Outs == {"none", "reading", "busy", "skipped", "search", "inserted", "text", "no_image",
+         "failed", "timed_out", "dropped", "freed"}
 
 VARIABLES
     app,       \* "running", "stopping" (shutdown started), or "exited"
@@ -86,7 +86,7 @@ VARIABLES
     mainOpen,  \* the first instance, in slot "main", is open
     open,      \* slot "sub" holds an open agent
     gen,       \* the generation of the agent in slot "sub"
-    borrowed,  \* the model picker holds the composer
+    borrowed,  \* a menu or the model picker holds the composer as its search
     handoff,   \* a scrollback handoff is pending
     key,       \* a key the terminal delivered and the loop has not read: "none" or a Key
     pastes,    \* paste keys delivered, bounded by MaxPastes
@@ -143,14 +143,16 @@ ReadText ==
                    gen, borrowed, handoff, pastes, started, settled, wrong, misdropped, clobbered,
                    lost, swapped, textForPaste, waited>>
 
-\* Ctrl+V or /paste. While the model picker holds the composer, Ctrl+V is
-\* skipped before anything starts. Only /paste shows that its read started;
-\* a refused second read shows "busy" for either key.
+\* Ctrl+V or /paste. While a menu or the model picker holds the composer as
+\* its search, no image read starts: Ctrl+V pastes the clipboard text into
+\* the search with the host's bounded text read ("search"), and /paste is
+\* skipped. Only /paste shows that its read started; a refused second read
+\* shows "busy" for either key.
 Paste ==
     /\ Running /\ key \in PasteKeys
     /\ key' = "none"
     /\ IF borrowed
-          THEN /\ out' = "skipped"
+          THEN /\ out' = IF key = "ctrlv" THEN "search" ELSE "skipped"
                /\ UNCHANGED <<loop, job, alive, req, mode, gone, started>>
        ELSE IF job = "idle" \/ Variant = "no_guard"
           THEN /\ job' = "reading" /\ alive' = alive + 1 /\ req' = Current(screen)

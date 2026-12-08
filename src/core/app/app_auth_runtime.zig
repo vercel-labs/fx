@@ -10,6 +10,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const credentials = @import("../auth/credentials.zig");
+const submission_state = @import("../session/submission_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const login_flow = @import("../auth/login_flow.zig");
@@ -404,11 +405,39 @@ pub const PendingPromptCredentialReadiness = union(enum) {
     rejected,
 };
 
+/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds a credential from
+/// `source`. The worker gets that credential when the prompt is queued, and another agent's check can have chosen
+/// one for another provider since, so it must still serve the prompt's own `provider` (R4.8). A configured
+/// connection's credential does not say which connection it is for, so that check holds only on screen, and a
+/// tick off screen clears it.
+fn credentialCheckHolds(provider: model_provider.ProviderId, source: ?credentials.Source, view: submission_state.PromptView) bool {
+    if (provider == .configured) return view == .on_screen;
+    return model_provider.authorizesCredential(provider, source);
+}
+
+test "a waiting prompt's credential check holds only while the credential serves its provider" {
+    try std.testing.expect(credentialCheckHolds(.gateway, .fx_login, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .ai_gateway_api_key, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, null, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.codex, .chatgpt_subscription, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.codex, .ai_gateway_api_key, .on_screen));
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    try std.testing.expect(credentialCheckHolds(connection, .configured, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .configured, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .host_managed, .off_screen));
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         fn compactionOwnsCredentialFeedback(_: *const App, agent: *const AppAgent) bool {
             return if (comptime agents.hasAgentField(App, "submission")) agent.submission.compaction_pending else false;
+        }
+
+        /// `credentialCheckHolds` for `agent`'s waiting prompt and the credential `app.auth` holds now.
+        pub fn waitingPromptCredentialHolds(app: *App, agent: *AppAgent, view: submission_state.PromptView) bool {
+            return credentialCheckHolds(provider_runtime.providerOf(app, agent), app.auth.credentialSource(), view);
         }
 
         fn ensurePromptCredential(app: *App, agent: *AppAgent) !bool {
@@ -1601,7 +1630,7 @@ pub fn Runtime(comptime App: type) type {
                     rememberCredentialSource(app, .stored_key);
                     const body = try app.alloc.print(
                         "Saved the API key to {s} and made it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1634,7 +1663,7 @@ pub fn Runtime(comptime App: type) type {
                 .store_failed => {
                     const body = try app.alloc.print(
                         "Could not save the API key to {s}. Nothing was stored.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -1646,7 +1675,7 @@ pub fn Runtime(comptime App: type) type {
                 .reload_failed => {
                     const body = try app.alloc.print(
                         "Saved the API key to {s}, but could not make it active.",
-                        .{credentials.stored_key_backend_label},
+                        .{credentials.storedKeyBackendLabel()},
                     );
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
@@ -3129,14 +3158,23 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        /// What a prompt waits for while a switch the person started
+        /// prepares its sign-in: a provider switch or a team switch, read
+        /// from the preparation's own intent. Null with none.
+        fn preparationWait(app: *App) ?wait.Name {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationKind")) return null;
+            return switch (app.auth.providerPreparationKind() orelse return null) {
+                .provider => .switching_provider,
+                .team => .switching_team,
+            };
+        }
+
         pub fn collectPendingPromptCredential(
             app: *App,
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
             if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .{ .pending = .switching_provider };
-            }
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -3176,9 +3214,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
         ) !PendingPromptCredentialReadiness {
             if (startupCredentialPending(app)) return .{ .pending = .reading_keychain };
-            if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
-                if (app.auth.providerPreparationPending()) return .{ .pending = .switching_provider };
-            }
+            if (preparationWait(app)) |name| return .{ .pending = name };
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
@@ -3965,10 +4001,14 @@ const TestAuth = struct {
     inventory_refresh_fails: bool = false,
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
-    provider_preparation_pending: bool = false,
+    provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
 
     pub fn providerPreparationPending(self: *const TestAuth) bool {
-        return self.provider_preparation_pending;
+        return self.provider_preparation != null;
+    }
+
+    pub fn providerPreparationKind(self: *const TestAuth) ?auth_runtime.ProviderPreparationKind {
+        return self.provider_preparation;
     }
 
     fn takeRemoteRevocation(self: *TestAuth) ?auth_runtime.RemoteRevocationOutcome {
@@ -5643,17 +5683,23 @@ const StartupCredentialApp = struct {
     }
 };
 
-test "a prompt waits while a provider switch the person started prepares its sign-in" {
-    var app: TestApp = .{};
-    defer app.deinit();
-    app.auth.active_source = null;
-    app.auth.provider_preparation_pending = true;
+test "a prompt waits while a provider or team switch the person started prepares its sign-in, and says which" {
+    const cases = [_]struct { kind: auth_runtime.ProviderPreparationKind, name: wait.Name }{
+        .{ .kind = .provider, .name = .switching_provider },
+        .{ .kind = .team, .name = .switching_team },
+    };
+    for (cases) |case| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.active_source = null;
+        app.auth.provider_preparation = case.kind;
 
-    const switching: PendingPromptCredentialReadiness = .{ .pending = .switching_provider };
-    try std.testing.expectEqual(switching, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
-    try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
-    try std.testing.expect(!app.auth.picker_opened);
-    try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+        const switching: PendingPromptCredentialReadiness = .{ .pending = case.name };
+        try std.testing.expectEqual(switching, try Runtime(TestApp).collectPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expectEqual(switching, try Runtime(TestApp).retryPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expect(!app.auth.picker_opened);
+        try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+    }
 }
 
 test "prompts wait while the launch credential is still loading" {

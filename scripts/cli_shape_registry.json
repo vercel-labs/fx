@@ -331,6 +331,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_MCP_OWNER_BUILD": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_OAUTH_ISSUER_URL": {
       "job": "test",
       "stability": "internal"
@@ -599,7 +603,8 @@
     "FX_PARENT_SESSION_ID": "Set for each program and hook of an fx that another fx's command started, to that fx's chat; fx never reads it",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
     "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
-    "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var"
+    "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var",
+    "FX_TEST_MCP_OAUTH_CREDENTIALS_V1": "Keychain service name used by MCP keychain tests, not an env var"
   },
   "external_env": [
     "AI_AGENT",

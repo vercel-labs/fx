@@ -358,10 +358,7 @@ pub fn Bindings(comptime App: type) type {
                     app.agentStreamProvider(agent)
                 else
                     agent_stream_provider.unavailable_provider,
-                .cooperative_transport_pulse = if (comptime @hasDecl(App, "cooperativeTransportPulse")) .{
-                    .ctx = @ptrCast(agent),
-                    .run = cooperativeTransportPulse,
-                } else null,
+                .cooperative_transport_pulse = cooperativePulse(agent),
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
                 .context_registry = if (comptime @hasDecl(App, "contextRegistry")) app.contextRegistry() else null,
                 .context_enabled = if (comptime @hasField(App, "context_enabled")) app.context_enabled else false,
@@ -861,6 +858,22 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             try app.cooperativeTransportPulse(agent);
+        }
+
+        /// The app's pulse for `agent`, which a cooperative host runs while
+        /// `agent`'s turn waits: on its transport, and on its worker.
+        fn cooperativePulse(agent: *AppAgent) ?agent_stream_provider.CooperativePulse {
+            if (comptime !@hasDecl(App, "cooperativeTransportPulse")) return null;
+            return .{ .ctx = @ptrCast(agent), .run = cooperativeTransportPulse };
+        }
+
+        /// Gives `agent`'s worker the app's pulse on a cooperative host, so
+        /// every wait on it runs the app's loop (`WorkerRuntime.waitForChange`).
+        /// The app calls it once, when the agent comes to exist at its final
+        /// address.
+        pub fn installCooperativePulse(agent: *AppAgent) void {
+            if (comptime !runtime_profile.allows(App, .cooperative_agent)) return;
+            agent.worker.installCooperativePulse(cooperativePulse(agent));
         }
 
         fn agentFinalizeTurn(ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
@@ -1414,7 +1427,8 @@ pub fn Bindings(comptime App: type) type {
                 .assistant_started => try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .attempt_start,
                 }),
-                .assistant_source => {},
+                // The notice before it shows as a block of its own.
+                .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.
                 .assistant_restarted => |text| try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{

@@ -444,18 +444,12 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
     if (!view.active or view.include_skip) return null;
 
     if (view.stage == .api_key and view.api_key_inline) {
-        const key_variants = if (view.api_key_target == .google) blk: {
-            const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, "macOS Keychain"))
-                "enter saves     esc cancels     macOS Keychain"
-            else
-                "enter saves     esc cancels     profile file";
-            break :blk [_][]const u8{
-                full_hint,
-                "enter saves  esc cancels",
-                "enter  esc",
-            };
-        } else [_][]const u8{
-            "enter saves     esc cancels     " ++ credentials.stored_key_backend_label,
+        const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, credentials.keychain_backend_label))
+            "enter saves     esc cancels     macOS Keychain"
+        else
+            "enter saves     esc cancels     profile file";
+        const key_variants = [_][]const u8{
+            full_hint,
             "enter saves  esc cancels",
             "enter  esc",
         };
@@ -840,19 +834,28 @@ fn widestFittingHint(variants: []const []const u8, width: u16) []const u8 {
     return variants[variants.len - 1];
 }
 
+/// `models_open`: the model list under the Model row is open, and Tab
+/// changes its provider tab.
 pub fn composeSettingsMenuHintRow(
     alloc: Allocator,
     width: u16,
     ctrl_c_pending: bool,
+    models_open: bool,
 ) !std.ArrayList(u8) {
-    const variants = [_][]const u8{
+    const variants: []const []const u8 = if (models_open) &.{
+        "↑↓ navigate     tab provider     ←→ change     esc close",
+        "↑↓ navigate  tab provider  ←→ change  esc close",
+        "↑↓ move  tab provider  ←→ change  esc",
+        "tab provider  ←→ change  esc",
+        "tab ←→ esc",
+    } else &.{
         "↑↓ navigate     tab category     ←→ change     esc close",
         "↑↓ navigate  tab category  ←→ change  esc close",
         "↑↓ move  tab category  ←→ change  esc",
         "tab category  ←→ change  esc",
         "tab ←→ esc",
     };
-    return composeVariantHintRow(alloc, width, ctrl_c_pending, &variants);
+    return composeVariantHintRow(alloc, width, ctrl_c_pending, variants);
 }
 
 pub fn composeCompactCommandMenuHintRow(

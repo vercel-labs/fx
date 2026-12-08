@@ -652,6 +652,11 @@ ContextAnswersOnlyValid ==
           /\ \E r \in registered : r.token = act'.token
           /\ act'.version = 1]_vars
 
+\* L28: a command's end revokes its token at once: after OwnerRemoved, the
+\* owner holds no registration, so a request with its token is refused.
+CommandEndRevokes ==
+    [][(act'.name = "OwnerRemoved" /\ act'.owner # "main") => ~\E r \in registered' : r.owner = act'.owner]_vars
+
 \* L29: only an answered status sets a status, and it sets its owner's. An
 \* answered hello or info, and every act but a status, a command's end, a
 \* stop, and a crash, leaves every status as it is.

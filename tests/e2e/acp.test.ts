@@ -1394,6 +1394,45 @@ test("configured provider ACP loads a session that saved no model on its own pro
   } finally { fixture.close(); }
 }, 60000);
 
+test("configured provider ACP loads a session that saved no model on the same server once the settings name a model after its refusal", async () => {
+  const fixture = createConfiguredProviderFixture();
+  fixture.settings.provider = "remote";
+  delete (fixture.settings.models as Record<string, string>).remote;
+  fixture.save();
+  try {
+    const made = await runFx(["ask", "--auto", "first"], { cwd: fixture.workspace, env: { ...fixture.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 });
+    expect(made.code).toBe(0);
+    const [sessionId] = savedSessionIds(fixture.home);
+    const chats = () => fixture.requests.filter((request) => request.path === "/v1/chat/completions");
+    // The default moves to local, which names a model, so the server starts.
+    fixture.settings.provider = "local";
+    fixture.save();
+    const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const sent = chats().length;
+      const refused = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+      expect(refused.error?.code).toBe(-32600);
+      expect(refused.error?.message).toContain("no model is selected for this connection");
+      expect(chats().length).toBe(sent);
+      // As the refusal says: save a model for remote, then load again.
+      (fixture.settings.models as Record<string, string>).remote = "remote-model";
+      fixture.save();
+      const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (loaded.error) throw new Error(JSON.stringify(loaded));
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "second" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      const turn = chats().slice(sent);
+      expect(turn.length).toBeGreaterThan(0);
+      for (const request of turn) {
+        expect({ model: request.body?.model, authorization: request.authorization }).toEqual({ model: "remote-model", authorization: "Bearer own-provider-token" });
+      }
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+  } finally { fixture.close(); }
+}, 60000);
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
@@ -2994,6 +3033,128 @@ describe("acp: model-independent", () => {
           expect([method, late.gateway.modelRequests.length - modelRequestsBefore]).toEqual([method, 1]);
           expect([method, client.stderr]).toEqual([method, ""]);
         } finally {
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  for (const way of ["session/cancel", "$/cancel_request", "EOF"] as const) {
+    test(
+      `ACP starts no turn for a first session/prompt whose catalog wait ends by ${way} behind queued lines, and sends no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_NEVER_STARTED");
+        const root = createIsolatedRoot("fx-acp-prompt-wait-ended-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          // The end of the wait comes behind lines the reader handles only
+          // after it, so a turn started at the end of the wait would reach
+          // the model before the reader read the cancel.
+          const pad = "[" + Array(5000).fill("1").join(",") + "]";
+          for (let line = 0; line < 180; line++) client.send({ jsonrpc: "2.0", method: "fx/test_padding", params: { pad } });
+          if (way === "session/cancel") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          if (way === "$/cancel_request") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
+          if (way === "EOF") client.endStdin();
+          await waitForCondition("the wait to end", () => trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled"));
+          // The catalog lands while the reader still reads the queued lines.
+          late.held = false;
+          late.release();
+          const answered = await readResponse(client, 3, 8_000);
+          expect([way, answered.error, answered.result?.stopReason]).toEqual([way, undefined, "cancelled"]);
+          if (way === "EOF") {
+            expect([way, await client.waitForExit(8_000)]).toEqual([way, 0]);
+            // fx ended with no turn left open.
+            expect([way, trace().includes("cause=end_of_input")]).toEqual([way, false]);
+          } else {
+            // The session works on; the catalog's update still comes.
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+          }
+          expect([way, late.gateway.requests.length]).toEqual([way, 0]);
+          expect([way, client.stderr]).toEqual([way, ""]);
+        } finally {
+          late.release();
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      `ACP starts no turn for a first session/prompt whose catalog lands right after its ${way}, and sends no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_NEVER_STARTED");
+        const root = createIsolatedRoot("fx-acp-prompt-cancel-at-release-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          // The catalog lands in the same tick, so the load often ends
+          // before the wait reads the cancel flag again.
+          if (way === "session/cancel") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          if (way === "$/cancel_request") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
+          if (way === "EOF") client.endStdin();
+          late.held = false;
+          late.release();
+          const exitCode = way === "EOF" ? await client.waitForExit(8_000) : undefined;
+          const answered = way === "EOF"
+            ? client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 3)
+            : await readResponse(client, 3, 8_000);
+          const seen = trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled");
+          if (seen) {
+            // The watch read the cancel or EOF during the wait, so the turn
+            // must not start, though the catalog landed.
+            expect([way, answered?.error, answered?.result?.stopReason]).toEqual([way, undefined, "cancelled"]);
+            expect([way, trace().includes("event=prompt_cancelled_before_turn")]).toEqual([way, true]);
+            expect([way, late.gateway.requests.length]).toEqual([way, 0]);
+            if (way === "EOF") expect([way, exitCode, trace().includes("cause=end_of_input")]).toEqual([way, 0, false]);
+          } else if (way === "EOF") {
+            // The load ended first and the turn started; EOF then closes fx
+            // with the turn left open, as for any running turn (D108).
+            expect([way, exitCode, trace().includes("cause=end_of_input")]).toEqual([way, 0, true]);
+          } else {
+            // The load ended first and the turn started; the reader then
+            // reads the cancel, which ends the turn.
+            expect([way, answered?.result?.stopReason]).toEqual([way, "cancelled"]);
+          }
+          if (way !== "EOF") {
+            // The catalog was taken, so its update comes, once.
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+            expect([way, configOptionUpdates(client).length]).toEqual([way, 1]);
+          }
+          expect([way, client.stderr]).toEqual([way, ""]);
+        } finally {
+          late.release();
           await client?.close();
           client = undefined;
           late.gateway.stop();
@@ -8160,6 +8321,8 @@ describe("acp: model-independent", () => {
         expect(toolCall("select_http")?._meta.fx.toolCall).toEqual({ internal: true });
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
+        // An open names the tool by its server and name, never its alias.
+        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({

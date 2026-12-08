@@ -25,6 +25,14 @@ pub const SelectionEdge = enum {
     end,
 };
 
+/// Why the picker list the text would show is hidden (`picker_state`).
+pub const ListHideReason = enum { escape, history_recall };
+
+const HiddenList = struct {
+    text_revision: u64,
+    reason: ListHideReason,
+};
+
 /// Owns the composer text allocation and its layout-independent edit state.
 /// Call `deinit` with the allocator used by fallible edit methods.
 pub const State = struct {
@@ -32,13 +40,33 @@ pub const State = struct {
     cursor: usize = 0,
     selection_anchor: ?usize = null,
     /// Counts the changes to `input`: every function here that changes the
-    /// text adds one, and nothing else writes it. A picker list that Esc hid
-    /// shows again once the revision moves on (`picker_state`).
+    /// text adds one, and nothing else writes it.
     text_revision: u64 = 0,
+    /// The picker list hidden for this text until its next edit. It is kept
+    /// with the revision it was read at, so a draft that moves to another
+    /// agent or behind a menu's search box takes it along, and no other
+    /// text's revision is ever read against it.
+    hidden_list: ?HiddenList = null,
 
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.input.deinit(alloc);
         self.* = .{ .text_revision = self.text_revision +% 1 };
+    }
+
+    /// Hides the picker list this text shows until the text changes.
+    pub fn hideListUntilEdit(self: *State, reason: ListHideReason) void {
+        self.hidden_list = .{ .text_revision = self.text_revision, .reason = reason };
+    }
+
+    /// Why no picker list shows for this text, or null when one may.
+    pub fn hiddenListReason(self: *const State) ?ListHideReason {
+        const hidden = self.hidden_list orelse return null;
+        if (hidden.text_revision != self.text_revision) return null;
+        return hidden.reason;
+    }
+
+    pub fn showHiddenList(self: *State) void {
+        self.hidden_list = null;
     }
 
     pub fn setText(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {

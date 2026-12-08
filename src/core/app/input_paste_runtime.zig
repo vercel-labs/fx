@@ -915,10 +915,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
             const input = app.input_runtime.edit_state.input.items;
             // The paste can end the `$` mention a menu follows, as `. $beta`
             // after `$alpha` does, so the menu follows the text first.
-            app.skills.syncMentionMenu(app.alloc, input);
+            app.skills.syncMentionMenu(input, app.input_runtime.edit_state.cursor);
             // A `$` mention can keep the menu open with nothing drawn; a
             // pasted `$name` takes its place, as a typed one does.
-            if (app.skills.menuVisible()) return;
+            if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return;
 
             var index = @min(start, input.len);
             const limit = @min(end, input.len);
@@ -944,7 +944,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 // A finished mention, such as `$alpha.`, opens no menu, so
                 // the scan goes on to the next `$`.
                 if (!skill_runtime.mentionMenuOpen(app.skills.items, query)) continue;
-                app.skills.openMenuWithQuery(.paste, .{ .start = index, .end = query_end }, query);
+                app.skills.openMenuAt(.paste, .{ .start = index, .end = query_end }, app.input_runtime.edit_state.input.items);
                 return;
             }
         }
