@@ -728,6 +728,11 @@ const App = struct {
     /// This launch's flags as argv words, for the restart in a session's
     /// folder (`LaunchModifiers.relaunch_args`, D112). Owned.
     launch_args: [][]u8 = &.{},
+    /// The permission mode this launch named (`--permission-mode` and its
+    /// shortcuts), which wins over a profile's own mode, as `--model` wins
+    /// over a profile's model. The folder restart names the mode in use, so
+    /// a mode the person narrowed stays narrowed (D112).
+    launch_permission_override: ?PermissionMode = null,
     input_runtime: InputRuntime = .{},
     terminal_input_runtime: TerminalInputRuntime = .{},
     /// The clipboard image read for /paste and Ctrl+V, off the input loop.
@@ -955,6 +960,7 @@ const App = struct {
             },
         );
         errdefer app.deinit();
+        app.launch_permission_override = launch.modifiers.permission_override;
         if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(&app);
         // The first instance is launched; startup opens the rest once the
         // app has its final address.
