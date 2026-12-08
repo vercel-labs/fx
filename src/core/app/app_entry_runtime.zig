@@ -265,6 +265,18 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, recordingStartMessage(err));
             return .{ .exit = 1 };
         },
+        error.ControlKeyUnreadable, error.ControlKeyInvalid => {
+            writeStderr(deps, "fx: --control-key-fd must give 64 hex digits and then end; fx reads it once at startup\n");
+            return .{ .exit = 2 };
+        },
+        error.ControlProtectFailed => {
+            writeStderr(deps, "fx: --control-dir could not stop other processes from reading fx's memory, so control is not started\n");
+            return .{ .exit = 1 };
+        },
+        error.ControlDirUnsafe => {
+            writeStderr(deps, "fx: --control-dir needs a folder path other than /\n");
+            return .{ .exit = 2 };
+        },
         error.NoRememberedSession => {
             writeStderr(deps, "fx: no remembered session for this workspace; choose one with fx -r or fx --resume <id>\n");
             return .{ .exit = 1 };
