@@ -7779,6 +7779,24 @@ test "a hidden instance's prompt that the off-screen pass moved on is counted on
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
 }
 
+/// Accepted-input hooks for a test worker: each prompt the worker takes is kept in the session log, as a real
+/// session's hooks do, so it counts as a queued prompt the person sent.
+const TestAcceptedInput = struct {
+    next_id: u64 = 100,
+
+    fn hooks(self: *TestAcceptedInput) worker_runtime.AcceptedInputHooks {
+        return .{ .ctx = self, .record_accepted = recordAccepted, .record_withdrawn = recordWithdrawn };
+    }
+
+    fn recordAccepted(ctx: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        const self: *TestAcceptedInput = @ptrCast(@alignCast(ctx));
+        self.next_id += 1;
+        return self.next_id;
+    }
+
+    fn recordWithdrawn(_: *anyopaque, _: u64) void {}
+};
+
 test "a close does not count the prompts the off-screen pass already queued as not started" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -7793,6 +7811,8 @@ test "a close does not count the prompts the off-screen pass already queued as n
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
     app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const second = try addTestInstanceAgent(&app, "second");
+    var accepted: TestAcceptedInput = .{};
+    second.agent.worker.setAcceptedInputHooks(accepted.hooks());
     try giveTestAdmittedPrompt(alloc, &second.agent, 1);
     try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
 
@@ -7803,8 +7823,12 @@ test "a close does not count the prompts the off-screen pass already queued as n
 
     try App.AgentsAppRuntime.closeInstance(&app, second);
 
-    // The worker had both prompts, so neither is one that had not started.
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    // The worker had both prompts, so neither is one that had not started, and the close says it had them queued.
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -7823,6 +7847,8 @@ test "/new does not count the prompts the off-screen pass already queued for a s
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
     app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const subagent = try addTestChildAgent(&app, "alpha");
+    var accepted: TestAcceptedInput = .{};
+    subagent.agent.worker.setAcceptedInputHooks(accepted.hooks());
     try giveTestAdmittedPrompt(alloc, &subagent.agent, 1);
     try subagent.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
 
@@ -7832,8 +7858,12 @@ test "/new does not count the prompts the off-screen pass already queued for a s
 
     try app.newSession(app.screenAgent());
 
-    // The subagent's worker had both prompts, so neither is one that had not started.
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, app.shell.notebook.transcript.items, "had not started"));
+    // The subagent's worker had both prompts, so neither is one that had not started, and the new session says
+    // they were queued, as the subagent's.
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
