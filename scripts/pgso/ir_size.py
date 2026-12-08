@@ -15,6 +15,7 @@
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -134,6 +135,12 @@ per line in the --functions file. Linux uses it before profile use on the cold
 startup functions whose profile records were removed, so they compile for size
 at -Os without minsize codegen or cold-memops rewriting. It fails when no
 listed function is defined.
+
+cold-arm64-scheduling updates `target-features` on defined `minsize` functions
+to set `-use-postra-scheduler` and `+disable-latency-sched-heuristic`. On Linux
+arm64 (`generic` CPU), the post-RA scheduler reorders instructions inside cold
+blocks before the machine outliner runs, breaking outlineable sequences; hot
+`-O2` and exempted `optsize` functions lack `minsize` and stay untouched.
 
 Every command prints a JSON summary on stdout and exits nonzero when the
 input cannot be read. outline-helpers also fails when no allocator free helper
@@ -300,6 +307,9 @@ class Llvm:
         self.EnumAttrKind = f("LLVMGetEnumAttributeKindForName", C.c_uint, C.c_char_p, C.c_size_t)
         self.CreateEnumAttr = f("LLVMCreateEnumAttribute", P, P, C.c_uint, C.c_ulonglong)
         self.CreateStringAttr = f("LLVMCreateStringAttribute", P, P, C.c_char_p, C.c_uint, C.c_char_p, C.c_uint)
+        self.GetStringAttrAt = f("LLVMGetStringAttributeAtIndex", P, P, C.c_uint, C.c_char_p, C.c_uint)
+        self.GetStringAttrValue = f("LLVMGetStringAttributeValue", C.c_void_p, P, C.POINTER(C.c_uint))
+        self.RemoveStringAttrAt = f("LLVMRemoveStringAttributeAtIndex", None, P, C.c_uint, C.c_char_p, C.c_uint)
         self.AddAttr = f("LLVMAddAttributeAtIndex", None, P, C.c_uint, P)
         self.AddCallSiteAttr = f("LLVMAddCallSiteAttribute", None, P, C.c_uint, P)
         self.GetEnumAttrAt = f("LLVMGetEnumAttributeAtIndex", P, P, C.c_uint, C.c_uint)
@@ -2248,7 +2258,7 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return {"pass": "minsize-functions", "defined_functions": len(defined), "minsize_functions": len(small)}
 
 
-def _function_names(functions: pathlib.Path) -> set[str]:
+def _function_names(functions: pathlib.Path, *, flag: str = "--functions") -> set[str]:
     """The function names listed in `functions`, one to a line. A file that is
     not UTF-8, or that cannot be read, is a PassError that names the list,
     which main reports on one escaped line, not a traceback."""
@@ -2257,7 +2267,7 @@ def _function_names(functions: pathlib.Path) -> set[str]:
     except UnicodeDecodeError as error:
         raise PassError(f"{functions} is not UTF-8: {error}") from error
     except OSError as error:
-        raise PassError(f"could not read --functions list: {functions}: {error.strerror or error}") from error
+        raise PassError(f"could not read {flag} list: {functions}: {error.strerror or error}") from error
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
@@ -2305,6 +2315,103 @@ def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> di
         fn = llvm.NextFunction(fn)
     llvm.save(mod, output)
     return {"pass": "name-functions", "named_functions": named}
+
+
+COLD_ARM64_SCHED_FEATURES = (
+    "-use-postra-scheduler",
+    "+disable-latency-sched-heuristic",
+)
+
+
+def _update_target_features(existing: str, overrides: tuple[str, ...]) -> str:
+    """Apply +/- feature overrides to a comma-separated LLVM target-features string
+    without creating conflicting or duplicate entries."""
+    tokens = [token for token in existing.split(",") if token]
+    for override in overrides:
+        feature = override[1:]
+        replaced = False
+        updated: list[str] = []
+        for token in tokens:
+            if len(token) > 1 and token[0] in ("+", "-") and token[1:] == feature:
+                if not replaced:
+                    updated.append(override)
+                    replaced = True
+            else:
+                updated.append(token)
+        if not replaced:
+            updated.append(override)
+        tokens = updated
+    return ",".join(tokens)
+
+
+def cold_arm64_scheduling(
+    llvm: Llvm,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    exclude_functions: pathlib.Path | None = None,
+) -> dict:
+    """Disable post-RA and latency-driven scheduling on Linux arm64 `minsize`
+    functions so instruction sequences stay canonical for the machine outliner.
+
+    Hot `-O2` and exempted startup `optsize` functions lack `minsize` and keep
+    their original `target-features` unchanged. Any `minsize` function listed
+    in `exclude_functions` (this build's `startup-order.txt`) is also skipped
+    so no instruction on any startup path changes.
+    """
+    excluded = (
+        _function_names(exclude_functions, flag="--exclude-functions")
+        if exclude_functions is not None
+        else set()
+    )
+    ctx, mod = llvm.load(source)
+    minsize_kind = llvm.kind("minsize")
+    key = b"target-features"
+    minsize_functions = 0
+    updated_functions = 0
+    unchanged_minsize = 0
+    skipped_non_minsize = 0
+    skipped_excluded = 0
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn):
+            if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind):
+                skipped_non_minsize += 1
+            else:
+                minsize_functions += 1
+                if excluded and llvm.name(fn) in excluded:
+                    skipped_excluded += 1
+                else:
+                    attr = llvm.GetStringAttrAt(fn, FUNCTION_INDEX, key, len(key))
+                    existing = ""
+                    if attr:
+                        length = C.c_uint(0)
+                        ptr = llvm.GetStringAttrValue(attr, C.byref(length))
+                        if ptr and length.value:
+                            existing = C.string_at(ptr, length.value).decode("utf-8")
+                    updated = _update_target_features(existing, COLD_ARM64_SCHED_FEATURES)
+                    if updated == existing:
+                        unchanged_minsize += 1
+                    else:
+                        if attr:
+                            llvm.RemoveStringAttrAt(fn, FUNCTION_INDEX, key, len(key))
+                        raw = updated.encode("utf-8")
+                        llvm.AddAttr(
+                            fn,
+                            FUNCTION_INDEX,
+                            llvm.CreateStringAttr(ctx, key, len(key), raw, len(raw)),
+                        )
+                        updated_functions += 1
+        fn = llvm.NextFunction(fn)
+    llvm.save(mod, output)
+    return {
+        "pass": "cold-arm64-scheduling",
+        "minsize_functions": minsize_functions,
+        "updated_functions": updated_functions,
+        "unchanged_minsize": unchanged_minsize,
+        "skipped_non_minsize": skipped_non_minsize,
+        "skipped_excluded": skipped_excluded,
+    }
 
 
 def cold_memops(
@@ -2666,17 +2773,21 @@ def main(argv: list[str] | None = None) -> int:
             "name-functions",
             "tail-merge-strings",
             "cold-memops",
+            "cold-arm64-scheduling",
         ),
     )
     parser.add_argument("source", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path, nargs="?")
     parser.add_argument("--functions", type=pathlib.Path)
+    parser.add_argument("--exclude-functions", type=pathlib.Path)
     parser.add_argument("--min-bytes", type=int)
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
     if (args.functions is None) == (args.command in ("no-outline", "opt-size")):
         parser.error("--functions goes with no-outline and opt-size, and only with them")
+    if args.exclude_functions is not None and args.command != "cold-arm64-scheduling":
+        parser.error("--exclude-functions goes only with cold-arm64-scheduling")
     if args.min_bytes is not None and args.command != "cold-memops":
         parser.error("--min-bytes goes only with cold-memops")
     try:
@@ -2692,6 +2803,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "cold-memops":
             min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
             summary = cold_memops(llvm, args.source, args.output, min_bytes=min_bytes)
+        elif args.command == "cold-arm64-scheduling":
+            summary = cold_arm64_scheduling(
+                llvm,
+                args.source,
+                args.output,
+                exclude_functions=args.exclude_functions,
+            )
         else:
             run = {
                 "outline-helpers": outline_helpers,
