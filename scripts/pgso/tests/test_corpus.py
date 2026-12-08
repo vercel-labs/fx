@@ -1745,11 +1745,36 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
     @staticmethod
     def alive(pid: int) -> bool:
+        """Whether `pid` still runs. A zombie does not: under a subreaper,
+        such as a container's init or a tool that runs this test, a stopped
+        tmux server stays a zombie until the test command ends, and
+        os.kill(pid, 0) still succeeds for it (the deep review of #4971)."""
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
-        return True
+        return PgsoTmuxCleanupTests.process_state(pid) not in (None, "Z")
+
+    @staticmethod
+    def is_zombie(pid: int) -> bool:
+        """Whether `pid` has exited and waits to be reaped."""
+        return PgsoTmuxCleanupTests.process_state(pid) == "Z"
+
+    @staticmethod
+    def process_state(pid: int) -> str | None:
+        """The state letter of `pid`, from /proc/<pid>/stat on Linux or from
+        `ps` where there is no /proc, or None when the process is gone. It
+        can be reaped between os.kill(pid, 0) and this read, so a missing
+        record means gone, never running."""
+        if pathlib.Path("/proc/self/stat").exists():
+            try:
+                record = pathlib.Path(f"/proc/{pid}/stat").read_text()
+            except (FileNotFoundError, ProcessLookupError):
+                return None
+            # The state follows the last ")", since the name can hold one.
+            return record.rsplit(")", 1)[1].split()[0]
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        return state.stdout.strip()[:1] or None
 
     def stop_own_server(self, socket_path: pathlib.Path, pid: int) -> None:
         """Stops this test's own server if the cleanup left it, by its own
@@ -1760,16 +1785,73 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
         if not self.alive(pid):
             return
+        # Only this test's own folders: for a socket directly in tmux_dir,
+        # the parent's parent is /tmp itself (the deep review of #4971).
+        tmux_dir = next(folder for folder in socket_path.parents if folder.name.startswith("fxp-tmux-"))
         for folder in (socket_path.parent.parent, socket_path.parent):
-            if folder.exists():
+            if (folder == tmux_dir or tmux_dir in folder.parents) and folder.exists():
                 folder.chmod(0o700)
         if not socket_path.exists():
             socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.kill(pid, signal.SIGUSR1)
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                return  # it ended on its own after the check above
             deadline = time.monotonic() + 3
             while not socket_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.own_tmux(socket_path, "kill-server")
+
+    def test_an_exited_process_that_is_not_reaped_is_not_alive(self) -> None:
+        # The deep review of #4971: alive() took a zombie for a running
+        # server, so the cleanup test failed under a Linux subreaper.
+        import time
+
+        child = subprocess.Popen(["true"])
+        try:
+            deadline = time.monotonic() + 10
+            while not self.is_zombie(child.pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(self.is_zombie(child.pid), "the child did not become a zombie")
+            self.assertFalse(self.alive(child.pid))
+        finally:
+            child.wait()
+        self.assertTrue(self.alive(os.getpid()))
+
+    def test_a_process_reaped_after_the_signal_check_is_not_alive(self) -> None:
+        # The ship gate of #5000: the process can be reaped between
+        # os.kill(pid, 0) and the state read. Then the state cannot be read,
+        # and the process is gone, not running.
+        child = subprocess.Popen(["true"])
+        child.wait()
+        with mock.patch.object(os, "kill"):
+            self.assertIsNone(self.process_state(child.pid))
+            self.assertFalse(self.alive(child.pid))
+        self.assertNotIn(self.process_state(os.getpid()), (None, "Z"))
+        self.assertTrue(self.alive(os.getpid()))
+
+    def test_stopping_an_own_server_never_changes_a_folder_outside_the_tmux_folder(self) -> None:
+        # The deep review of #4971: for a socket directly in tmux_dir, the
+        # helper changed the mode of the parent's parent, which is /tmp.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        socket_path = tmux_dir / "server"
+        socket_path.write_text("", encoding="utf-8")
+        changed: list[pathlib.Path] = []
+        real_chmod = pathlib.Path.chmod
+
+        def chmod(path, mode, *args, **kwargs):
+            changed.append(pathlib.Path(path))
+            if pathlib.Path(path) == tmux_dir:
+                return real_chmod(path, mode, *args, **kwargs)
+            return None
+
+        with mock.patch.object(pathlib.Path, "chmod", chmod), mock.patch.object(self, "own_tmux"):
+            self.stop_own_server(socket_path, os.getpid())
+        self.assertNotIn(tmux_dir.parent, changed)
+        self.assertEqual([tmux_dir], changed)
 
     @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
     def test_the_cleanup_stops_servers_under_locked_and_other_folders(self) -> None:
