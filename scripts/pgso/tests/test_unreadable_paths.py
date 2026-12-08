@@ -94,11 +94,18 @@ class UnreadablePathTests(unittest.TestCase):
     def test_an_output_directory_that_cannot_be_listed(self) -> None:
         output = self.root / "out"
         output.mkdir()
-        for method in ("exists", "is_dir", "iterdir"):
+        for method in ("stat", "is_dir", "iterdir"):
             with self.subTest(method=method), denied(method, output), self.assertRaises(PgsoError) as caught:
                 pgso_main.ensure_fresh_output(output)
             self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
             self.assert_named_error(caught.exception, output)
+        # The deep review of #4879: on Python 3.14 exists() is False for a new
+        # output path in a folder without search permission, so it passed.
+        fresh = self.root / "locked" / "out"
+        with unsearchable_on_3_14(fresh), self.assertRaises(PgsoError) as caught:
+            pgso_main.ensure_fresh_output(fresh)
+        self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
+        self.assertEqual(self.root / "missing-out", pgso_main.ensure_fresh_output(self.root / "missing-out"))
 
     def test_a_report_manifest_that_cannot_be_checked(self) -> None:
         manifest = self.root / "manifest.json"
@@ -451,6 +458,21 @@ class UnreadablePathTests(unittest.TestCase):
         recorded = json.loads((paths.logs / "control-link.json").read_text(encoding="utf-8"))
         self.assertEqual({str(crt1), str(libc)}, set(recorded["inputs"]))
 
+    def test_an_addon_llvm_tool_must_be_a_file(self) -> None:
+        # The deep review of #4879: the tool check took any path that was
+        # there, so a folder named `llc` passed as the tool.
+        import shutil
+
+        from scripts.pgso import addon
+
+        llvm_bin = self.llvm_tree()
+        (llvm_bin / "llc").unlink()
+        (llvm_bin / "llc").mkdir()
+        self.addCleanup(shutil.rmtree, llvm_bin / "llc", ignore_errors=True)
+        with self.assertRaises(PgsoError) as raised:
+            addon.Tools.discover("zig", str(llvm_bin))
+        self.assertEqual(f"missing LLVM tool: {llvm_bin / 'llc'}", str(raised.exception))
+
     def test_an_addon_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
         import sys
 
@@ -513,6 +535,52 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
         distributed._copy_seed_control_link(seed_logs, logs)
         self.assertEqual("{}", (logs / "control-link.json").read_text(encoding="utf-8"))
+
+    def test_a_seed_control_link_record_that_cannot_be_copied(self) -> None:
+        # The deep review of #4879: the copy ran outside the handler, so a
+        # record that can be checked but not read (mode 000) raised a raw
+        # PermissionError from shutil.copy2.
+        seed_logs = self.root / "seed-logs"
+        logs = self.root / "logs"
+        seed_logs.mkdir()
+        logs.mkdir()
+        record = seed_logs / "control-link.json"
+        record.write_text("{}", encoding="utf-8")
+        refused = PermissionError(13, "Permission denied", str(record))
+        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
+        self.assertFalse((logs / "control-link.json").exists())
+        # The #4919 gate: a copy that logs/ refuses is a write, not a read.
+        copy = logs / "control-link.json"
+        refused = PermissionError(13, "Permission denied", str(copy))
+        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual(f"could not write seed control link copy: {copy}: Permission denied", str(raised.exception))
+
+    def test_a_stray_link_in_the_shard_root_is_skipped(self) -> None:
+        # The deep review of #4879: the root walk checked an entry's target
+        # before it skipped links, so a stray symlink loop in the shard root
+        # stopped the walk with an error; main skipped it.
+        import os
+
+        shard = self.root / "shard-1"
+        shard.mkdir()
+        (shard / "manifest.json").write_text("{}", encoding="utf-8")
+        os.symlink(self.root / "loop-b", self.root / "loop-a")
+        os.symlink(self.root / "loop-a", self.root / "loop-b")
+        os.symlink(self.root / "gone", self.root / "dangling")
+        self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # The #4919 gate: a root manifest.json that is a loop was the same
+        # kind of stray link, but its check raised before any skip.
+        os.symlink(self.root / "manifest.json", self.root / "manifest.json")
+        self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # A root manifest.json that links to a file still counts, as it did.
+        linked = self.root / "linked-root"
+        linked.mkdir()
+        (linked / "real.json").write_text("{}", encoding="utf-8")
+        os.symlink(linked / "real.json", linked / "manifest.json")
+        self.assertEqual((linked / "manifest.json",), distributed._artifact_document_paths(linked))
 
     def test_a_locked_folder_in_the_shard_root_is_named(self) -> None:
         import os
@@ -587,6 +655,132 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual(f"could not read build outputs under {display(str(outputs))}: Permission denied", str(raised.exception))
         repository_copy._link_outputs(repo, snapshot, "missing", set())
         self.assertFalse((snapshot / "missing").exists())
+
+    # The deep review of #4820: corpus.load_corpus listed tests/e2e with
+    # Path.glob, which gives no files for a folder it cannot list, and the
+    # scenario and training binary checks called a path they could not read
+    # missing on Python 3.14.
+
+    def corpus_repo(self, *e2e_files: str) -> pathlib.Path:
+        """A repository with tests/e2e and a corpus manifest of the required
+        direct commands and exclusions, plus one scenario for each file in
+        `e2e_files`. Returns the manifest."""
+        e2e = self.root / "tests" / "e2e"
+        e2e.mkdir(parents=True)
+        exclusions = {name: "excluded" for name in corpus.REQUIRED_EXCLUSIONS}
+        for name in (*exclusions, *e2e_files):
+            (e2e / name).write_text("test", encoding="utf-8")
+        direct = [
+            {"name": f"direct-{index}", "argv": ["{binary}", *command], "cwd": ".", "timeout_seconds": 30, "requires_tmux": False}
+            for index, command in enumerate(corpus.REQUIRED_DIRECT_COMMANDS)
+        ]
+        tests = [
+            {"name": f"e2e-{index}", "argv": ["bun", "test", "--max-concurrency", "1", f"./{name}"], "cwd": "tests/e2e", "timeout_seconds": 30, "requires_tmux": False, "test_file": name}
+            for index, name in enumerate(e2e_files)
+        ]
+        manifest = self.root / "corpus.json"
+        manifest.write_text(
+            json.dumps({"version": 1, "intentional_exclusions": exclusions, "scenarios": direct + tests}),
+            encoding="utf-8",
+        )
+        return manifest
+
+    @contextlib.contextmanager
+    def unlistable(self, folder: pathlib.Path) -> Iterator[None]:
+        """`folder` has search but not read permission (mode 111), on every
+        Python: os.scandir raises PermissionError, and Path.glob gives no
+        entries, as it does for a folder it cannot list."""
+        import os
+
+        real_scandir, real_glob = os.scandir, pathlib.Path.glob
+
+        def scandir(path=".", *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder:
+                raise PermissionError(13, "Permission denied", str(folder))
+            return real_scandir(path, *args, **kwargs)
+
+        def glob(path, *args, **kwargs):
+            return iter(()) if path == folder else real_glob(path, *args, **kwargs)
+
+        with mock.patch.object(os, "scandir", scandir), mock.patch.object(pathlib.Path, "glob", glob):
+            yield
+
+    def test_an_e2e_test_folder_that_cannot_be_listed(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        with self.unlistable(e2e), self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(f"could not read E2E test folder: {display(str(e2e))}: Permission denied", str(raised.exception))
+        loaded = corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(["a.test.ts"], [scenario.test_file for scenario in loaded.scenarios if scenario.test_file])
+
+    def test_a_missing_e2e_test_folder_still_has_no_test_files(self) -> None:
+        import shutil
+
+        manifest = self.corpus_repo()
+        shutil.rmtree(self.root / "tests" / "e2e")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("excluded E2E test files do not exist: " + ", ".join(sorted(corpus.REQUIRED_EXCLUSIONS)), str(raised.exception))
+
+    def test_the_e2e_listing_finds_what_glob_found(self) -> None:
+        # Path.glob("*.test.ts") gives every entry directly in the folder
+        # whose name matches, case and all: hidden names, folders, and links,
+        # a broken one too, and nothing in a folder below.
+        e2e = self.root / "e2e"
+        (e2e / "sub").mkdir(parents=True)
+        (e2e / "folder.test.ts").mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        (other / "real.ts").write_text("x", encoding="utf-8")
+        for name in ("a.test.ts", ".hidden.test.ts", "B.TEST.TS", "c.test.tsx", "d.test.ts.bak", " space.test.ts", "line\nfeed.test.ts", "sub/nested.test.ts"):
+            (e2e / name).write_text("x", encoding="utf-8")
+        (e2e / "link.test.ts").symlink_to(other / "real.ts")
+        (e2e / "broken.test.ts").symlink_to(other / "gone.ts")
+        (e2e / "linked-folder.test.ts").symlink_to(other, target_is_directory=True)
+        expected = {"a.test.ts", ".hidden.test.ts", " space.test.ts", "line\nfeed.test.ts", "folder.test.ts", "link.test.ts", "broken.test.ts", "linked-folder.test.ts"}
+        self.assertEqual(expected, {path.name for path in e2e.glob("*.test.ts")})
+        self.assertEqual(expected, corpus._e2e_test_files(e2e))
+        self.assertEqual(set(), corpus._e2e_test_files(self.root / "missing"))
+
+    def test_a_scenario_cwd_or_test_file_that_cannot_be_checked(self) -> None:
+        manifest = self.corpus_repo("a.test.ts")
+        e2e = self.root / "tests" / "e2e"
+        test_file = e2e / "a.test.ts"
+        for prefix, path, method in (
+            ("could not read scenario cwd: ", e2e, "is_dir"),
+            ("could not read E2E test file: ", test_file, "is_file"),
+        ):
+            for name, patch in ((method, denied(method, path)), ("3.14", unsearchable_on_3_14(path))):
+                with self.subTest(prefix=prefix, case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        corpus.load_corpus(manifest, repo_root=self.root)
+                    self.assert_could_not_read(raised.exception, prefix, path)
+        test_file.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("test file does not exist: a.test.ts", str(raised.exception))
+        e2e.rename(self.root / "tests" / "moved")
+        with self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual("scenario cwd does not exist: tests/e2e", str(raised.exception))
+
+    def test_a_training_binary_that_cannot_be_checked(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        for name, patch in (("is_file", denied("is_file", binary)), ("stat", denied("stat", binary)), ("3.14", unsearchable_on_3_14(binary))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        self.assertFalse((self.root / "zig-out").exists())
+        binary.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertEqual(f"training binary is missing or empty: {binary}", str(raised.exception))
 
 
 class CommandSafetyNetTests(unittest.TestCase):

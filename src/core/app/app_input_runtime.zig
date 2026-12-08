@@ -9035,6 +9035,38 @@ test "app_input_runtime Enter, Tab, and the status line take the highlighted row
     }
 }
 
+test "app_input_runtime typed fast on an ultrafast-only model takes the ultrafast row the footer shows" {
+    const alloc = std.testing.allocator;
+    const model = "openai/ultra-only";
+    const text = "/model " ++ model ++ " default fast";
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expectEqualStrings("/model " ++ model ++ " default ultrafast", app.input_runtime.edit_state.input.items);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(model, app.selected_model.items);
+        try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
+        try std.testing.expectEqualStrings("Switched to " ++ model ++ " (effort: default, speed: ultrafast)", app.notice_body.items);
+    }
+}
+
 test "app_input_runtime an edit of the effort word in place makes the pick the person's own" {
     const alloc = std.testing.allocator;
     const model = "anthropic/claude-opus-4.7";

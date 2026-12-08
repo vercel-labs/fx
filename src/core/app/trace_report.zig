@@ -1645,20 +1645,23 @@ fn writeMcpHostProblems(p: *Records, app: anytype) !void {
             .name = s.name,
             .variable = s.missing,
             .@"error" = maybeMasked(s.last_error),
-            .reason = if (issue == .needs_login) try signInReason(p.arena, app, s.name) else null,
+            .reason = if (issue == .needs_login) try signInReason(p.arena, app, s) else null,
         });
     }
 }
 
 const McpIssue = enum { failed, retrying, missing_env, invalid_env, needs_login };
 
-/// Why `server` needs a login, as the newest sign-in event says it, or null
-/// when none is kept.
-fn signInReason(arena: std.mem.Allocator, app: anytype, server: []const u8) !?[]const u8 {
-    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostSignInEvents")) return null;
-    const snap = try app.mcpHostSignInEvents(arena);
-    const event = snap.latestWhy(server) orelse return null;
-    return event.reason.name();
+/// Why server `s` needs a login, as the newest sign-in event says it, else
+/// as its status says it, such as a reason another fx's record of a drop
+/// gave a new process; null when neither knows.
+fn signInReason(arena: std.mem.Allocator, app: anytype, s: anytype) !?[]const u8 {
+    if (comptime @hasDecl(@TypeOf(app.*), "mcpHostSignInEvents")) {
+        const snap = try app.mcpHostSignInEvents(arena);
+        if (snap.latestWhy(s.name)) |event| return event.reason.name();
+    }
+    if (comptime !@hasField(@TypeOf(s), "reason")) return null;
+    return if (s.reason.kind == .none) null else @tagName(s.reason.kind);
 }
 
 /// Failed model-catalog loads, capability lookup misses, and image gate
@@ -8076,12 +8079,14 @@ test "trace permission grants mask the secrets in an always-approved command" {
 
 test "trace lists how MCP sign-ins ended and names the newest reason for a server that needs a login" {
     const sign_in_events = @import("../mcp_host/sign_in_events.zig");
+    const login_words = @import("../mcp_host/login_words.zig");
     const Status = struct {
         name: []const u8,
         state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
         needs_login: bool,
         last_error: ?[]const u8 = null,
         missing: ?[]const u8 = null,
+        reason: login_words.Reason = .{},
     };
     const Statuses = struct { statuses: []const Status, saved_logins_read: bool };
     const StubApp = struct {
@@ -8106,6 +8111,8 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
             .{ .name = "ok", .state = .ready, .needs_login = false },
             .{ .name = "login", .state = .idle, .needs_login = true },
             .{ .name = "silent", .state = .idle, .needs_login = true },
+            // Restored from another fx's record of the drop: no event here, the status says why.
+            .{ .name = "restored", .state = .idle, .needs_login = true, .reason = .{ .kind = .refresh_refused, .code = "invalid_grant" } },
             .{ .name = "down", .state = .failed, .needs_login = false, .last_error = "it fell over" },
         },
         .events = .{ .events = kept[0..count], .dropped = 3 },
@@ -8133,14 +8140,17 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
     try std.testing.expectEqualStrings("registration", try testString(try trace.nth("mcp_sign_in_event", 1), "reason"));
     try std.testing.expectEqualStrings("none", try testString(try trace.nth("mcp_sign_in_event", 3), "reason"));
 
-    try std.testing.expectEqual(@as(usize, 3), trace.count("problem"));
+    try std.testing.expectEqual(@as(usize, 4), trace.count("problem"));
     const login = try trace.nth("problem", 0);
     try std.testing.expectEqualStrings("login", try testString(login, "name"));
     try std.testing.expectEqualStrings("discovery", try testString(login, "reason"));
     const silent = try trace.nth("problem", 1);
     try std.testing.expectEqualStrings("silent", try testString(silent, "name"));
     try expectAbsent(silent, "reason");
-    const down = try trace.nth("problem", 2);
+    const restored = try trace.nth("problem", 2);
+    try std.testing.expectEqualStrings("restored", try testString(restored, "name"));
+    try std.testing.expectEqualStrings("refresh_refused", try testString(restored, "reason"));
+    const down = try trace.nth("problem", 3);
     try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
     try expectAbsent(down, "reason");
 }

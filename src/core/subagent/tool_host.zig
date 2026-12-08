@@ -3424,8 +3424,7 @@ pub const Runtime = struct {
     /// the child's own agent is already declined by its cancel, so this only
     /// drops its request then. Call with no lock held: `refuseChild` takes only
     /// the registry's mutex and releases it before it answers the worker, so
-    /// it cannot cycle with the note path (worker, then registry) or a stop
-    /// (admission, then owner, then worker).
+    /// it cannot cycle with a stop (admission, then owner, then worker).
     fn refuseAfterCancel(self: *Runtime, child_id: []const u8, feedback: []const u8) void {
         _ = self.approvals.refuseChild(child_id, feedback);
     }
@@ -3996,12 +3995,9 @@ pub const Runtime = struct {
     }
 
     /// Whether `child_id` is still one of this host's children, read from the
-    /// state store alone. A note is posted under the child's worker mutex,
-    /// which a parent's stop or close waits for while it holds
-    /// `admission_mutex`, so the note cannot use `childOpen`: taking that
-    /// mutex there would deadlock the two (E1 lock map). A child that is
-    /// closing but still listed lets its one note through, as a child's own
-    /// message does; the slot's end settles it.
+    /// state store alone. A child that is closing but still listed lets its
+    /// one note through, as a child's own message does; the slot's end
+    /// settles it.
     fn childListed(self: *Runtime, child_id: []const u8) bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();

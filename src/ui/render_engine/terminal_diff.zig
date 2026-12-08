@@ -251,12 +251,8 @@ pub const PreparedTerminalMovement = struct {
     document_append_start: usize = 0,
     document_append_end: usize = 0,
     segments: TerminalMovementSegments = .{},
-    scroll_rows: frame_scroll_plan.TerminalMovementRows = .{
-        .planned_scroll_rows = 0,
-        .materialized_scroll_rows = 0,
-        .alignment_scroll_rows = 0,
-        .expected_scroll_rows = 0,
-    },
+    /// No default: the movement states the rows it plans to scroll.
+    scroll_rows: frame_scroll_plan.TerminalMovementRows,
     terminal_transition: FrameTerminalTransition = .none,
     reset: FrameReset = .none,
     sync_prefix_offset: usize = 0,
@@ -345,7 +341,9 @@ pub const FrameCommitResult = struct {
     bytes_written: usize,
     changed_cells: usize,
     full_repaint: bool,
-    terminal_scroll_rows_committed: u16 = 0,
+    /// No default: every result states the rows the terminal scrolled, so
+    /// none counts rows it took as still owed.
+    terminal_scroll_rows_committed: u16,
     scroll_commit_receipt: ?frame_scroll_plan.FrameScrollCommit = null,
     scroll_attribution: FrameScrollAttribution = .{},
     document_append_committed: bool = false,

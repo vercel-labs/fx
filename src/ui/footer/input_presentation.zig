@@ -444,18 +444,12 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
     if (!view.active or view.include_skip) return null;
 
     if (view.stage == .api_key and view.api_key_inline) {
-        const key_variants = if (view.api_key_target == .google) blk: {
-            const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, "macOS Keychain"))
-                "enter saves     esc cancels     macOS Keychain"
-            else
-                "enter saves     esc cancels     profile file";
-            break :blk [_][]const u8{
-                full_hint,
-                "enter saves  esc cancels",
-                "enter  esc",
-            };
-        } else [_][]const u8{
-            "enter saves     esc cancels     " ++ credentials.stored_key_backend_label,
+        const full_hint = if (std.mem.eql(u8, view.api_key_backend_label, credentials.keychain_backend_label))
+            "enter saves     esc cancels     macOS Keychain"
+        else
+            "enter saves     esc cancels     profile file";
+        const key_variants = [_][]const u8{
+            full_hint,
             "enter saves  esc cancels",
             "enter  esc",
         };

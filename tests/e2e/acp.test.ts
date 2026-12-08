@@ -8160,6 +8160,8 @@ describe("acp: model-independent", () => {
         expect(toolCall("select_http")?._meta.fx.toolCall).toEqual({ internal: true });
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
+        // An open names the tool by its server and name, never its alias.
+        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({

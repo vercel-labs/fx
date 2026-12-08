@@ -346,6 +346,7 @@ test {
     _ = @import("core/mcp/tool_names.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
+    _ = @import("core/mcp/tool_words.zig");
     _ = @import("core/mcp_host/config.zig");
     _ = @import("core/mcp_host/config_file.zig");
     _ = @import("core/mcp_host/credentials.zig");
@@ -610,6 +611,7 @@ test {
     _ = @import("core/terminal/store.zig");
     _ = @import("core/terminal/ui_projection.zig");
     _ = @import("core/themes/catalog.zig");
+    _ = @import("core/themes/schema.zig");
     _ = @import("core/themes/source.zig");
     _ = @import("core/themes/themes.zig");
     _ = @import("core/tool_bridge/bridge.zig");
