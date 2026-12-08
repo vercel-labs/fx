@@ -11,13 +11,14 @@ pub const RefreshFailure = enum {
     /// The new token belongs to another account or team.
     account_changed,
     /// The saved login can never refresh again: its token names no usable
-    /// team, or the issuer spent its refresh token and sent no new one.
+    /// team.
     saved_login_unusable,
     /// The issuer or its user-info endpoint did not answer: no network, a
     /// timeout, 429, or 5xx.
     temporary,
     /// The issuer answered with something that is not a usable reply, such as
-    /// JSON without the token fields.
+    /// JSON without the token fields, no refresh token where one must come,
+    /// or a lifetime of zero or less.
     malformed_reply,
     /// The refreshed login could not be saved.
     save_failed,
@@ -37,13 +38,13 @@ pub const SavedLoginPlan = enum {
 /// A saved login is deleted only after a definite refusal, never after a
 /// failure that a later try can get past (`tests/tla/auth/SubscriptionRefresh.tla`
 /// ClearOnlyWithCause, RotatedTokenKept). `rotated_token_in_hand` says the
-/// issuer's reply holds a rotated refresh token that nothing has saved yet.
+/// issuer sent a rotated refresh token that nothing has saved yet: one in its
+/// reply, or one in the refreshed login whose save failed. The kept login
+/// then gets that token in one more save.
 pub fn afterFailedRefresh(failure: RefreshFailure, rotated_token_in_hand: bool) SavedLoginPlan {
     return switch (failure) {
         .issuer_refused, .account_changed, .saved_login_unusable => .clear,
-        // The save that failed already held the rotated token.
-        .save_failed => .keep,
-        .temporary, .malformed_reply => if (rotated_token_in_hand) .keep_with_rotated_token else .keep,
+        .temporary, .malformed_reply, .save_failed => if (rotated_token_in_hand) .keep_with_rotated_token else .keep,
     };
 }
 
@@ -72,9 +73,10 @@ test "a temporary failure, a malformed reply, or a failed save keeps the saved l
     }
 }
 
-test "a rotated refresh token that nothing saved is kept after a temporary failure or a malformed reply" {
-    try std.testing.expectEqual(SavedLoginPlan.keep_with_rotated_token, afterFailedRefresh(.temporary, true));
-    try std.testing.expectEqual(SavedLoginPlan.keep_with_rotated_token, afterFailedRefresh(.malformed_reply, true));
+test "a rotated refresh token that nothing saved is kept after a temporary failure, a malformed reply, or a failed save" {
+    for ([_]RefreshFailure{ .temporary, .malformed_reply, .save_failed }) |failure| {
+        try std.testing.expectEqual(SavedLoginPlan.keep_with_rotated_token, afterFailedRefresh(failure, true));
+    }
 }
 
 test "the plan saves a rotated token only when one is in hand" {

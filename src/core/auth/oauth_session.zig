@@ -137,6 +137,11 @@ pub fn storesInKeychain() bool {
 /// macOS Keychain (`FakeOAuthKeychain.install`).
 var test_keychain: ?KeychainBackend = null;
 
+/// Tests only: the next this many saves to the profile file fail before they
+/// write anything, as on a full disk, and each counts it down.
+pub var test_failing_saves: if (builtin.is_test) usize else void =
+    if (builtin.is_test) 0 else {};
+
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
@@ -502,6 +507,12 @@ const NativeMutation = struct {
     }
 
     fn saveFile(self: *Mutation, alloc: Allocator, session: Session) !void {
+        if (comptime builtin.is_test) {
+            if (test_failing_saves > 0) {
+                test_failing_saves -= 1;
+                return error.NoSpaceLeft;
+            }
+        }
         const text = try stringify(alloc, session);
         defer secret.zeroAndFree(alloc, text);
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, auth_file_name, text);
