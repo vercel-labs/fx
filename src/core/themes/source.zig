@@ -73,7 +73,10 @@ pub const Problem = enum {
 };
 
 /// A sibling name is one byte longer than its theme's at most.
-const max_file_name_bytes = max_theme_name_bytes + 1;
+/// A catalog entry's name for a file /theme cannot take is its whole file
+/// name, up to 255 bytes, with each byte a terminal acts on written as an
+/// escape of up to 4 bytes.
+const max_file_name_bytes = 255 * 4;
 const max_mod_name_bytes = 64;
 
 /// What the parser says is wrong with a file, as `colors.divider "red" is not
@@ -145,7 +148,7 @@ pub const Broken = struct {
 
     pub fn init(problem: Problem, file_name: []const u8, mod_name: ?[]const u8) Broken {
         var broken: Broken = .{ .problem = problem };
-        broken.file_len = @min(file_name.len, broken.file_buf.len);
+        broken.file_len = text_utils.utf8BackwardBoundary(file_name, @min(file_name.len, broken.file_buf.len));
         @memcpy(broken.file_buf[0..broken.file_len], file_name[0..broken.file_len]);
         if (mod_name) |text| {
             broken.mod_len = @min(text.len, broken.mod_buf.len);
@@ -402,16 +405,6 @@ pub const PinnedSource = if (build_options.libfx) struct {
 /// Whether the folder has an entry for the theme, whatever it is, so a
 /// broken file is found and reported rather than skipped. A folder that
 /// cannot be opened has none.
-/// Whether `~/.fx/themes` has a file called `name`, the first place the
-/// loader looks.
-pub fn hasProfileFile(alloc: std.mem.Allocator, name: []const u8) !bool {
-    if (!validThemeName(name)) return false;
-    const home = io_mod.homeDir() orelse return false;
-    const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
-    defer alloc.free(dir_path);
-    return hasThemeFileInDir(alloc, dir_path, name);
-}
-
 fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) !bool {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch |err| {
         if (err != error.FileNotFound and err != error.NotDir) {
@@ -509,6 +502,38 @@ pub fn resolveNamed(alloc: std.mem.Allocator, name: []const u8, terminal_light: 
     return source.resolve(alloc, alloc, name, terminal_light, options);
 }
 
+/// What `resolveNamed` found, and where the loader found it.
+pub const Found = struct {
+    resolved: Resolved,
+    /// `file` for `~/.fx/themes`, `mod`, `shipped` for a theme fx ships, or
+    /// `none` when no source has the name or two mods do.
+    source: enum { file, mod, shipped, none },
+    /// The mod, for `mod`, in the caller's allocator.
+    mod: ?[]const u8 = null,
+};
+
+/// `resolveNamed`, with the source the loader read, so a caller never
+/// guesses it from another list.
+pub fn resolveNamedFound(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: shared_theme.ParseOptions) LoadError!Found {
+    var source: PinnedSource = .{};
+    defer source.deinit(alloc);
+    return foundFrom(alloc, &source, try source.resolve(alloc, alloc, name, terminal_light, options));
+}
+
+fn foundFrom(alloc: std.mem.Allocator, source: *const PinnedSource, resolved: Resolved) error{OutOfMemory}!Found {
+    if (comptime build_options.libfx) return .{ .resolved = resolved, .source = if (resolved == .theme) .shipped else .none };
+    return .{
+        .resolved = resolved,
+        .source = switch (source.kind) {
+            .user => .file,
+            .mod => .mod,
+            .none => if (resolved == .theme) .shipped else .none,
+            .clash, .uninitialized => .none,
+        },
+        .mod = if (source.modName()) |mod| try alloc.dupe(u8, mod) else null,
+    };
+}
+
 fn resolveStateless(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: shared_theme.ParseOptions) LoadError!Resolved {
     if (!validThemeName(name)) return .missing;
     if (io_mod.homeDir()) |home| {
@@ -574,8 +599,10 @@ pub const FileCheck = struct {
     problem: ?Problem = null,
     report: shared_theme.Report,
 
+    /// Whether the loader loaded the file: the load's own answer, never
+    /// the report's, so a failure the report missed still counts.
     pub fn loads(self: *const FileCheck) bool {
-        return self.problem == null and self.report.errorCount() == 0;
+        return self.light != null;
     }
 };
 
@@ -655,8 +682,11 @@ fn checkFile(arena: std.mem.Allocator, dir: []const u8, file_name: []const u8, s
         .theme => |theme| result.light = theme.light,
         .absent => result.problem = .missing_file,
         .broken => |failure| switch (failure.problem) {
-            // The report says where the file is wrong.
-            .not_json, .not_a_theme => {},
+            // The report says where the file is wrong, when it says
+            // anything; else the loader's reason is the error.
+            .not_json, .not_a_theme => if (result.report.errorCount() == 0) {
+                result.problem = failure.problem;
+            },
             else => |problem| result.problem = problem,
         },
     }
@@ -1106,4 +1136,40 @@ test "a theme file fx can't read carries the parser's first error, for every not
     try std.testing.expectEqual(Problem.not_a_theme, found.broken.problem);
     const detail = found.broken.detail.text().?;
     try std.testing.expect(std.mem.startsWith(u8, detail, "colors.divider \"red\" is not a color"));
+}
+
+test "a resolved theme says which source the loader read it from" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "user-themes");
+    try tmp.dir.createDirPath(io, "mods");
+    try tmp.dir.createDirPath(io, "src-alpha/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "user-themes/geist.json", .data = "{\"type\":\"dark\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/themes/modt.json", .data = "{\"type\":\"dark\"}" });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const user_dir = try std.Io.Dir.path.join(arena, &.{ root, "user-themes" });
+    const mods_dir = try std.Io.Dir.path.join(arena, &.{ root, "mods" });
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+
+    const Case = struct { name: []const u8, user: ?[]const u8, want: @FieldType(Found, "source"), mod: ?[]const u8 = null };
+    const cases = [_]Case{
+        // The person's file of a shipped theme's name is the person's own.
+        .{ .name = "geist", .user = user_dir, .want = .file },
+        .{ .name = "geist", .user = null, .want = .shipped },
+        .{ .name = "modt", .user = user_dir, .want = .mod, .mod = "alpha" },
+        .{ .name = "nope", .user = user_dir, .want = .none },
+    };
+    for (cases) |case| {
+        var src: PinnedSource = .{};
+        defer src.deinit(arena);
+        const found = try foundFrom(arena, &src, try src.resolveIn(arena, arena, case.user, mods_dir, case.name, false, .{}));
+        try std.testing.expectEqual(case.want, found.source);
+        if (case.mod) |mod| try std.testing.expectEqualStrings(mod, found.mod.?) else try std.testing.expect(found.mod == null);
+    }
 }

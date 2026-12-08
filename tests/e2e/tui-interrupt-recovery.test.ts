@@ -20,6 +20,7 @@ import { parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from 
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
@@ -957,6 +958,86 @@ while :; do sleep 1; done
   );
 
   test(
+    "a cancelled streamed search row stays cancelled when its start reaches the screen later",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-late-tool-start-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      const releasePath = join(root, "grep-release");
+      const pattern = "LATE_START_NEEDLE";
+      const callId = "late_start_grep";
+      const input = { pattern, head_limit: 5 };
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+
+      // The call's streamed row comes after the first text. Its start waits
+      // until the screen has taken the many small pieces of text after it,
+      // which takes about two seconds, so the cancel comes between the two.
+      gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "lead", delta: "Searching the workspace.\n\n" },
+          { type: "tool-input-start", id: callId, toolName: "grep_files" },
+          { type: "tool-input-delta", id: callId, delta: JSON.stringify(input) },
+          { type: "tool-input-end", id: callId },
+          { type: "tool-call", toolCallId: callId, toolName: "grep_files", input },
+          ...Array.from({ length: 600 }, () => ({ type: "text-delta", id: "tail", delta: "go on. " })),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+      ]);
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        stderrPath,
+        width: 120,
+        height: 40,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-late-tool-start-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity,worker`,
+          FX_TRACE_LOG: tracePath,
+          // The search holds its result until this file exists.
+          FX_TEST_GREP_RELEASE: releasePath,
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("Search for the needle.");
+      await waitForTrace(tracePath, "lifecycle_reduced kind=provisional turn_id=1", TIMEOUT);
+      await waitForTrace(tracePath, `event=execution_start turn_id=1 step_id=1 call_id=${callId}`, TIMEOUT);
+      expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
+
+      await session.sendKeys("C-c");
+      // The long text can push the row above the pane.
+      const scrollback = () => session!.captureFullScrollback();
+      const cancelDeadline = Date.now() + TIMEOUT;
+      while (!(await scrollback()).includes("What can fx do differently?")) {
+        if (Date.now() > cancelDeadline) throw new Error("Timed out waiting for the cancelled row.");
+        await Bun.sleep(50);
+      }
+      const shownRows = rowsNaming(await scrollback(), pattern);
+      expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
+      writeFileSync(releasePath, "");
+      // The call's start reaches the transcript after the cancel.
+      await waitForTrace(tracePath, "lifecycle_reduced kind=authoritative_started turn_id=1", TIMEOUT);
+      await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
+      await expectRowsUnchanged(session, pattern, shownRows, scrollback);
+      expect(await scrollback()).not.toContain("● grep_files");
+      expect(readTrace(tracePath)).toContain("late lifecycle event ignored turn_id=1 kind=authoritative_started");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "a cancelled shell command row names its command at once and never changes",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cancel-row-shell-")));
@@ -1214,10 +1295,11 @@ async function expectRowsUnchanged(
   session: TmuxSession,
   needle: string,
   shownRows: string[],
+  capture: () => Promise<string> = () => session.capturePane(),
 ): Promise<void> {
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
-    expect(rowsNaming(await session.capturePane(), needle)).toEqual(shownRows);
+    expect(rowsNaming(await capture(), needle)).toEqual(shownRows);
     await Bun.sleep(100);
   }
 }

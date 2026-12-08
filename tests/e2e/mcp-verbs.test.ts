@@ -909,7 +909,7 @@ describe("fx mcp", () => {
     const root = createRoot();
     const overview = await mcp(root);
     expect(overview.code).toBe(0);
-    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; never connects\n");
+    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; starts none\n");
     const verbHelp = await mcp(root, "remove", "-h");
     expect(verbHelp.code).toBe(0);
     expect(verbHelp.stdout).toBe("usage: fx mcp remove [--global | --project] NAME\n");
@@ -1511,7 +1511,8 @@ describe("/mcp in the shell", () => {
     // A choice that changes something asks first; anything but Enter is no.
     await tui.sendText("/mcp");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
-    await tui.sendKeys("Down Down Enter");
+    // proj needs attention, so the list opens on it, first.
+    await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve proj", 5_000);
     await tui.waitForText("its tools show here once you approve it.", 5_000);
     await tui.sendKeys("Enter");

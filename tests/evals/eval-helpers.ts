@@ -684,6 +684,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
   "FX_TEST_MCP_CALL_TURN_WAIT_MS",
   "FX_TEST_MCP_IDLE_MS",
+  "FX_TEST_MCP_OWNER_BUILD",
   "FX_TEST_MONITOR_GAP_MS",
   "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
   "FX_TEST_REPORT_DELIVERY_HELD",
@@ -848,7 +849,7 @@ export async function runFx(
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
-  refuseCopiedEnv("runFx", opts.env ?? {});
+  refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
   if (!existsSync(FX_BIN)) {
     throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
   }

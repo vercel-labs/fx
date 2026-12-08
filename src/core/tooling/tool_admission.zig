@@ -1344,16 +1344,22 @@ fn promptUnavailableReview(
         error.OutOfMemory, error.Cancelled => return err,
         // A subagent whose request has no turn to wait in cannot ask.
         else => {
-            debug_trace.logf(
-                "permission",
-                "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
-                .{ call.name, call.id, @errorName(err) },
-            );
+            traceUnavailablePromptFailed(call, err);
             return hold;
         },
     };
     if (asked.decision == .permission_required) return hold;
     return asked;
+}
+
+/// Names the call whose prompt about a review with no decision could not
+/// open, and why: its hold stands.
+fn traceUnavailablePromptFailed(call: ToolCall, err: anyerror) void {
+    debug_trace.logf(
+        "permission",
+        "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
+        .{ call.name, call.id, @errorName(err) },
+    );
 }
 
 /// Reduces advisory review into exact execution or a model-visible hold.
@@ -1560,7 +1566,7 @@ fn resolveOrdinaryPermissionOutcome(
                     false,
                 ))
             {
-                switch (startupNamesForAuto(input, command)) {
+                switch (startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call))) {
                     .clear => |grant_epoch| return withShellGrantEpoch(
                         shellPermissionOutcome(command, .once, .auto_mode),
                         grant_epoch,
@@ -2602,11 +2608,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                 // a subagent whose request has no turn to wait in, keeps its
                 // hold.
                 else => if (pending.unavailable_review != null) {
-                    debug_trace.logf(
-                        "permission",
-                        "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
-                        .{ call.name, call.id, @errorName(err) },
-                    );
+                    traceUnavailablePromptFailed(call, err);
                     break :blk unavailable;
                 } else return err,
             };
@@ -2809,11 +2811,16 @@ const StartupNames = union(enum) {
 /// snapshot the command will run with rather than check before its first
 /// capture, and a command that runs the startup files in full is never
 /// known (`tests/tla/terminal/ShellSnapshot.tla` `AutoRunsOnCheckedNames`).
-fn startupNamesForAuto(input: Input, command: command_admission.CommandContext) StartupNames {
+/// A call that asks to reload the startup files runs them again after
+/// admission, so the names it runs with are not the ones admission could
+/// check, and the epoch it would bind is gone before it runs: it goes to
+/// review, which binds no epoch, as a person's answer to a reload call does.
+fn startupNamesForAuto(input: Input, command: command_admission.CommandContext, reload: bool) StartupNames {
     const shell_path = switch (command.environment) {
         .user => |path| path,
         else => return .{ .clear = null },
     };
+    if (reload) return .review;
     // A build that never runs from the snapshot must not reach its capture.
     if (comptime !command_runner.runs_from_snapshot) return .review;
     if (!command_runner.snapshotEligible(shell_path, command.command)) return .review;
@@ -3649,7 +3656,7 @@ fn interactivePermissionRequest(
         .label = label_override orelse try tool_presentation.formatPermissionLabel(
             arena,
             input.tool_registry,
-            call,
+            try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call),
         ),
         .tool_arguments_preview = tool_arguments_preview,
     };
@@ -6199,6 +6206,8 @@ const RecordingPrompter = struct {
     last_command: ?[]const u8 = null,
     last_grant_offer: ?[]const PermissionGrant = null,
     last_explanation: ?[]const u8 = null,
+    /// When set, the prompt cannot open: each request fails with it.
+    fail_with: ?anyerror = null,
 
     fn request(
         raw: *anyopaque,
@@ -6216,6 +6225,7 @@ const RecordingPrompter = struct {
         self.last_command = request_view.command;
         self.last_grant_offer = grant_offer;
         self.last_explanation = request_view.explanation;
+        if (self.fail_with) |err| return err;
         return permission_request.OwnedPermissionResponse.init(alloc, self.decision, null);
     }
 
@@ -6272,6 +6282,91 @@ test "an unavailable review in a subagent goes to its parent, and says why" {
     try std.testing.expect(refused.decision.isDenied());
     try std.testing.expect(refused.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 2), recording.calls);
+}
+
+// A subagent whose request has no turn to wait in cannot ask its parent, so
+// the review's hold stands; a cancel still ends the call.
+test "a subagent's unavailable review keeps its hold when its prompt cannot open" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{ .invalid_reason = .transport_permanent };
+    var recording = RecordingPrompter{ .fail_with = error.StaleRequest };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.permission_prompter = recording.parentPrompter();
+    const call = ToolCall{
+        .id = "child-unasked-review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}",
+    };
+
+    const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, held.denial_reason.?);
+    try std.testing.expect(held.execution_authority == null);
+    try std.testing.expect(std.mem.startsWith(u8, held.review_explanation.?, "Safety review unavailable: the reviewer refused the request"));
+
+    recording.fail_with = error.Cancelled;
+    try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, call, .auto, &.{}));
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+}
+
+// A file change goes to the parent as a command does, with why, and keeps
+// its hold when the prompt cannot open.
+test "an unavailable review of a subagent's file change goes to its parent" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A repository's git config always goes to review in auto mode.
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.git");
+    var editable = try tmp.dir.createFile(io_mod.getIo(), "workspace/.git/config", .{ .truncate = true });
+    defer editable.close(io_mod.getIo());
+    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .invalid_reason = .transport_permanent };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.parentPrompter();
+    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, ".git", "config" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
+        .{edit_target},
+    );
+    const call = ToolCall{ .id = "child-unavailable-edit", .name = "edit_file", .arguments_json = arguments_json };
+
+    const allowed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expect(std.mem.startsWith(u8, recording.last_explanation.?, "Safety review unavailable: the reviewer refused the request"));
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    const authority = allowed.execution_authority orelse return error.TestExpectedEqual;
+    try std.testing.expect(authority == .file_mutation);
+
+    recording.fail_with = error.StaleRequest;
+    const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, held.denial_reason.?);
+    try std.testing.expect(held.execution_authority == null);
+
+    recording.fail_with = error.Cancelled;
+    try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, call, .auto, &.{}));
+    try std.testing.expectEqual(@as(usize, 3), recording.calls);
 }
 
 test "an unavailable review asks a person who can answer, and says why" {
@@ -8355,6 +8450,56 @@ test "a routine command that skips review holds only under the snapshot epoch it
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_mode, shell_after.source);
     try std.testing.expectEqual(@as(?u64, 1), shell_after.grant_epoch);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+// The #4550 deep review: a reload call checked the names before its own
+// reload and bound that epoch, so the runner refused it with exit 126 on
+// every try.
+test "a routine command that asks to reload the startup files goes to review and binds no epoch" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    for ([_][]const u8{
+        "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git status --short\",\"reload\":true}",
+    }, 1..) |arguments, calls| {
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena_state.allocator(),
+            .{ .id = "reload", .name = "shell", .arguments_json = arguments },
+            .auto,
+            &.{},
+        );
+        const shell = outcome.execution_authority.?.run_command.shell_allowed;
+        try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, shell.source);
+        try std.testing.expectEqual(@as(?u64, null), shell.grant_epoch);
+        try std.testing.expectEqual(calls, fake.calls);
+    }
+    // Without the reload, the same command still skips review.
+    const routine = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"which sh\",\"reload\":false}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_mode,
+        routine.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
 fn failedSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {

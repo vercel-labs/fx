@@ -2681,11 +2681,14 @@ def minsize_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
 
 def _function_names(functions: pathlib.Path) -> set[str]:
     """The function names listed in `functions`, one to a line. A file that is
-    not UTF-8 is a PassError, which main reports, not a traceback."""
+    not UTF-8, or that cannot be read, is a PassError that names the list,
+    which main reports on one escaped line, not a traceback."""
     try:
         text = functions.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
         raise PassError(f"{functions} is not UTF-8: {error}") from error
+    except OSError as error:
+        raise PassError(f"could not read --functions list: {functions}: {error.strerror or error}") from error
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 

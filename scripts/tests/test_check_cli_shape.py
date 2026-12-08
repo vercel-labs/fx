@@ -117,6 +117,17 @@ const model = io_mod.getenv("FX_MODEL");
 const home = io_mod.getenv("HOME");
 """
 
+DOCTOR_AREAS = """\
+pub const Area = enum {
+    install,
+    sessions,
+
+    pub inline fn command(comptime area: Area) []const u8 {
+        return "fx doctor " ++ @tagName(area);
+    }
+};
+"""
+
 ENV_SETTINGS = """\
 pub fn collect(arena: Allocator) ![]Override {
     if (env.modelOverride()) |value| try list.append(arena, .{ .variable = "FX_MODEL", .key = "model", .value = value });
@@ -154,6 +165,7 @@ class CheckCliShapeTests(unittest.TestCase):
             check_cli_shape.MAIN: MAIN,
             check_cli_shape.COMMAND_SPECS: COMMAND_SPECS,
             check_cli_shape.LIBFX_TYPES: LIBFX_TYPES,
+            check_cli_shape.DOCTOR_AREAS: DOCTOR_AREAS,
             "src/env.zig": ENV,
         }
         self.registry = registry()
@@ -499,6 +511,30 @@ class CheckCliShapeTests(unittest.TestCase):
             self.run_check()
         except check_cli_shape.ShapeSourceError:
             pass
+
+    def test_a_text_that_sends_the_person_to_doctor_names_an_area(self) -> None:
+        self.files["src/env.zig"] += "\n".join([
+            "// A comment may say fx doctor.",
+            'const title = "fx doctor";',
+            'const prefix = "fx doctor: ";',
+            'const named = "run `fx doctor sessions` for recovery guidance";',
+            'const fix = "fx doctor sessions --fix";',
+            'const bare = "run `fx doctor` for recovery guidance";',
+            'const again = "run fx doctor again";',
+            'const flag = "fx doctor --deep";',
+            'const unknown = "run fx doctor mcp again";',
+            'test "tests pin any text" {',
+            '    _ = "run fx doctor again";',
+            "}",
+            "",
+        ])
+        problems = self.run_check()
+        self.assertEqual([("doctor", line) for line in (8, 9, 10, 11)], [(p.check, p.number) for p in problems], [p.render() for p in problems])
+
+    def test_doctor_areas_without_their_enum_is_a_source_error(self) -> None:
+        self.files[check_cli_shape.DOCTOR_AREAS] = "pub const Area = u8;\n"
+        with self.assertRaises(check_cli_shape.ShapeSourceError):
+            self.run_check()
 
     def test_real_tree_passes(self) -> None:
         problems = check_cli_shape.Checker(REPO_ROOT).run()

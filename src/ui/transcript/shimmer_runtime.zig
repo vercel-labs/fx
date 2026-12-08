@@ -19,9 +19,9 @@ pub const ActivityPaintInput = struct {
     tool_label: ?[]const u8 = null,
     shimmer_pos: i16,
     style: ActivityPaintStyle = .thinking,
-    /// Wall-clock blink state synced to the elapsed counter; null falls back
-    /// to the frame-phase blink.
-    thinking_blink: ?bool = null,
+    /// How the bullet of a thinking or live row shows: on the row's own
+    /// clock, or with `shimmer_pos` for a row with none.
+    thinking_blink: render_request.ActivityBlink = .animation,
 };
 
 pub const ActivityPaintStyle = enum {
@@ -359,7 +359,7 @@ fn paintPlannedActivityRow(
         .thinking, .live => writeThinkingBlinkText(
             &buf,
             preview.bytes,
-            input.thinking_blink orelse render_request.markerBlinkVisible(input.shimmer_pos),
+            input.thinking_blink.visible(input.shimmer_pos),
         ),
         .tool_marker => writeToolMarkerBlinkText(&buf, preview.bytes, input.shimmer_pos),
         .neutral => writeStaticStyledText(&buf, preview.bytes, ui_render.dim_style),
@@ -1197,12 +1197,12 @@ test "activity surface painter honors the thinking blink override" {
     _ = try paintActivityIntoSurface(&hidden.surface, .{
         .label = "• Thinking (1s)",
         .shimmer_pos = -render_request.animation_padding,
-        .thinking_blink = false,
+        .thinking_blink = .dark,
     });
     _ = try paintActivityIntoSurface(&visible.surface, .{
         .label = "• Thinking (1s)",
         .shimmer_pos = 4,
-        .thinking_blink = true,
+        .thinking_blink = .lit,
     });
 
     try std.testing.expectEqual(@as(u21, ' '), hidden.surface.cellAt(4, 1).?.codepoint);
@@ -1227,13 +1227,13 @@ test "activity surface painter blinks the live bullet with the thinking row" {
         .label = "• Gateway error · retrying (try 2)",
         .style = .live,
         .shimmer_pos = -render_request.animation_padding,
-        .thinking_blink = false,
+        .thinking_blink = .dark,
     });
     _ = try paintActivityIntoSurface(&visible.surface, .{
         .label = "• Gateway error · retrying (try 2)",
         .style = .live,
         .shimmer_pos = 4,
-        .thinking_blink = true,
+        .thinking_blink = .lit,
     });
     try std.testing.expectEqual(@as(u21, ' '), hidden.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '•'), visible.surface.cellAt(4, 1).?.codepoint);

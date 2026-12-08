@@ -20,6 +20,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
 
@@ -1349,6 +1350,12 @@ test.skipIf(!tmuxAvailable())(
       const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
       expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
       expect(stepBegins[1]).toContain("stage_begin name=terminal_release");
+      // The release has one begin. The stop of the `/mods` jobs, which can wait, is named inside the MCP step.
+      expect(stepBegins.filter((line) => line.includes("stage_begin name=terminal_release"))).toHaveLength(1);
+      const mcpBegin = lines.findIndex((line) => line.includes("stage_begin name=mcp_children_terminate"));
+      const modsBegin = lines.findIndex((line) => line.includes("stage_begin name=mods_stop"));
+      expect(modsBegin).toBeGreaterThan(mcpBegin);
+      expect(lines.findIndex((line) => line.includes("stage name=mcp_children_terminated"))).toBeGreaterThan(modsBegin);
       const released = lines.findIndex((line) => line.includes("stage name=terminal_released"));
       expect(released).toBeGreaterThan(lines.indexOf(stepBegins[1]!));
       const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
@@ -1386,6 +1393,64 @@ test.skipIf(!tmuxAvailable())(
     // The hook allows the change once its gate file exists, and the item then reports its new value.
     writeFileSync(gate, "");
     await session.waitForText("* statusline: session:", 10_000);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/new while a subagent's prompts wait for a ConfigChange hook says in the new session how many were not sent",
+  async () => {
+    // The subagent's prompts never reached its worker, so the switch counts them in the new session's notice
+    // (RULES.md R3.8; `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop).
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "switch-gate-open");
+    const tracePath = join(fixture.root, "switch-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("switch-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "switch-waiter");
+    const typed = "Delegate the alpha task.";
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        if (isAppChildRequest(body, [typed])) return fakeGatewayFinalText("ALPHA_DONE");
+        if (isReportTurn(body)) return fakeGatewayFinalText("MAIN_DONE");
+        if (body.includes("tui-alpha")) return fakeGatewayFinalText("MAIN_SENT");
+        return fakeGatewayToolCall("tui-alpha", "subagent", {
+          request: { action: "message", agent: "alpha", message: "Run the alpha task." },
+        });
+      },
+      { models: () => catalog },
+    );
+    const { session } = await launchGateway(fixture, gateway, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "host,input" });
+    const trace = () => readFileSync(tracePath, "utf8");
+    try {
+      await session.sendText(typed);
+      await session.waitForText("MAIN_DONE", TEST_TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/statusline session");
+      await session.waitForText("Checking hooks for the setting change", 5_000);
+      // The agent list shows the next row's agent on Down, and Enter keeps it.
+      await session.sendKeys("C-x");
+      await session.waitForText("alpha", 10_000);
+      await session.sendKeys("Down");
+      expect(await waitForCondition(() => /event=agent_switched agent=\S+ from=main/.test(trace()), 10_000)).toBe(true);
+      await session.sendKeys("Enter");
+      await session.sendText("first on alpha");
+      expect(await waitForCondition(() => trace().includes("event=pending_prompt_awaiting_hook_check"), 10_000)).toBe(true);
+      await session.sendText("second on alpha");
+      expect(await waitForCondition(() => trace().includes("event=prompt_held_for_pending"), 10_000)).toBe(true);
+
+      await session.sendKeys("C-x");
+      await session.waitForText("alpha", 10_000);
+      await session.sendKeys("Up");
+      expect(await waitForCondition(() => /event=agent_switched agent=main from=/.test(trace()), 10_000)).toBe(true);
+      await session.sendKeys("Enter");
+      await session.sendText("/new");
+      expect(await waitForCondition(() => trace().includes("event=switch_stopped_subagents"), 10_000)).toBe(true);
+      await session.waitForText("Your last 2 prompts had not started, so they were not sent.", 10_000);
+      expect(gateway.requests.some((request) => request.body.includes("first on alpha"))).toBe(false);
+    } finally {
+      writeFileSync(gate, "");
+    }
   },
   TEST_TIMEOUT,
 );
