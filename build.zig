@@ -136,6 +136,7 @@ pub fn build(b: *std.Build) void {
     test_paths.addOptionPathUntracked("source_root", b.path("src"));
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
+    addModsServeLab(b, exe.root_module, target, optimize);
     // The unit tests for the Linux PGSO step that relinks them from
     // transformed code. It builds them position independent: a test there
     // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
@@ -997,6 +998,40 @@ fn refuseTestRunsWithTmux(b: *std.Build) void {
     if (refused.items.len != 0) {
         std.process.fatal("build.zig: these steps run a test binary with the developer's tmux environment (TMUX, TMUX_PANE, TMUX_TMPDIR); make each with runTests:{s}", .{refused.items});
     }
+}
+
+/// The `serve-walk` lab of `tests/tla/drivers/mods/driver.ts`. The driver
+/// builds it from a staged copy of `src/`, some copies with planted bugs, so
+/// it passes the lab's root file in. The lab imports every module fx's own
+/// root module imports, so a module added to fx reaches the lab too.
+fn addModsServeLab(
+    b: *std.Build,
+    fx_root: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) void {
+    const step = b.step("mods-serve-lab", "Build the mod store serve-walk lab from -Dmods-serve-lab-root");
+    const root = b.option(
+        std.Build.LazyPath,
+        "mods-serve-lab-root",
+        "Root file of the mod store serve-walk lab, in a staged copy of src/",
+    ) orelse {
+        step.dependOn(&b.addFail("mods-serve-lab needs -Dmods-serve-lab-root=<staged src>/lab_serve_root.zig").step);
+        return;
+    };
+    const lab = b.addExecutable(.{
+        .name = "lab_serve",
+        .root_module = b.createModule(.{
+            .root_source_file = root,
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    for (fx_root.import_table.keys(), fx_root.import_table.values()) |name, module| {
+        lab.root_module.addImport(name, module);
+    }
+    step.dependOn(&b.addInstallArtifact(lab, .{}).step);
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;
