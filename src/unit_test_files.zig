@@ -167,6 +167,7 @@ test {
     _ = @import("core/auth/secret.zig");
     _ = @import("core/auth/session_presence.zig");
     _ = @import("core/auth/sign_in_trace.zig");
+    _ = @import("core/auth/store.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/child_env/child_env.zig");

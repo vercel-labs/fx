@@ -6,6 +6,7 @@ const io_mod = @import("../shared/io.zig");
 const keychain = @import("native_keychain.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("../auth/secret.zig");
+const store_file = @import("../auth/store.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -16,6 +17,7 @@ const profile_label = "profile file";
 const backend_label = if (builtin.target.os.tag == .macos) keychain_label else profile_label;
 
 const max_key_file_bytes: usize = 8 * 1024;
+const api_key_lock_name = "api-key.lock";
 
 const LoadError = host.SecretStoreLoadError;
 const StoreError = host.SecretStoreWriteError;
@@ -107,13 +109,8 @@ fn presenceInProfile() host.SecretStorePresence {
 }
 
 fn presenceInDir(fx_dir: std.Io.Dir) host.SecretStorePresence {
-    const stat = fx_dir.statFile(io_mod.getIo(), profile_paths.api_key_file_name, .{
-        .follow_symlinks = false,
-    }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return .unavailable;
     // The same limit `loadFromDir` reads to, so a key it refuses is not present.
-    if (stat.size > max_key_file_bytes) return .unavailable;
-    return if (stat.size == 0) .missing else .present;
+    return store_file.presence(fx_dir, profile_paths.api_key_file_name, max_key_file_bytes);
 }
 
 fn loadCallback(_: ?*anyopaque, alloc: Allocator) LoadError!?[]u8 {
@@ -167,35 +164,19 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
-    // Opens only a regular file, so a FIFO or device there fails at once
-    // instead of blocking the open.
-    var file = io_mod.openExistingReadOnlyRegularFile(fx_dir.*, profile_paths.api_key_file_name, .no_follow) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => {
-            debug_trace.logf("stored_key", "load failed step=open_file err={t}", .{err});
-            return error.StoredKeyUnreadable;
-        },
-    };
-    defer file.close(io_mod.getIo());
-
-    const stat = file.stat(io_mod.getIo()) catch |err| {
-        debug_trace.logf("stored_key", "load failed step=stat err={t}", .{err});
-        return error.StoredKeyUnreadable;
-    };
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) {
-        debug_trace.logf("stored_key", "load failed step=permissions err=StoredKeyInsecure", .{});
-        return error.StoredKeyInsecure;
-    }
-
     // `readFileToEnd` refuses a file of exactly its limit, so the limit is one
     // past the longest key.
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes + 1) catch |err| switch (err) {
+    const bytes = (store_file.read(alloc, fx_dir.*, profile_paths.api_key_file_name, .secret, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.CredentialFileRefused => {
+            debug_trace.logf("stored_key", "load failed step=permissions err=StoredKeyInsecure", .{});
+            return error.StoredKeyInsecure;
+        },
         else => {
             debug_trace.logf("stored_key", "load failed step=read err={t}", .{err});
             return error.StoredKeyUnreadable;
         },
-    };
+    }) orelse return null;
     var borrowed = false;
     defer if (!borrowed) secret.zeroAndFree(alloc, bytes);
 
@@ -225,10 +206,10 @@ fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
     return storeInDir(alloc, &fx_dir, value);
 }
 
-/// `durableReplaceVerified` creates the file at 0600 and re-stats it after the rename,
-/// so the mode this store depends on is enforced rather than assumed.
 fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) StoreError!void {
-    io_mod.durableReplaceVerified(alloc, fx_dir, profile_paths.api_key_file_name, value) catch |err| switch (err) {
+    var held = store_file.lock(fx_dir, profile_paths.api_key_file_name, api_key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
+    defer held.release();
+    held.save(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return writeFailed("replace", err),
     };
@@ -416,4 +397,40 @@ test "stored key round-trips through ~/.fx/api-key at 0600 when FX_DISABLE_KEYCH
     const loaded = (try provider.load(alloc)) orelse return error.TestUnexpectedMissingStoredKey;
     defer secret.zeroAndFree(alloc, loaded);
     try std.testing.expectEqualStrings(sentinel, loaded);
+}
+
+test "a stored key file with another hard link is refused, and so is its presence" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx_dir = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer fx_dir.close();
+
+    try storeInDir(alloc, &fx_dir, "fxsentinel-d4-2-linked-key");
+    try std.Io.Dir.hardLink(tmp.dir, profile_paths.api_key_file_name, tmp.dir, "elsewhere", std.testing.io, .{});
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
+    try std.testing.expectError(error.StoredKeyInsecure, loadFromDir(alloc, &fx_dir.dir));
+
+    // With the other link gone the key reads again.
+    try tmp.dir.deleteFile(std.testing.io, "elsewhere");
+    try std.testing.expectEqual(host.SecretStorePresence.present, presenceInDir(fx_dir.dir));
+    const loaded = (try loadFromDir(alloc, &fx_dir.dir)) orelse return error.TestUnexpectedMissingStoredKey;
+    defer secret.zeroAndFree(alloc, loaded);
+    try std.testing.expectEqualStrings("fxsentinel-d4-2-linked-key", loaded);
+}
+
+test "a stored key file open to others is not present either" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx_dir = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer fx_dir.close();
+    try storeInDir(std.testing.allocator, &fx_dir, "fxsentinel-d4-2b-open-key");
+    var file = try tmp.dir.openFile(std.testing.io, profile_paths.api_key_file_name, .{ .mode = .read_write });
+    try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o644));
+    file.close(std.testing.io);
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
 }

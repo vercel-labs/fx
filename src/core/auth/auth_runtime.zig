@@ -2694,11 +2694,11 @@ pub const StatusSnapshot = struct {
                 .cli => if (native_keychain.mayUseKeychain())
                     "The selected stored API key could not be read from " ++ credentials.keychain_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected."
                 else
-                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ ". Start fx and open /provider to choose an available credential; no other credential was selected.",
+                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ " " ++ credentials.stored_key_file_place ++ ". " ++ credentials.stored_key_file_fix ++ " Or start fx and open /provider to choose an available credential; no other credential was selected.",
                 .interactive => if (native_keychain.mayUseKeychain())
                     "The selected stored API key could not be read from " ++ credentials.keychain_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected."
                 else
-                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ ". Run /provider to choose an available credential; no other credential was selected.",
+                    "The selected stored API key could not be read from " ++ credentials.profile_file_backend_label ++ " " ++ credentials.stored_key_file_place ++ ". " ++ credentials.stored_key_file_fix ++ " Or run /provider to choose an available credential; no other credential was selected.",
             };
             return credentials.unreadableStoreMessage();
         }
@@ -7951,4 +7951,20 @@ test "performApiKeySave for gateway stores and reloads .stored_key when FX_DISAB
     }
     const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
     try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+}
+
+test "an unreadable stored key file names the file and how to fix it, on every surface" {
+    if (native_keychain.mayUseKeychain()) return error.SkipZigTest;
+    const unreadable = StatusSnapshot{ .stored_key_status = .unavailable };
+    const selected = StatusSnapshot{ .stored_key_status = .unavailable, .required_source = .stored_key };
+    const texts = [_][]const u8{
+        credentials.unreadableStoreMessage(),
+        unreadable.missingHelp(.cli).?,
+        selected.missingHelp(.cli).?,
+        selected.missingHelp(.interactive).?,
+    };
+    for (texts) |text| {
+        try std.testing.expect(std.mem.find(u8, text, "~/.fx/api-key") != null);
+        try std.testing.expect(std.mem.find(u8, text, "chmod 600 ~/.fx/api-key") != null);
+    }
 }
