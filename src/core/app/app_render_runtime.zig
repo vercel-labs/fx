@@ -2525,6 +2525,7 @@ pub fn Runtime(comptime App: type) type {
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
+                .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
             };
         }
     };

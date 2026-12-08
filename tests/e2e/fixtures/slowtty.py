@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs a program on a terminal that answers late.
 
-Usage: slowtty.py [--delay-ms N] -- PROGRAM [ARG...]
+Usage: slowtty.py [--delay-ms N] [--answers-only] [--log PATH] -- PROGRAM [ARG...]
 
 The program gets a pseudo-terminal of its own, the size of this one. What it
 writes reaches this terminal at once. Every byte this terminal sends, the
@@ -9,12 +9,19 @@ answers to the program's queries and the keys a person types, reaches the
 program N milliseconds (600 by default) after it arrived, in order, as on a
 terminal that is slow to answer. The relay ends when the program ends, with
 its exit status.
+
+--answers-only: only this terminal's cursor position reports are late; every
+other byte, such as a key or a paste, reaches the program at once.
+--log PATH: writes the line "answer" to PATH each time this terminal sends a
+cursor position report, so a test can wait until the terminal has read every
+byte the program wrote before its cursor query.
 """
 
 import errno
 import fcntl
 import os
 import pty
+import re
 import select
 import signal
 import sys
@@ -23,18 +30,30 @@ import time
 import tty
 
 
+USAGE = "usage: slowtty.py [--delay-ms N] [--answers-only] [--log PATH] -- PROGRAM [ARG...]"
+CURSOR_REPORT = re.compile(rb"\x1b\[\d+;\d+R")
+
+
 def parse_args(argv):
     delay_ms = 600
+    answers_only = False
+    log_path = None
     args = list(argv)
     while args and args[0] != "--":
         if args[0] == "--delay-ms" and len(args) > 1:
             delay_ms = int(args[1])
             args = args[2:]
+        elif args[0] == "--answers-only":
+            answers_only = True
+            args = args[1:]
+        elif args[0] == "--log" and len(args) > 1:
+            log_path = args[1]
+            args = args[2:]
         else:
-            raise SystemExit("usage: slowtty.py [--delay-ms N] -- PROGRAM [ARG...]")
+            raise SystemExit(USAGE)
     if not args or len(args) < 2:
-        raise SystemExit("usage: slowtty.py [--delay-ms N] -- PROGRAM [ARG...]")
-    return delay_ms, args[1:]
+        raise SystemExit(USAGE)
+    return delay_ms, answers_only, log_path, args[1:]
 
 
 def copy_size(source_fd, target_fd):
@@ -72,7 +91,21 @@ def write_all(fd, data):
         data = data[written:]
 
 
-def relay(delay_ms, program):
+def split_answers(data):
+    """The bytes of `data` in order, each run marked as a cursor report or not."""
+    parts = []
+    start = 0
+    for match in CURSOR_REPORT.finditer(data):
+        if match.start() > start:
+            parts.append((False, data[start:match.start()]))
+        parts.append((True, match.group()))
+        start = match.end()
+    if start < len(data):
+        parts.append((False, data[start:]))
+    return parts
+
+
+def relay(delay_ms, answers_only, log_path, program):
     stdin = sys.stdin.fileno()
     stdout = sys.stdout.fileno()
     master, slave = pty.openpty()
@@ -119,8 +152,19 @@ def relay(delay_ms, program):
                 data = os.read(stdin, 65536)
                 if not data:
                     stdin_open = False
-                else:
-                    held.append((time.monotonic() + delay_ms / 1000.0, data))
+                    continue
+                now = time.monotonic()
+                if log_path is not None and CURSOR_REPORT.search(data):
+                    with open(log_path, "a") as log:
+                        log.write("answer\n")
+                if not answers_only:
+                    held.append((now + delay_ms / 1000.0, data))
+                    continue
+                for is_answer, part in split_answers(data):
+                    held.append((now + delay_ms / 1000.0 if is_answer else now, part))
+                # Bytes go out when they are due; bytes due at the same time
+                # keep the order they came in.
+                held.sort(key=lambda entry: entry[0])
     finally:
         if saved is not None:
             termios.tcsetattr(stdin, termios.TCSAFLUSH, saved)
@@ -131,8 +175,8 @@ def relay(delay_ms, program):
 
 
 def main():
-    delay_ms, program = parse_args(sys.argv[1:])
-    sys.exit(relay(delay_ms, program))
+    delay_ms, answers_only, log_path, program = parse_args(sys.argv[1:])
+    sys.exit(relay(delay_ms, answers_only, log_path, program))
 
 
 if __name__ == "__main__":

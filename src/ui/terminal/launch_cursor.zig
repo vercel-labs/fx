@@ -57,6 +57,14 @@ pub const LaunchCursor = struct {
     held: [held_capacity]u8 = undefined,
     held_len: u16 = 0,
     held_taken: u16 = 0,
+    /// The held bytes that ended a delivery: the terminal had no byte ready
+    /// after them (`endDelivery`). The input loop settles a delivery at each
+    /// one, as it does after a read that leaves nothing waiting
+    /// (`event_loop.run`), so a key typed after a paste is not taken for
+    /// bytes that came with the paste's end.
+    delivery_ends: std.bit_set.Static(held_capacity) = .empty,
+    /// Whether the held byte the input loop took last ended a delivery.
+    taken_ends_delivery: bool = false,
 
     /// The query went out at `now_ms`; the wait ends
     /// `cursor_reply_deadline_ms` later.
@@ -95,7 +103,10 @@ pub const LaunchCursor = struct {
         switch (self.probe.feed(byte)) {
             .pending => {},
             .forward => |bytes| self.hold(bytes.slice()),
-            .position => |position| self.position = position,
+            .position => |position| {
+                self.position = position;
+                self.moveDeliveryEndsOffAnswer();
+            },
             // Only a parser that gave up reports a late answer, and fx stops
             // feeding it once it gives up.
             .late_response => unreachable,
@@ -107,6 +118,33 @@ pub const LaunchCursor = struct {
     pub fn feedBytes(self: *LaunchCursor, bytes: []const u8) void {
         std.debug.assert(bytes.len + max_release <= held_capacity - self.held_len);
         for (bytes) |byte| self.feed(byte);
+    }
+
+    /// The terminal had no byte ready after the bytes fed so far, so they end
+    /// one delivery, as one read of the input loop ends one when no more
+    /// bytes wait. Bytes the parser still keeps, which may yet be the
+    /// answer, count: a delivery that ended inside a partial answer ends
+    /// after those bytes once they are held, or at the last held byte once
+    /// they turn out to be the answer.
+    pub fn endDelivery(self: *LaunchCursor) void {
+        const fed_end: usize = @as(usize, self.held_len) + self.probe.candidate_len + self.probe.pending_response_len;
+        if (fed_end == 0) return;
+        // `canTakeByte` leaves room for every byte the parser keeps.
+        std.debug.assert(fed_end <= held_capacity);
+        self.delivery_ends.set(fed_end - 1);
+    }
+
+    /// The answer took the bytes the parser kept, so a delivery that ended
+    /// inside them ends at the last byte held before them.
+    fn moveDeliveryEndsOffAnswer(self: *LaunchCursor) void {
+        var ended = false;
+        var index: usize = self.held_len;
+        while (index < held_capacity) : (index += 1) {
+            if (!self.delivery_ends.isSet(index)) continue;
+            self.delivery_ends.unset(index);
+            ended = true;
+        }
+        if (ended and self.held_len > 0) self.delivery_ends.set(self.held_len - 1);
     }
 
     /// Stops waiting without the answer. Bytes that might have begun it are
@@ -127,12 +165,21 @@ pub const LaunchCursor = struct {
         return self.held[self.held_taken..self.held_len];
     }
 
-    /// The next held byte, for the input loop.
+    /// The next held byte, for the input loop. `takeDeliveryEnd` then says
+    /// whether it ended a delivery.
     pub fn takeHeldByte(self: *LaunchCursor) ?u8 {
         if (self.held_taken == self.held_len) return null;
         const byte = self.held[self.held_taken];
+        self.taken_ends_delivery = self.delivery_ends.isSet(self.held_taken);
         self.held_taken += 1;
         return byte;
+    }
+
+    /// Whether the held byte taken last ended a delivery, once: the input
+    /// loop asks right after it handles that byte.
+    pub fn takeDeliveryEnd(self: *LaunchCursor) bool {
+        defer self.taken_ends_delivery = false;
+        return self.taken_ends_delivery;
     }
 
     fn hold(self: *LaunchCursor, bytes: []const u8) void {
@@ -205,6 +252,62 @@ test "giving up holds the bytes of a partial answer, in order" {
     // The rest of a late answer, read after, follows in order.
     feedAll(&launch, ";2R");
     try testing.expectEqualStrings("k\x1b[3;1R\x1b[3;2R", launch.heldBytes());
+}
+
+/// Takes every held byte and returns the ones after which a delivery ended.
+fn takeDeliveryEnds(launch: *LaunchCursor, ends: *std.ArrayList(u8)) !void {
+    while (launch.takeHeldByte()) |byte| {
+        if (launch.takeDeliveryEnd()) try ends.append(testing.allocator, byte);
+        // Asked once for each byte.
+        try testing.expect(!launch.takeDeliveryEnd());
+    }
+}
+
+test "each delivery's end stays with the held bytes, and the input loop learns it with the byte that ended it" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(0);
+    // A paste that came in one read, then two keys in a later one, then the answer.
+    feedAll(&launch, "\x1b[200~ab\x1b[201~");
+    launch.endDelivery();
+    feedAll(&launch, "cd");
+    launch.endDelivery();
+    launch.endDelivery();
+    feedAll(&launch, answer_row_3);
+    feedAll(&launch, "e");
+    try testing.expectEqualStrings("\x1b[200~ab\x1b[201~cde", launch.heldBytes());
+
+    var ends: std.ArrayList(u8) = .empty;
+    defer ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&launch, &ends);
+    // After the paste's end marker and after "d"; "e" came with the answer's delivery.
+    try testing.expectEqualStrings("~d", ends.items);
+}
+
+test "a delivery that ends inside a partial answer ends after its bytes, or before the answer they were" {
+    // The bytes were not the answer: the delivery ends after them, where it ended.
+    var key: LaunchCursor = .{};
+    key.noteAsked(0);
+    feedAll(&key, "k\x1b[3");
+    key.endDelivery();
+    feedAll(&key, ";9x");
+    try testing.expectEqualStrings("k\x1b[3;9x", key.heldBytes());
+    var key_ends: std.ArrayList(u8) = .empty;
+    defer key_ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&key, &key_ends);
+    try testing.expectEqualStrings("3", key_ends.items);
+
+    // They were the answer: the delivery ends at the last byte held before it.
+    var answer: LaunchCursor = .{};
+    answer.noteAsked(0);
+    feedAll(&answer, "k\x1b[3;1R\x1b[3");
+    answer.endDelivery();
+    feedAll(&answer, ";2Rz");
+    try testing.expectEqual(@as(u16, 3), answer.position.?.row);
+    try testing.expectEqualStrings("kz", answer.heldBytes());
+    var answer_ends: std.ArrayList(u8) = .empty;
+    defer answer_ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&answer, &answer_ends);
+    try testing.expectEqualStrings("k", answer_ends.items);
 }
 
 test "keys that fill the hold end the wait, and every key read is held" {

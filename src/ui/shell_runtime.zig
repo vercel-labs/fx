@@ -266,7 +266,7 @@ pub const TerminalState = struct {
     /// its own above fx, so fx starts at the top without asking.
     pub fn askLaunchCursor(self: TerminalState, launch: *launch_cursor.LaunchCursor) !void {
         if (comptime builtin.target.os.tag == .wasi) return launch.noteFreshSurface();
-        const query = cursor_probe.queryBytes(.ansi_tagged);
+        const query = self.cursorQueryBytes(.ansi_tagged);
         if (self.writeThroughShell(query)) |written| {
             try written;
         } else {
@@ -279,12 +279,15 @@ pub const TerminalState = struct {
     /// Reads the launch cursor answer until it comes whole or its deadline
     /// passes. Past the deadline, bytes that already wait are still read: an
     /// answer that came in time was only read late. A resize wake does not
-    /// end the wait.
+    /// end the wait. When no byte waits, the bytes read so far end a
+    /// delivery (`LaunchCursor.endDelivery`), as in the input loop.
     pub fn awaitLaunchCursorAnswer(self: TerminalState, launch: *launch_cursor.LaunchCursor) void {
         while (launch.waiting()) {
             if (!launch.canTakeByte()) return launch.giveUp(.hold_full);
+            const ready = self.pollInput(0) catch return launch.giveUp(.terminal_closed);
+            if (!ready.readable and !ready.closed()) launch.endDelivery();
             const remaining_ms = launch.remainingMs(io_mod.milliTimestamp());
-            const poll = self.pollInput(remaining_ms) catch return launch.giveUp(.terminal_closed);
+            const poll = if (ready.readable or ready.closed()) ready else self.pollInput(remaining_ms) catch return launch.giveUp(.terminal_closed);
             if (poll.closed()) return launch.giveUp(.terminal_closed);
             if (!poll.readable) {
                 if (remaining_ms == 0) return launch.giveUp(.no_answer);
@@ -353,9 +356,21 @@ pub const TerminalState = struct {
         self: TerminalState,
         protocol: cursor_probe.Protocol,
     ) !void {
-        if (self.writeThroughShell(cursor_probe.queryBytes(protocol))) |written| return written;
+        const query = self.cursorQueryBytes(protocol);
+        if (self.writeThroughShell(query)) |written| return written;
         var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), cursor_probe.queryBytes(protocol));
+        try stdout_file.writeStreamingAll(io_mod.getIo(), query);
+    }
+
+    /// The cursor query, inside a synchronized update only when the frames
+    /// use one: the shell's `sync_updates_enabled`, or the same environment
+    /// rule before there is a shell.
+    fn cursorQueryBytes(self: TerminalState, protocol: cursor_probe.Protocol) []const u8 {
+        const synchronized = if (self.tty_writer) |writer|
+            writer.shell.sync_updates_enabled
+        else
+            syncUpdatesEnabledForValues(io_mod.getenv("FX_SYNC_UPDATES"), io_mod.getenv("TERM"));
+        return cursor_probe.queryBytes(protocol, synchronized);
     }
 
     pub fn enableBracketedPaste(self: TerminalState, paste_events_enabled: bool) !void {
@@ -1523,9 +1538,40 @@ test "terminal queries and modes on a busy terminal go out after the bytes it st
     const wire = try alloc.alloc(u8, @intCast(len));
     defer alloc.free(wire);
     _ = try file.readPositionalAll(std.testing.io, wire, 0);
-    const expected = try std.mem.concat(alloc, u8, &.{ "\x18\x1b[0m", ui_terminal.theme_background_query_with_fence, cursor_probe.queryBytes(.ansi_tagged), ui_terminal.paste_events_disable_sequence });
+    const expected = try std.mem.concat(alloc, u8, &.{ "\x18\x1b[0m", ui_terminal.theme_background_query_with_fence, cursor_probe.queryBytes(.ansi_tagged, true), ui_terminal.paste_events_disable_sequence });
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, wire);
+}
+
+test "the launch and resize cursor queries follow the shell's synchronized update setting" {
+    const transcript_io = @import("transcript/io.zig");
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |synchronized| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+        defer file.close(io_mod.getIo());
+        var shell = transcript_runtime.TranscriptRuntime{ .stdout_file = file, .sync_updates_enabled = synchronized };
+        defer shell.deinit(alloc);
+        var tty = transcript_io.TestTty{ .file = file };
+        shell.test_tty = &tty;
+        var metrics: types.Metrics = .{};
+        var terminal = TerminalState{ .tty_writer = .{ .shell = &shell, .metrics = &metrics } };
+        var launch: launch_cursor.LaunchCursor = .{};
+
+        try terminal.askLaunchCursor(&launch);
+        try terminal.requestResizeCursorPosition(.ansi_tagged);
+
+        const len = try file.length(std.testing.io);
+        const wire = try alloc.alloc(u8, @intCast(len));
+        defer alloc.free(wire);
+        _ = try file.readPositionalAll(std.testing.io, wire, 0);
+        const query = cursor_probe.queryBytes(.ansi_tagged, synchronized);
+        const expected = try std.mem.concat(alloc, u8, &.{ query, query });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, wire);
+        try std.testing.expectEqual(synchronized, std.mem.find(u8, wire, "\x1b[?2026h") != null);
+    }
 }
 
 test "a terminal title a busy terminal cannot take gives way to the newer one" {

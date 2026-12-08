@@ -762,6 +762,13 @@ pub const Runtime = struct {
         return self.terminal_launch_cursor.takeHeldByte();
     }
 
+    /// Whether the byte `takeDeferredTerminalInputByte` gave last was a
+    /// launch byte that ended a delivery, once: the input loop then settles
+    /// that delivery before the next byte, as after a read.
+    pub fn takeLaunchDeliveryEnd(self: *Runtime) bool {
+        return self.terminal_launch_cursor.takeDeliveryEnd();
+    }
+
     pub fn takeDeferredThemeMonitorByte(self: *Runtime) ?u8 {
         std.debug.assert(self.deferred_terminal_input_source == null);
         if (self.terminal_theme_monitor.takeDeferredByte()) |byte| {

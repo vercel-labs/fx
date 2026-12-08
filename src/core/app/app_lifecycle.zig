@@ -293,6 +293,14 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // surface against it and records the accepted terminal state.
     try cfg.shell.enableShadowVt(cfg.alloc);
 
+    // Enable keyboard/paste protocol modes and disable autowrap for the
+    // interactive session, before any query, so every key and paste the
+    // terminal sends from here on comes in the form the input loop reads:
+    // a paste typed while fx waits for the cursor answer comes bracketed,
+    // not as keys whose line breaks press Enter. Shutdown restores each
+    // mode.
+    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
+
     // Asked before theme detection and the session load, so the terminal
     // answers while fx does them; `finishLaunchViewport` reads the answer.
     if (cfg.launch_cursor) |launch| cfg.terminal.askLaunchCursor(launch) catch |err| {
@@ -369,7 +377,8 @@ pub const LaunchViewportConfig = struct {
 /// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
 /// of the query does fx put it at the footer row, and it traces
 /// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
-/// `NoInventedRows`). Then it turns on the interactive terminal modes.
+/// `NoInventedRows`). The interactive terminal modes are already on
+/// (`bootstrapInteractiveApp`).
 pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
     const cursor = launchCursorPosition(cfg);
     const start_row = shell_runtime.normalizeStartCursor(cfg.shell.layout, cursor).row;
@@ -393,9 +402,6 @@ pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
-    // Enable keyboard/paste protocol modes and disable autowrap for the
-    // interactive session. Shutdown restores each mode.
-    try enableInteractiveTerminalModes(cfg.shell, cfg.metrics, true);
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
 }
 

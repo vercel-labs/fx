@@ -65,42 +65,63 @@ fn readBackgroundReplyUntilDeadline(
     deadline_ms: i64,
     launch: ?*launch_cursor.LaunchCursor,
 ) ?TerminalBackground {
-    var buf: [read_max_bytes]u8 = undefined;
-    const bytes = readBackgroundBytes(terminal_state, deadline_ms, &buf);
+    var read: BackgroundBytes = .{};
+    readBackgroundBytes(terminal_state, deadline_ms, &read);
+    const bytes = read.bytes();
     const reply = backgroundReply(bytes);
-    if (launch) |owner| {
-        const before_fence = bytes[0 .. reply.fence_start orelse bytes.len];
-        if (reply.osc) |osc| {
-            owner.feedBytes(before_fence[0..osc.start]);
-            owner.feedBytes(before_fence[osc.end..]);
-        } else {
-            owner.feedBytes(before_fence);
-        }
-    }
+    if (launch) |owner| handOn(owner, &read, reply);
     return reply.background;
 }
 
-/// What the probe read, up to the fence, the end of `buf`, or the deadline.
-fn readBackgroundBytes(terminal_state: *const shell_runtime.TerminalState, deadline_ms: i64, buf: *[read_max_bytes]u8) []const u8 {
-    var len: usize = 0;
-    while (len < buf.len) {
+/// What the probe read, and after which bytes the terminal had no byte
+/// ready, so a delivery ended (`LaunchCursor.endDelivery`).
+const BackgroundBytes = struct {
+    buf: [read_max_bytes]u8 = undefined,
+    len: usize = 0,
+    delivery_ends: std.bit_set.Static(read_max_bytes) = .empty,
+
+    fn bytes(self: *const BackgroundBytes) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Gives the launch cursor, in order, every byte read before the fence that
+/// is not the background reply, with the end of each delivery. A delivery
+/// that ended inside the reply or the fence ends at the byte handed on
+/// before it.
+fn handOn(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
+    const bytes = read.bytes();
+    const handed_end = reply.fence_start orelse bytes.len;
+    std.debug.assert(handed_end <= launch_cursor.max_handed_bytes);
+    for (bytes, 0..) |byte, index| {
+        const in_reply = if (reply.osc) |osc| index >= osc.start and index < osc.end else false;
+        if (index < handed_end and !in_reply) owner.feedBytes(&.{byte});
+        if (read.delivery_ends.isSet(index)) owner.endDelivery();
+    }
+}
+
+/// What the probe read, up to the fence, the end of its buffer, or the
+/// deadline.
+fn readBackgroundBytes(terminal_state: *const shell_runtime.TerminalState, deadline_ms: i64, read: *BackgroundBytes) void {
+    while (read.len < read.buf.len) {
         // Past the deadline, bytes that already wait are still read: a reply
         // that came in time was only read late. The loop ends when none wait.
+        const ready = terminal_state.pollInput(0) catch break;
+        if (!ready.readable and !ready.closed() and read.len > 0) read.delivery_ends.set(read.len - 1);
         const now_ms = io_mod.milliTimestamp();
         const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
-        const poll = terminal_state.pollInput(remaining_ms) catch break;
+        const poll = if (ready.readable or ready.closed()) ready else terminal_state.pollInput(remaining_ms) catch break;
         if (poll.closed()) break;
         if (!poll.readable) {
             if (remaining_ms == 0) break;
             continue;
         }
 
-        const n = terminal_state.read(buf[len .. len + 1]) catch break;
+        const n = terminal_state.read(read.buf[read.len .. read.len + 1]) catch break;
         if (n == 0) break;
-        len += n;
-        if (backgroundReply(buf[0..len]).fence_start != null) break;
+        read.len += n;
+        if (backgroundReply(read.bytes()).fence_start != null) break;
     }
-    return buf[0..len];
 }
 
 const Span = struct { start: usize, end: usize };
@@ -223,6 +244,34 @@ test "a background probe that runs out of time hands on every byte it read that 
     try std.testing.expectEqual(@as(u16, 2), launch.position.?.row);
     // The rest of the reply comes later, so the input loop reads it whole.
     try std.testing.expectEqualStrings("\x1b]11;rgb:ff", launch.heldBytes());
+    // No byte was ready after the last one, so its delivery ended there.
+    var last_ended = false;
+    while (launch.takeHeldByte()) |_| last_ended = launch.takeDeliveryEnd();
+    try std.testing.expect(last_ended);
+}
+
+test "the bytes the background probe hands on keep where each delivery ended, also one that ended inside its reply" {
+    var read: BackgroundBytes = .{};
+    // A key, the background reply, a key, the fence.
+    const bytes = "k\x1b]11;rgb:ffff/ffff/ffff\x1b\\j\x1b[?62;22c";
+    @memcpy(read.buf[0..bytes.len], bytes);
+    read.len = bytes.len;
+    // The terminal had nothing ready after "k", inside the reply, after "j", and inside the fence.
+    read.delivery_ends.set(0);
+    read.delivery_ends.set("k\x1b]11;rgb:ff".len);
+    read.delivery_ends.set("k\x1b]11;rgb:ffff/ffff/ffff\x1b\\j".len - 1);
+    read.delivery_ends.set(bytes.len - 3);
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(0);
+
+    handOn(&launch, &read, backgroundReply(read.bytes()));
+
+    try std.testing.expectEqualStrings("kj", launch.heldBytes());
+    // A delivery that ended inside the reply or the fence ends at the key before it.
+    try std.testing.expectEqual(@as(?u8, 'k'), launch.takeHeldByte());
+    try std.testing.expect(launch.takeDeliveryEnd());
+    try std.testing.expectEqual(@as(?u8, 'j'), launch.takeHeldByte());
+    try std.testing.expect(launch.takeDeliveryEnd());
 }
 
 test "the startup background query ends at its deadline when nothing waits" {
