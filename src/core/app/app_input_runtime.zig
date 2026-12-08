@@ -678,6 +678,9 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
                 .insert_newline => {
+                    if (comptime runtime_profile.allows(App, .durable_sessions)) {
+                        if (try takeOverSessionPickerSelection(app, agent)) return;
+                    }
                     if (activeNewlineGuardMenuName(app, agent)) |menu| {
                         debug_trace.logf("input", "insert_newline ignored reason={s}_menu_active", .{menu});
                         return;
@@ -2389,6 +2392,31 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             };
             return true;
+        }
+
+        fn takeOverSessionPickerSelection(app: *App, agent: *AppAgent) !bool {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            if (comptime !@hasDecl(App, "takeOverSelectedSession")) return false;
+            const picker = &agent.session_persistence.session_picker;
+            if (!picker.active) return false;
+            const failure = picker.selection_failure orelse return false;
+            if (!failure.allowsTakeover()) return false;
+            if (agent.session_persistence.session_picker_open.question != null) return false;
+            if (picker.selectedId(app.input_runtime.edit_state.input.items) == null) return false;
+
+            const started = app.takeOverSelectedSession(agent) catch |err| {
+                debug_trace.logf(
+                    "session",
+                    "picker takeover failed err={s} picker_active={s}",
+                    .{ @errorName(err), if (picker.active) "true" else "false" },
+                );
+                if (picker.active) {
+                    picker.selection_failure = classifyResumeFailure(err);
+                }
+                app.shell.render_requests.request(.footer);
+                return true;
+            };
+            return started;
         }
 
         /// Shows the instance the list has selected.
@@ -4857,6 +4885,7 @@ const RoutingFakeApp = struct {
     affirmative_claim_count: usize = 0,
     affirmative_release_count: usize = 0,
     resume_selected_count: usize = 0,
+    takeover_selected_count: usize = 0,
     resume_selected_error: anyerror = error.SessionStoreUnavailable,
     resume_selected_closes_picker: bool = false,
     load_more_session_count: usize = 0,
@@ -5166,6 +5195,11 @@ const RoutingFakeApp = struct {
             self.agent().session_persistence.session_picker.active = false;
         }
         return self.resume_selected_error;
+    }
+
+    pub fn takeOverSelectedSession(self: *RoutingFakeApp, _: anytype) !bool {
+        self.takeover_selected_count += 1;
+        return true;
     }
 
     pub fn loadMoreSessionPicker(self: *RoutingFakeApp, _: anytype) !bool {
@@ -7959,6 +7993,33 @@ test "app_input_runtime session catalog keeps Shift Enter out of the search quer
     try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .insert_newline, RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqualStrings("session", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.takeover_selected_count);
+}
+
+test "app_input_runtime Shift Enter triggers session takeover only on takeover-eligible busy failure" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const picker = &app.agent().session_persistence.session_picker;
+    picker.active = true;
+    picker.load_state = .ready;
+    try appendRoutingSessionPickerSummary(alloc, picker, 0);
+
+    // Non-takeover failures ignore Shift+Enter.
+    for ([_]?session_catalog.ResumeFailure{ null, .open_elsewhere, .open_in_same_fx, .takeover_timed_out, .unavailable }) |failure| {
+        picker.selection_failure = failure;
+        try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .insert_newline, RoutingFakeApp.input_byte_limit);
+        try std.testing.expectEqual(@as(usize, 0), app.takeover_selected_count);
+    }
+
+    // Takeover-eligible failures trigger takeOverSelectedSession.
+    picker.selection_failure = .open_elsewhere_takeover;
+    try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .insert_newline, RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqual(@as(usize, 1), app.takeover_selected_count);
+
+    picker.selection_failure = .running_elsewhere_takeover;
+    try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .insert_newline, RoutingFakeApp.input_byte_limit);
+    try std.testing.expectEqual(@as(usize, 2), app.takeover_selected_count);
 }
 
 test "app_input_runtime session picker navigation clamps before prompt history" {

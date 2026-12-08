@@ -174,10 +174,10 @@ test {
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/cli_config.zig");
-    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/cli_flags.zig");
     _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/cli/cli_surface.zig");
+    _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/completion.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
@@ -488,6 +488,7 @@ test {
     _ = @import("core/session/session_sink.zig");
     _ = @import("core/session/session_store.zig");
     _ = @import("core/session/session_summary_codec.zig");
+    _ = @import("core/session/session_takeover.zig");
     _ = @import("core/session/session_title_generation.zig");
     _ = @import("core/session/submission_state.zig");
     _ = @import("core/session/usage_menu.zig");

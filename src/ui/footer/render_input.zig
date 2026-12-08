@@ -126,6 +126,9 @@ pub const SessionMenuProjection = struct {
     rest_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
+    /// True while the in-flight open is taking over a session held by another
+    /// standalone `fx`, so the row shows "Taking over…" instead of "Opening…".
+    opening_taking_over: bool = false,
     /// The picker asks where the session it opens works (D112).
     folder_question: ?FolderQuestion = null,
     /// Animation phase of the opening row's loading marker.
@@ -143,6 +146,11 @@ pub const SessionMenuProjection = struct {
     /// its open failed, or the folder question.
     pub fn hasFeedback(self: SessionMenuProjection) bool {
         return self.selection_failure != null or self.folder_question != null;
+    }
+
+    pub fn allowsTakeover(self: SessionMenuProjection) bool {
+        const failure = self.selection_failure orelse return false;
+        return failure.allowsTakeover();
     }
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {

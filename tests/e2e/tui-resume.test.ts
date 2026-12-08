@@ -5143,7 +5143,7 @@ test.skipIf(!tmuxAvailable())(
       await contender.sendKeys("Enter");
       await contender.waitForPane(
         (pane) => stripAnsi(pane).includes(
-          "This session is open in another fx. Close it there, then press enter to retry.",
+          "This session is open in another fx. Enter to retry, shift+enter to take over.",
         ),
         1_000,
       );
@@ -5152,8 +5152,9 @@ test.skipIf(!tmuxAvailable())(
       const contendedPicker = stripAnsi(await contender.capturePane());
       expect(contendedPicker).toContain(savedTitle);
       expect(contendedPicker).toContain(
-        "This session is open in another fx. Close it there, then press enter to retry.",
+        "This session is open in another fx. Enter to retry, shift+enter to take over.",
       );
+      expect(contendedPicker).toContain("shift+enter take over");
       expect(contendedPicker).not.toContain("SessionBusy");
       const contendedEntries = visibleSessionPickerEntries(
         await contender.capturePaneEscapes(),
@@ -5177,6 +5178,105 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed).not.toContain("SessionBusy");
       await waitForSessionPickerClosed(contender);
       expect(contender.isPaneAlive()).toBe(true);
+      expect(readFileSync(contenderStderrPath, "utf8")).toBe("");
+
+      await contender.sendText("/quit");
+      expect(await contender.waitForSessionEnd()).toBe(true);
+      await contender.kill();
+      contender = null;
+    } finally {
+      if (owner) await owner.kill();
+      if (contender) await contender.kill();
+      ownerGateway.stop();
+      contenderGateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "session picker shift+enter closes the other standalone fx and takes over the session",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-resume-takeover-")));
+    const home = join(root, "home");
+    const workspaceRoot = join(root, "workspace");
+    const ownerStderrPath = join(root, "owner-stderr.log");
+    const contenderStderrPath = join(root, "contender-stderr.log");
+    const savedTitle = "Takeover candidate session";
+    const savedMarker = "TAKEOVER_SAVED_MARKER";
+    const followUpMarker = "TAKEOVER_FOLLOWUP_MARKER";
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspaceRoot, { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({
+        provider: "gateway",
+        model: "anthropic/claude-sonnet-4.6",
+        permission_mode: "ask",
+        session_titles: false,
+      }),
+    );
+
+    const ownerGateway = startFakeGateway([fakeGatewayFinalText(savedMarker)]);
+    const contenderGateway = startFakeGateway([fakeGatewayFinalText(followUpMarker)]);
+
+    let owner: TmuxSession | null = null;
+    let contender: TmuxSession | null = null;
+    try {
+      writeFileSync(ownerStderrPath, "");
+      owner = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspaceRoot,
+        env: { ...gatewayEnv(home, ownerGateway), NO_COLOR: "1" },
+        stderrPath: ownerStderrPath,
+        width: 100,
+        height: 30,
+      });
+      await owner.waitForComposer(TIMEOUT);
+      await owner.sendText(savedTitle);
+      await owner.waitForReplyAndTurnEnd(savedMarker, TIMEOUT);
+
+      writeFileSync(contenderStderrPath, "");
+      contender = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: workspaceRoot,
+        env: { ...gatewayEnv(home, contenderGateway), NO_COLOR: "1" },
+        stderrPath: contenderStderrPath,
+        width: 100,
+        height: 30,
+      });
+      await contender.waitForComposer(TIMEOUT);
+      await contender.sendText("/resume");
+      await waitForSessionPicker(contender);
+      await contender.waitForText(savedTitle, TIMEOUT);
+
+      await contender.sendKeys("Enter");
+      await contender.waitForPane(
+        (pane) => stripAnsi(pane).includes(
+          "This session is open in another fx. Enter to retry, shift+enter to take over.",
+        ),
+        1_000,
+      );
+      expect(owner.isPaneAlive()).toBe(true);
+
+      // Shift+Enter (Kitty CSI u 13;2u) closes the other fx cleanly via SIGTERM and resumes here.
+      await contender.sendHexBytes(["1b", "5b", "31", "33", "3b", "32", "75"]);
+
+      expect(await owner.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(ownerStderrPath, "utf8")).toBe("");
+      await owner.kill();
+      owner = null;
+
+      const resumed = await waitForScrollback(contender, savedMarker);
+      expect(resumed).toContain(`* session resumed: ${savedTitle}`);
+      expect(resumed).toContain(savedMarker);
+      await waitForSessionPickerClosed(contender);
+      expect(contender.isPaneAlive()).toBe(true);
+
+      // The taken-over session is writable for follow-up turns.
+      await contender.sendText("Follow up after takeover");
+      await contender.waitForReplyAndTurnEnd(followUpMarker, TIMEOUT);
       expect(readFileSync(contenderStderrPath, "utf8")).toBe("");
 
       await contender.sendText("/quit");

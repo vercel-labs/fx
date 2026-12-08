@@ -37,6 +37,15 @@ pub const folder_question_hint_variants = [_][]const u8{
     "enter n esc",
 };
 
+/// The keys shown when the selected session is open in another standalone `fx`
+/// and Shift+Enter can close it and take over (`session_takeover.zig`).
+pub const takeover_hint_variants = [_][]const u8{
+    "enter retry     shift+enter take over     esc close",
+    "enter retry  shift+enter take over  esc close",
+    "enter retry  shift+enter take over  esc",
+    "enter  shift+enter  esc",
+};
+
 const SessionMenuLayout = struct {
     session_count: usize = 0,
     navigation_count: usize = 0,
@@ -266,7 +275,10 @@ pub fn composeSessionMenuRow(
             if (projection.folder_question != null) compact_question_text else compact_retry_text,
         );
     }
-    const opening: ?OpeningMark = if (projection.isOpening(summary.*)) .{ .marker_phase = projection.marker_phase } else null;
+    const opening: ?OpeningMark = if (projection.isOpening(summary.*)) .{
+        .marker_phase = projection.marker_phase,
+        .taking_over = projection.opening_taking_over,
+    } else null;
     return composeTitleRowOpening(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width, opening);
 }
 
@@ -274,13 +286,19 @@ pub fn composeSessionMenuRow(
 /// loading marker, which blinks while the open runs.
 const OpeningMark = struct {
     marker_phase: i16,
+    taking_over: bool = false,
 
-    const label = "Opening…";
+    const opening_label = "Opening…";
+    const taking_over_label = "Taking over…";
     /// `row_text.appendLoadingMarker`'s two columns.
     const marker_width = row_text.loading_marker_width;
 
-    fn width() usize {
-        return marker_width + display_width.visibleWidth(label);
+    fn label(self: OpeningMark) []const u8 {
+        return if (self.taking_over) taking_over_label else opening_label;
+    }
+
+    fn width(self: OpeningMark) usize {
+        return marker_width + display_width.visibleWidth(self.label());
     }
 };
 
@@ -415,9 +433,10 @@ fn composeTitleRowOpening(
     const age_col = @max(columns.age, display_width.visibleWidth(age));
     const turns_col = @max(columns.turns, display_width.visibleWidth(turns));
     const cluster_width = workspace_col + MetadataColumns.separator_width + age_col + MetadataColumns.separator_width + turns_col;
+    const mark_width = if (opening) |mark| mark.width() else 0;
     // The opening row keeps the title column where the other rows have it,
     // and still fits its mark where they drop their cluster.
-    const metadata_width = if (opening != null) @max(cluster_width, OpeningMark.width()) else cluster_width;
+    const metadata_width = if (opening != null) @max(cluster_width, mark_width) else cluster_width;
 
     const prefix_width = display_width.visibleWidthIgnoringAnsi(row.items);
     const content_width: usize = @as(usize, width) -| 1;
@@ -435,11 +454,11 @@ fn composeTitleRowOpening(
     const metadata_start = prefix_width + title_col + picker_presentation.inline_picker_column_gap_width;
     // Where the cluster drops, the opening mark still follows the title
     // when the row has room for it.
-    const mark_fits = opening != null and @as(usize, width) >= prefix_width + 1 + OpeningMark.width();
+    const mark_fits = opening != null and @as(usize, width) >= prefix_width + 1 + mark_width;
     const title_budget = if (show_metadata)
         title_col
     else if (mark_fits)
-        @as(usize, width) -| prefix_width -| (1 + OpeningMark.width())
+        @as(usize, width) -| prefix_width -| (1 + mark_width)
     else
         @as(usize, width) -| prefix_width;
 
@@ -452,9 +471,9 @@ fn composeTitleRowOpening(
     if (opening) |mark| {
         if (!show_metadata and !mark_fits) return row;
         if (show_metadata) try row_text.appendSpacesToColumn(alloc, &row, metadata_start) else try row.append(alloc, ' ');
-        _ = try row_text.appendLoadingMarker(alloc, &row, mark.marker_phase, OpeningMark.width());
+        _ = try row_text.appendLoadingMarker(alloc, &row, mark.marker_phase, mark.width());
         try row.appendSlice(alloc, ui_render.selected_completion_style);
-        try row.appendSlice(alloc, OpeningMark.label);
+        try row.appendSlice(alloc, mark.label());
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
@@ -709,6 +728,26 @@ test "resume menu explains retryable selected session contention" {
             .message = "This session is open in another fx. Close it there, then press enter to retry.",
         },
         .{
+            .failure = .open_elsewhere_takeover,
+            .message = "This session is open in another fx. Enter to retry, shift+enter to take over.",
+        },
+        .{
+            .failure = .running_elsewhere_takeover,
+            .message = "This session is busy in another fx. Enter to retry, shift+enter to take over.",
+        },
+        .{
+            .failure = .open_in_same_fx,
+            .message = "This session is already open in this fx.",
+        },
+        .{
+            .failure = .takeover_timed_out,
+            .message = "The other fx did not close in time. Close it there, then press enter to retry.",
+        },
+        .{
+            .failure = .takeover_failed,
+            .message = "Could not close the other fx. Close it there, then press enter to retry.",
+        },
+        .{
             .failure = .being_updated,
             .message = "This session is being updated. Wait a moment, then press enter to retry.",
         },
@@ -730,6 +769,18 @@ test "resume menu explains retryable selected session contention" {
         try std.testing.expect(std.mem.find(u8, row.items, case.message) != null);
         try std.testing.expect(std.mem.find(u8, row.items, "SessionCommitBoundaryUnavailable") == null);
     }
+
+    // While takeover is in flight, the opening row shows "Taking over…".
+    const taking_over: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &summaries,
+        .opening_id = "one",
+        .opening_taking_over = true,
+    };
+    var row = try composeSessionMenuRow(alloc, taking_over, 2, 100, 4);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "Taking over…") != null);
 }
 
 test "resume menu keeps selected title and retry feedback in compact layouts" {
