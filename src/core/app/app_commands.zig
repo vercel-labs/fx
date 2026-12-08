@@ -2482,7 +2482,12 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
             // The list also holds files whose name /theme cannot take.
             const broken: ?themes.Broken = switch (result) {
                 .broken => |found| found,
-                else => if (list.find(parsed.named)) |entry| themes.brokenOf(entry) else null,
+                else => broken: {
+                    // The list keeps such a name escaped.
+                    const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.named)});
+                    defer app.alloc.free(escaped);
+                    break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
+                },
             };
             var body: std.Io.Writer.Allocating = .init(app.alloc);
             defer body.deinit();
