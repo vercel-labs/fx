@@ -2456,6 +2456,89 @@ class UnreadablePathTests(unittest.TestCase):
                 distributed._fresh_directory(path)
             self.assertEqual(expected, str(raised.exception))
 
+    # The deep review of #4954: the hash of the aggregated candidate, right
+    # after copy_executable gave it the source's mode, had no handler.
+
+    def aggregate(self, source: pathlib.Path, output: pathlib.Path) -> pathlib.Path:
+        """distributed.run_aggregate up to the copy of `source`, with every
+        shard and the candidate manifest given, and a candidate hash that
+        the copy never matches."""
+        import argparse
+
+        evidence = {
+            "profile": {"sha256": "p" * 64, "supplements": {plan.selector: {} for plan in distributed.BENCHMARK_PLANS}},
+            "training": {},
+        }
+        candidate = (mock.Mock(candidate_binary=source), evidence, object(), "h" * 64)
+        arguments = argparse.Namespace(
+            output_dir=output,
+            corpus=self.root / "corpus.json",
+            candidate_dir=self.root / "candidate",
+            behavior_dir=self.root / "behavior",
+            startup_dir=self.root / "startup",
+            heavy_dir=self.root / "heavy",
+        )
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(distributed, "load_corpus", return_value=mock.Mock(candidate_scenarios=())))
+            patches.enter_context(mock.patch.object(distributed, "_load_candidate", return_value=candidate))
+            patches.enter_context(mock.patch.object(distributed, "_load_documents", return_value=()))
+            patches.enter_context(mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}))
+            patches.enter_context(mock.patch.object(distributed, "aggregate_measurement_shards", return_value={}))
+            return distributed.run_aggregate(arguments)
+
+    def test_an_aggregated_candidate_that_cannot_be_hashed(self) -> None:
+        import builtins
+        import os
+
+        from scripts.pgso import model
+
+        source = self.root / "fx"
+        source.write_bytes(b"candidate")
+        source.chmod(0o755)
+        outputs = iter(self.root / f"aggregate-{index}" for index in range(10))
+        real_sha256 = model.sha256_file
+
+        def refused_sha256(path):
+            if path.name == "fx" and path.parent.name == "candidate":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_sha256(path)
+
+        with self.subTest(case="a refused read"):
+            output = next(outputs)
+            destination = output / "candidate" / "fx"
+            with mock.patch.object(model, "sha256_file", refused_sha256), mock.patch.object(distributed, "sha256_file", refused_sha256):
+                with self.assertRaises(PgsoError) as raised:
+                    self.aggregate(source, output)
+            self.assertEqual(f"could not read aggregated candidate binary: {destination}: Permission denied", str(raised.exception))
+        probe = self.root / "probe"
+        probe.write_bytes(b"x")
+        probe.chmod(0o311)
+        if mode_holds(lambda: probe.open("rb").close()):
+            # The source loses its read bit once it is open, so the copy
+            # gets mode 0311 from it and cannot be read back.
+            real_open = builtins.open
+
+            def open_then_lock(path, *args, **kwargs):
+                file = real_open(path, *args, **kwargs)
+                if is_target(path, source):
+                    os.chmod(source, 0o311)
+                return file
+
+            with self.subTest(case="a real mode 0311 copy"):
+                output = next(outputs)
+                destination = output / "candidate" / "fx"
+                try:
+                    with mock.patch.object(model, "open", open_then_lock, create=True), self.assertRaises(PgsoError) as raised:
+                        self.aggregate(source, output)
+                finally:
+                    source.chmod(0o755)
+                self.assertEqual(f"could not read aggregated candidate binary: {destination}: Permission denied", str(raised.exception))
+                self.assertEqual(0o311, self.mode_of(destination))
+        with self.subTest(case="a copy that can be read"):
+            with self.assertRaises(PgsoError) as raised:
+                self.aggregate(source, next(outputs))
+            self.assertEqual("aggregated candidate hash changed during copy", str(raised.exception))
+
 
 class CommandSafetyNetTests(unittest.TestCase):
     """An OSError that no step turned into a PgsoError ends each PGSO command

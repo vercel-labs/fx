@@ -66,6 +66,25 @@ def checked_is_dir(path: pathlib.Path) -> bool:
     return present(path) and path.is_dir()
 
 
+def missing_or_empty(path: pathlib.Path, what: str) -> bool:
+    """Whether `path` is not a file or is empty, for the caller's own
+    "missing" error. A path that is there and cannot be checked is not
+    missing: it raises PgsoError `could not read <what>: <path>: ...`."""
+    try:
+        return not checked_is_file(path) or path.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def read_sha256(path: pathlib.Path, what: str) -> str:
+    """sha256_file(path); a read that fails is PgsoError `could not read
+    <what>: <path>: ...`."""
+    try:
+        return sha256_file(path)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
 def path_error(path: pathlib.Path, error: OSError) -> str:
     """`path` and why `error` failed, escaped, for "could not read <what>: ".
     When the error names another file or folder, such as a locked folder

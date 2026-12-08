@@ -723,7 +723,13 @@ def emit_bitcode(
     kept = paths.ir_cache / "pgso-unoptimized" / f"{sha256_file(paths.bitcode)}.bc"
     # `pgso-ir` installed the optimized module here; it must not survive.
     paths.bitcode.unlink()
-    if kept.is_file():
+    try:
+        # is_file() is False on Python 3.14 for a module it cannot check,
+        # which would compile again and keep that compile instead.
+        kept_found = checked_is_file(kept)
+    except OSError as error:
+        raise PgsoError(f"could not read kept unoptimized bitcode: {path_error(kept, error)}") from error
+    if kept_found:
         copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
     else:
         run_checked(
@@ -738,7 +744,7 @@ def emit_bitcode(
     with paths.bitcode.open("rb") as stream:
         if stream.read(4) != BITCODE_MAGICS[0]:
             raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
-    if not kept.is_file():
+    if not kept_found:
         kept.parent.mkdir(parents=True, exist_ok=True)
         staged = kept.with_name(kept.name + ".staged")
         copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
@@ -761,6 +767,15 @@ def emit_bitcode(
     if expected_sha256 is not None:
         validate_bitcode_hash(paths.bitcode, expected_sha256)
     return digest
+
+
+def _removed(path: pathlib.Path) -> bool:
+    """Removes `path` if it is there. False when it is left."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def _require_bitcode_header(path: pathlib.Path) -> None:
@@ -1579,9 +1594,17 @@ def apply_profile(
             log_path=paths.logs / "profile-use.json",
         )
         check_profile_use_stderr(profile_use.stderr)
-    finally:
-        if staged_opt_size is not None and staged_opt_size.exists():
-            staged_opt_size.unlink()
+    except BaseException as error:
+        # The first error stays the one raised; a staged module left behind
+        # is noted on it.
+        if staged_opt_size is not None and not _removed(staged_opt_size):
+            error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
+        raise
+    if staged_opt_size is not None:
+        try:
+            staged_opt_size.unlink(missing_ok=True)
+        except OSError as error:
+            raise PgsoError(f"could not remove staged opt-size bitcode: {path_error(staged_opt_size, error)}") from error
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",

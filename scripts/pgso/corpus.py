@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_executable, path_error, present, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_executable, missing_or_empty, path_error, present, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
 from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
@@ -572,14 +572,28 @@ def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
     """The tmux sockets under `tmux_dir`, one for each server started there. A
     link, to a folder or to a socket, could lead to a server outside it, so
     only a real socket in a real folder counts, as in
-    tests/e2e/ci-run-files.sh reset_tmux."""
-    return sorted(
-        path
-        for folder in tmux_dir.glob("tmux-*")
-        if folder.is_dir() and not folder.is_symlink()
-        for path in folder.iterdir()
-        if path.is_socket() and not path.is_symlink()
-    )
+    tests/e2e/ci-run-files.sh reset_tmux. A link is skipped before anything
+    follows it, so a link to a target that cannot be read is skipped too. A
+    folder that cannot be listed is an error that names it: Path.glob would
+    give nothing for it, and a server there would outlive the run. A folder
+    that is not there, or is gone before it is listed, has no servers."""
+    sockets: list[pathlib.Path] = []
+    try:
+        for folder in _entries(tmux_dir):
+            if not folder.name.startswith("tmux-") or folder.is_symlink() or not folder.is_dir():
+                continue
+            sockets += [path for path in _entries(folder) if not path.is_symlink() and path.is_socket()]
+    except OSError as error:
+        raise PgsoError(f"could not read tmux directory: {path_error(tmux_dir, error)}") from error
+    return sorted(sockets)
+
+
+def _entries(folder: pathlib.Path) -> list[pathlib.Path]:
+    """What is in `folder`. A folder that is not there has nothing in it."""
+    try:
+        return list(folder.iterdir())
+    except FileNotFoundError:
+        return []
 
 
 def _cleanup_tmux(
@@ -597,8 +611,14 @@ def _cleanup_tmux(
     # socket there, so each is stopped by its path, as
     # tests/e2e/ci-run-files.sh reset_tmux does. A bare `tmux kill-server`
     # would follow a linked tmux-<uid>/default to a server outside it.
-    commands = [("tmux", "-S", str(socket), "kill-server") for socket in _tmux_sockets(tmux_dir)]
     cleanup_failure: tuple[str, BaseException] | None = None
+    try:
+        sockets = _tmux_sockets(tmux_dir)
+    except PgsoError as error:
+        # The folder is still removed below, and the error is raised then.
+        sockets = []
+        cleanup_failure = (str(error), error)
+    commands = [("tmux", "-S", str(socket), "kill-server") for socket in sockets]
     for command in commands:
         try:
             child_process.run(
@@ -934,10 +954,7 @@ def run_corpus(
         if not isinstance(before, set):
             raise PgsoError("invalid training profile snapshot")
         generated = tuple(sorted(set(profile_dir.glob("*.profraw")) - before))
-        if not generated or any(
-            not profile.is_file() or profile.stat().st_size == 0
-            for profile in generated
-        ):
+        if not generated or any(missing_or_empty(profile, "raw profile") for profile in generated):
             raise PgsoError("produced no raw profile")
         if scenario.name in startup_scenarios:
             assert startup_profile_dir is not None
