@@ -1112,9 +1112,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Enter");
 
         // It does not run there: the subagent's conversation stays, and its image stays in the composer.
+        // The composer still holds the image, so the notice names Ctrl+X, not ↓.
         const refused = await session.waitForText("/clear works on main's screen", 15_000);
         expect(refused).toContain("SWITCH_CHILD_ANSWER");
         expect(refused).toContain("Image 1");
+        expect(refused).toContain("Press ctrl+x and pick main to go back.");
       });
     },
     TIMEOUT,
@@ -1155,9 +1157,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Enter");
 
         // The command and the placeholder after it leave the composer, and
-        // the image goes with them, so the composer is empty and idle again.
+        // the image goes with them, so the composer is empty and idle again,
+        // and the notice names ↓, the key the footer shows.
         const refused = await session.waitForText("/clear works on main's screen", 15_000);
         expect(refused).toContain("SWITCH_CHILD_ANSWER");
+        expect(refused).toContain("Press \u2193 and pick main to go back.");
         const idle = await session.waitForPane((pane) => pane.includes("reviewer \u00b7 done \u2193"), 10_000);
         expect(idle).not.toContain("Image 1");
         expect(hasEmptyComposer(idle)).toBe(true);

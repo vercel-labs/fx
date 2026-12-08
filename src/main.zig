@@ -14758,15 +14758,25 @@ test "a typed query menu's query never becomes the draft when another surface re
                     try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
                 },
-                .skills_command => {
-                    try app.handleCommand("/skills");
-                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
-                    try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
+                .skills_command, .resume_command => {
+                    // These menus search with the composer, so each opens
+                    // with an empty query and sets a kept draft aside until
+                    // it closes, as help does.
+                    try app.handleCommand(if (opener == .skills_command) "/skills" else "/resume");
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+                    if (kept) {
+                        const draft = &app.input_runtime.query_menu_draft.?;
+                        try std.testing.expectEqualStrings(query, draft.edit.input.items);
+                        try std.testing.expectEqual(@as(usize, 1), draft.entities.pasted_blocks.items.len);
+                    } else {
+                        try std.testing.expect(app.input_runtime.query_menu_draft == null);
+                    }
                 },
-                .resume_command, .fork_command => {
+                .fork_command => {
                     // `/fork` has no saved session here, so it shows a notice
                     // after the other menus closed.
-                    try app.handleCommand(if (opener == .resume_command) "/resume" else "/fork");
+                    try app.handleCommand("/fork");
                     try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
                 },

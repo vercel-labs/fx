@@ -1663,6 +1663,9 @@ pub fn Runtime(comptime App: type) type {
             app.shell.clearTranscript(app.alloc);
             agent.session.reset(app.alloc);
             app.input_runtime.inputResetState().resetForSession(app.alloc);
+            // A draft a menu set aside, such as the session picker's, goes
+            // with the composer and the images it named.
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "dropQueryMenuDraft")) app.input_runtime.dropQueryMenuDraft(app.alloc);
             app.terminal_input_runtime.resetEscapeDecoder();
             app_permission_runtime.Runtime(App).clearSessionGrants(app, agent);
             app.clearPendingImages(agent);
