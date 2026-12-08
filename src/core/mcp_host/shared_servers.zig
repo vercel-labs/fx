@@ -204,6 +204,18 @@ pub const Shared = struct {
         for (s.calls.values()) |*v| if (v.* > i) {
             v.* -= 1;
         };
+        s.endHealUnlessWanted();
+    }
+
+    /// A heal exists only while a slot waits for it (`relist`): once the last
+    /// one is gone, removed or handed to the session, no owner is joined or
+    /// started for the servers left (`tests/tla/mcp_host/SharedServers.tla`
+    /// HealOnlyForRelist).
+    fn endHealUnlessWanted(s: *Shared) void {
+        if (s.heal == null) return;
+        for (s.slots.items) |slot| if (slot.relist) return;
+        s.heal = null;
+        debug_trace.logf("mcp", "shared owner rejoin stopped reason=no server waits to list again", .{});
     }
 
     fn index(s: *const Shared, name: []const u8) ?usize {
@@ -304,6 +316,7 @@ pub const Shared = struct {
     /// next try when it is due.
     fn driveConnect(s: *Shared) void {
         if (s.client.takeConnect()) |outcome| s.afterConnect(outcome);
+        s.endHealUnlessWanted();
         const heal = s.heal orelse return;
         if (s.client.isConnecting() or !heal.due(s.nowMs())) return;
         s.heal = heal.tried();
@@ -343,6 +356,7 @@ pub const Shared = struct {
                     slot.phase = .idle;
                     s.refuseToSession(slot);
                 }
+                s.endHealUnlessWanted();
             },
         }
     }
@@ -784,6 +798,8 @@ pub const Shared = struct {
         slot.registered = false;
         slot.needing = false;
         slot.tools_pending = false;
+        // The session lists it from now on: no heal waits for it.
+        slot.relist = false;
         const name = s.gpa.dupe(u8, slot.name) catch |err| {
             debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
             return;
@@ -1415,6 +1431,69 @@ test "a refused call ends as never run, and the other calls stay in flight" {
     stop.set(testing.io);
     thread.join();
     joined = true;
+}
+
+/// A session whose owner went away while server `a` was ready and `b` had
+/// never started: its reader saw the connection end, and the session took
+/// the loss in, so `a` waits to list again and a heal waits to rejoin.
+fn lostWithOneReady(alloc: Allocator, home: []const u8, woken: *u8) !Shared {
+    var shared = try sharedFor(alloc, home, woken);
+    errdefer shared.deinit();
+    const argv = [_][]const u8{"/bin/true"};
+    try shared.add("a", .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } });
+    try shared.add("b", .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } } });
+    shared.slots.items[0].phase = .ready;
+    shared.client.closed = true;
+    shared.handleDisconnect();
+    try testing.expect(shared.slots.items[0].relist);
+    try testing.expect(!shared.slots.items[1].relist);
+    try testing.expect(shared.heal != null);
+    return shared;
+}
+
+test "removing the last server that waits to list again ends the heal, so no owner is joined for the rest" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "heal-remove");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try lostWithOneReady(alloc, home, &woken);
+    defer shared.deinit();
+    // A config reload drops `a`; `b` stays, but it never waited to list.
+    shared.remove("a");
+    try testing.expectEqual(@as(?owner_heal.Heal, null), shared.heal);
+    try testing.expectEqual(@as(?i64, null), shared.waitMs());
+    shared.driveConnect();
+    try testing.expect(!shared.client.isConnecting());
+}
+
+test "a server handed to the session after a failed rejoin ends the heal once no other server waits for it" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "heal-refuse");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try lostWithOneReady(alloc, home, &woken);
+    defer shared.deinit();
+    // A call needs `a` while the heal's try runs, and the try finds no
+    // owner: `a` runs in the session from now on, as the runtime's
+    // `runHere` takes it from the refused list and removes its slot.
+    shared.heal = shared.heal.?.tried();
+    shared.slots.items[0].want_need = true;
+    shared.afterConnect(.unavailable);
+    const refused = shared.nextRefused() orelse return error.NotHandedToSession;
+    defer alloc.free(refused);
+    try testing.expectEqualStrings("a", refused);
+    try testing.expectEqual(@as(?owner_heal.Heal, null), shared.heal);
+    shared.remove("a");
+    try testing.expectEqual(@as(?owner_heal.Heal, null), shared.heal);
+    try testing.expectEqual(@as(?i64, null), shared.waitMs());
+    shared.driveConnect();
+    try testing.expect(!shared.client.isConnecting());
 }
 
 test "an fx home whose socket path is too long cannot share" {
