@@ -919,10 +919,9 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "training", names)
-    startup_profile_scenarios = getattr(
-        toolchain.platform,
-        "STARTUP_EXCLUDE_SCENARIOS",
-        toolchain.platform.STARTUP_SCENARIOS,
+    raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+    startup_profile_scenarios = (
+        raw_exclude if isinstance(raw_exclude, tuple) else toolchain.platform.STARTUP_SCENARIOS
     )
     startup_scenarios = shard_startup_scenarios(
         startup_profile_scenarios,
@@ -1022,10 +1021,9 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     if merged_count != len(documents):
         raise PgsoError("distributed profile merge count mismatch")
     startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
-    startup_exclude_scenarios = getattr(
-        toolchain.platform,
-        "STARTUP_EXCLUDE_SCENARIOS",
-        startup_scenarios,
+    raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+    startup_exclude_scenarios = (
+        raw_exclude if isinstance(raw_exclude, tuple) else startup_scenarios
     )
     startup_profiles = collect_startup_profiles(
         manifest_paths,

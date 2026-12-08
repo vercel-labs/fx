@@ -410,10 +410,9 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         stage = "corpus-training"
         recorder.stage(stage, "running")
         startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
-        startup_exclude_scenarios = getattr(
-            toolchain.platform,
-            "STARTUP_EXCLUDE_SCENARIOS",
-            startup_scenarios,
+        raw_exclude = getattr(toolchain.platform, "STARTUP_EXCLUDE_SCENARIOS", None)
+        startup_exclude_scenarios = (
+            raw_exclude if isinstance(raw_exclude, tuple) else startup_scenarios
         )
         training_result = run_corpus(
             corpus,
