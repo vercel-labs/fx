@@ -6,7 +6,6 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import stat
 import sys
 import uuid
@@ -18,8 +17,10 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    copy_file,
     path_error,
     present,
+    raw_profiles,
     sha256_file,
     size_gate,
 )
@@ -271,7 +272,12 @@ class PipelinePaths:
         global_cache = cache / "global"
         logs = root / "logs"
         try:
-            if require_empty and root.exists() and any(root.iterdir()):
+            # exists() is False on Python 3.14 for a path it cannot check.
+            found = require_empty and present(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        try:
+            if found and any(root.iterdir()):
                 raise PgsoError(f"pipeline output directory is not empty: {root}")
             for directory in (
                 root,
@@ -723,8 +729,14 @@ def emit_bitcode(
     kept = paths.ir_cache / "pgso-unoptimized" / f"{sha256_file(paths.bitcode)}.bc"
     # `pgso-ir` installed the optimized module here; it must not survive.
     paths.bitcode.unlink()
-    if kept.is_file():
-        shutil.copyfile(kept, paths.bitcode)
+    try:
+        # is_file() is False on Python 3.14 for a module it cannot check,
+        # which would compile again and keep that compile instead.
+        kept_found = checked_is_file(kept)
+    except OSError as error:
+        raise PgsoError(f"could not read kept unoptimized bitcode: {path_error(kept, error)}") from error
+    if kept_found:
+        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
     else:
         run_checked(
             compile_argv,
@@ -738,10 +750,10 @@ def emit_bitcode(
     with paths.bitcode.open("rb") as stream:
         if stream.read(4) != BITCODE_MAGICS[0]:
             raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
-    if not kept.is_file():
+    if not kept_found:
         kept.parent.mkdir(parents=True, exist_ok=True)
         staged = kept.with_name(kept.name + ".staged")
-        shutil.copyfile(paths.bitcode, staged)
+        copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
         os.replace(staged, kept)
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
@@ -761,6 +773,15 @@ def emit_bitcode(
     if expected_sha256 is not None:
         validate_bitcode_hash(paths.bitcode, expected_sha256)
     return digest
+
+
+def _removed(path: pathlib.Path) -> bool:
+    """Removes `path` if it is there. False when it is left."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def _require_bitcode_header(path: pathlib.Path) -> None:
@@ -1093,7 +1114,7 @@ def collect_instrumented_profile(
     if re.fullmatch(r"[a-z0-9][a-z0-9-]*", training_name) is None:
         raise PgsoError(f"invalid instrumented training name: {training_name}")
     _require_nonempty_file(paths.instrumented_binary, "instrumented executable")
-    before = set(paths.raw_profiles.glob("*.profraw"))
+    before = raw_profiles(paths.raw_profiles)
     environment = _runtime_environment(paths)
     environment["LLVM_PROFILE_FILE"] = str(paths.raw_profile_pattern)
     run_checked(
@@ -1104,7 +1125,7 @@ def collect_instrumented_profile(
         log_path=paths.logs / f"instrumented-{training_name}.json",
         require_empty_stderr=True,
     )
-    generated = tuple(sorted(set(paths.raw_profiles.glob("*.profraw")) - before))
+    generated = tuple(sorted(raw_profiles(paths.raw_profiles) - before))
     if len(generated) != 1:
         raise PgsoError(
             f"instrumented {training_name} must create one raw profile; "
@@ -1172,7 +1193,13 @@ def merge_profile_batch(
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
     inputs: list[pathlib.Path] = []
-    if merged_profile.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check, which
+        # would merge without the profiles merged so far.
+        accumulated = present(merged_profile)
+    except OSError as error:
+        raise PgsoError(f"could not read merged profile accumulator: {path_error(merged_profile, error)}") from error
+    if accumulated:
         _require_nonempty_file(merged_profile, "merged profile accumulator")
         inputs.append(merged_profile)
     inputs.extend(raw_profiles)
@@ -1376,7 +1403,7 @@ def exempt_cold_startup_functions(
     filtered_text = paths.logs / "production-startup-exempt.proftext"
     filtered_text.write_text(filtered, encoding="utf-8")
     original = paths.profiles / "merged-before-startup-exemption.profdata"
-    shutil.copy2(paths.merged_profile, original)
+    copy_file(paths.merged_profile, original, "merged profile", "profile before startup exemption")
     _merge_profiles(toolchain, (filtered_text,), paths.merged_profile, paths.logs / "production-startup-exempt.json")
 
     startup_order = paths.logs / "startup-profile.order"
@@ -1573,9 +1600,17 @@ def apply_profile(
             log_path=paths.logs / "profile-use.json",
         )
         check_profile_use_stderr(profile_use.stderr)
-    finally:
-        if staged_opt_size is not None and staged_opt_size.exists():
-            staged_opt_size.unlink()
+    except BaseException as error:
+        # The first error stays the one raised; a staged module left behind
+        # is noted on it.
+        if staged_opt_size is not None and not _removed(staged_opt_size):
+            error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
+        raise
+    if staged_opt_size is not None:
+        try:
+            staged_opt_size.unlink(missing_ok=True)
+        except OSError as error:
+            raise PgsoError(f"could not remove staged opt-size bitcode: {path_error(staged_opt_size, error)}") from error
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",
@@ -1885,7 +1920,9 @@ def verify_candidate(
         paths.candidate_binary, toolchain.platform.SIZE_CEILING_MIB
     )
 
-    before = set(paths.candidate_profiles.glob("*.profraw"))
+    # A folder that cannot be listed is an error, not one with no profiles:
+    # reject_profile_outputs would pass without seeing a profile there.
+    before = raw_profiles(paths.candidate_profiles, "candidate profile folder")
     environment = _runtime_environment(paths)
     environment["LLVM_PROFILE_FILE"] = str(
         paths.candidate_profiles / "candidate-%p.profraw"
@@ -1910,7 +1947,7 @@ def verify_candidate(
     )
     if not version_result.stdout.strip():
         raise PgsoError("candidate version output is empty")
-    after = set(paths.candidate_profiles.glob("*.profraw"))
+    after = raw_profiles(paths.candidate_profiles, "candidate profile folder")
     reject_profile_outputs(before, after)
 
     return CandidateEvidence(

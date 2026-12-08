@@ -7,8 +7,9 @@
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
-import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
-import { tmuxAvailable } from "./tmux-helpers";
+import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
+import { DONE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
+import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
 /// minutes, and the resize one reports numbers rather than checking them.
@@ -28,14 +29,21 @@ describe("the harness reads only what fx traces after the stop", () => {
   // A refused write and its commit from before the stop must not satisfy the
   // wait for a write the stopped terminal refused, nor move where the frames
   // planned while it is stopped are counted from.
+  // The lines fx traces: its tty writer's own `terminal_state` line follows
+  // each change to what it owes the terminal (`OwedBytes.noteState`).
   const owed = (at: string) =>
     `${at} [terminal] frame owed bytes=114000\n` +
+    `${at} [terminal] terminal_state owed_bytes=114000 blocked=true\n` +
     `${at} [frame_commit] wire_frame bytes=136721 accepted_bytes=22721 applied_scroll_rows=1413 cleanup=none err=WouldBlock owed_bytes=114000\n` +
     `${at} [scroll] transcript_transition_commit state=stable start=11980 visual_offset=11980 history_visual_offset=1413\n`;
   const blockedZero = (at: string) =>
+    `${at} [terminal] terminal_state owed_bytes=0 blocked=true\n` +
     `${at} [frame_commit] wire_frame bytes=4078 accepted_bytes=0 applied_scroll_rows=0 cleanup=none err=WouldBlock\n` +
     `${at} [scroll] transcript_transition_commit state=recovering accepted_semantic_rows=0 remaining_semantic_rows=0\n`;
-  const beforeStop = "1 [scroll] document_append_plan raw_bytes=131045\n" + owed("2") + "3 [terminal] owed bytes drained\n";
+  const drained = (at: string) =>
+    `${at} [terminal] terminal_state owed_bytes=0 blocked=false\n` +
+    `${at} [terminal] owed bytes drained\n`;
+  const beforeStop = "1 [scroll] document_append_plan raw_bytes=131045\n" + owed("2") + drained("3");
 
   test("a refused write from before the stop is not a refusal after it", () => {
     expect(refusalAfterStop(beforeStop + "4 [terminal] progress owed bytes=71\n", beforeStop.length)).toBeNull();
@@ -74,6 +82,103 @@ describe("the harness reads only what fx traces after the stop", () => {
     const last = trace.lastIndexOf("transcript_transition_commit state=");
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+
+  // The reader stops only where fx owes the terminal nothing and is not
+  // blocked on it: stopped then, fx writes nothing more, so no refusal follows.
+  test("fx owes the terminal from a cut until its tty writer says it owes nothing", () => {
+    expect(owesTerminal(beforeStop)).toBe(false);
+    expect(owesTerminal(beforeStop + owed("4"))).toBe(true);
+    const partly = beforeStop + owed("4") + "5 [terminal] terminal_state owed_bytes=111952 blocked=false\n5 [terminal] owed bytes sent bytes=2048 remaining=111952\n";
+    expect(owesTerminal(partly)).toBe(true);
+    expect(owesTerminal(partly + drained("6"))).toBe(false);
+  });
+
+  test("a write that took no byte blocks fx, though it owes nothing", () => {
+    expect(owesTerminal(beforeStop + blockedZero("4"))).toBe(true);
+    expect(owesTerminal(beforeStop + blockedZero("4") + "5 [terminal] terminal_state owed_bytes=0 blocked=false\n")).toBe(false);
+  });
+
+  test("a status report owed under a scope the run does not trace still shows", () => {
+    // `[program_status] report owed bytes=29` is not traced here; the tty
+    // writer's own line is.
+    expect(owesTerminal(beforeStop + "4 [terminal] terminal_state owed_bytes=29 blocked=true\n")).toBe(true);
+  });
+
+  test("a cut frame's owed cleanup is owed too", () => {
+    const cleanup = "4 [frame_commit] wire_frame bytes=4078 accepted_bytes=3585 applied_scroll_rows=0 cleanup=owed err=WouldBlock\n4 [terminal] terminal_state owed_bytes=48 blocked=true\n";
+    expect(owesTerminal(beforeStop + cleanup)).toBe(true);
+    expect(owesTerminal(beforeStop + cleanup + drained("5"))).toBe(false);
+  });
+
+  test("the reader is never stopped on a trace without the terminal scope", async () => {
+    expect(() => requireTerminalScope("scroll,input,session")).toThrow('does not trace fx\'s "terminal" scope');
+    expect(() => requireTerminalScope("scroll,terminal_progress")).toThrow();
+    expect(() => requireTerminalScope("scroll, terminal ,frame_commit")).not.toThrow();
+    // A process of the test's own stands in for the tmux server: the helper
+    // must refuse before it signals anything.
+    const stand_in = Bun.spawn(["sleep", "30"]);
+    try {
+      await expect(stopBusyReader(stand_in.pid, () => "", "scroll,input,session")).rejects.toThrow('does not trace fx\'s "terminal" scope');
+      expect(stand_in.exitCode).toBeNull();
+    } finally {
+      stand_in.kill();
+      await stand_in.exited;
+    }
+  });
+
+  test("an open reply gets one more row each time fx commits a frame, until a write is refused", async () => {
+    let trace = "1 [scroll] transcript_transition_commit state=stable start=1\n";
+    let rows = 0;
+    const more = () => {
+      rows++;
+      trace += rows < 3
+        ? `${rows + 1} [scroll] transcript_transition_commit state=stable start=1\n`
+        : `${rows + 1} [frame_commit] wire_frame bytes=4078 accepted_bytes=1024 cleanup=none err=WouldBlock owed_bytes=3054\n${rows + 1} [scroll] transcript_transition_commit state=stable start=1\n`;
+    };
+    const refusedAt = await refusalOfStoppedTerminal(() => trace, 0, more, 5_000, 1);
+    expect(rows).toBe(3);
+    expect(refusedAt).toBe(trace.lastIndexOf("transcript_transition_commit state="));
+  });
+
+  test("no row goes out while fx has not committed the last one", async () => {
+    const trace = "1 [scroll] transcript_transition_commit state=stable start=1\n";
+    let rows = 0;
+    await expect(refusalOfStoppedTerminal(() => trace, 0, () => rows++, 100, 1)).rejects.toThrow("a write the stopped terminal refused");
+    expect(rows).toBe(1);
+  });
+});
+
+describe("the harness reads tmux only while fx owes the terminal nothing", () => {
+  // The turn's end is one synchronized frame: it clears the status row and
+  // writes the reply's end, then repaints the rows above it. A busy terminal
+  // took only its first 1024 bytes, which end inside a reply row, and fx owed
+  // the rest for 15 ms. The pane already showed the turn's end then.
+  const turnEnded = (pane: string) => pane.includes(DONE) && turnSettled(pane);
+  const pane = [
+    "  reply row 03976 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    "  reply row 03977 alpha beta gamma delta alpha beta gamma delta alph",
+    "  reply row 03978 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    `  ${DONE}`,
+    "",
+    "┃",
+  ].join("\n");
+  const drained = "1 [terminal] terminal_state owed_bytes=0 blocked=false\n1 [terminal] owed bytes drained\n";
+  const cutTurnEnd = drained +
+    "2 [terminal] frame owed bytes=2688\n" +
+    "2 [terminal] terminal_state owed_bytes=2688 blocked=true\n" +
+    "2 [frame_commit] wire_frame bytes=3712 accepted_bytes=1024 applied_scroll_rows=1 cleanup=none err=WouldBlock owed_bytes=2688\n";
+
+  test("a turn's end in a cut frame does not count as painted, though the pane shows it", () => {
+    expect(turnEnded(pane)).toBe(true);
+    expect(paintedRead(pane, drained, cutTurnEnd, turnEnded)).toBe(false);
+    expect(paintedRead(pane, cutTurnEnd, cutTurnEnd, turnEnded)).toBe(false);
+  });
+
+  test("a frame cut and drained while tmux answered does not count either", () => {
+    const after = cutTurnEnd + "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
+    expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
+    expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
   });
 });
 
@@ -141,11 +246,15 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // The turn's tool rows and the first lines of its reply arrive while the
     // terminal is stopped and a frame tail is owed; once the owed tail drains,
     // the next frame paints them cleanly on top of the post-tail shadow.
+    // The stop must come while the history is still being written, or no
+    // write is refused: in 16 KiB slices, 6,000 lines were written whole
+    // before the turn started on the macOS arm64 PGSO build. 4 KiB slices make
+    // the fill four times longer, so it outlasts the turn's start.
     const result = await resumeWithLiveTurn({
       lines: 6000,
       send: "launch",
       busyTerminal: true,
-      sliceBytes: 16 * 1024,
+      sliceBytes: 4 * 1024,
       stopReader: "after_turn_starts",
       toolWhileStopped: true,
       textWhileStopped: "reply line one\nreply line two\nreply line three\n",
@@ -250,11 +359,17 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // terminal needs only the newest, so a report that waits whole gives way
     // to the next one, and the queue of bytes fx owes stays small however
     // long the stall (`tests/tla/flow_ledger/OwedQueue.tla` ProgressBounded).
+    // The stop needs a write the terminal refuses. Since a cut frame's tail is
+    // owed instead of repainted (#4942), the turn's small frames alone may not
+    // fill the stopped terminal within the wait (the Linux arm64 PGSO build did
+    // not), so a reply streams right after the stop and its rows make the
+    // refusal certain. The reply stays open, so the turn keeps reporting.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
       busyTerminal: true,
       stopReader: "after_turn_starts",
+      replyWhileStopped: 1500,
       progressWhileStopped: { reports: 11 },
     });
     expect(result.progress!.owed_reports).toBeGreaterThanOrEqual(11);

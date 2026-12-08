@@ -31,6 +31,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
+import { stopBusyReader } from "./busy-terminal";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
 
@@ -2477,17 +2478,17 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       return finalText("BUSY_WRITE_DONE");
     });
     gateways.push(gateway);
+    const scopes = "permission,terminal,frame_commit";
     const { session, stderrPath, serverPid, fxPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: "permission,terminal,frame_commit",
+      FX_TRACE_SCOPES: scopes,
     }, true);
     let filler: ReturnType<typeof Bun.spawn> | undefined;
     try {
       await session.sendText("Create big.ts");
       await session.waitForPane(() => served >= 1, TIMEOUT);
       // Only what fx traces after the reader stops counts below.
-      const stoppedAt = readFileSync(tracePath, "utf8").length;
-      process.kill(serverPid, "SIGSTOP");
+      const { stoppedAt } = await stopBusyReader(serverPid, () => readFileSync(tracePath, "utf8"), scopes);
       let cpu = 0;
       try {
         // Fills what the terminal can hold; the write waits for the reader.
@@ -2549,16 +2550,16 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       return finalText("RESIZED_WRITE_DONE");
     });
     gateways.push(gateway);
+    const scopes = "permission,terminal,frame_commit,resize";
     const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: "permission,terminal,frame_commit,resize",
+      FX_TRACE_SCOPES: scopes,
     }, true);
     try {
       await session.sendText("Create big.ts");
       await session.waitForPane(() => served >= 1, TIMEOUT);
-      const stoppedAt = readFileSync(tracePath, "utf8").length;
       let resizedAt = 0;
-      process.kill(serverPid, "SIGSTOP");
+      const { stoppedAt } = await stopBusyReader(serverPid, () => readFileSync(tracePath, "utf8"), scopes);
       try {
         // The approval paint itself fills the stopped terminal's buffer, and
         // the terminal takes only its first part: the paint is cut.
@@ -2617,9 +2618,10 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
         return finalText("QUEUED_RESET_DONE");
       });
       gateways.push(gateway);
+      const scopes = "permission,terminal,frame_commit,resize,frame_schedule";
       const { session, stderrPath, serverPid, fxPid: panePid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
         FX_TRACE_LOG: tracePath,
-        FX_TRACE_SCOPES: "permission,terminal,frame_commit,resize,frame_schedule",
+        FX_TRACE_SCOPES: scopes,
       }, true);
       const fxPid = fxProcessUnder(panePid);
       const traceLength = () => readFileSync(tracePath, "utf8").length;
@@ -2627,10 +2629,9 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       try {
         await session.sendText("Create big.ts");
         await session.waitForPane(() => served >= 1, TIMEOUT);
-        const stoppedAt = traceLength();
         let resizedAt = 0;
         let afterQueuedAt = 0;
-        process.kill(serverPid, "SIGSTOP");
+        const { stoppedAt } = await stopBusyReader(serverPid, () => readFileSync(tracePath, "utf8"), scopes);
         try {
           filled();
           await waitForTrace(tracePath, (trace) => /screen paint cut bytes=\d+ resumed_at=0 accepted_bytes=[1-9]/.test(trace.slice(stoppedAt)), "the approval paint the stopped terminal cut");
@@ -2745,17 +2746,17 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       return finalText("MARKED_WRITE_DONE");
     });
     gateways.push(gateway);
+    const scopes = "permission,terminal,frame_commit,resize,frame_schedule";
     const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: "permission,terminal,frame_commit,resize,frame_schedule",
+      FX_TRACE_SCOPES: scopes,
     }, true);
     const traceLength = () => readFileSync(tracePath, "utf8").length;
     try {
       await session.sendText("Create big.ts");
       await session.waitForPane(() => served >= 1, TIMEOUT);
-      const stoppedAt = traceLength();
       let resizedAt = 0;
-      process.kill(serverPid, "SIGSTOP");
+      const { stoppedAt } = await stopBusyReader(serverPid, () => readFileSync(tracePath, "utf8"), scopes);
       try {
         filled();
         await waitForTrace(tracePath, (trace) => /screen paint cut bytes=\d+ resumed_at=0 accepted_bytes=[1-9]/.test(trace.slice(stoppedAt)), "the approval paint the stopped terminal cut");
@@ -2942,9 +2943,10 @@ finally:
       toolCall("write_small", "write_file", { path: "small.txt", content: "small\n" }),
       finalText("SMALL_WRITE_DONE"),
     ]);
+    const scopes = "permission,terminal";
     const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 100, height: 40 }, {
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: "permission,terminal",
+      FX_TRACE_SCOPES: scopes,
       // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
       WT_SESSION: "fx-permissions-busy",
     }, true);
@@ -2952,9 +2954,9 @@ finally:
     try {
       await session.sendText("Create small.txt");
       await waitForFileApproval(session);
-      const owedBefore = readFileSync(tracePath, "utf8").split("progress owed bytes=").length;
       let resumedAt = 0;
-      process.kill(serverPid, "SIGSTOP");
+      const { atStop } = await stopBusyReader(serverPid, () => readFileSync(tracePath, "utf8"), scopes);
+      const owedBefore = atStop.split("progress owed bytes=").length;
       try {
         // Fills what the terminal can hold; the write waits for the reader.
         filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
@@ -3012,19 +3014,21 @@ describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () =
       }],
     });
     gateways.push(gateway);
+    const scopes = "terminal,frame_commit";
     const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 100, height: 30 }, {
       FX_MODEL: model,
       FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: "terminal,frame_commit",
+      FX_TRACE_SCOPES: scopes,
       FX_RECORD: tapePath,
     }, true);
     let filler: ReturnType<typeof Bun.spawn> | undefined;
     try {
       await session.sendText("Name this session.");
       await session.waitForPane(() => turnRequests >= 1, TIMEOUT);
-      const stoppedAt = readFileSync(tracePath, "utf8").length;
+      // Read before the stop: nothing may run between the stop's trace and
+      // the stop itself.
       const tapeAtStop = readTapeFrames(tapePath, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).length;
-      process.kill(serverPid, "SIGSTOP");
+      const { stoppedAt } = await stopBusyReader(serverPid, () => readFileSync(tracePath, "utf8"), scopes);
       let titleOwed = "";
       try {
         filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });

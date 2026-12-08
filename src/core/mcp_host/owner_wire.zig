@@ -1037,6 +1037,8 @@ test "an owner wire frame decodes or is refused on fuzzed bytes, and what decode
             "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\",\"exit_code\":256}",
             "{\"v\":2,\"t\":\"refused\",\"reason\":\"too_many_keys\",\"key\":\"00112233445566778899aabbccddeeff\"}",
             "{\"v\":2,\"t\":\"refused\",\"reason\":\"too_many_calls\",\"key\":\"00112233445566778899aabbccddeeff\",\"call\":9}",
+            "{\"v\":2,\"t\":\"peek\",\"id\":3,\"keys\":[\"00112233445566778899aabbccddeeff\",\"ffeeddccbbaa99887766554433221100\"]}",
+            "{\"v\":2,\"t\":\"peeked\",\"id\":3,\"key\":\"00112233445566778899aabbccddeeff\",\"held\":true,\"phase\":\"ready\",\"tools\":3,\"tools_known\":true}",
             "[]",
         }) ++ @import("fuzz_corpus").mcp_owner_wire.*),
     });

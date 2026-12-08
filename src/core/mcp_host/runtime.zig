@@ -3300,10 +3300,21 @@ pub const Runtime = struct {
         // transport decides first, so this is never an assert.
         if (s.transport != .http or s.held != null or r.loginFor(i) != null) return false;
         const taken = try r.takeSaved(i);
+        if (lostHeldLogin(taken, r.flags[i])) {
+            // No request goes out to leave an event with the drop's reason, as below.
+            if (try r.signOutAfterLoginGone(i)) |record| sign_in_events.record(s.name, .needs_login, .{ .login = record.reason().kind });
+            return false;
+        }
         if (taken != .taken) {
             // No login to take. With none saved, one another fx dropped says why, when this fx doesn't know yet.
             if (whyFromRecord(taken, r.flags[i].login.kind)) {
-                if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| r.flags[i].login.set(record.reason());
+                if (r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey())) |record| {
+                    r.flags[i].login.set(record.reason());
+                    // No request goes out to leave an event with this reason, so `/trace` would
+                    // name the older one. A reload, and a refresh that finds the login gone, send
+                    // one, and its 401 leaves it.
+                    sign_in_events.record(s.name, .needs_login, .{ .login = record.reason().kind });
+                }
             }
             return false;
         }
@@ -3361,25 +3372,35 @@ pub const Runtime = struct {
             defer secret.zeroAndFree(r.gpa, c);
             if (try r.take(f.server, c)) debug_trace.logf("mcp", "MCP refresh replaced server={s} reason=another fx refreshed", .{s.name});
         } else if (r.flags[f.server].tried != null) {
-            // This fx's login was saved and is gone: another fx logged out of
-            // it, or removed the server. Refreshing would save it back and
-            // undo that, so this fx signs out too
-            // (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
-            const record = store.droppedRecord(r.gpa, s.credentialKey());
-            if (record) |gone| {
-                debug_trace.logf("mcp", "MCP login ended server={s} reason=another fx dropped it kind={s}", .{ s.name, @tagName(gone.kind) });
-            } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
+            // This fx's saved login is gone. Refreshing would save it back and
+            // undo that (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
             if (f.lock) |*l| l.release();
             f.lock = null;
-            try r.engine.signOut(s.name);
-            const was_working = !r.flags[f.server].login.kind.dropped();
-            r.flags[f.server] = flagsAfterLoginGone(record);
-            const now = r.flags[f.server].login.view();
-            if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
+            // The request that started the refresh goes out again with no login: its 401 leaves the event.
+            _ = try r.signOutAfterLoginGone(f.server);
             return;
         }
         // Nothing goes out once a saved login replaced the refresh.
         try r.sendRefresh(f);
+    }
+
+    /// Server `i`'s login was saved and is gone: another fx logged out of it,
+    /// removed the server, or dropped it. This fx signs out too. A login that
+    /// still worked, even only for what it had before a step-up, says once
+    /// that it dropped, for the reason the record gives. Returns the record of
+    /// the drop, null after a logout.
+    fn signOutAfterLoginGone(r: *Runtime, i: usize) !?dropped_logins.Record {
+        const s = r.resolved.servers[i];
+        const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey());
+        if (record) |gone| {
+            debug_trace.logf("mcp", "MCP login ended server={s} reason=another fx dropped it kind={s}", .{ s.name, @tagName(gone.kind) });
+        } else debug_trace.logf("mcp", "MCP login ended server={s} reason=signed out in another fx", .{s.name});
+        try r.engine.signOut(s.name);
+        const was_working = !r.flags[i].login.kind.dropped();
+        r.flags[i] = flagsAfterLoginGone(record);
+        const now = r.flags[i].login.view();
+        if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
+        return record;
     }
 
     /// The flags of a server whose saved login another fx removed: signed out
@@ -3491,6 +3512,14 @@ pub const Runtime = struct {
     /// a drop: only when no login is saved, and this fx doesn't know why yet.
     fn whyFromRecord(taken: Taken, known: login_words.Reason.Kind) bool {
         return taken == .none_saved and known == .none;
+    }
+
+    /// Whether a server that needs a login still holds one whose saved copy
+    /// is gone: it asked for more scopes and kept its login for what it had,
+    /// and another fx then logged out of it or dropped it. It signs out as a
+    /// refresh does (`signOutAfterLoginGone`), not only at its next refresh.
+    fn lostHeldLogin(taken: Taken, flags: Flags) bool {
+        return taken == .none_saved and flags.signed_in and flags.tried != null;
     }
 
     /// `saved` given to server `i`, as `takeSaved` does.
@@ -5639,6 +5668,19 @@ test "only a server with no saved login takes the reason from the record of a dr
     try testing.expect(!Runtime.whyFromRecord(.taken, .none));
     // A reason this fx saw itself stays.
     try testing.expect(!Runtime.whyFromRecord(.none_saved, .login_refused));
+}
+
+test "a server that still holds its login signs out when the saved copy is gone, and only then" {
+    const digest: [32]u8 = @splat(7);
+    // A step-up keeps the login for what it had, so the server needs a login and still holds one.
+    const stepped_up: Runtime.Flags = .{ .needs_login = true, .signed_in = true, .tried = digest };
+    try testing.expect(Runtime.lostHeldLogin(.none_saved, stepped_up));
+    // A saved login it holds, or one it can't use, or a store it can't read, says nothing of its own being gone.
+    try testing.expect(!Runtime.lostHeldLogin(.kept_out, stepped_up));
+    try testing.expect(!Runtime.lostHeldLogin(.unread, stepped_up));
+    // A login this fx dropped itself is gone from it already; one it never saved isn't its own.
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .tried = digest }));
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
 }
 
 test "a login another fx logged out of leaves a server signed out, and one it dropped needs a login and says why" {

@@ -15,6 +15,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const child_env = @import("../child_env/child_env.zig");
 const session_layout = @import("../session/session_layout.zig");
 const self_exe = @import("../shared/self_exe.zig");
+const shared_theme = @import("../shared/theme.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -308,11 +309,15 @@ pub const Context = struct {
     /// The identity of the programs the tools start: `program_identity`, or
     /// else the agent's own session, which is then the chat. Every agent's
     /// programs also get the outer fx's chat (`session_layout.outerChat`)
-    /// and this fx's own path (`self_exe.programPath`).
+    /// and this fx's own path (`self_exe.programPath`), and the light or dark
+    /// mode of the background the person sees when fx knows it: the theme's
+    /// while it gives the terminal its background, else the terminal's
+    /// (`shared_theme.backgroundLight`).
     pub fn programIdentity(self: Context) child_env.Identity {
         var identity = self.program_identity orelse child_env.Identity{ .session_id = self.lifecycle_scope.session_id };
         identity.parent_session_id = session_layout.outerChat(null);
         identity.executable = self_exe.programPath();
+        identity.terminal_light = shared_theme.backgroundLight();
         return identity;
     }
 
