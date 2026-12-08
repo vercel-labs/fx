@@ -3191,16 +3191,23 @@ pub const Runtime = struct {
     /// composer after an edit: the menu takes the name there now as its
     /// query, or closes when no `$` starts the mention any more. A menu
     /// that `/skills` opened is left alone.
-    pub fn syncMentionMenu(self: *Runtime, alloc: Allocator, text: []const u8) void {
+    ///
+    /// A `cursor` inside the name ends the query and the text a pick
+    /// replaces there, as the `@` query ends at the cursor, so a `$` typed
+    /// right before a word keeps that word. Elsewhere, as after a paste, the
+    /// whole name is the query.
+    pub fn syncMentionMenu(self: *Runtime, alloc: Allocator, text: []const u8, cursor: usize) void {
         if (!self.menu.active or !self.menu.origin.isMention()) return;
         const target = self.menu.target orelse return;
         if (target.start >= text.len or text[target.start] != '$') {
             self.closeMenu();
             return;
         }
-        const end = skillTokenEnd(text, target.start + 1);
+        const name_start = target.start + 1;
+        const name_end = skillTokenEnd(text, name_start);
+        const end = if (cursor >= name_start and cursor < name_end) cursor else name_end;
         self.menu.target = .{ .start = target.start, .end = end };
-        self.setMenuQuery(alloc, text[target.start + 1 .. end]);
+        self.setMenuQuery(alloc, text[name_start..end]);
     }
 
     pub fn moveMenuSelection(self: *Runtime, delta: i32) bool {
@@ -5221,6 +5228,26 @@ test "skill menu visibility hides only zero-result mention queries" {
 
     runtime.closeMenu();
     try std.testing.expect(!runtime.menuVisible());
+}
+
+test "a mention menu's name ends at a cursor inside it, and is the whole name with the cursor at or past its end" {
+    const skills = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "use $mantail now";
+    const Case = struct { cursor: usize, query: []const u8 };
+    const cases = [_]Case{
+        .{ .cursor = "use $man".len, .query = "man" },
+        .{ .cursor = "use $".len, .query = "" },
+        .{ .cursor = "use $mantail".len, .query = "mantail" },
+        .{ .cursor = text.len, .query = "mantail" },
+        .{ .cursor = 0, .query = "mantail" },
+    };
+    for (cases) |case| {
+        runtime.openMenuWithQuery(.paste, .{ .start = "use ".len, .end = "use $".len }, "");
+        runtime.syncMentionMenu(std.testing.allocator, text, case.cursor);
+        try std.testing.expectEqualStrings(case.query, runtime.menu.query());
+        try std.testing.expectEqual("use $".len + case.query.len, runtime.menu.target.?.end);
+    }
 }
 
 test "a mention menu closes once its query holds a byte that ends the mention" {
