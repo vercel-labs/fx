@@ -107,6 +107,21 @@ def refused_open(target) -> contextlib.AbstractContextManager:
     return mock.patch.object(model, "open", fake, create=True)
 
 
+def refused_chmod(target) -> contextlib.AbstractContextManager:
+    """os.chmod refuses `target` (see is_target): PermissionError, as for a
+    file of another user's or on a file system that keeps no modes."""
+    import os
+
+    real_chmod = os.chmod
+
+    def fake(path, *args, **kwargs):
+        if is_target(path, target):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_chmod(path, *args, **kwargs)
+
+    return mock.patch.object(os, "chmod", fake)
+
+
 def mode_holds(attempt) -> bool:
     """Whether a permission mode the test set refuses `attempt`. A user that
     reads any file, such as root or the Linux sandbox's user with its read
@@ -152,15 +167,15 @@ def unsearchable_on_3_14(target: pathlib.Path) -> Iterator[None]:
         yield
 
 
-SHUTIL_COPIES = ("copy", "copy2", "copyfile", "copytree")
+SHUTIL_COPIES = ("copy", "copy2", "copyfile", "copyfileobj", "copytree")
 
 
 def shutil_copies(source: str, name: str) -> list[str]:
     """Each place in `source` that names a copy of shutil's, as `name:line:
-    what`: `shutil.copy*`, written out or through `import shutil as X`, and a
-    `from shutil import` of one, with or without `as`, or of `*`. A copy
-    there names both files for one failure, so PGSO copies through
-    model.copy_file."""
+    what`: `shutil.copy*`, written out, through `import shutil as X`, or as
+    `getattr(shutil, "copy*")` with the name written out, and a `from shutil
+    import` of one, with or without `as`, or of `*`. A copy there names both
+    files for one failure, so PGSO copies through model.copy_file."""
     import ast
 
     tree = ast.parse(source)
@@ -173,7 +188,25 @@ def shutil_copies(source: str, name: str) -> list[str]:
             found += [f"{name}:{node.lineno}: from shutil import {alias.name}" for alias in node.names if alias.name in (*SHUTIL_COPIES, "*")]
         elif isinstance(node, ast.Attribute) and node.attr in SHUTIL_COPIES and isinstance(node.value, ast.Name) and node.value.id in modules:
             found.append(f"{name}:{node.lineno}: {ast.unparse(node)}")
+        elif is_getattr_of_a_copy(node, modules):
+            found.append(f"{name}:{node.lineno}: {ast.unparse(node)}")
     return sorted(found, key=lambda item: int(item.split(":")[1]))
+
+
+def is_getattr_of_a_copy(node, modules: set[str]) -> bool:
+    """Whether `node` is `getattr(<shutil>, "<copy>")` or the same with a
+    default, its name a string written out."""
+    import ast
+
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2):
+        return False
+    module, attribute = node.args[0], node.args[1]
+    return (
+        isinstance(module, ast.Name)
+        and module.id in modules
+        and isinstance(attribute, ast.Constant)
+        and attribute.value in SHUTIL_COPIES
+    )
 
 
 class UnreadablePathTests(unittest.TestCase):
@@ -255,7 +288,7 @@ class UnreadablePathTests(unittest.TestCase):
         listed = self.root / "out"
         listed.mkdir()
         made = self.root / "new"
-        for method, path in (("iterdir", listed), ("exists", listed), ("mkdir", made)):
+        for method, path in (("iterdir", listed), ("stat", listed), ("mkdir", made)):
             with self.subTest(method=method), denied(method, path), self.assertRaises(PgsoError) as raised:
                 distributed._fresh_directory(path)
             self.assert_named_error(raised.exception, path)
@@ -1550,7 +1583,7 @@ class UnreadablePathTests(unittest.TestCase):
     # PermissionError for a binary that cannot be read.
 
     def test_a_startup_binary_that_cannot_be_copied(self) -> None:
-        from scripts.pgso import model, qualify
+        from scripts.pgso import qualify
 
         binary = self.root / "control" / "fx"
         binary.parent.mkdir()
@@ -1558,10 +1591,9 @@ class UnreadablePathTests(unittest.TestCase):
         binary.chmod(0o755)
         directory = self.root / "binaries" / "control"
         copy = directory / "fx"
-        refused_mode = PermissionError(13, "Permission denied", str(copy))
         cases = (
             ("open", refused_open(binary), directory, f"could not read startup binary: {binary}: Permission denied"),
-            ("mode", mock.patch.object(model.shutil, "copymode", side_effect=refused_mode), directory, f"could not write startup copy: {copy}: Permission denied"),
+            ("mode", refused_chmod(copy), directory, f"could not write startup copy: {copy}: Permission denied"),
             ("same file", contextlib.nullcontext(), binary.parent, f"startup copy is the same file as startup binary: {binary}"),
         )
         for name, patch, into, message in cases:
@@ -1922,6 +1954,14 @@ class UnreadablePathTests(unittest.TestCase):
             "from shutil import copytree\n": ["m.py:1: from shutil import copytree"],
             "from shutil import *\n": ["m.py:1: from shutil import *"],
             "def f():\n    import shutil as s\n    s.copy2(a, b)\n": ["m.py:3: s.copy2"],
+            # The deep review of #4948, FOLLOW-UP 2: copyfileobj in each form.
+            "import shutil\nshutil.copyfileobj(a, b)\n": ["m.py:2: shutil.copyfileobj"],
+            "import shutil as sh\nsh.copyfileobj(a, b)\n": ["m.py:2: sh.copyfileobj"],
+            "from shutil import copyfileobj\n": ["m.py:1: from shutil import copyfileobj"],
+            "from shutil import copyfileobj as stream_copy\n": ["m.py:1: from shutil import copyfileobj"],
+            # The #4954 gate: getattr with the copy's name written out.
+            "import shutil\ncopy = getattr(shutil, 'copy2')\n": ["m.py:2: getattr(shutil, 'copy2')"],
+            "import shutil as sh\ngetattr(sh, 'copyfileobj', None)(a, b)\n": ["m.py:2: getattr(sh, 'copyfileobj', None)"],
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -1931,6 +1971,7 @@ class UnreadablePathTests(unittest.TestCase):
             "from shutil import rmtree, which\n",
             "import copy\ncopy.copy(a)\n",
             "data.copy()\nfiles.copy2(a)\n",
+            "import shutil\ngetattr(shutil, 'which')\ngetattr(data, 'copy2')\n",
         ):
             with self.subTest(source=source):
                 self.assertEqual([], shutil_copies(source, "m.py"))
@@ -2298,6 +2339,122 @@ class UnreadablePathTests(unittest.TestCase):
             finally:
                 copy.chmod(0o755)
         self.assertEqual(copy, qualify._fresh_copy(binary, directory))
+
+    # The deep review of #4948, FOLLOW-UP 1: copy_executable set the mode
+    # with shutil.copymode from the source's path after the copy. A source
+    # gone by then was "could not write", and a refused mode left a copy that
+    # could not run.
+
+    @staticmethod
+    def mode_of(path: pathlib.Path) -> int:
+        import stat
+
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def test_copy_executable_gives_the_copy_the_mode_of_the_bytes_it_read(self) -> None:
+        import builtins
+
+        from scripts.pgso import model
+
+        source = self.root / "tool"
+        source.write_bytes(b"#!/bin/sh\n")
+        source.chmod(0o750)
+        destination = self.root / "copy"
+        with self.subTest(case="the source's mode"):
+            model.copy_executable(source, destination, "the tool", "the copy")
+            self.assertEqual((0o750, b"#!/bin/sh\n"), (self.mode_of(destination), destination.read_bytes()))
+        destination.unlink()
+        real_open = builtins.open
+
+        def open_then_remove(path, *args, **kwargs):
+            file = real_open(path, *args, **kwargs)
+            if is_target(path, source):
+                source.unlink()
+            return file
+
+        with self.subTest(case="a source removed once it was opened"):
+            with mock.patch.object(model, "open", open_then_remove, create=True):
+                model.copy_executable(source, destination, "the tool", "the copy")
+            self.assertFalse(source.exists())
+            self.assertEqual((0o750, b"#!/bin/sh\n"), (self.mode_of(destination), destination.read_bytes()))
+
+    def test_copy_executable_removes_a_copy_whose_mode_cannot_be_set(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "tool"
+        source.write_bytes(b"#!/bin/sh\n")
+        source.chmod(0o755)
+        destination = self.root / "copy"
+
+        def copy():
+            model.copy_executable(source, destination, "the tool", "the copy")
+
+        with self.subTest(case="a refused mode"):
+            with refused_chmod(destination), self.assertRaises(PgsoError) as raised:
+                copy()
+            self.assertEqual(f"could not write the copy: {destination}: Permission denied", str(raised.exception))
+            self.assertFalse(destination.exists())
+        with self.subTest(case="a refused mode and a copy that cannot be removed"):
+            with refused_chmod(destination), denied("unlink", destination), self.assertRaises(PgsoError) as raised:
+                copy()
+            self.assertEqual(
+                f"could not write the copy: {destination}: Permission denied; the partial copy {destination} could not be removed",
+                str(raised.exception),
+            )
+            self.assertTrue(destination.exists())
+        destination.unlink(missing_ok=True)
+        with self.subTest(case="a source whose mode cannot be read"):
+            with mock.patch.object(model.os, "fstat", side_effect=OSError(5, "Input/output error")), self.assertRaises(PgsoError) as raised:
+                copy()
+            self.assertEqual(f"could not read the tool: {source}: Input/output error", str(raised.exception))
+            self.assertFalse(destination.exists())
+
+    def test_every_executable_copy_keeps_the_source_mode(self) -> None:
+        # The callers of copy_executable that this test can reach: the
+        # training binary and the startup copy. distributed's control binary
+        # and aggregated candidate call the same function.
+        from scripts.pgso import qualify
+
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        binary.chmod(0o750)
+        with corpus._installed_training_binary(loaded, binary) as canonical:
+            self.assertEqual(0o750, self.mode_of(canonical))
+        self.assertEqual(0o750, self.mode_of(qualify._fresh_copy(binary, self.root / "binaries")))
+
+    # The #4954 gate: _fresh_directory still used a bare exists(), which is
+    # False on Python 3.14 for a path in a folder without search permission.
+
+    def test_a_distributed_output_directory_in_a_locked_folder(self) -> None:
+        import os
+
+        output = self.root / "locked" / "out"
+        output.mkdir(parents=True)
+        message = f"could not read output directory: {output}: Permission denied"
+        for name, patch in (("stat", denied("stat", output)), ("3.14", unsearchable_on_3_14(output))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    distributed._fresh_directory(output)
+                self.assertEqual(message, str(raised.exception))
+        output.parent.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(output)):
+                with self.subTest(case="a real mode 000 folder"):
+                    with self.assertRaises(PgsoError) as raised:
+                        distributed._fresh_directory(output)
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            output.parent.chmod(0o755)
+        self.assertEqual(output, distributed._fresh_directory(output))
+        self.assertEqual(self.root / "new", distributed._fresh_directory(self.root / "new"))
+        (output / "kept").write_text("x", encoding="utf-8")
+        file = self.root / "file"
+        file.write_text("x", encoding="utf-8")
+        for path, expected in ((output, f"output directory is not empty: {output}"), (file, f"output is not a directory: {file}")):
+            with self.subTest(path=path.name), self.assertRaises(PgsoError) as raised:
+                distributed._fresh_directory(path)
+            self.assertEqual(expected, str(raised.exception))
 
 
 class CommandSafetyNetTests(unittest.TestCase):
