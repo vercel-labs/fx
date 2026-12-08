@@ -2354,6 +2354,13 @@ pub fn Runtime(comptime App: type) type {
             agent.worker.restart_phase = &app.restart_phase;
         }
 
+        /// Gives a new agent's worker the app's pulse, on a host whose waits
+        /// run it (`App.installCooperativePulse`).
+        fn installCooperativePulse(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(App, "installCooperativePulse")) return;
+            app.installCooperativePulse(agent);
+        }
+
         /// Asks the running turns of main, the other instances, and the
         /// subagents to stop at their next step boundary, and holds their
         /// queued work, for an upgrade's restart: the app's restart phase
@@ -4259,6 +4266,7 @@ pub fn Runtime(comptime App: type) type {
             child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
+            installCooperativePulse(app, &child.agent);
             {
                 // Resolvers on other threads read the list.
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
@@ -4282,6 +4290,7 @@ pub fn Runtime(comptime App: type) type {
             child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
+            installCooperativePulse(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
             try app.child_agents.append(app.alloc, child);

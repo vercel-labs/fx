@@ -63,7 +63,7 @@
   {
     "description": "A drop records why even when another process saved a newer login",
     "old": "    /\\ dropped' = (dropped \\/ (store # 0 /\\ store = tried[p]))",
-    "new": "    /\\ dropped' = TRUE",
+    "new": "    /\\ dropped' = (dropped \\/ store # 0)",
     "invariant": "DroppedOnlyWhileNoLogin"
   },
   {

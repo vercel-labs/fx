@@ -909,7 +909,7 @@ describe("fx mcp", () => {
     const root = createRoot();
     const overview = await mcp(root);
     expect(overview.code).toBe(0);
-    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; never connects\n");
+    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; starts none\n");
     const verbHelp = await mcp(root, "remove", "-h");
     expect(verbHelp.code).toBe(0);
     expect(verbHelp.stdout).toBe("usage: fx mcp remove [--global | --project] NAME\n");

@@ -1038,11 +1038,17 @@ const App = struct {
         try NotificationAppRuntime.configure(self);
     }
 
+    pub fn installCooperativePulse(_: *App, agent: *agents.Agent) void {
+        app_callbacks.Bindings(App).installCooperativePulse(agent);
+    }
+
     pub fn rebindAfterInit(self: *App, agent: *agents.Agent) void {
         SessionAppRuntime.rebindAfterMove(self, agent);
         // The phase lives in the app, so main's worker can point at it only
         // at the app's final address.
         AgentsAppRuntime.shareRestartPhase(self, agent);
+        // The pulse points at main's agent, so it waits for the final address too.
+        self.installCooperativePulse(agent);
         self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
         // The bootstrap set the one tty writer on `init`'s local app. Left
         // there, every terminal query, mode, and title would change the
@@ -1454,7 +1460,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinitForProcessExit();
         if (comptime !build_options.libfx) {
-            // It waits up to 2 s for mod servers to stop.
+            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
+            // stop. Mod MCP servers stop in the MCP step above.
             shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
@@ -1595,7 +1602,8 @@ const App = struct {
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
         if (comptime !build_options.libfx) {
-            // It waits up to 2 s for mod servers to stop.
+            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
+            // stop. Mod MCP servers stop in the MCP step above.
             shutdown_trace.begin("mods_stop");
             self.mods.deinit();
             self.theme_source.deinit(self.alloc);
@@ -3210,31 +3218,46 @@ const App = struct {
 
     pub fn resolveModelCapabilitiesForRequest(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
         {
-            const hold = holdModelListWait(self, agent);
+            const hold = holdModelListWait(agent, self.model_cache.fetchPending());
             defer agent.worker.releaseTurnWait(hold);
             _ = try self.model_cache.resolveForRequest(model, &agent.worker.worker_cancel_requested);
         }
         return self.resolvedModelCapabilitiesOf(agent, model);
     }
 
-    /// While the model cache fetches the list, the turn's wait for it shows
-    /// over the turn's row (`WorkerRuntime.holdTurnWait`) until the caller
-    /// gives back the hold it returns. A subagent's model check on a tool's
-    /// thread holds it too, and holds given back in any order leave no wait
-    /// behind. A read that does not wait holds nothing.
-    fn holdModelListWait(self: *App, agent: *agents.Agent) ?wait.TurnWait.Hold {
-        if (!self.model_cache.fetchPending()) return null;
+    /// While a read of the model list `waits` for it, the turn's wait for
+    /// the list shows over the turn's row (`WorkerRuntime.holdTurnWait`)
+    /// until the caller gives back the hold it returns. Each read passes its
+    /// own wait's condition. A subagent's model check on a tool's thread
+    /// holds it too, and holds given back in any order leave no wait behind.
+    /// A read that does not wait holds nothing.
+    fn holdModelListWait(agent: *agents.Agent, waits: bool) ?wait.TurnWait.Hold {
+        if (!waits) return null;
         return agent.worker.holdTurnWait(.loading_models);
     }
 
     /// `model`'s capabilities for a turn that checks a launch `--effort`,
     /// after a bounded wait for the catalog (`model_cache_runtime.launch_effort_catalog_wait_ms`).
     pub fn resolveModelCapabilitiesForLaunchEffort(self: *App, agent: *agents.Agent, model: []const u8) model_capabilities.ResolveError!model_capabilities.CatalogRead {
-        const has_catalog = self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
-        const hold = holdModelListWait(self, agent);
-        defer agent.worker.releaseTurnWait(hold);
-        const catalog_read = has_catalog and try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
+        const catalog_read = launchEffortReadsCatalog(self, agent) and catalog: {
+            const hold = holdModelListWait(agent, launchEffortWaitsForCatalog(self, agent));
+            defer agent.worker.releaseTurnWait(hold);
+            break :catalog try self.model_cache.waitForLaunchEffort(&agent.worker.worker_cancel_requested, model_cache_runtime.launch_effort_catalog_wait_ms);
+        };
         return .{ .capabilities = self.resolvedModelCapabilitiesOf(agent, model), .catalog_read = catalog_read };
+    }
+
+    /// Whether a turn that checks a launch effort reads `agent`'s
+    /// provider's catalog. Without one it waits for nothing.
+    fn launchEffortReadsCatalog(self: *App, agent: *agents.Agent) bool {
+        return self.providerSet().select(provider_runtime.providerOf(self, agent)).model_catalog != null;
+    }
+
+    /// Whether a turn that checks a launch effort waits for the model list
+    /// now, so it says Loading models: its provider has a catalog, and the
+    /// load is due or running (`waitForLaunchEffort`).
+    fn launchEffortWaitsForCatalog(self: *App, agent: *agents.Agent) bool {
+        return launchEffortReadsCatalog(self, agent) and self.model_cache.launchEffortWaitPending();
     }
 
     /// Must be called after init() returns so the loader thread captures
@@ -4867,6 +4890,8 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
         // The servers run here now, so a session's trace asks this process
         // for them; it starts in the session's directory.
         debug_trace.configureFromEnv(processAllocator(), ".");
+        // The owner's build is the session's: it names its socket and lock
+        // from this binary and the environment the session gave it.
         try mcp_owner.run(processAllocator(), std.mem.sliceTo(raw_args[2], 0), build_options.app_version);
         return;
     }
@@ -7012,6 +7037,27 @@ test {
     _ = @import("gateway/host_xai_grok.zig");
     _ = @import("gateway/host_google_gemini.zig");
     _ = @import("gateway/host_chat_completions.zig");
+}
+
+test "a turn that checks a launch effort says Loading models while its catalog's load is due, as its wait waits for it" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.model_cache.deinit();
+    const agent = &app.main_agent;
+    try std.testing.expect(app.launchEffortReadsCatalog(agent));
+
+    // No load has started yet: the launch effort's wait waits for it, while
+    // a request's read would not.
+    app.model_cache.state = .idle;
+    try std.testing.expect(app.launchEffortWaitsForCatalog(agent));
+    try std.testing.expect(!app.model_cache.fetchPending());
+    app.model_cache.state = .loading;
+    try std.testing.expect(app.launchEffortWaitsForCatalog(agent));
+    app.model_cache.state = .ready;
+    try std.testing.expect(!app.launchEffortWaitsForCatalog(agent));
+    app.model_cache.state = .idle;
 }
 
 test "the busiest agent wins herdr's state: an approval over work, work over idle, and a closed first instance not at all" {
