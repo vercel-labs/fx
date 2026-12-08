@@ -1940,8 +1940,8 @@ test "src/acp picks the build target beside store work only in its session dispa
     try std.testing.expect(checked > 10);
 }
 
-/// The calls that return an `Unstored` mark.
-const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord" };
+/// The calls that return an `Unstored` mark, alone or in `Checkpointed`.
+const marking_calls = [_][]const u8{ "appendBarrier", "noteResumed", "appendProgress", "continueTurn", "turnProgress", "requestRecord", "requestCheckpoint" };
 
 /// The lines of `source` that discard a mark: `_ =` before a call of
 /// `marking_calls` in the same statement.
@@ -1982,11 +1982,12 @@ test "a dropped mark is found, over lines too, but not a kept one" {
         \\    _ = mark;
         \\    _ = try sink
         \\        .turnProgress(user, execution, null, running, record);
+        \\    _ = try sink.requestCheckpoint(checkpoint, model, false, 0);
         \\    // _ = try j.noteResumed(alloc, id, 1);
         \\    _ = "_ = j.appendProgress(";
         \\}
     , &found);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 5 }, found.items);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 5, 7 }, found.items);
 }
 
 const DroppedMarkCheck = struct {
