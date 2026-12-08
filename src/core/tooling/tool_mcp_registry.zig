@@ -145,7 +145,9 @@ pub fn unsupportedOutputTexts(
 fn unsupported(
     ctx: tool_dispatch.DispatchContext,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by, null);
+    // The catalog no longer has a tool that went away, so only the names the
+    // call carries name it.
+    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by, ctx.tool_call_mcp_tool);
     tool_dispatch.recordFailureDisplayOutput(ctx, texts.display);
     return .{ .failure = texts.model };
 }
@@ -204,6 +206,36 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
     try std.testing.expect(std.mem.startsWith(u8, escaped_shown[prefix.len..], "&#x1b;&#x1b;"));
     for (escaped_shown) |byte| try std.testing.expect(byte >= 0x20);
+}
+
+test "a call of an MCP tool that went away while it ran names it by the names the call carries" {
+    const alloc = std.testing.allocator;
+    // The catalog no longer has the tool, so its call answers nothing; only
+    // the names the host gave the call say that my_srv's echo went away.
+    const Gone = struct {
+        fn callTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: usize, _: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
+            return null;
+        }
+    };
+    var host: u8 = 0;
+    var display: ?[]u8 = null;
+    defer if (display) |text| alloc.free(text);
+    const input = try alloc.create(DynamicInput);
+    input.* = .{ .arguments_json = try alloc.dupe(u8, "{}") };
+    const erased: tool_dispatch.ToolInput = .{ .ptr = input, .deinit_fn = deinitInput };
+    defer erased.deinit(alloc);
+    const result = try call(.{
+        .allocator = alloc,
+        .mcp_ctx = &host,
+        .mcp_call_tool = Gone.callTool,
+        .tool_call_name = "mcp_my_srv_echo",
+        .tool_call_carried_by = "toolbox",
+        .tool_call_mcp_tool = .{ .server = "my_srv", .tool = "echo" },
+        .display_output_sink = &display,
+    }, erased);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("mcp_my_srv_echo is no longer available. Use toolbox search to find current tools.", result.failure);
+    try std.testing.expectEqualStrings("My_srv to echo is no longer available.", display.?);
 }
 
 test "a toolbox run of an MCP tool that went away tells the person in words and the model in toolbox's" {

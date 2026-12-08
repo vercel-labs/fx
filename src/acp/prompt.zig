@@ -820,6 +820,28 @@ const AcpContext = struct {
         };
     }
 
+    /// The names of the MCP tool `call` runs: from the catalog, else from
+    /// the session's record of the tools it called, which outlives a tool
+    /// that went away. Null for any other call. Lives in `arena`.
+    fn executionMcpToolName(self: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpToolName {
+        const target = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
+        const identity = try self.mcpToolIdentity(arena, target) orelse recorded: {
+            const session = if (self.state.active_session) |*active| active else return null;
+            break :recorded try session.tool_identities.lookup(arena, target) orelse return null;
+        };
+        return .{ .server = identity.server, .tool = identity.tool };
+    }
+
+    /// Records the names of the MCP tool `call` ran once the call ended: a
+    /// server starts on its first call, so its list may only be known now,
+    /// and a later call of a tool that went away, and session/load, read
+    /// them from the session's record. A failure costs only those lines.
+    fn rememberRanMcpTool(self: *AcpContext, arena: Allocator, call: ToolCall) void {
+        const target = (toolbox.mcpToolTarget(arena, call.name, call.arguments_json) catch return) orelse return;
+        const identity = (self.mcpToolIdentity(arena, target) catch return) orelse return;
+        self.rememberToolIdentity(target, identity);
+    }
+
     fn sendToolCallPending(self: *AcpContext, arena: Allocator, call: ToolCall) ![]const u8 {
         {
             self.published_tool_calls_mutex.lockUncancelable(io_mod.getIo());
@@ -4451,6 +4473,8 @@ fn executeToolCall(
         request.live_authority,
     );
     tool_ctx.session_grants = execution_request.session_grants;
+    // The result names the MCP tool for the person even when it went away.
+    execution_request.call.mcp_tool = request.call.mcp_tool orelse try ctx.executionMcpToolName(tool_sign_in.allocator(), request.call);
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
     tool_ctx.agent_settings = request.agent_settings;
     const result = (if (comptime host_target.is_wasm)
@@ -4467,6 +4491,7 @@ fn executeToolCall(
         return err;
     };
 
+    ctx.rememberRanMcpTool(tool_sign_in.allocator(), request.call);
     return completeAuthorizedToolCallTransport(ctx, request, acp_id, result);
 }
 

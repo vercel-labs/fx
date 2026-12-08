@@ -332,7 +332,19 @@ pub fn Runtime(comptime App: type) type {
         fn requestForExecution(app: *App, agent: *AppAgent, arena: Allocator, request: agent_runtime.ToolExecutionRequest) agent_runtime.ToolExecutionRequest {
             var execution = request;
             execution.session_grants = mergeLiveGrants(app, agent, arena, request.session_grants);
+            execution.call.mcp_tool = request.call.mcp_tool orelse executionMcpToolName(app, agent, arena, request.call);
             return execution;
+        }
+
+        /// The names of the MCP tool `call` runs, from the catalog or the
+        /// session's record of the tools it called
+        /// (`app_session_runtime.Runtime.liveMcpToolName`), so its result
+        /// names it for the person even when the tool went away. Only the
+        /// person's line reads them, so a failed lookup leaves the guess from
+        /// the alias. Lives in `arena`.
+        fn executionMcpToolName(app: *App, agent: *AppAgent, arena: Allocator, call: types.ToolCall) ?types.McpToolName {
+            if (comptime !@hasField(App, "main_agent")) return null;
+            return app_session_runtime.Runtime(App).liveMcpToolName(app, agent, arena, call.name, call.arguments_json) catch null;
         }
 
         /// A subagent's tools work under its run's admission, never main's
@@ -1173,7 +1185,13 @@ pub fn Runtime(comptime App: type) type {
             defer copy.deinit();
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
             ctx.agent_settings = request.agent_settings;
-            return tool_runtime.executeToolCallAuthorized(ctx, requestForExecution(app, agent, copy.allocator(), request));
+            const result = try tool_runtime.executeToolCallAuthorized(ctx, requestForExecution(app, agent, copy.allocator(), request));
+            // A server starts on its first call, so only now may its list,
+            // and with it the names the session records for the tool, be
+            // known: a later call of a tool that went away, and a resume,
+            // read them from that record.
+            _ = executionMcpToolName(app, agent, copy.allocator(), request.call);
+            return result;
         }
 
         fn applyCredentialLease(

@@ -30,11 +30,13 @@ pub fn words(scratch: Allocator, alias: []const u8, name: ?types.McpToolName, se
 }
 
 /// What a person reads when fx has no MCP tool by `alias`, such as "fx
-/// can't find Fixture to nosuch." The caller owns the result.
-pub fn missingText(alloc: Allocator, alias: []const u8) Allocator.Error![]u8 {
+/// can't find Fixture to nosuch.", with `name` as `words` takes it, such as
+/// the names a session recorded for a tool that went away. The caller owns
+/// the result.
+pub fn missingText(alloc: Allocator, alias: []const u8, name: ?types.McpToolName) Allocator.Error![]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    return alloc.print("fx can't find {s}.", .{try words(scratch.allocator(), alias, null, "")});
+    return alloc.print("fx can't find {s}.", .{try words(scratch.allocator(), alias, name, "")});
 }
 
 /// The words from the names fx gave a tool's call: sure of the server and
@@ -235,12 +237,16 @@ test "an alias a model sent with a control byte shows it escaped" {
 
 test "a missing MCP tool reads in words, or as an MCP tool" {
     const alloc = std.testing.allocator;
-    const named_text = try missingText(alloc, "mcp_fixture_nosuch");
+    const named_text = try missingText(alloc, "mcp_fixture_nosuch", null);
     defer alloc.free(named_text);
     try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", named_text);
-    const unsure = try missingText(alloc, "mcp_my_srv_echo");
+    const unsure = try missingText(alloc, "mcp_my_srv_echo", null);
     defer alloc.free(unsure);
     try std.testing.expectEqualStrings("fx can't find an MCP tool.", unsure);
+    // Names a session recorded say which tool went away.
+    const recorded = try missingText(alloc, "mcp_my_srv_echo", .{ .server = "my_srv", .tool = "echo" });
+    defer alloc.free(recorded);
+    try std.testing.expectEqualStrings("fx can't find My_srv to echo.", recorded);
 }
 
 /// The most bytes of an alias the `mcp_tool_words` fuzz target reads first.
@@ -270,7 +276,7 @@ fn fuzzWords(_: void, smith: *std.testing.Smith) !void {
         try expectShownWords(guessed, alias, is_alias);
         if (try fromAlias(a, alias, server_hint)) |guess| try expectShownWords(guess, alias, is_alias);
     }
-    try expectShownWords(try missingText(a, alias), alias, is_alias);
+    try expectShownWords(try missingText(a, alias, null), alias, is_alias);
     try expectShownWords(try words(a, alias, .{ .server = server, .tool = tool }, hint), alias, false);
 }
 
