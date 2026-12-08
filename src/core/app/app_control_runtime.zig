@@ -1457,6 +1457,8 @@ fn fuzzDecodeCommand(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena_state.deinit();
     var buffer: [control_dir_command_buffer_bytes]u8 = undefined;
     const input = buffer[0..@intCast(smith.slice(&buffer))];
+    // Fuzzed bytes are almost never a valid envelope; this checks only that
+    // reading one never panics or leaks, so its refusal is the expected result.
     _ = openEnvelope(arena_state.allocator(), &testKey(0x5a), .command, "sess-1", input) catch {};
     const cmd = decodeCommand(arena_state.allocator(), input) catch return;
     try std.testing.expect(isSafeId(cmd.id));
