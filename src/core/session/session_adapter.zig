@@ -251,14 +251,8 @@ pub const Store = struct {
 
     /// Touches no disk: a session's folder appears with its first turn.
     pub fn open(alloc: Allocator, home: []const u8) !Store {
-        // Resolved as v1 resolves its sessions root, so a home reached
-        // through a symlink (macOS `/var`) passes the no-follow opens below.
-        const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
-            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={t} using=given", .{err});
-            break :blk try alloc.dupe(u8, home);
-        };
+        const owned_home = try checkedHome(alloc, home);
         errdefer alloc.free(owned_home);
-        try checkSessionsPath(owned_home);
         const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
         defer alloc.free(root);
         const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
@@ -270,6 +264,20 @@ pub const Store = struct {
         const pid = processId();
         traceWiring("StoreOpen", "-", "", pid);
         return .{ .manager = manager, .home = owned_home, .pid = pid };
+    }
+
+    /// `home` as every read of its sessions takes it: resolved as v1
+    /// resolves its sessions root, so a home reached through a symlink
+    /// (macOS `/var`) passes the no-follow opens, and refused when its
+    /// sessions folders are not real folders (D67). Caller owns the result.
+    fn checkedHome(alloc: Allocator, home: []const u8) ![]u8 {
+        const owned_home = io_mod.realpathAlloc(alloc, home) catch |err| blk: {
+            debug_trace.logf("session", "event=sessions_v2_home_unresolved err={t} using=given", .{err});
+            break :blk try alloc.dupe(u8, home);
+        };
+        errdefer alloc.free(owned_home);
+        try checkSessionsPath(owned_home);
+        return owned_home;
     }
 
     /// Refuses, before any session is asked for, a `~/.fx`, `~/.fx/sessions`
@@ -662,8 +670,12 @@ pub fn readSession(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
 /// so a resume can go back there (`resume_folder.zig`). It reads without the
 /// session's lock (D37), writes nothing, and traces no store of its own, for
 /// a launch that opens no store yet. Null when no v2 root session has that
-/// id, such as one only v1 holds. Caller owns the result.
+/// id, such as one only v1 holds; `error.SessionPathUnsafe` for a profile a
+/// store refuses (D67). Caller owns the result.
 pub fn sessionFolderInProfile(alloc: Allocator, home: []const u8, id: []const u8) !?[]u8 {
+    // The same checks a store makes, so a linked `~/.fx`, `FX_HOME`, or
+    // sessions folder names no session's folder (D67).
+    alloc.free(try Store.checkedHome(alloc, home));
     const root = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir });
     defer alloc.free(root);
     const manager = try sm.Manager.init(alloc, io_mod.getIo(), .{
@@ -674,6 +686,14 @@ pub fn sessionFolderInProfile(alloc: Allocator, home: []const u8, id: []const u8
     });
     defer manager.deinit();
     return sessionFolderIn(manager, alloc, id);
+}
+
+/// `sessionFolderInProfile` for an open store: the session picker's worker
+/// reads it before it opens the session, which would move the session to
+/// the app's folder (`session_persistence.SessionPickerOpen`). Caller owns
+/// the result.
+pub fn sessionFolder(store: *Store, alloc: Allocator, id: []const u8) !?[]u8 {
+    return sessionFolderIn(store.manager, alloc, id);
 }
 
 fn sessionFolderIn(manager: *sm.Manager, alloc: Allocator, id: []const u8) !?[]u8 {
@@ -709,7 +729,8 @@ fn detailOf(store: *Store, alloc: Allocator, id: []const u8, peeked: sm.Peeked) 
     var restored = try settingsFrom(alloc, scratch.allocator(), peeked.state);
     defer restored.deinit(alloc);
     restored.history = try detailHistory(.{ .store = store, .id = id }, alloc);
-    return resumedOf(alloc, &restored, id, peeked.workspace);
+    const workspace = try resolveSessionWorkspace(scratch.allocator(), peeked.workspace, peeked.state.workspace);
+    return resumedOf(alloc, &restored, id, peeked.workspace, workspace);
 }
 
 /// A v1 root v2 does not hold yet, read by v1's reader without converting
@@ -1458,8 +1479,9 @@ test "the latest fork turn reads counts at the top of the range without crashing
     try testing.expectEqual(@as(u64, 0), latestForkTurn(.{}));
 }
 
-/// The fork's workspace: the source's own when it saved a non-empty one,
-/// else the one its first line names. Borrows from its arguments and `arena`.
+/// A session's workspace in effect: the one it saved when that is non-empty
+/// text, else the one its first line names. Borrows from its arguments and
+/// `arena`.
 fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_workspace: ?[]const u8) ![]const u8 {
     const raw = state_workspace orelse return line1_workspace;
     const saved = decodeSavedText(arena, raw) catch |err| switch (err) {
@@ -4070,7 +4092,20 @@ pub const Session = struct {
             .store = self.store,
             .host = self.host,
             .up_to_seq = self.opened_last_seq,
+            .folded = self.foldedOpenInputs(),
         };
+    }
+
+    /// The open inputs the folded state keeps now, copied for a reader, or
+    /// null when it keeps none: a snapshot an older fx wrote, or no memory.
+    fn foldedOpenInputs(self: *Session) ?PendingInputsReader.Folded {
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const state = self.handle.state(scratch.allocator()) catch return null;
+        if (!state.inputs_known) return null;
+        const inputs = self.alloc.alloc(FoldedInput, state.open_inputs.items.len) catch return null;
+        for (state.open_inputs.items, inputs) |input, *copy| copy.* = .{ .id = input.id, .line = .{ .offset = input.offset, .seq = input.seq } };
+        return .{ .alloc = self.alloc, .inputs = inputs, .as_of_seq = state.last_seq };
     }
 
     /// Reads the entire log from the start (ignoring snapshots) and returns,
@@ -4091,22 +4126,8 @@ pub const Session = struct {
         cancel_requested: ?*const std.atomic.Value(bool),
     ) !PendingAcceptedInputs {
         if (comptime !durable_sessions_enabled) return .{};
-        const AcceptedItem = struct {
-            id: u64,
-            text: ?[]u8 = null,
-            images: []PendingAcceptedImage = &.{},
-            unreadable_err: ?anyerror = null,
-        };
         var accepted: std.ArrayList(AcceptedItem) = .empty;
-        var moved = false;
-        errdefer if (!moved) {
-            for (accepted.items) |item_entry| {
-                if (item_entry.text) |t| alloc.free(t);
-                for (item_entry.images) |img| img.deinit(alloc);
-                alloc.free(item_entry.images);
-            }
-            accepted.deinit(alloc);
-        };
+        defer freeAcceptedItems(alloc, &accepted);
         var settled: std.AutoHashMapUnmanaged(u64, void) = .empty;
         defer settled.deinit(alloc);
 
@@ -4127,27 +4148,7 @@ pub const Session = struct {
                 }
                 const body = entry.body orelse continue;
                 switch (body) {
-                    .input_accepted => |a| {
-                        if (acceptedInputText(src, alloc, a)) |copy| {
-                            if (dupePendingAcceptedImages(alloc, a.images)) |imgs| {
-                                accepted.append(alloc, .{ .id = a.id, .text = copy, .images = imgs }) catch |append_err| {
-                                    alloc.free(copy);
-                                    for (imgs) |img| img.deinit(alloc);
-                                    alloc.free(imgs);
-                                    return append_err;
-                                };
-                            } else |err| {
-                                alloc.free(copy);
-                                switch (err) {
-                                    error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
-                                    else => return err,
-                                }
-                            }
-                        } else |err| switch (err) {
-                            error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
-                            else => return err,
-                        }
-                    },
+                    .input_accepted => |a| try appendAcceptedItem(src, alloc, &accepted, a),
                     .input_delivered, .input_withdrawn => |r| {
                         try settled.put(alloc, r.id, {});
                     },
@@ -4158,7 +4159,52 @@ pub const Session = struct {
             if (page.damaged) return error.Corrupt;
             from = .{ .at = page.next orelse break };
         }
+        return pendingFromAccepted(alloc, &accepted, &settled);
+    }
 
+    /// An `input_accepted` line read back: its text and images, or why
+    /// they can't be read. Owns its text and images.
+    const AcceptedItem = struct {
+        id: u64,
+        text: ?[]u8 = null,
+        images: []PendingAcceptedImage = &.{},
+        unreadable_err: ?anyerror = null,
+    };
+
+    fn freeAcceptedItems(alloc: Allocator, accepted: *std.ArrayList(AcceptedItem)) void {
+        for (accepted.items) |item_entry| {
+            if (item_entry.text) |t| alloc.free(t);
+            for (item_entry.images) |img| img.deinit(alloc);
+            alloc.free(item_entry.images);
+        }
+        accepted.deinit(alloc);
+    }
+
+    fn appendAcceptedItem(src: Source, alloc: Allocator, accepted: *std.ArrayList(AcceptedItem), a: sm.Body.InputAccepted) !void {
+        if (acceptedInputText(src, alloc, a)) |copy| {
+            if (dupePendingAcceptedImages(alloc, a.images)) |imgs| {
+                accepted.append(alloc, .{ .id = a.id, .text = copy, .images = imgs }) catch |append_err| {
+                    alloc.free(copy);
+                    for (imgs) |img| img.deinit(alloc);
+                    alloc.free(imgs);
+                    return append_err;
+                };
+            } else |err| {
+                alloc.free(copy);
+                switch (err) {
+                    error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
+                    else => return err,
+                }
+            }
+        } else |err| switch (err) {
+            error.InvalidSessionFormat => try accepted.append(alloc, .{ .id = a.id, .unreadable_err = err }),
+            else => return err,
+        }
+    }
+
+    /// The accepted inputs `settled` names none of, in their order; takes
+    /// their texts and images out of `accepted`. Caller owns the result.
+    fn pendingFromAccepted(alloc: Allocator, accepted: *std.ArrayList(AcceptedItem), settled: *const std.AutoHashMapUnmanaged(u64, void)) !PendingAcceptedInputs {
         var pending_count: usize = 0;
         var unreadable_count: usize = 0;
         for (accepted.items) |item_entry| {
@@ -4176,19 +4222,17 @@ pub const Session = struct {
         const images_out = try alloc.alloc([]PendingAcceptedImage, pending_count);
         errdefer alloc.free(images_out);
         const unreadable_ids = try alloc.alloc(u64, unreadable_count);
-        moved = true;
 
         var out: usize = 0;
         var bad_out: usize = 0;
-        for (accepted.items) |item_entry| {
-            if (settled.contains(item_entry.id)) {
-                if (item_entry.text) |t| alloc.free(t);
-                for (item_entry.images) |img| img.deinit(alloc);
-                alloc.free(item_entry.images);
-            } else if (item_entry.text) |t| {
+        for (accepted.items) |*item_entry| {
+            if (settled.contains(item_entry.id)) continue;
+            if (item_entry.text) |t| {
                 ids[out] = item_entry.id;
                 texts[out] = t;
                 images_out[out] = item_entry.images;
+                item_entry.text = null;
+                item_entry.images = &.{};
                 out += 1;
             } else {
                 const err = item_entry.unreadable_err orelse error.InvalidSessionFormat;
@@ -4197,13 +4241,32 @@ pub const Session = struct {
                 bad_out += 1;
             }
         }
-        accepted.deinit(alloc);
         return .{
             .ids = ids,
             .texts = texts,
             .images = images_out,
             .unreadable_ids = unreadable_ids,
         };
+    }
+
+    /// What `scanPendingAcceptedInputs` finds, read from the open inputs the
+    /// folded state keeps: their accept lines only. Null when a line is not
+    /// the accept the state names, so the caller scans the log instead.
+    fn readFoldedPendingInputs(src: Source, alloc: Allocator, inputs: []const FoldedInput) !?PendingAcceptedInputs {
+        if (comptime !durable_sessions_enabled) return .{};
+        var accepted: std.ArrayList(AcceptedItem) = .empty;
+        defer freeAcceptedItems(alloc, &accepted);
+        for (inputs) |input| {
+            var page = try src.readTo(alloc, .{ .at = input.line }, .forward, 1);
+            defer page.deinit();
+            if (page.damaged or page.entries.len != 1) return null;
+            const entry = page.entries[0];
+            const body = entry.body orelse return null;
+            if (entry.offset != input.line.offset or body != .input_accepted or body.input_accepted.id != input.id) return null;
+            try appendAcceptedItem(src, alloc, &accepted, body.input_accepted);
+        }
+        const none: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        return try pendingFromAccepted(alloc, &accepted, &none);
     }
 
     fn dupePendingAcceptedImages(
@@ -5155,6 +5218,108 @@ pub const Session = struct {
         try replay(self.source(), alloc, alloc, .start, null, ReplaySink.init(&sink));
     }
 
+    /// A `turn_started` line that a history page can begin at.
+    pub const PageTurn = struct {
+        cursor: LogCursor,
+        turn: u64,
+    };
+
+    /// Where the history page that ends before a line begins.
+    pub const PageStart = union(enum) {
+        /// The log's first line: no page start lies between it and the line.
+        start,
+        at: PageTurn,
+        /// A damaged line lies between the line and the page start before it.
+        damaged,
+    };
+
+    /// The newest turn start before `before`, or before the log's end when
+    /// null, from which `visitHistoryRange` hands on the turns `visitHistory`
+    /// hands on from there. Replay carries a stopped turn, its continuation,
+    /// and a compaction it waits through across turn starts, so a turn start
+    /// qualifies only when the turn before it ended with its own end piece
+    /// and saved nothing after it but records. Reads back from `before` only
+    /// to that turn's end.
+    pub fn historyPageStart(self: *Session, alloc: Allocator, before: ?LogCursor) !PageStart {
+        const src = self.source();
+        var from: sm.From = if (before) |cursor| .{ .at = cursor } else .end;
+        // The newest turn start read, while the lines before it may still
+        // show that it qualifies.
+        var candidate: ?PageTurn = null;
+        while (true) {
+            var page = try src.readTo(alloc, from, .backward, replay_page_lines);
+            defer page.deinit();
+            for (page.entries) |entry| {
+                switch (classifyForPageStart(entry)) {
+                    .turn_start => |turn| candidate = .{ .cursor = .{ .offset = entry.offset, .seq = entry.seq }, .turn = turn },
+                    .turn_end => if (candidate) |found| return .{ .at = found },
+                    .carries => candidate = null,
+                    .neutral => {},
+                }
+            }
+            if (page.damaged) return .damaged;
+            from = .{ .at = page.next orelse return .start };
+        }
+    }
+
+    /// Whether `cursor` is a line `historyPageStart` returns: a cursor sent
+    /// back by a client is checked before a page is read from it.
+    pub fn isHistoryPageStart(self: *Session, alloc: Allocator, cursor: LogCursor) !bool {
+        var page = try self.source().read(alloc, .{ .at = cursor }, 1);
+        defer page.deinit();
+        if (page.damaged or page.entries.len != 1) return false;
+        if (classifyForPageStart(page.entries[0]) != .turn_start) return false;
+        // The lines before it, as `historyPageStart` reads them past a candidate.
+        var from: sm.From = .{ .at = cursor };
+        while (true) {
+            var before = try self.source().readTo(alloc, from, .backward, replay_page_lines);
+            defer before.deinit();
+            for (before.entries) |entry| {
+                switch (classifyForPageStart(entry)) {
+                    .turn_end => return true,
+                    .turn_start, .carries => return false,
+                    .neutral => {},
+                }
+            }
+            if (before.damaged) return false;
+            from = .{ .at = before.next orelse return false };
+        }
+    }
+
+    /// Hands `visitor.append` the turns from the line at `from`, or from the
+    /// log's start when null, up to the line at `stop_offset`, ending there as
+    /// `visitHistory` ends at the log's end; null reads to the end. From a
+    /// `historyPageStart` to the next one, they are the turns `visitHistory`
+    /// hands on between them. Returns whether a damaged line stopped the read
+    /// first. Takes no lock, as `visitHistory`.
+    pub fn visitHistoryRange(self: *Session, alloc: Allocator, from: ?LogCursor, stop_offset: ?u64, visitor: anytype) !bool {
+        var damaged = false;
+        var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
+        var replay_sink = ReplaySink.init(&sink);
+        replay_sink.damaged = &damaged;
+        replay_sink.stop_offset = stop_offset;
+        const start: sm.From = if (from) |cursor| .{ .at = cursor } else .start;
+        try replay(self.source(), alloc, alloc, start, null, replay_sink);
+        return damaged;
+    }
+
+    /// The log's newest line, where a paged load's pages end; null when the
+    /// line can't be read.
+    pub fn historyEnd(self: *Session, alloc: Allocator) !?LogCursor {
+        var page = try self.source().readTo(alloc, .end, .backward, 1);
+        defer page.deinit();
+        if (page.damaged or page.entries.len == 0) return null;
+        return .{ .offset = page.entries[0].offset, .seq = page.entries[0].seq };
+    }
+
+    /// Whether the line at `cursor` is still there with its seq, as a cursor
+    /// a client sends back names it.
+    pub fn hasHistoryLine(self: *Session, alloc: Allocator, cursor: LogCursor) !bool {
+        var page = try self.source().read(alloc, .{ .at = cursor }, 1);
+        defer page.deinit();
+        return !page.damaged and page.entries.len == 1 and page.entries[0].offset == cursor.offset and page.entries[0].seq == cursor.seq;
+    }
+
     /// What a `visitHistory` reader does at a compaction summary. The
     /// transcript shows turns only, as v1's does, so a summary is never handed
     /// to the visitor.
@@ -5418,7 +5583,7 @@ pub const Session = struct {
     pub fn durableState(self: *Session, alloc: Allocator, workspace: []const u8) !Resumed {
         var restored = try self.restore(alloc);
         defer restored.deinit(alloc);
-        return resumedOf(alloc, &restored, self.id(), workspace);
+        return resumedOf(alloc, &restored, self.id(), self.handle.createdIn(), workspace);
     }
 
     pub const Info = struct {
@@ -5994,16 +6159,33 @@ pub const CycleReader = struct {
 /// A session's log as a background thread scans it for pending accepted
 /// inputs (`Session.pendingInputsReader`). Holds `BlobHost` and never touches
 /// `*Session`.
+/// An input the folded state keeps open, and its `input_accepted` line.
+const FoldedInput = struct {
+    id: u64,
+    line: sm.Cursor,
+};
+
 pub const PendingInputsReader = struct {
     store: *Store,
     host: *BlobHost,
     up_to_seq: ?u64,
+    /// The open inputs the folded state kept when the reader was made.
+    folded: ?Folded = null,
+
+    /// Owns `inputs`.
+    pub const Folded = struct {
+        alloc: Allocator,
+        inputs: []FoldedInput,
+        /// The state's last line then: the list is the log's up to it.
+        as_of_seq: u64,
+    };
 
     pub fn deinit(self: *PendingInputsReader) void {
         if (comptime !durable_sessions_enabled) {
             self.* = undefined;
             return;
         }
+        if (self.folded) |folded| folded.alloc.free(folded.inputs);
         BlobHost.release(self.host);
         self.* = undefined;
     }
@@ -6019,6 +6201,13 @@ pub const PendingInputsReader = struct {
         cancel_requested: ?*const std.atomic.Value(bool),
     ) !Session.PendingAcceptedInputs {
         if (comptime !durable_sessions_enabled) return .{};
+        // The folded list is the scan's answer when it holds every line the
+        // scan reads: no limit, or a limit at or past the state's last line,
+        // which the reader is made after.
+        if (self.folded) |folded| if (self.up_to_seq == null or self.up_to_seq.? == folded.as_of_seq) {
+            if (try Session.readFoldedPendingInputs(self.source(), alloc, folded.inputs)) |pending| return pending;
+            debug_trace.logf("session", "event=pending_inputs_folded_mismatch session={s} fallback=scan", .{self.host.id});
+        };
         return Session.scanPendingAcceptedInputs(self.source(), alloc, self.up_to_seq, cancel_requested);
     }
 };
@@ -7378,11 +7567,13 @@ const DetailSink = struct {
 };
 
 /// Moves `restored` into v1's `DurableSessionState` with its stored title;
-/// `restored` keeps only what it still owns. Caller owns the result.
-fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, workspace: []const u8) !Resumed {
+/// `restored` keeps only what it still owns. `origin_workspace` is the
+/// workspace line 1 names, and `workspace` the one in effect (D113). Caller
+/// owns the result.
+fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, origin_workspace: []const u8, workspace: []const u8) !Resumed {
     const id_copy = try alloc.dupe(u8, id);
     errdefer alloc.free(id_copy);
-    const origin = try alloc.dupe(u8, workspace);
+    const origin = try alloc.dupe(u8, origin_workspace);
     errdefer alloc.free(origin);
     const workspace_copy = try alloc.dupe(u8, workspace);
     errdefer alloc.free(workspace_copy);
@@ -7431,6 +7622,9 @@ const ReplaySink = struct {
     /// Counts the turns the skipped compaction kept. Null when the caller
     /// does not need to know.
     kept: ?*KeptTurns = null,
+    /// The replay reads only the lines before this offset and ends there as
+    /// it ends at the log's end. Null reads to the end.
+    stop_offset: ?u64 = null,
 
     fn init(sink: anytype) ReplaySink {
         const SinkPtr = @TypeOf(sink);
@@ -7854,6 +8048,39 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     }
 }
 
+/// What one line says, read backward, of whether the turn start after it can
+/// begin a history page (`Session.historyPageStart`).
+const PageStartLine = union(enum) {
+    /// A turn starts here: its own turn's lines come before it.
+    turn_start: u64,
+    /// The turn ends here with its own piece: replay holds nothing of it past
+    /// this line (`endStayingTurn` with `.final`).
+    turn_end,
+    /// A piece that replay may carry into the next turn, such as a supersede
+    /// mark, a prompt, or a step's piece after the turn's end.
+    carries,
+    /// A line that changes nothing replay carries: records, lines outside the
+    /// conversation, and lines this fx can't read, which replay skips too.
+    neutral,
+};
+
+fn classifyForPageStart(entry: sm.Entry) PageStartLine {
+    const body = entry.body orelse return .neutral;
+    switch (body) {
+        .turn_started => |started| return .{ .turn_start = started.turn },
+        .item => |piece| {
+            if (pieceKind(piece.type)) |kind| switch (kind) {
+                .turn_completed, .interrupted => return .turn_end,
+                else => return .carries,
+            };
+            const records = [_][]const u8{ recovery_type, closing_type, model_recovery_type, workspace_capture_type, child_report_type };
+            for (records) |record| if (std.mem.eql(u8, piece.type, record)) return .neutral;
+            return .carries;
+        },
+        else => return .neutral,
+    }
+}
+
 noinline fn replay(
     src: Source,
     alloc: Allocator,
@@ -7908,10 +8135,11 @@ noinline fn replay(
     // step's own assistant piece supersedes it (D51).
     var running_text: ?[]const u8 = null;
     var from = start;
-    while (true) {
+    reading: while (true) {
         var page = try src.read(sa, from, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
+            if (sink.stop_offset) |stop| if (entry.offset >= stop) break :reading;
             _ = piece_arena.reset(.retain_capacity);
             const pa = piece_arena.allocator();
             if (skip_offset) |offset| if (entry.offset == offset) {
@@ -8452,8 +8680,9 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
     errdefer alloc.free(id);
     const workspace = try alloc.dupe(u8, item.workspace);
     errdefer alloc.free(workspace);
-    const origin = try alloc.dupe(u8, item.workspace);
-    errdefer alloc.free(origin);
+    // Null only for an entry whose log could not be read again (D113).
+    const origin: ?[]u8 = if (item.origin) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (origin) |value| alloc.free(value);
     const title: ?[]u8 = if (item.title) |raw|
         try alloc.dupe(u8, try decodeSavedText(scratch, raw))
     else
@@ -10109,6 +10338,51 @@ test "a session's folder is the one it last worked in" {
     try testing.expectEqualStrings("/x", moved);
 
     try testing.expect((try sessionFolderInProfile(testing.allocator, t.home, "no-such-session")) == null);
+}
+
+test "a session's folder is read only from a profile whose folders are real, as a store is (D67)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    // A real profile elsewhere holds a session.
+    try tmp.dir.createDirPath(io, "other");
+    const other = try std.Io.Dir.path.join(testing.allocator, &.{ root, "other" });
+    defer testing.allocator.free(other);
+    var store = try Store.open(testing.allocator, other);
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &store, "/w", .ask, testSeed(&model));
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    store.deinit(testing.allocator);
+    const direct = (try sessionFolderInProfile(testing.allocator, other, id)).?;
+    defer testing.allocator.free(direct);
+    try testing.expectEqualStrings("/w", direct);
+
+    // `~/.fx` is a link to that profile's folder.
+    try tmp.dir.createDirPath(io, "linked-fx");
+    try tmp.dir.symLink(io, "../other/.fx", "linked-fx/.fx", .{ .is_directory = true });
+    const linked_fx = try std.Io.Dir.path.join(testing.allocator, &.{ root, "linked-fx" });
+    defer testing.allocator.free(linked_fx);
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, linked_fx, id));
+
+    // `~/.fx/sessions` is a link.
+    try tmp.dir.createDirPath(io, "linked-sessions/.fx");
+    try tmp.dir.symLink(io, "../../other/.fx/sessions", "linked-sessions/.fx/sessions", .{ .is_directory = true });
+    const linked_sessions = try std.Io.Dir.path.join(testing.allocator, &.{ root, "linked-sessions" });
+    defer testing.allocator.free(linked_sessions);
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, linked_sessions, id));
+
+    // `FX_HOME` is a link.
+    try tmp.dir.symLink(io, "other/.fx", "fx-home-link", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "fx-home-link" });
+    defer testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+    try testing.expectError(error.SessionPathUnsafe, sessionFolderInProfile(testing.allocator, root, id));
 }
 
 test "the store refuses a sessions folder that is a file or a symlink, and opens a missing one (D67)" {
@@ -16730,6 +17004,235 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
     try visitor.expectPrompts(&.{ "split", "after" });
 }
 
+/// Collects one line per turn a history visit hands on, enough to tell any
+/// two turns apart: their kind, words, tool calls, and how they stopped.
+const TurnLines = struct {
+    lines: std.ArrayList([]u8) = .empty,
+
+    pub fn append(self: *TurnLines, turn: types.HistoryTurn) !void {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        switch (turn) {
+            .assistant => |entry| {
+                try w.print("assistant user={s} reply={s}", .{ entry.user.text, entry.assistant });
+                try writeStepIds(w, entry.execution);
+            },
+            .interrupted => |entry| {
+                try w.print("interrupted user={s} reply={s} yielded={} exit={} reason={s}", .{ entry.user.text, entry.assistant orelse "", entry.yielded, entry.stopped_by_exit, @tagName(entry.terminal_reason) });
+                try writeStepIds(w, entry.execution);
+            },
+            .compacted_summary => |entry| try w.print("summary {s}", .{entry.summary}),
+        }
+        try self.lines.append(testing.allocator, try out.toOwnedSlice());
+    }
+
+    fn writeStepIds(w: *std.Io.Writer, execution: types.ExecutionMemory) !void {
+        for (execution.tool_steps) |step| {
+            try w.writeAll(" [");
+            for (step.tool_calls) |call| try w.print("{s} ", .{call.id});
+            for (step.tool_results) |result| try w.print("={s}", .{result.tool_call_id});
+            try w.writeAll("]");
+        }
+    }
+
+    fn deinit(self: *TurnLines) void {
+        for (self.lines.items) |line| testing.allocator.free(line);
+        self.lines.deinit(testing.allocator);
+    }
+};
+
+/// Writes a session of `count` turns chosen by `seed`, of each kind replay
+/// carries across a turn start: a turn a closed window stopped, a yielded
+/// turn and its continuation, a cancelled turn, a compaction, and plain and
+/// tool turns between them. Returns the session's id; the caller owns it.
+fn writePagedHistory(t: *TestHome, a: Allocator, seed: u64, count: usize) ![]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var model = "m".*;
+    var s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const id = try testing.allocator.dupe(u8, s.id());
+    errdefer testing.allocator.free(id);
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    // A session is on disk once a turn commits, so a reopen finds it.
+    try s.commitTurn(assistantTurn("first", "reply"), language);
+    for (0..count) |index| {
+        const user: types.UserTurn = .{ .text = try a.print("prompt {d}", .{index}) };
+        switch (random.uintLessThan(u8, 7)) {
+            0 => try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = try a.print("reply {d}", .{index}) } }, language),
+            1 => try s.commitTurn(.{ .assistant = .{
+                .user = user,
+                .assistant = @constCast("done"),
+                .execution = .{ .tool_steps = try stepsUpTo(a, 1 + random.uintLessThan(usize, 3)) },
+            } }, language),
+            2 => try s.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, language),
+            3 => {
+                // The window closed: replay holds the turn until the next one shows it isn't continued.
+                try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+                s.close();
+                s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+            },
+            4, 5 => {
+                // Yielded, then continued after a reopen, which ends it or yields it again.
+                try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+                _ = try s.markYielded();
+                s.close();
+                s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+                const base: types.ExecutionMemory = .{ .tool_steps = try stepsUpTo(a, 1) };
+                s.setContinuesYielded(&base, 0);
+                try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+                if (random.boolean()) {
+                    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("continued"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, language);
+                } else {
+                    _ = try s.markYielded();
+                    s.close();
+                    s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+                }
+            },
+            else => if (s.turn_numbers.items.len > 0) try s.commitCompaction(.{ .summary = try a.print("summary {d}", .{index}), .removed_turn_count = 1, .compaction_count = 1 }, false, null),
+        }
+    }
+    return id;
+}
+
+/// The turns of every history page from the log's end back to its start,
+/// oldest first: what a client that pages to the top is handed. Stops at a
+/// damaged line and says so.
+fn pagedTurnLines(s: *Session, lines: *TurnLines) !bool {
+    const last = (try s.historyEnd(testing.allocator)) orelse return true;
+    var stop = last.offset + 1;
+    var before: ?sm.Cursor = null;
+    var pages: std.ArrayList(TurnLines) = .empty;
+    defer {
+        for (pages.items) |*page| page.deinit();
+        pages.deinit(testing.allocator);
+    }
+    const damaged = while (true) {
+        const start = try s.historyPageStart(testing.allocator, before);
+        const from: ?sm.Cursor = switch (start) {
+            .start => null,
+            .at => |turn| turn.cursor,
+            .damaged => break true,
+        };
+        try pages.append(testing.allocator, .{});
+        if (try s.visitHistoryRange(testing.allocator, from, stop, &pages.items[pages.items.len - 1])) return error.TestUnexpectedResult;
+        switch (start) {
+            .at => |turn| {
+                try testing.expect(try s.isHistoryPageStart(testing.allocator, turn.cursor));
+                before = turn.cursor;
+                stop = turn.cursor.offset;
+            },
+            else => break false,
+        }
+    };
+    var index = pages.items.len;
+    while (index > 0) {
+        index -= 1;
+        for (pages.items[index].lines.items) |line| try lines.lines.append(testing.allocator, try testing.allocator.dupe(u8, line));
+    }
+    return damaged;
+}
+
+test "history pages from the end back to the start hand on the turns a whole visit does, once each" {
+    for (0..48) |seed| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const id = try writePagedHistory(&t, arena.allocator(), seed, 1 + seed % 23);
+        defer testing.allocator.free(id);
+        const s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer s.close();
+        var whole: TurnLines = .{};
+        defer whole.deinit();
+        try s.visitHistory(testing.allocator, &whole);
+        var paged: TurnLines = .{};
+        defer paged.deinit();
+        try testing.expect(!try pagedTurnLines(s, &paged));
+        try testing.expectEqual(whole.lines.items.len, paged.lines.items.len);
+        for (whole.lines.items, paged.lines.items) |want, got| try testing.expectEqualStrings(want, got);
+    }
+}
+
+test "a history page start is a turn whose turn before it ended with its own piece" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    try s.commitTurn(assistantTurn("one", "a"), language);
+    try s.commitTurn(assistantTurn("two", "b"), language);
+    // The second turn's start qualifies: the first ended with its turn end.
+    const newest = try s.historyPageStart(a, null);
+    try testing.expectEqual(@as(u64, 2), newest.at.turn);
+    // Nothing before the first turn ends one, so the page before starts at the log's start.
+    try testing.expect(try s.historyPageStart(a, newest.at.cursor) == .start);
+    try testing.expect(!try s.isHistoryPageStart(a, .{ .offset = 0, .seq = 1 }));
+    try testing.expect(try s.isHistoryPageStart(a, newest.at.cursor));
+}
+
+test "a turn start after a turn a closed window stopped begins no history page" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    const language = types.ConversationLanguage.default();
+    try s.commitTurn(assistantTurn("one", "a"), language);
+    try s.appendProgress(.{ .text = @constCast("two") }, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    s.close();
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    try r.commitTurn(assistantTurn("three", "c"), language);
+    // Replay holds the stopped turn until the third ends, so the page that
+    // holds the third starts at the second.
+    const newest = try r.historyPageStart(a, null);
+    try testing.expectEqual(@as(u64, 2), newest.at.turn);
+}
+
+test "history pages stop at a damaged line and hand on only the turns after it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const id = try writePagedHistory(&t, arena.allocator(), 7, 20);
+    defer testing.allocator.free(id);
+    const s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer s.close();
+    var whole: TurnLines = .{};
+    defer whole.deinit();
+    try s.visitHistory(testing.allocator, &whole);
+    // Damage a line in the middle of the log, under the open handle.
+    const io = io_mod.getIo();
+    const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{id});
+    defer testing.allocator.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(bytes);
+    var middle = bytes.len / 2;
+    while (bytes[middle] != '"') middle += 1;
+    bytes[middle + 1] ^= 0x01;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    var paged: TurnLines = .{};
+    defer paged.deinit();
+    try testing.expect(try pagedTurnLines(s, &paged));
+    try testing.expect(paged.lines.items.len < whole.lines.items.len);
+    const suffix = whole.lines.items[whole.lines.items.len - paged.lines.items.len ..];
+    for (suffix, paged.lines.items) |want, got| try testing.expectEqualStrings(want, got);
+}
+
 test "the history visit shows every turn, even those a compaction summarized" {
     var t: TestHome = undefined;
     try t.init();
@@ -18531,6 +19034,58 @@ test "a resumed session gives v1's state and the title the user chose" {
     try testing.expect(resumed.state.updated_at_ms >= resumed.state.created_at_ms);
     // A generated title does not replace the one the user chose.
     try testing.expect(!try r.installGeneratedTitle(resumed.state.history, "Generated"));
+}
+
+/// A root session made in /w with one turn. The caller frees the id.
+fn sessionMadeInW(t: *TestHome) ![]u8 {
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("q", "a"), types.ConversationLanguage.default());
+    return testing.allocator.dupe(u8, s.id());
+}
+
+test "a listing names the folder a moved session was made in as its origin (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app)).close();
+
+    var page = try listPage(&t.store, testing.allocator, null, null, 10);
+    defer page.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), page.summaries.items.len);
+    try testing.expectEqualStrings(id, page.summaries.items[0].id);
+    try testing.expectEqualStrings("/x", page.summaries.items[0].workspace_root.?);
+    try testing.expectEqualStrings("/w", page.summaries.items[0].origin_workspace_root.?);
+}
+
+test "a moved session's restored state names the folder it was made in and the one it works in (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app);
+    defer r.close();
+    var resumed = try r.durableState(testing.allocator, "/x");
+    defer resumed.deinit(testing.allocator);
+    try testing.expectEqualStrings("/x", resumed.state.workspace_root);
+    try testing.expectEqualStrings("/w", resumed.state.origin_workspace_root);
+}
+
+test "fx session reads a moved session's two folders from its log, without the lock (D113)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const id = try sessionMadeInW(&t);
+    defer testing.allocator.free(id);
+    (try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/x", .app)).close();
+    var shown = try readSession(&t.store, testing.allocator, id);
+    defer shown.deinit(testing.allocator);
+    try testing.expectEqualStrings("/x", shown.state.workspace_root);
+    try testing.expectEqualStrings("/w", shown.state.origin_workspace_root);
 }
 
 test "the picker lists saved root sessions newest first, without the open one" {
@@ -23841,4 +24396,104 @@ test "kept children stop with the caller and name the last one" {
     const trace = try tracedStoreLog(alloc, path);
     defer alloc.free(trace);
     try testing.expect(std.mem.find(u8, trace, "action=KeptChildrenCancelled session=") != null);
+}
+
+/// Whether two pending-input answers name the same inputs, texts and
+/// unreadable ids, in the same order.
+fn expectSamePending(want: *const Session.PendingAcceptedInputs, got: *const Session.PendingAcceptedInputs) !void {
+    try testing.expectEqualSlices(u64, want.ids, got.ids);
+    try testing.expectEqualSlices(u64, want.unreadable_ids, got.unreadable_ids);
+    for (want.texts, got.texts) |a, b| try testing.expectEqualStrings(a, b);
+}
+
+test "pending inputs read from the folded state are a scan of the whole log, across reopens and snapshots" {
+    // Reopens that resumed from a snapshot this fx wrote.
+    var snapshot_resumes: usize = 0;
+    for (0..16) |seed| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model = "m".*;
+        var s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        const id = try a.dupe(u8, s.id());
+        const language = types.ConversationLanguage.default();
+        try s.commitTurn(assistantTurn("first", "reply"), language);
+        var open: std.ArrayList(u64) = .empty;
+        // Long replies, so the log passes its snapshot interval.
+        const long_reply = try a.alloc(u8, 24_000);
+        @memset(long_reply, 'r');
+        for (0..30) |step| {
+            switch (random.uintLessThan(u8, 6)) {
+                0, 1 => try open.append(a, try s.recordInputAccepted(try a.print("queued {d}", .{step}))),
+                2 => if (open.items.len > 0) {
+                    const input = open.orderedRemove(random.uintLessThan(usize, open.items.len));
+                    var user: types.UserTurn = .{ .text = try a.print("delivered {d}", .{step}) };
+                    user.input_id = input;
+                    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = long_reply } }, language);
+                },
+                3 => if (open.items.len > 0) try s.recordInputWithdrawn(open.orderedRemove(random.uintLessThan(usize, open.items.len))),
+                4 => try s.commitTurn(.{ .assistant = .{ .user = .{ .text = try a.print("turn {d}", .{step}) }, .assistant = long_reply } }, language),
+                else => {
+                    s.close();
+                    s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+                    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 100_000);
+                    defer page.deinit();
+                    for (page.entries) |entry| if (entry.kind == .snapshot) {
+                        snapshot_resumes += 1;
+                        break;
+                    };
+                },
+            }
+            var scanned = try s.pendingAcceptedInputs(testing.allocator);
+            defer scanned.deinit(testing.allocator);
+            var reader = s.pendingInputsReader();
+            defer reader.deinit();
+            reader.up_to_seq = null;
+            const reads_before = test_read_to_count.load(.monotonic);
+            var folded = try reader.read(testing.allocator, null);
+            defer folded.deinit(testing.allocator);
+            try testing.expect(reader.folded != null);
+            // One read for each open input, none from line 1.
+            try testing.expectEqual(open.items.len, test_read_to_count.load(.monotonic) - reads_before);
+            try expectSamePending(&scanned, &folded);
+            try testing.expectEqualSlices(u64, open.items, folded.ids);
+        }
+    }
+    try testing.expect(snapshot_resumes > 10);
+}
+
+test "a damaged line before an open input no longer stops its restore" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    try s.commitTurn(assistantTurn("first", "reply"), types.ConversationLanguage.default());
+    const input = try s.recordInputAccepted("keep me");
+    s.close();
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    // The first turn's prompt, damaged under the open handle.
+    const io = io_mod.getIo();
+    const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{id});
+    defer testing.allocator.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    const at = std.mem.find(u8, bytes, "\"first\"").?;
+    bytes[at + 1] ^= 0x01;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    var reader = r.pendingInputsReader();
+    defer reader.deinit();
+    var pending = try reader.read(testing.allocator, null);
+    defer pending.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{input}, pending.ids);
+    try testing.expectEqualStrings("keep me", pending.texts[0]);
 }

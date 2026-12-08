@@ -13130,8 +13130,11 @@ fn processQueuedPromptLoop(
             output_limit_cuts += 1;
             // A cut reply skips the language check a finished one gets, so
             // text held for that check shows now, before the notice; a short
-            // part would otherwise never show.
+            // part would otherwise never show. The stream was flushed before
+            // the text came out of the hold, so it is flushed again here.
             try stream_ctx.accept_staged_response_language();
+            try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
+            try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
         }
         if (output_limit_action) |action| if (action != .end_turn) {
             const calls = cut_reply.?;
@@ -13204,6 +13207,9 @@ fn processQueuedPromptLoop(
             if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) try deps.push_text(deps.ctx, .{ .operational = "\n" });
             try deps.push_text(deps.ctx, .{ .operational = notice });
             try deps.push_text(deps.ctx, .{ .operational = "\n" });
+            // Only continued text joins the cut part; any other next reply
+            // is a new answer.
+            if (action != .continue_text) try deps.push_text(deps.ctx, .answer_break);
             // Tool activity ends an answer the model was continuing: its text
             // stays a reply of its own.
             if (tool_cut) continued_answer.endAtToolActivity("a cut tool call");

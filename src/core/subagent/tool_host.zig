@@ -2562,6 +2562,11 @@ pub const Runtime = struct {
         /// The child's own worker, which runs the turn, so the parent's
         /// stop can end it. Borrowed; null when the caller has none.
         worker: ?*worker_runtime.WorkerRuntime,
+        /// How many prompt turns `worker` had begun when the work's prompt
+        /// was queued, so a stop before its turn begins makes that turn begin
+        /// stopped (`WorkerRuntime.stopTurnIfNotBegun`); null for a work
+        /// whose turn had begun when it opened.
+        prompt_turns_before: ?u64,
         /// False while the parent's work the child was finishing still
         /// holds it: this one opens in the log when that one ends.
         opened: bool,
@@ -2587,7 +2592,9 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.isBusyLocked(child_id) or self.closingIndexLocked(child_id) != null) return null;
-        return self.openTurnWorkLocked(alloc, child_id, .user, worker, true) catch |err| {
+        // Opened once the user's prompt, or a hand-off's, is queued.
+        const prompt_turns_before = if (worker) |value| value.queuedPromptTurnsBegun() else null;
+        return self.openTurnWorkLocked(alloc, child_id, .user, worker, prompt_turns_before, true) catch |err| {
             debug_trace.eventf("mailbox", "user_work_failed", .{}, "child={s} err={s}", .{ child_id, @errorName(err) });
             return null;
         };
@@ -2603,7 +2610,7 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.inTurnWorkLocked(child_id) or self.closingIndexLocked(child_id) != null) return null;
-        return self.openTurnWorkLocked(alloc, child_id, started_by, worker, !self.isBusyLocked(child_id)) catch |err| {
+        return self.openTurnWorkLocked(alloc, child_id, started_by, worker, null, !self.isBusyLocked(child_id)) catch |err| {
             debug_trace.eventf("mailbox", "turn_work_failed", .{}, "child={s} err={s}", .{ child_id, @errorName(err) });
             return null;
         };
@@ -2625,6 +2632,7 @@ pub const Runtime = struct {
         child_id: []const u8,
         started_by: reports.StartedBy,
         worker: ?*worker_runtime.WorkerRuntime,
+        prompt_turns_before: ?u64,
         open_now: bool,
     ) ![]u8 {
         const suffix = try session_store.generateSessionId(self.alloc);
@@ -2636,6 +2644,7 @@ pub const Runtime = struct {
             .work_id = undefined,
             .started_by = started_by,
             .worker = worker,
+            .prompt_turns_before = prompt_turns_before,
             .opened = open_now,
         };
         errdefer self.alloc.free(work.child_id);
@@ -3422,8 +3431,7 @@ pub const Runtime = struct {
     /// the child's own agent is already declined by its cancel, so this only
     /// drops its request then. Call with no lock held: `refuseChild` takes only
     /// the registry's mutex and releases it before it answers the worker, so
-    /// it cannot cycle with the note path (worker, then registry) or a stop
-    /// (admission, then owner, then worker).
+    /// it cannot cycle with a stop (admission, then owner, then worker).
     fn refuseAfterCancel(self: *Runtime, child_id: []const u8, feedback: []const u8) void {
         _ = self.approvals.refuseChild(child_id, feedback);
     }
@@ -3434,11 +3442,12 @@ pub const Runtime = struct {
         const index = self.findTurnWorkLocked(child_id) orelse return false;
         const work = &self.turn_works.items[index];
         work.stopped_by = .parent;
-        if (work.worker) |worker| {
-            // The child's own log keeps the stop's cancel (D108).
-            worker.noteDurableCancel();
-            worker.requestTurnCancel();
-        }
+        const worker = work.worker orelse return true;
+        // A turn that has not begun begins stopped. The child's own log
+        // keeps the stop's cancel either way (D108).
+        if (work.prompt_turns_before) |before| if (worker.stopTurnIfNotBegun(before, true)) return true;
+        worker.noteDurableCancel();
+        worker.requestTurnCancel();
         return true;
     }
 
@@ -3994,12 +4003,9 @@ pub const Runtime = struct {
     }
 
     /// Whether `child_id` is still one of this host's children, read from the
-    /// state store alone. A note is posted under the child's worker mutex,
-    /// which a parent's stop or close waits for while it holds
-    /// `admission_mutex`, so the note cannot use `childOpen`: taking that
-    /// mutex there would deadlock the two (E1 lock map). A child that is
-    /// closing but still listed lets its one note through, as a child's own
-    /// message does; the slot's end settles it.
+    /// state store alone. A child that is closing but still listed lets its
+    /// one note through, as a child's own message does; the slot's end
+    /// settles it.
     fn childListed(self: *Runtime, child_id: []const u8) bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -6929,6 +6935,50 @@ test "the parent's stop ends a turn the user started on the child's screen, whic
     // Under every_turn the user's turn would report, but the parent's own stop answers it.
     try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
     try std.testing.expect(!runtime.anyWorking());
+}
+
+test "the parent's stop of a turn the user typed on the child's screen, before the child's worker takes it, stops that turn from its start (R2.4, D108)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+    // The user's text is queued on the child's own worker, and its work
+    // opens; the worker has not taken it yet.
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
+        .prompt = try alloc.dupe(u8, "typed on the child's screen"),
+        .images = &.{},
+        .model = try alloc.dupe(u8, "model"),
+        .api_key = try alloc.dupe(u8, "key"),
+        .permission_mode = .auto,
+        .history = try alloc.alloc(types.HistoryTurn, 0),
+        .grants = try alloc.alloc(types.PermissionGrant, 0),
+    });
+    const work_id = runtime.beginUserWork(alloc, child_id, &worker).?;
+    defer alloc.free(work_id);
+
+    const stopped = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null);
+    try std.testing.expect(std.mem.find(u8, stopped, "Stopped reviewer") != null);
+    const taken = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, taken);
+    // Cancelled from its first step, and its log keeps the stop.
+    try std.testing.expect(worker.isCancelRequested());
+    try std.testing.expect(worker.cancel_intent.load(.seq_cst));
+    worker.finishProcessing();
+    runtime.endUserWork(child_id, work_id, .cancelled, "");
 }
 
 test "a turn the child's own child woke while the parent's work ended opens as that work ends, and reports" {

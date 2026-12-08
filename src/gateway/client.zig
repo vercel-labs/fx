@@ -2484,6 +2484,7 @@ fn streamGatewayCompletionCoreWithOptions(
             var err_out: std.Io.Writer.Allocating = .init(err_wiping.allocator());
             defer err_out.deinit();
             var err_buf: [4096]u8 = undefined;
+            defer std.crypto.secureZero(u8, &err_buf);
             const err_reader = response.reader(&err_buf);
             _ = err_reader.streamRemaining(&err_out.writer) catch {};
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -2506,7 +2507,9 @@ fn streamGatewayCompletionCoreWithOptions(
             };
         }
 
+        // Its frames, an error event's too, can quote the key.
         var transfer_buf: [gateway_transfer_buffer_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer_buf);
         const body_reader = response.reader(&transfer_buf);
         debug_trace.eventf("gateway", "before_sse_consume", trace_ctx, "attempt={d}", .{attempt + 1});
         var completion = consumeSseStreamTraced(

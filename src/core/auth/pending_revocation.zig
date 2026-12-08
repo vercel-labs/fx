@@ -528,6 +528,10 @@ pub const Place = struct {
     /// by tests.
     parent: ?std.Io.Dir = null,
 
+    pub fn selectUsesKeychain(source: Source, os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+        return source == .fx_login and native_keychain.mayUseKeychainFor(os_tag, disable_switch);
+    }
+
     pub fn of(source: Source) Place {
         // libfx hosts keep logins themselves; the Keychain code is macOS-only.
         if (comptime host_target.is_wasm) return .{ .source = source };
@@ -676,7 +680,8 @@ const Mutation = struct {
 /// the store is there (`mcp_host/credentials.zig`). `home` is borrowed.
 pub fn mcpPlace(home: []const u8, keychain: bool) Place {
     if (comptime host_target.is_wasm) return .{ .source = .mcp, .home = home };
-    return .{ .source = .mcp, .home = home, .keychain = if (keychain) mcp_keychain_backend else null };
+    const use_keychain = keychain and native_keychain.mayUseKeychain();
+    return .{ .source = .mcp, .home = home, .keychain = if (use_keychain) mcp_keychain_backend else null };
 }
 
 /// Whether MCP logins may have sign-outs kept under `home`, in the Keychain
@@ -1672,6 +1677,22 @@ test "an MCP Keychain record has its own marker, apart from the fx login's" {
     defer fake.deinit();
     _ = try retryAt(testing.allocator, testPlace(&tmp, .fx_login), 2, fake.revoker(), null);
     try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+}
+
+test "pending revocation backend selection uses profile file when FX_DISABLE_KEYCHAIN is on" {
+    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, null));
+    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, "0"));
+    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "1"));
+    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "true"));
+    try testing.expect(!Place.selectUsesKeychain(.fx_login, .linux, null));
+    try testing.expect(!Place.selectUsesKeychain(.codex, .macos, null));
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try testing.expect(mcpPlace("/Users/example", true).keychain == null);
 }
 
 test "a sign-out a live fx is sending is left to it until its lease ends" {

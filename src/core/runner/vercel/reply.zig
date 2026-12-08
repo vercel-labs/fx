@@ -1,15 +1,35 @@
 //! Parsing of the Vercel answers the built-in runner reads (spec R1.8): the one
 //! place that turns outside JSON into a value, checks its shape, and bounds its
-//! text. `api.zig` and `sandbox.zig` import it; code outside this folder does not.
+//! text. The files of this folder import it; code outside this folder does not.
 
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
+const secret = @import("../../auth/secret.zig");
 const transport = @import("transport.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const ParseError = Allocator.Error || error{BadReply};
 
+/// A reply parser: it decodes `bytes` on `scratch` and copies every value it returns onto
+/// `arena`, which owns the result.
+pub fn Parse(comptime T: type) type {
+    return fn (arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!T;
+}
+
+/// Runs `parse` with a scratch arena that is wiped before it gives its blocks back. A decoded
+/// reply can hold the sent token that its bytes only quote escaped, such as in a field fx skips
+/// or one that fails its check, and the caller's arena gives its blocks back as they are
+/// (R4.8). The result is on `arena` and holds nothing of the scratch arena.
+pub fn parseWiped(comptime T: type, arena: Allocator, bytes: []const u8, comptime parse: Parse(T)) ParseError!T {
+    var wiping: secret.Wiping = .init(arena);
+    var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer scratch.deinit();
+    return parse(arena, scratch.allocator(), bytes);
+}
+
+/// The JSON value of `bytes`, on `arena`. A Vercel reply is parsed on the scratch arena of
+/// `parseWiped`, so that its decoded text is wiped.
 pub fn parseRoot(arena: Allocator, bytes: []const u8) ParseError!std.json.Value {
     if (bytes.len > transport.max_response_bytes) return error.BadReply;
     return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {

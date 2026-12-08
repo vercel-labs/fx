@@ -59,6 +59,14 @@ const ioctl_set_window_size: c_int = switch (builtin.target.os.tag) {
     .linux => @intCast(std.os.linux.T.IOCSWINSZ),
     else => 0,
 };
+const ioctl_get_pty_number: c_int = if (builtin.target.os.tag == .linux)
+    @bitCast(@as(u32, std.os.linux.T.IOCGPTN))
+else
+    0;
+const ioctl_set_pty_lock: c_int = if (builtin.target.os.tag == .linux)
+    @bitCast(@as(u32, std.os.linux.T.IOCSPTLCK))
+else
+    0;
 
 const control_frame_len: usize = 5;
 const ControlKind = enum(u8) {
@@ -4058,6 +4066,37 @@ extern "c" fn unlockpt(fd: c_int) c_int;
 extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
 extern "c" fn tcsetpgrp(fd: c_int, pgrp: std.c.pid_t) c_int;
 
+fn formatLinuxPtsPath(buf: *[32]u8, pty_number: c_uint) [*:0]const u8 {
+    const prefix = "/dev/pts/";
+    @memcpy(buf[0..prefix.len], prefix);
+    var digits: [16]u8 = undefined;
+    var value: u32 = pty_number;
+    var digit_count: usize = 0;
+    while (true) {
+        digits[digit_count] = @intCast('0' + (value % 10));
+        digit_count += 1;
+        value /= 10;
+        if (value == 0) break;
+    }
+    for (0..digit_count) |index| {
+        buf[prefix.len + index] = digits[digit_count - 1 - index];
+    }
+    buf[prefix.len + digit_count] = 0;
+    return @ptrCast(buf);
+}
+
+fn unlockAndResolveLinuxPts(master: std.posix.fd_t, path_buf: *[32]u8) ![:0]const u8 {
+    var unlock: c_int = 0;
+    if (std.c.ioctl(master, ioctl_set_pty_lock, &unlock) != 0) {
+        return error.PtyUnavailable;
+    }
+    var pty_number: c_uint = 0;
+    if (std.c.ioctl(master, ioctl_get_pty_number, &pty_number) != 0) {
+        return error.PtyUnavailable;
+    }
+    return std.mem.span(formatLinuxPtsPath(path_buf, pty_number));
+}
+
 fn openPty() !Pty {
     if (!isSupported()) return error.TerminalHostUnsupported;
     const master_flags = std.posix.O{
@@ -4066,6 +4105,30 @@ fn openPty() !Pty {
         .CLOEXEC = true,
         .NONBLOCK = true,
     };
+    if (comptime builtin.target.os.tag == .linux) {
+        // Use Linux's devpts ioctls directly so static musl builds avoid
+        // musl's pty.c -> snprintf -> vfprintf + soft-float f128 pull-in.
+        const master = std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            "/dev/ptmx",
+            master_flags,
+            0,
+        ) catch return error.PtyUnavailable;
+        errdefer closeFd(master);
+        var path_buf: [32]u8 = undefined;
+        const slave_name = try unlockAndResolveLinuxPts(master, &path_buf);
+        const slave = try std.posix.openatZ(
+            std.posix.AT.FDCWD,
+            slave_name.ptr,
+            .{
+                .ACCMODE = .RDWR,
+                .NOCTTY = true,
+                .CLOEXEC = true,
+            },
+            0,
+        );
+        return .{ .master = master, .slave = slave };
+    }
     const master = posix_openpt(@bitCast(master_flags));
     if (master < 0) return error.PtyUnavailable;
     errdefer closeFd(master);
@@ -4084,6 +4147,54 @@ fn openPty() !Pty {
         0,
     );
     return .{ .master = master, .slave = slave };
+}
+
+test "formatLinuxPtsPath formats unsigned PTY numbers as /dev/pts/N" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("/dev/pts/0", std.mem.span(formatLinuxPtsPath(&buf, 0)));
+    try std.testing.expectEqualStrings("/dev/pts/1", std.mem.span(formatLinuxPtsPath(&buf, 1)));
+    try std.testing.expectEqualStrings("/dev/pts/42", std.mem.span(formatLinuxPtsPath(&buf, 42)));
+    try std.testing.expectEqualStrings("/dev/pts/1048575", std.mem.span(formatLinuxPtsPath(&buf, 1048575)));
+    try std.testing.expectEqualStrings("/dev/pts/4294967295", std.mem.span(formatLinuxPtsPath(&buf, std.math.maxInt(u32))));
+}
+
+test "openPty unlocks a working PTY with CLOEXEC and matches Linux TIOCGPTN" {
+    if (comptime !isSupported()) return;
+    const pty = try openPty();
+    defer closeFd(pty.master);
+    defer closeFd(pty.slave);
+
+    const master_fd_flags = std.posix.system.fcntl(pty.master, std.posix.F.GETFD, @as(usize, 0));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(master_fd_flags));
+    try std.testing.expect((@as(usize, @intCast(master_fd_flags)) & std.posix.FD_CLOEXEC) != 0);
+
+    const slave_fd_flags = std.posix.system.fcntl(pty.slave, std.posix.F.GETFD, @as(usize, 0));
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(slave_fd_flags));
+    try std.testing.expect((@as(usize, @intCast(slave_fd_flags)) & std.posix.FD_CLOEXEC) != 0);
+
+    if (comptime builtin.target.os.tag == .linux) {
+        var path_buf: [32]u8 = undefined;
+        const resolved = try unlockAndResolveLinuxPts(pty.master, &path_buf);
+        const libc_name = ptsname(pty.master) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(std.mem.span(libc_name), resolved);
+        try std.testing.expectError(error.PtyUnavailable, unlockAndResolveLinuxPts(-1, &path_buf));
+    }
+
+    const payload = "pty-ping\n";
+    const expected = "pty-ping\r\n";
+    const slave_file: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    try slave_file.writeStreamingAll(std.testing.io, payload);
+    var read_buf: [32]u8 = undefined;
+    var received: usize = 0;
+    while (received < expected.len) {
+        const n = std.posix.read(pty.master, read_buf[received..]) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return err,
+        };
+        if (n == 0) break;
+        received += n;
+    }
+    try std.testing.expectEqualStrings(expected, read_buf[0..received]);
 }
 
 test "PTY output drains use a nonblocking master" {

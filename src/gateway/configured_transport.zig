@@ -299,7 +299,9 @@ fn post(
         retry_after = std.fmt.parseUnsigned(u64, std.mem.trim(u8, header.value, " \t"), 10) catch null;
         break;
     };
+    // The frames and an error body can quote the key.
     var transfer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer);
     const reader = response.reader(&transfer);
     if (response.head.status != .ok) {
         var detail = secret.allocRemaining(alloc, reader, .limited(max_error_bytes)) catch |err| switch (err) {

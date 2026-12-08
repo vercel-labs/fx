@@ -661,6 +661,7 @@ pub fn streamPrepared(
         else
             null;
         var transfer: [error_transfer_buffer_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const reader = response.reader(&transfer);
         const body: ?[]u8 = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => null,
@@ -705,7 +706,9 @@ pub fn streamPrepared(
         };
     }
 
+    // Its frames, an error event's too, can quote the key.
     var transfer_buffer: [stream_transfer_buffer_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer_buffer);
     const consumed = gemini_interactions_protocol.consume_stream(
         alloc,
         response.reader(&transfer_buffer),

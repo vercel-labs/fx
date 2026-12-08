@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -148,6 +149,9 @@ fn installStableAnchorWithOriginForTest(
     try target_cache.appendSlice(alloc, flow);
     var transition = transcript_runtime.TranscriptTransition{
         .history_settle_pending = false,
+        .resize_reflow_rows = 0,
+        .semantic_rows = 0,
+        .semantic_progress_rows = 0,
         .recovery_projection_deferred = false,
         .recovery_tracks_semantic_progress = false,
         .history_behind_live_view = false,
@@ -6861,9 +6865,16 @@ test "row-only shrink defers wrapped recovery projection and later converges" {
     );
     defer recovery_prepared.deinit(alloc);
     const recovery_facts = runtime.planTranscriptScroll(&recovery_prepared);
-    try std.testing.expectEqual(@as(u16, 1), recovery_facts.semantic_rows);
-    try std.testing.expectEqual(@as(u16, 1), recovery_facts.planned_rows);
+    // The deferred frame painted view row 3 at the area's top while the
+    // progress is at row 1. The area grows back: scrolling from the progress
+    // would put that screen row into scrollback where row 1 belongs. The row
+    // is owed behind the live view, and the frame paints at its target
+    // (`ScreenTop`; FXC-3312).
+    try std.testing.expectEqual(@as(u16, 0), recovery_facts.semantic_rows);
+    try std.testing.expectEqual(@as(u16, 0), recovery_facts.planned_rows);
     try std.testing.expect(!recovery_facts.recovery_projection_deferred);
+    try std.testing.expect(recovery_facts.history_behind_live_view);
+    try std.testing.expectEqual(@as(u32, 2), recovery_facts.target_visual_offset);
     const recovery_scroll_plan = render_engine.frame_scroll_plan.merge(
         runtime.layout.rows,
         runtime.owned_top_row,
@@ -6881,38 +6892,68 @@ test "row-only shrink defers wrapped recovery projection and later converges" {
         recovery_scroll_plan,
     );
     defer recovery_transition.deinit(alloc);
-    try std.testing.expect(recovery_transition.document_append.isEmpty());
     try std.testing.expect(!recovery_transition.recovery_projection_deferred);
     try std.testing.expectEqual(@as(u32, 2), recovery_transition.visual_offset);
-    try std.testing.expectEqual(@as(usize, 0), recovery_transition.selection.start_line);
-    try std.testing.expectEqual(@as(u16, 2), recovery_transition.selection.partial_skip_rows);
-    try expectFinalizedRecoveryProjectionPaintsCoherently(
-        &runtime,
-        alloc,
-        recovery_plan,
-        &recovery_prepared,
-        &recovery_transition,
-        "klmno",
-    );
-
     runtime.consumeTranscriptTransition(alloc, &recovery_transition, .{
         .bytes_written = 1,
         .changed_cells = 1,
         .full_repaint = true,
         .terminal_scroll_rows_committed = recovery_scroll_plan.terminal_scroll_rows,
-        .document_append_committed = false,
+        .document_append_committed = !recovery_transition.document_append.isEmpty(),
         .committed_cursor_row = recovery_transition.cursor_row,
         .committed_cursor_col = recovery_transition.cursor_col,
         .shadow_state = .committed,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     diagnostic = runtime.transcriptCommitDiagnostic();
-    try std.testing.expectEqual(
-        transcript_runtime.TranscriptCommitDiagnosticState.stable,
-        diagnostic.state,
-    );
-    try std.testing.expectEqual(@as(u16, 0), diagnostic.remaining_inline_rows);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, diagnostic.state);
     try std.testing.expectEqual(@as(u32, 2), diagnostic.visual_offset);
+    try std.testing.expectEqual(@as(u32, 1), diagnostic.history_visual_offset);
+    try std.testing.expect(runtime.historyCatchupPending());
+
+    // The stable anchor writes the owed row as a history slice and converges.
+    var slice_source = try testSource(alloc, flow, runtime.layout.cols);
+    defer slice_source.deinit(alloc);
+    var slice_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &slice_source);
+    defer slice_prepared.deinit(alloc);
+    const slice_facts = runtime.planTranscriptScroll(&slice_prepared);
+    const slice_scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        slice_facts.planned_rows,
+    );
+    var slice_plan = testPaintPlan(&runtime, slice_prepared.selection);
+    var slice_transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &slice_source,
+        &slice_prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(slice_plan),
+        &slice_plan,
+        slice_scroll_plan,
+    );
+    defer slice_transition.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 1), slice_facts.semantic_rows);
+    try std.testing.expectEqual(@as(u16, 1), slice_facts.planned_rows);
+    try std.testing.expect(slice_facts.history_behind_live_view);
+    try std.testing.expectEqual(render_engine.frame_scroll_plan.FrameDocumentAppendClear{ .rows = 1 }, slice_transition.document_append.clear);
+    runtime.consumeTranscriptTransition(alloc, &slice_transition, .{
+        .bytes_written = 1,
+        .changed_cells = 1,
+        .full_repaint = true,
+        .terminal_scroll_rows_committed = slice_scroll_plan.terminal_scroll_rows,
+        .document_append_committed = !slice_transition.document_append.isEmpty(),
+        .committed_cursor_row = slice_transition.cursor_row,
+        .committed_cursor_col = slice_transition.cursor_col,
+        .shadow_state = .committed,
+        .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+    });
+    diagnostic = runtime.transcriptCommitDiagnostic();
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, diagnostic.state);
+    try std.testing.expectEqual(@as(u32, 2), diagnostic.visual_offset);
+    try std.testing.expectEqual(@as(u32, 2), diagnostic.history_visual_offset);
+    try std.testing.expect(!runtime.historyCatchupPending());
     const projection = runtime.stableTranscriptProjectionForFlow(flow) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 0), projection.selection.start_line);
@@ -14309,13 +14350,21 @@ test "a row the cancel key showed cancelled names its call and never changes" {
                 .cancelled => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
                     .id = id,
                     .outcome = .{ .kind = .cancelled, .summary = "Cancelled ./hold.sh" },
-                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 143 }, .output_handle = "hold-output" },
+                    .result_memory = .{
+                        .command_process_presentation = .{ .exit_code = 143 },
+                        .output_handle = "hold-output",
+                        .notice = "LATE_NOTICE",
+                        .subagent_started = true,
+                        .opened_record = .{ .kind = .run, .target = "./other.sh" },
+                    },
+                    .check_found_command_ended = true,
                 } }),
                 .completed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
                     .id = id,
                     .outcome = .{ .kind = .completed, .summary = "Ran ./hold.sh" },
                     .result = "exit_code=0\n",
-                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 }, .notice = "LATE_NOTICE" },
+                    .check_found_command_ended = true,
                 } }),
                 .failed => _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
                     .id = id,
@@ -14336,8 +14385,82 @@ test "a row the cancel key showed cancelled names its call and never changes" {
             // Ctrl+O still opens the output the call's own end stored.
             if (late == .cancelled) try std.testing.expectEqualStrings("hold-output", detail.result_handle.?);
             if (late == .completed) try std.testing.expect(detail.result == null);
+            // Nothing else of the late end reaches what the row shows.
+            try std.testing.expect(detail.notice == null);
+            try std.testing.expect(!detail.subagent_started);
+            try std.testing.expect(detail.opened_record == null);
+            try std.testing.expect(!detail.check_found_command_ended);
+            var rendered = try runtime.prepareTranscriptSource(alloc, null);
+            defer rendered.deinit(alloc);
+            try std.testing.expect(std.mem.find(u8, rendered.bytes, "LATE_NOTICE") == null);
         }
     }
+}
+
+test "an interrupted turn's end names a running call with its own cancelled words" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    const named = lifecycleId(1, "named");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = named,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .cancelled_summary = "Cancelled ./hold.sh",
+    } });
+    const unnamed_entry_id = try startLifecycle(&runtime, alloc, 1, "unnamed");
+    // A saved session's cancel shows "Cancelling…" first, and the turn can
+    // end before the cancel key's final row replaces it.
+    try std.testing.expect(try runtime.presentActiveToolCancelling(alloc));
+    _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .interrupted } });
+
+    const named_row = rawEntryBytesForTest(&runtime, runtime.toolActivityRecord(named).?.entry_id);
+    try std.testing.expect(std.mem.find(u8, named_row, "Cancelled ./hold.sh") != null);
+    try std.testing.expect(std.mem.find(u8, rawEntryBytesForTest(&runtime, unnamed_entry_id), "Tool cancelled") != null);
+}
+
+test "a nameless late streamed start on a cancelled row is traced as ignored" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "ui-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "ui_activity");
+
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    const id = lifecycleId(1, "streamed");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .cancelled_summary = "Cancelled notes.md",
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    const entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(shown);
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = null,
+        .activity_kind = .read,
+    } });
+    try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expect(std.mem.find(u8, trace, "late lifecycle event ignored turn_id=1 kind=provisional") != null);
 }
 
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {
@@ -14416,6 +14539,93 @@ test "late starts and progress leave a row the cancel key showed cancelled as it
         try std.testing.expect(detail.mcp_server == null);
         try std.testing.expectEqualStrings("Cancelled notes.md", detail.cancelled_summary.?);
     }
+}
+
+test "a late start and the names it brings leave a row that shows its end as it is" {
+    const alloc = std.testing.allocator;
+    const late = struct {
+        const arguments = "{\"command\":\"sleep 30\"}";
+        fn start(call_id: []const u8) @FieldType(types.ToolLifecycleEvent, "authoritative_started") {
+            return .{
+                .id = lifecycleId(1, call_id),
+                .reconciles_provisional_call_id = null,
+                .tool_name = "run_command",
+                .activity_kind = .command,
+                .arguments_json = arguments,
+                .mcp_tool = .{ .server = "late_server", .tool = "late_tool" },
+                .cancelled_summary = "Cancelled late",
+            };
+        }
+    };
+
+    // The control: a running row takes the command's name.
+    {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = late.start("live") });
+        runtime.nameStartedCommand(alloc, .{}, "/tmp", null, late.start("live"));
+        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(lifecycleId(1, "live")).?.entry_id).?;
+        try std.testing.expect(detail.command_display != null);
+    }
+
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    for ([_][]const u8{ "ended", "cancelled" }) |call_id| {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = lifecycleId(1, call_id),
+            .reconciles_provisional_call_id = null,
+            .tool_name = "run_command",
+            .activity_kind = .command,
+            .arguments_json = late.arguments,
+        } });
+    }
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = lifecycleId(1, "ended"),
+        .outcome = .{ .kind = .completed, .summary = "Ran sleep 30" },
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    var before = try runtime.prepareTranscriptSource(alloc, null);
+    defer before.deinit(alloc);
+    const before_bytes = try alloc.dupe(u8, before.bytes);
+    defer alloc.free(before_bytes);
+
+    for ([_][]const u8{ "ended", "cancelled" }) |call_id| {
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = late.start(call_id) });
+        runtime.nameStartedCommand(alloc, .{}, "/tmp", null, late.start(call_id));
+        errdefer std.debug.print("row={s}\n", .{call_id});
+        const detail = runtime.toolDetailForEntry(runtime.toolActivityRecord(lifecycleId(1, call_id)).?.entry_id).?;
+        try std.testing.expect(detail.command_display == null);
+        try std.testing.expect(detail.command_action_label == null);
+        try std.testing.expect(detail.mcp_server == null);
+        try std.testing.expect(detail.cancelled_summary == null);
+    }
+    var after = try runtime.prepareTranscriptSource(alloc, null);
+    defer after.deinit(alloc);
+    try std.testing.expectEqualStrings(before_bytes, after.bytes);
+}
+
+test "a late start that renames a nameless cancelled row keeps the name the row shows" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    const streamed = lifecycleId(1, "streamed");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = streamed,
+        .tool_name = null,
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    const started = lifecycleId(1, "call");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = started,
+        .reconciles_provisional_call_id = streamed.call_id,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+    } });
+    const record = runtime.toolActivityRecord(started).?;
+    const detail = runtime.toolDetailForEntry(record.entry_id).?;
+    try std.testing.expectEqualStrings(detail.tool_name, record.tool_name.?);
 }
 
 fn rawEntryBytesForTest(runtime: *const TranscriptRuntime, entry_id: u32) []const u8 {
@@ -15823,7 +16033,7 @@ test "a rewrite over a recovery whose scrollback reached its view owes the rows 
                 .cursor_col = 1,
                 .history_catchup_pending = false,
                 .history_behind_live_view = false,
-                .view_painted_past_progress = false,
+                .screen_top = .{ .at = 8 },
             } },
         };
         defer runtime.deinit(alloc);
@@ -16512,7 +16722,7 @@ test "recovery growth does not release rows past the finality floor" {
             .cursor_col = 1,
             .history_catchup_pending = false,
             .history_behind_live_view = false,
-            .view_painted_past_progress = false,
+            .screen_top = .{ .at = 4 },
         } },
     };
     defer runtime.deinit(alloc);
@@ -16569,7 +16779,7 @@ fn installRetainedRowsReceiptForTest(
             .normal_buffer_recovery_pending = rebase_pending,
             .history_catchup_pending = false,
             .history_behind_live_view = false,
-            .view_painted_past_progress = false,
+            .screen_top = .{ .at = 4 },
         },
     };
 }
