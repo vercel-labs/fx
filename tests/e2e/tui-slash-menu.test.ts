@@ -7361,6 +7361,8 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       await open.sendLiteralText("fast");
       await open.waitForPane((pane) => composerContains(pane, typedFast) && hasRow(pane, "ultrafast") && !hasRow(pane, "normal"), 5_000);
       await waitForHighlight(open, ["ultrafast"], "ultrafast");
+      // The status line previews the highlighted speed: the model offers no Fast, so the badge is Ultrafast.
+      await open.waitForPane((pane) => statusRow(pane).includes("ultra-only") && statusRow(pane).includes("⚡"), 5_000);
 
       await open.sendKeys("Tab");
       await open.waitForPane((pane) => composerContains(pane, "/model openai/ultra-only default ultrafast"), 5_000);
