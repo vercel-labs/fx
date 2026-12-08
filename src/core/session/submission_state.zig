@@ -116,13 +116,14 @@ test "a prompt waits for its skill refresh only until the limit" {
 
 /// What the composer sends when Enter is pressed.
 pub const Composer = enum {
-    /// No text and no images.
+    /// No text but blanks. Each image the composer shows is a placeholder
+    /// in its text, so an image staged without one does not count.
     empty,
     /// A known slash command that needs no prompt credential, so it starts no turn.
     local_command,
     /// A known slash command that needs a prompt credential, such as `/credits`.
     credential_command,
-    /// Text, or images alone.
+    /// Text, or images alone, which show as their placeholders.
     prompt,
 };
 

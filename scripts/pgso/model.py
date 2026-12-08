@@ -75,6 +75,60 @@ def path_error(path: pathlib.Path, error: OSError) -> str:
     return f"{display(str(path))}: {inside}{error.strerror or error}"
 
 
+COPY_CHUNK_BYTES = 1 << 20
+
+
+def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, write_what: str) -> None:
+    """Copies the bytes of `source` to `destination`, with each read and write
+    in its own step, so a failure names its own side: `could not read
+    <read_what>: <source>: ...` or `could not write <write_what>:
+    <destination>: ...`. shutil's copies cannot say this: their fast paths
+    give one error with both file names, also for a full disk. A partial
+    copy is removed."""
+
+    def read_failed(error: OSError) -> PgsoError:
+        return PgsoError(f"could not read {read_what}: {path_error(source, error)}")
+
+    def write_failed(error: OSError) -> PgsoError:
+        return PgsoError(f"could not write {write_what}: {path_error(destination, error)}")
+
+    try:
+        reader = open(source, "rb")
+    except OSError as error:
+        raise read_failed(error) from error
+    with reader:
+        try:
+            writer = open(destination, "wb")
+        except OSError as error:
+            raise write_failed(error) from error
+        try:
+            while True:
+                try:
+                    chunk = reader.read(COPY_CHUNK_BYTES)
+                except OSError as error:
+                    raise read_failed(error) from error
+                if not chunk:
+                    break
+                try:
+                    writer.write(chunk)
+                except OSError as error:
+                    raise write_failed(error) from error
+            try:
+                writer.close()
+            except OSError as error:
+                raise write_failed(error) from error
+        except BaseException:
+            try:
+                writer.close()
+            except OSError:
+                pass
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
 def sha256_file(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
