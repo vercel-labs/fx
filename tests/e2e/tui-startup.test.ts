@@ -460,7 +460,9 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
   test(
     "the agent's programs get the terminal's light or dark mode in COLORFGBG",
     async () => {
-      for (const [background, want] of [["#ffffff", "0;15"], ["#000000", "15;0"]] as const) {
+      // A pane with no background set answers no background query, so fx
+      // does not know the mode and gives the program nothing of its own.
+      for (const [background, want] of [["#ffffff", "0;15"], ["#000000", "15;0"], [undefined, "unset"]] as const) {
         const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-colorfgbg-")));
         const home = join(root, "home");
         const stderrPath = join(root, "stderr.log");
