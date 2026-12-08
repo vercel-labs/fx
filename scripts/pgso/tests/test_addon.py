@@ -24,6 +24,7 @@ from scripts.pgso.model import PgsoError
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.toolchain import require_llvm_version
 from scripts.tests.git_env import PlainGitModule
+from scripts.tests.process_state import running
 
 # RepositoryCopyTests and the commit helpers run git in repositories of their
 # own; a GIT_DIR, GIT_INDEX_FILE or other repository variable from the
@@ -835,15 +836,6 @@ if script.endswith("bench-runtime.mjs"):
 else:
     print(json.dumps({{"failures": []}}))
 """
-
-
-def running(pid: int) -> bool:
-    """Whether the process `pid` still runs."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
 
 
 class AddonRunTests(unittest.TestCase):
