@@ -1134,6 +1134,8 @@ export class TmuxSession {
     startupWaitMs?: number;
     isolated?: boolean;
     socketName?: string;
+    /** The pane's background, as tmux reports it to a background query (OSC 11), set before fx starts. */
+    paneBackground?: string;
   }): Promise<TmuxSession> {
     const {
       cmd = shellQuote(FX_BIN),
@@ -1147,6 +1149,7 @@ export class TmuxSession {
       startupWaitMs = 1000,
       isolated = false,
       socketName,
+      paneBackground,
     } = opts ?? {};
 
     if (
@@ -1169,7 +1172,7 @@ export class TmuxSession {
     rmSync(exitStatusPath, { force: true });
     rmSync(launchScriptPath, { force: true });
 
-    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
+    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined || paneBackground !== undefined;
     const { sessionEnvArgs, launchScript, tmuxCommand } = buildTmuxLaunchCommand({
       cmd,
       cwd,
@@ -1357,6 +1360,10 @@ export class TmuxSession {
             `tmux history limit ${inherited} is below required minimum ${minimumHistoryLines}`,
           );
         }
+      }
+
+      if (paneBackground !== undefined) {
+        execFileSync("tmux", [...tmuxPrefix, "select-pane", "-t", `${name}:0`, "-P", `bg=${paneBackground}`], { stdio: "pipe" });
       }
 
       if (gatedLaunch) {
