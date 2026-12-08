@@ -30,7 +30,7 @@ import { join, resolve } from "node:path";
 import { startManyMcpHttpServers } from "../e2e/fixtures/mcp-many";
 import { TmuxSession } from "../e2e/tmux-helpers";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { fxChildEnv, runTeardown } from "./eval-helpers";
+import { CREDENTIAL_ENV_KEYS, fxChildEnv, runTeardown } from "./eval-helpers";
 import { DEFAULT_UPSTREAM, startRecordingProxy, type RecordedRequest } from "./prompt-cache-ab";
 
 const MCP_FIXTURE = resolve(import.meta.dirname, "../e2e/fixtures/mcp-modern-stdio.mjs");
@@ -236,6 +236,29 @@ function finalOutput(stdout: string): string {
   }
 }
 
+/**
+ * The environment each kind of task gives fx, from the task's own names.
+ * TmuxSession adds the rest of the environment itself and writes every name
+ * it gets but the credentials into the pane's launch script in the temp
+ * folder, so the TUI task gets only its own names, `FX_PERMISSION_MODE`, and
+ * the shell's credentials, which a live model needs. fx ask starts through
+ * node's spawn, so it gets fxChildEnv's environment.
+ */
+export function taskEnvs(
+  own: Record<string, string>,
+  inherited: Record<string, string | undefined> = process.env,
+): { tui: Record<string, string>; ask: Record<string, string | undefined> } {
+  const credentials: Record<string, string> = {};
+  for (const key of CREDENTIAL_ENV_KEYS) {
+    const value = inherited[key];
+    if (value !== undefined) credentials[key] = value;
+  }
+  return {
+    tui: { ...own, ...credentials, FX_PERMISSION_MODE: "auto" },
+    ask: fxChildEnv(own, { keepCredentials: true, inherited }),
+  };
+}
+
 /** Runs one task with `binary` and `model` in a fresh profile and folder. */
 export async function runTask(
   task: Task,
@@ -250,7 +273,7 @@ export async function runTask(
   try {
     const { home, workspace } = writeTaskFixture(root, { mcp: task.name !== "added", manyUrl: task.name === "many" ? opts.manyUrl : undefined });
     proxy = startRecordingProxy(opts.upstream ?? DEFAULT_UPSTREAM);
-    const env: Record<string, string | undefined> = fxChildEnv({
+    const env = taskEnvs({
       HOME: home,
       NO_COLOR: "1",
       FX_SOUND: "0",
@@ -259,9 +282,9 @@ export async function runTask(
       FX_MODEL: opts.model,
       FX_GATEWAY_BASE_URL: proxy.url,
       FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
-    }, { keepCredentials: true });
+    });
     if (task.name === "added") {
-      const session = await TmuxSession.create({ cmd: opts.binary, cwd: workspace, env: { ...env, FX_PERMISSION_MODE: "auto" }, width: 150, height: 50, isolated: true });
+      const session = await TmuxSession.create({ cmd: opts.binary, cwd: workspace, env: env.tui, width: 150, height: 50, isolated: true });
       let sessionFailed = false;
       try {
         await session.waitForComposer(60_000);
@@ -281,7 +304,7 @@ export async function runTask(
         await runTeardown([["session.kill", () => session.kill()]], sessionFailed);
       }
     } else {
-      const result = await runAsk(opts.binary, ["ask", "--json", "--auto", "--no-save", "--", task.prompts[0]], { cwd: workspace, env, timeoutMs: opts.timeoutMs });
+      const result = await runAsk(opts.binary, ["ask", "--json", "--auto", "--no-save", "--", task.prompts[0]], { cwd: workspace, env: env.ask, timeoutMs: opts.timeoutMs });
       exitedCleanly = result.code === 0;
       answer = finalOutput(result.stdout);
     }
