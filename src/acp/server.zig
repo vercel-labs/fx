@@ -291,8 +291,8 @@ pub const ActiveSessionState = struct {
     account_id: ?[]const u8 = null,
     agent_step_limit: usize,
     /// The settings this session's turns run with: the server's, with the
-    /// session's own speeds, effort, and folder limits. Its lists borrow the
-    /// server's, which outlive every session.
+    /// session's own speeds and effort. Its lists borrow the server's, which
+    /// outlive every session.
     turn_settings: AgentTurnSettings,
     permission_mode: types.PermissionMode,
     permission_rules: types.PermissionRuleSet,
