@@ -46,6 +46,8 @@ fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     defer resumed.deinit(alloc);
     const plain = try transcript_store.renderPlainEntries(runtime, alloc, runtime.layout.cols);
     defer alloc.free(plain);
+    // The compact render checks each resumed render against a full one itself.
+    alloc.free(try source_preparation.renderCompactTranscriptBytes(runtime, alloc));
 
     var empty: frozen_prefix.FrozenPrefix = .{};
     defer empty.deinit();
@@ -159,6 +161,30 @@ test "a long running turn freezes its finished steps, so a preparation renders o
     var frame = try runtime.prepareTranscriptSourceForFrameInterruptible(alloc, running, null, null);
     defer frame.deinit(alloc);
     try std.testing.expect(runtime.frozen_prefix.hits > before_frame);
+}
+
+test "the compact render a command's output refreshes resumes after a long turn's finished steps" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const text = try alloc.dupe(u8, "Run the long job");
+    defer alloc.free(text);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, false, &.{});
+    for (0..40) |step| {
+        var buffer: [96]u8 = undefined;
+        _ = try runtime.appendAssistantTurnEntry(alloc);
+        _ = try runtime.streamAssistantChunk(alloc, &metrics, try std.mem.print(&buffer, "Step {d} runs one more command and goes on.", .{step}));
+        _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, try std.mem.print(&buffer, "● Ran make step{d}\n", .{step}));
+    }
+
+    const first = try source_preparation.renderCompactTranscriptBytes(&runtime, alloc);
+    defer alloc.free(first);
+    const hits = runtime.frozen_prefix.hits;
+    const second = try source_preparation.renderCompactTranscriptBytes(&runtime, alloc);
+    defer alloc.free(second);
+    try std.testing.expect(runtime.frozen_prefix.hits > hits);
+    try std.testing.expectEqualStrings(first, second);
 }
 
 /// Drives `runtime` through up to 60 operations `draws` chooses and checks

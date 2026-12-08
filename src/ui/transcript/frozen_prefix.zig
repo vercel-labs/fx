@@ -23,9 +23,10 @@ const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const EntryRenderAction = transcript_blocks.EntryRenderAction;
 const PreparationResume = transcript_blocks.PreparationResume;
 
-/// The two renders that walk every entry: the prepared flow the painter
-/// uses, and the plain transcript bytes the store keeps.
-pub const Mode = enum { prepared, plain };
+/// The renders that walk every entry: the prepared flow the painter uses,
+/// the plain transcript bytes the store keeps, and the compact bytes, with
+/// tool groups, the store keeps when a command's output changes.
+pub const Mode = enum { prepared, plain, compact };
 
 pub const Slot = struct {
     key: u64,
@@ -45,7 +46,7 @@ pub const Lines = struct {
 };
 
 pub const FrozenPrefix = struct {
-    slots: [2]?Slot = .{ null, null },
+    slots: [@typeInfo(Mode).@"enum".field_names.len]?Slot = @splat(null),
     /// Preparations that resumed, that found no valid slot, and captures,
     /// for tests and traces.
     hits: u64 = 0,

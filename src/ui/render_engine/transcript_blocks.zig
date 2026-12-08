@@ -3528,6 +3528,24 @@ pub fn renderEntriesWithProjectionToBytes(
     })).bytes;
 }
 
+pub fn renderEntriesWithProjectionToBytesResumable(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    entry_actions: []const EntryRenderAction,
+    resume_from: ?*const PreparationResume,
+    capture_at: ?usize,
+    captured: ?*?PreparationResume,
+) ![]u8 {
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .entry_actions = entry_actions,
+        .resume_from = resume_from,
+        .capture_at = capture_at,
+        .captured = captured,
+    })).bytes;
+}
+
 test "compact projection overrides its first entry and hides later entries" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{

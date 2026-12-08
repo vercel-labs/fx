@@ -1002,13 +1002,38 @@ pub fn renderCompactTranscriptBytes(
         null,
     );
     defer projection.deinit(alloc);
-    return transcript_blocks.renderEntriesWithProjectionToBytes(
+    const actions = projection.entry_actions.items;
+    const plan = planFrozenPrefix(self, .compact, actions, self.layout.cols);
+    var captured: ?transcript_blocks.PreparationResume = null;
+    defer if (captured) |*value| value.deinit(alloc);
+    const bytes = try transcript_blocks.renderEntriesWithProjectionToBytesResumable(
         alloc,
         self.notebook.entries.items,
         self.layout.cols,
         styles,
-        projection.entry_actions.items,
+        actions,
+        plan.resume_from,
+        plan.capture_at,
+        if (plan.capture_at != null) &captured else null,
     );
+    errdefer alloc.free(bytes);
+    if (prefix_oracle and plan.resume_from != null) {
+        const full = try transcript_blocks.renderEntriesWithProjectionToBytes(alloc, self.notebook.entries.items, self.layout.cols, styles, actions);
+        defer alloc.free(full);
+        if (!std.mem.eql(u8, full, bytes)) {
+            debug_trace.logf(
+                "frozen_prefix",
+                "oracle mismatch compact entries={d} full_bytes={d} resumed_bytes={d}",
+                .{ self.notebook.entries.items.len, full.len, bytes.len },
+            );
+            return error.TranscriptOracleMismatch;
+        }
+    }
+    if (captured) |value| {
+        plan.store.?.store(.compact, plan.capture_key, value, alloc);
+        captured = null;
+    }
+    return bytes;
 }
 
 /// Takes ownership of a bounded full-transcript visual window and prepares it
