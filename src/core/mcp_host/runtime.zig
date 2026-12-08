@@ -127,6 +127,17 @@ pub const State = enum {
     unsupported,
     missing_env,
     invalid_env,
+
+    /// The state a server in this engine phase is in.
+    pub fn ofPhase(phase: engine.Phase) State {
+        return switch (phase) {
+            .idle => .idle,
+            .connecting => .connecting,
+            .ready => .ready,
+            .backoff => .retrying,
+            .failed => .failed,
+        };
+    }
 };
 
 pub const Status = struct {
@@ -170,6 +181,9 @@ pub const Status = struct {
     missing: ?[]const u8 = null,
     /// What the server told fx to tell the model about it.
     instructions: ?[]const u8 = null,
+    /// The key the shared owner runs this server under; null for a server
+    /// that runs in this session.
+    share_key: ?share_key.Key = null,
 };
 
 pub const Tool = struct { name: []const u8, raw: []const u8 };
@@ -563,6 +577,9 @@ pub const Runtime = struct {
     /// Owner thread only: this session's shared servers and their owner
     /// connection (`shared_servers.zig`); null runs every server here.
     shared: ?shared_servers.Shared = null,
+    /// The profile folder of the shared owner this session joins, set once in
+    /// `init` and never changed, so any thread may read it (`shareHome`).
+    share_home: ?[]const u8 = null,
     /// Per server in `resolved.servers`; owner thread only. `gpa`'s, as are
     /// `ids` and `tools_epochs`, each replaced by a reload.
     flags: []Flags,
@@ -954,6 +971,7 @@ pub const Runtime = struct {
                 debug_trace.logf("mcp", "MCP servers run in this session reason={s}", .{@errorName(err)});
                 break :blk null;
             };
+            if (r.shared != null) r.share_home = r.options.share.?.fx_home;
         }
         errdefer if (r.shared) |*s| s.deinit();
         if (r.shared) |*s| for (kept_engine, resolved.engine_server) |c, i| {
@@ -1047,6 +1065,12 @@ pub const Runtime = struct {
         const was_retired = r.retired.load(.acquire);
         r.* = undefined;
         return was_retired;
+    }
+
+    /// The profile folder of the shared owner this session joins, or null
+    /// when every server runs here. Any thread may call it.
+    pub fn shareHome(r: *const Runtime) ?[]const u8 {
+        return r.share_home;
     }
 
     /// Every configured server's status, copied into `alloc`. Waits for the
@@ -2877,13 +2901,7 @@ pub const Runtime = struct {
                 continue;
             }
             const st = r.statusOf(i) orelse continue;
-            o.state = switch (st.phase) {
-                .idle => .idle,
-                .connecting => .connecting,
-                .ready => .ready,
-                .backoff => .retrying,
-                .failed => .failed,
-            };
+            o.state = State.ofPhase(st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
             o.tools_known = st.tools_known;
@@ -2893,6 +2911,7 @@ pub const Runtime = struct {
             // A shared server runs in the owner, which keeps no sign-in state
             // for this session: a login there belongs to no session.
             const on_owner = if (r.shared) |*sh| sh.has(s.name) else false;
+            if (on_owner) o.share_key = r.shared.?.keyOf(s.name);
             if (!on_owner) {
                 o.needs_login = r.flags[i].needs_login;
                 o.signed_in = r.flags[i].signed_in;
@@ -2944,6 +2963,10 @@ pub const Runtime = struct {
             wait = @min(wait, refresh_retry_ms);
         };
         if (r.waitsForRetired() or r.holding) wait = @min(wait, retiring_wait_ms);
+        // The next try to join a shared owner again after it went away.
+        if (r.shared) |*s| if (s.waitMs()) |heal_ms| {
+            wait = @min(wait, heal_ms);
+        };
         return @intCast(wait);
     }
 
