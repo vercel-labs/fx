@@ -1183,6 +1183,37 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("the activity row counts the MCP servers fx connects at launch, and goes once they are ready", async () => {
+    // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
+    const root = createRoot({
+      mcpServers: {
+        slow: fixtureServer({ env: { FX_MCP_DISCOVER_DELAY_MS: "4000" } }),
+        quick: fixtureServer(),
+      },
+    });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    try {
+      await tui.waitForComposer(15_000);
+      // The row names the wait once it lasts the grace, with its seconds, as every wait does.
+      await tui.waitForPane((pane) => /Connecting 1 MCP server \(\d+s\)/.test(pane), 10_000);
+      // Once `slow` is ready, nothing is connecting, and the row goes.
+      await tui.waitForPane((pane) => !pane.includes("Connecting"), 15_000);
+      await tui.sendText("/mcp");
+      const menu = await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
+      expect(menu).not.toContain("Connecting");
+    } finally {
+      await tui?.kill();
+      tui = null;
+    }
+  }, 60_000);
+
   test.skipIf(!tmuxAvailable())("a server added or removed by fx mcp outside the session reaches the next prompt and /mcp", async () => {
     const root = createRoot({ mcpServers: { fixture: fixtureServer() } });
     gateway = startFakeGateway([fakeGatewayFinalText("first done"), fakeGatewayFinalText("second done")], {
