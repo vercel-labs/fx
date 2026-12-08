@@ -5,6 +5,7 @@ import dataclasses
 import io
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -216,7 +217,11 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("validate", payload["stage"])
         self.assertFalse(payload["eligible"])
 
-    def test_all_command_supplies_hyperfine_to_heavy_measurement(self) -> None:
+    def run_all_command(self, around=contextlib.nullcontext):
+        """Runs the `all` command with every build step faked, inside
+        `around()`. Returns the arguments, the manifest, the arguments the
+        heavy measurement got, and the hyperfine it was given."""
+
         @dataclasses.dataclass(frozen=True)
         class ToolchainInfo:
             host_arch: str = "arm64"
@@ -309,7 +314,7 @@ class PgsoCliTests(unittest.TestCase):
             load_corpus=mock.Mock(return_value=corpus),
             _git_output=mock.Mock(side_effect=["a" * 40, ""]),
             build_control=mock.Mock(return_value=control),
-            sha256_file=mock.Mock(return_value="s" * 64),
+            read_sha256=mock.Mock(return_value="s" * 64),
             emit_bitcode=mock.Mock(return_value="b" * 64),
             build_instrumented=mock.Mock(return_value=()),
             merge_profile_batch=mock.Mock(side_effect=merge_profile),
@@ -333,8 +338,42 @@ class PgsoCliTests(unittest.TestCase):
             return_value={"minimum_macos": "15.0"},
         ):
             mocks["Toolchain"].discover.return_value = toolchain
-            manifest_path = run_command(arguments)
+            with around():
+                manifest_path = run_command(arguments)
+        return arguments, manifest_path, heavy_kwargs, hyperfine
 
+    def test_the_all_command_names_a_record_it_cannot_read(self) -> None:
+        # The deep review of #4965: the control binary and merged profile
+        # records were a bare sha256_file and stat(), and the profile-use IR
+        # and candidate layout a bare read_text, each a raw OSError.
+        from scripts.pgso.tests.test_unreadable_paths import denied
+
+        layout = PipelinePaths.create(self.root / "layout")
+        output = (self.root / "output").resolve()
+
+        def under_output(path: pathlib.Path) -> pathlib.Path:
+            return output / path.relative_to(layout.root)
+
+        control = self.root / "control"
+        merged = under_output(layout.merged_profile)
+        ir = under_output(layout.profile_use_ir)
+        linker = under_output(layout.logs / "candidate-layout.json")
+        for what, method, path in (
+            ("control binary", "stat", control),
+            ("merged profile", "stat", merged),
+            ("production profile-use IR", "read_text", ir),
+            ("candidate layout", "read_text", linker),
+        ):
+            with self.subTest(what=what):
+                shutil.rmtree(output, ignore_errors=True)
+                with self.assertRaises(PgsoError) as raised:
+                    self.run_all_command(lambda: denied(method, path))
+                self.assertEqual(f"could not read {what}: {path}: Permission denied", str(raised.exception))
+                payload = json.loads((output / "manifest.json").read_text())
+                self.assertEqual("failed", payload["status"])
+
+    def test_all_command_supplies_hyperfine_to_heavy_measurement(self) -> None:
+        arguments, manifest_path, heavy_kwargs, hyperfine = self.run_all_command()
         self.assertEqual(
             (arguments.output_dir / "manifest.json").resolve(),
             manifest_path.resolve(),

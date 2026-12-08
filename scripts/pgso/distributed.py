@@ -29,7 +29,12 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_executable,
     copy_file,
+    hash_and_size,
+    make_folder,
     path_error,
+    present,
+    read_sha256,
+    read_text,
     resolve_executable,
     sha256_file,
     verify_identity,
@@ -425,16 +430,20 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
     try:
-        if path.exists():
+        # exists() is False on Python 3.14 for a path it cannot check.
+        found = present(path)
+    except OSError as error:
+        raise PgsoError(f"could not read output directory: {path_error(path, error)}") from error
+    try:
+        if found:
             if not path.is_dir():
                 raise PgsoError(f"output is not a directory: {path}")
             if any(path.iterdir()):
                 raise PgsoError(f"output directory is not empty: {path}")
         path.mkdir(parents=True, exist_ok=True)
     except OSError as error:
-        # A folder that cannot be listed or made, or a path in a folder
-        # without search permission, is an error that names it, as
-        # __main__.ensure_fresh_output gives, not only the command's net.
+        # A folder that cannot be listed or made is an error that names it,
+        # as __main__.ensure_fresh_output gives, not only the command's net.
         raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
 
@@ -1004,7 +1013,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=instrumented_hash,
     )
 
-    paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(paths.control_binary.parent, "candidate control binary folder")
     copy_executable(seed_paths.control_binary, paths.control_binary, "seed control binary", "candidate control binary")
     copy_file(seed_paths.merged_profile, paths.merged_profile, "seed merged profile", "candidate merged profile")
     shard_profiles: list[pathlib.Path] = []
@@ -1094,8 +1103,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         )
     artifacts = {
         "control": {
-            "sha256": sha256_file(paths.control_binary),
-            "size_bytes": paths.control_binary.stat().st_size,
+            **hash_and_size(paths.control_binary, "candidate control binary"),
             **control_identity,
         },
         "candidate": {
@@ -1111,17 +1119,13 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         instrumented.get("smoke_profile"),
         "seed smoke profile evidence",
     )
-    production_ir = paths.profile_use_ir.read_text(
-        encoding="utf-8",
-        errors="replace",
-    )
+    production_ir = read_text(paths.profile_use_ir, "production profile-use IR", errors="replace")
     supplement_evidence = profile_linked_benchmark_evidence(
         linked_benchmarks,
         production_ir,
     )
     profile = {
-        "sha256": sha256_file(paths.merged_profile),
-        "size_bytes": paths.merged_profile.stat().st_size,
+        **hash_and_size(paths.merged_profile, "merged profile"),
         "merged_raw_profiles": int(training["merged_raw_profiles"])
         + int(smoke_profile.get("merged_raw_profiles", 0)),
         "supplements": supplement_evidence,
@@ -1370,7 +1374,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     destination = output / "candidate" / "fx"
     destination.parent.mkdir(parents=True)
     copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
-    if sha256_file(destination) != candidate_hash:
+    if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
     payload = {
         "schema_version": 1,

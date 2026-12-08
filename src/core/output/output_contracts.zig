@@ -2009,6 +2009,9 @@ pub const ThemeShowSnapshot = struct {
     mod: ?[]const u8 = null,
     /// `light` or `dark`: the mode of the colors fx shows.
     mode: []const u8,
+    /// The `#rrggbb` background the theme that shows gives the terminal, or
+    /// null when the terminal keeps its own.
+    background: ?[]const u8 = null,
     /// `light`, `dark`, or null when nothing says.
     terminal_mode: ?[]const u8,
     /// `pin`, `colorfgbg`, or `unknown`.
@@ -2052,6 +2055,10 @@ pub const ThemeShowSnapshot = struct {
         }
         try w.writeAll("\nmode      ");
         try w.writeAll(self.mode);
+        if (self.background) |background| {
+            try w.writeAll(", with background ");
+            try w.writeAll(background);
+        }
         try w.writeAll("\nterminal  ");
         if (self.terminal_mode) |mode| {
             try w.writeAll(mode);
@@ -2086,6 +2093,7 @@ pub const ThemeShowSnapshot = struct {
             .file = self.file,
             .mod = self.mod,
             .mode = self.mode,
+            .background = self.background,
             .terminal_mode = self.terminal_mode,
             .terminal_mode_from = self.terminal_mode_from,
             .left_out = self.left_out,

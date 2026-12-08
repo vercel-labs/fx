@@ -120,10 +120,15 @@ pub const FrameCut = struct {
     /// The first row whose cells differ from the frame's, or one past the
     /// last row.
     first_row_off_frame: u16,
-    /// Whether the paint changed that row before its bytes stopped: the row
-    /// is then part what it showed, part the frame's. False when no paint
-    /// byte changed it, so it still shows what it showed before the paint.
-    first_row_off_frame_painted: bool,
+    /// Whether every row of the plan's transcript band holds the cells it
+    /// held before the paint began: the paint changed none of them.
+    band_kept_by_paint: bool,
+    /// The rows the terminal scrolled while it took the frame's bytes.
+    scrolled_rows: u16,
+    /// Whether the band's top row holds the cells the row `scrolled_rows`
+    /// lower held when the frame began: the frame only moved it up. A row
+    /// with no row to compare with counts as written.
+    top_kept_by_frame: bool,
 };
 
 pub const TerminalMovementSegment = struct {
@@ -483,6 +488,12 @@ const ShadowTestFault = enum {
 
 var shadow_test_fault: if (builtin.is_test) ShadowTestFault else void = if (builtin.is_test) .none else {};
 
+/// Test builds only: the next frame the terminal takes whole fails to feed
+/// its shadow, as running out of memory there does.
+pub fn failNextShadowFeedForTest() void {
+    if (builtin.is_test) shadow_test_fault = .normal_clone_feed;
+}
+
 pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     try input.surface.plan.validate();
     try input.surface.validate();
@@ -551,14 +562,16 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const previous_for_diff = movement.post_movement;
     const changed_cells = countChangedCells(previous_for_diff, target, repaint_window);
     const full_repaint = input.surface.plan.reset_terminal or dimensions_changed or terminal_scroll_rows > 0 or invalidationRequiresFullRepaint(input.surface.plan.invalidation);
-    // A frame whose only change is the theme's default text color still
-    // goes out, so the terminal gets OSC 10 or OSC 110.
+    // A frame whose only change is the theme's default text color or
+    // background still goes out, so the terminal gets OSC 10 or 11, or
+    // OSC 110 or 111.
     if (terminal_scroll_bytes.len == 0 and
         terminal_scroll_rows == 0 and
         !full_repaint and
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
-        themeForeground() == input.previous.default_foreground)
+        themeForeground() == input.previous.default_foreground and
+        themeBackground() == input.previous.default_background)
     {
         debug_trace.logf(
             "frame_commit",
@@ -861,6 +874,8 @@ fn composeWireFrame(
 
     const terminal_foreground = if (movement.reset.isRis()) null else input.previous.default_foreground;
     try writeThemeForeground(&wire_frame.writer, themeForeground(), terminal_foreground);
+    const terminal_background = if (movement.reset.isRis()) null else input.previous.default_background;
+    try writeThemeBackground(&wire_frame.writer, themeBackground(), terminal_background);
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
@@ -869,10 +884,27 @@ fn composeWireFrame(
 
 /// The default text color the active theme gives the terminal. A terminal
 /// without colors, as under NO_COLOR, keeps its own.
-fn themeForeground() ?u24 {
+pub fn themeForeground() ?u24 {
     if (!vt_emulator.colors_enabled) return null;
     const rgb = shared_theme.current().foreground orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// The background the active theme gives the terminal, which a terminal
+/// without colors keeps as its own.
+pub fn themeBackground() ?u24 {
+    if (!vt_emulator.colors_enabled) return null;
+    const rgb = shared_theme.current().background orelse return null;
+    return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// Gives the terminal the theme's background when it differs from the one
+/// the committed shadow says it has, as `writeThemeForeground` does for the
+/// text color (`tests/tla/theme/TerminalColors.tla` Shows, GivesBack).
+fn writeThemeBackground(writer: *std.Io.Writer, wanted: ?u24, terminal_has: ?u24) std.Io.Writer.Error!void {
+    if (wanted == terminal_has) return;
+    const color = wanted orelse return writer.writeAll(ui_terminal.background_reset_sequence);
+    try ui_terminal.writeBackground(writer, .{ .r = @truncate(color >> 16), .g = @truncate(color >> 8), .b = @truncate(color) });
 }
 
 /// Gives the terminal the theme's default text color when it differs from
@@ -1005,6 +1037,64 @@ test "a frame whose only change is the theme's text color still sends it" {
     try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
 }
 
+test "a frame with a background theme sets the terminal's background, and a theme without one gives it back" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const holly = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{});
+    const plain = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\" }", .{});
+    const osc11 = "\x1b]11;#0b3d0b\x1b\\";
+    const osc111 = "\x1b]111\x1b\\";
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("holly");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+
+    shared_theme.activate(holly);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc11) != null);
+    try std.testing.expectEqual(@as(?u24, 0x0b3d0b), shadow.default_background);
+
+    // The terminal has it now, so the next frame sends nothing.
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
+
+    shared_theme.activate(plain);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc111) != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
+
+    // RIS gives the terminal its own background, as the fx app's reattach
+    // does, so the next frame sets the theme's again.
+    shared_theme.activate(holly);
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
+    var reset_plan = testPlan();
+    reset_plan.reset_terminal = true;
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .plan = reset_plan, .surface_shadow = target, .history_reset_uses_ris = true })).is_committed());
+    const ris = std.mem.find(u8, sink.bytes.items, "\x1bc") orelse return error.TestExpectedRis;
+    const set = std.mem.find(u8, sink.bytes.items, osc11) orelse return error.TestExpectedBackground;
+    try std.testing.expect(set > ris);
+
+    // Without colors the terminal keeps its own background.
+    defer vt_emulator.colors_enabled = true;
+    vt_emulator.colors_enabled = false;
+    var plain_shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer plain_shadow.deinit();
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&plain_shadow, &sink, .{ .surface_shadow = target });
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
+}
+
 fn recoverPartialFrame(
     input: FrameCommitInput,
     changed_cells: usize,
@@ -1083,6 +1173,7 @@ fn recoverPartialFrame(
         input.surface.alloc,
         input.previous,
         target,
+        input.surface.plan.transcript_band,
         wire_frame,
         cut_write,
         frame_movement_segments.document_append.skip,
@@ -1115,7 +1206,9 @@ fn recoverPartialFrame(
         else
             .paint,
         .first_row_off_frame = shadow_cut.first_row_off_frame,
-        .first_row_off_frame_painted = shadow_cut.first_row_off_frame_painted,
+        .band_kept_by_paint = shadow_cut.band_kept_by_paint,
+        .scrolled_rows = shadow_cut.scrolled_rows,
+        .top_kept_by_frame = shadow_cut.top_kept_by_frame,
     };
     // A cut inside the history append is a partial write like any other:
     // the rows that scrolled are counted from the bytes the terminal took
@@ -1207,20 +1300,25 @@ fn cutWrite(
 const ShadowCut = struct {
     cursor_row: u16,
     first_row_off_frame: u16,
-    first_row_off_frame_painted: bool,
+    band_kept_by_paint: bool,
+    scrolled_rows: u16,
+    top_kept_by_frame: bool,
 };
 
 /// Makes the shadow what the terminal got from a cut frame (`CutWrite`):
 /// the frame's first bytes, fed to a clone at the frame's size, then the
 /// recovery bytes of its cleanup. Returns the cursor's row where the frame's
-/// bytes ended, the first row off `target`, and whether the paint, the bytes
-/// from `paint_start`, changed that row. A terminal that took none of the
-/// frame holds what it held, at its old size, so only a cleanup reaches the
+/// bytes ended, the first row off `target`, the rows the bytes scrolled, and
+/// what they did to the rows of `band`: whether the paint, the bytes from
+/// `paint_start`, changed any of them, and whether the band's top row only
+/// moved up by the scrolled rows. A terminal that took none of the frame
+/// holds what it held, at its old size, so only a cleanup reaches the
 /// shadow.
 fn shadowAfterCut(
     alloc: Allocator,
     authoritative: *vt_emulator.Grid,
     target: *const vt_emulator.Grid,
+    band: paint_plan.FrameBand,
     wire: []const u8,
     cut_write: CutWrite,
     skip: ?WireSkip,
@@ -1233,11 +1331,15 @@ fn shadowAfterCut(
         return .{
             .cursor_row = cut_row,
             .first_row_off_frame = firstRowOffFrame(authoritative.*, target.*),
-            .first_row_off_frame_painted = false,
+            .band_kept_by_paint = true,
+            .scrolled_rows = 0,
+            .top_kept_by_frame = true,
         };
     }
     var fed = try cloneAuthoritativeShadow(alloc, authoritative, target.cols, target.rows);
     errdefer fed.deinit();
+    var at_start = try fed.duplicate(alloc);
+    defer at_start.deinit();
     var stats: vt_emulator.FeedStats = .{};
     const before_paint = @min(paint_start, cut_write.frame_taken);
     try feedWithSkip(&fed, wire, 0, before_paint, skip, &stats);
@@ -1251,22 +1353,24 @@ fn shadowAfterCut(
     try fed.feed(cut_write.recovery());
     authoritative.deinit();
     authoritative.* = fed;
-    const first_off = firstRowOffFrame(authoritative.*, target.*);
-    const painted = if (unpainted) |grid|
-        first_off <= target.rows and !vt_emulator.Grid.rowsMatch(grid, authoritative.*, first_off)
-    else
-        false;
-    // The paint goes down the screen, so a paint that has not changed the
-    // first row off the frame has changed no row below it either.
-    if (builtin.optimize == .debug and !painted) if (unpainted) |grid| {
-        var row = first_off + 1;
-        while (row <= target.rows) : (row += 1) std.debug.assert(vt_emulator.Grid.rowsMatch(grid, authoritative.*, row));
-    };
     return .{
         .cursor_row = cut_row,
-        .first_row_off_frame = first_off,
-        .first_row_off_frame_painted = painted,
+        .first_row_off_frame = firstRowOffFrame(authoritative.*, target.*),
+        .band_kept_by_paint = if (unpainted) |grid| bandKept(grid, authoritative.*, band) else true,
+        .scrolled_rows = stats.scroll_rows,
+        .top_kept_by_frame = band.isEmpty() or vt_emulator.Grid.rowsMatchAt(at_start, band.top +| stats.scroll_rows, authoritative.*, band.top),
     };
+}
+
+/// Whether every row of `band` in `after` holds the cells it held in
+/// `before`. An empty band has no row to change.
+fn bandKept(before: vt_emulator.Grid, after: vt_emulator.Grid, band: paint_plan.FrameBand) bool {
+    if (band.isEmpty()) return true;
+    var row = band.top;
+    while (row <= band.bottom) : (row += 1) {
+        if (!vt_emulator.Grid.rowsMatch(before, after, row)) return false;
+    }
+    return true;
 }
 
 fn retry_result(

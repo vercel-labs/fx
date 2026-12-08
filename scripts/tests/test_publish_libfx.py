@@ -419,3 +419,55 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StableTagDispatchTests(unittest.TestCase):
+    """A stable publish can run by hand from a release tag that is no longer
+    main's newest commit, as when main moves on before libfx is published."""
+
+    def setUp(self) -> None:
+        self.job = workflow_job(WORKFLOW_PATH.read_text(encoding="utf-8"), "metadata")
+        self.script = step_script(self.job, "Resolve channel and version")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = pathlib.Path(temp.name)
+        git = lambda *args: subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+        git("init", "-q")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "main.zig").write_text(f'pub const version = "{VERSION}";\n')
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "release")
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "version")
+        git("tag", f"v{VERSION}")
+        # `git fetch origin refs/tags/...` must succeed against the repo itself.
+        git("remote", "add", "origin", str(self.repo))
+
+    def run_script(self, channel: str, tag: str) -> subprocess.CompletedProcess[str]:
+        output = self.repo / "out"
+        env = {
+            **os.environ,
+            "EVENT_NAME": "workflow_dispatch",
+            "REQUESTED_CHANNEL": channel,
+            "REQUESTED_TAG": tag,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_RUN_NUMBER": "7",
+        }
+        return subprocess.run(["bash", "-c", self.script], cwd=self.repo, env=env, capture_output=True, text=True)
+
+    def test_the_checkout_uses_the_requested_tag(self) -> None:
+        self.assertIn("inputs.tag", self.job.split("Resolve channel and version")[0])
+
+    def test_a_stable_publish_from_its_own_tag_passes(self) -> None:
+        result = self.run_script("stable", f"v{VERSION}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"version={VERSION}", (self.repo / "out").read_text())
+
+    def test_a_tag_on_the_dev_channel_is_refused(self) -> None:
+        result = self.run_script("dev", f"v{VERSION}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only for the stable channel", result.stdout + result.stderr)
+
+    def test_a_tag_that_is_not_the_checked_out_version_is_refused(self) -> None:
+        result = self.run_script("stable", "v9.9.9")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match", result.stdout + result.stderr)

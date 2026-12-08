@@ -282,6 +282,8 @@ fn cloneClippedRow(alloc: Allocator, text: []const u8, width: u16) !std.ArrayLis
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row_text.appendClipped(alloc, &row, text, width);
+    // A cut can leave a tab's style open; the next row must not draw in it.
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -471,4 +473,24 @@ test "a help menu with no columns needs no rows" {
     try std.testing.expect(menuRowCount(projection, 40, 20) > 0);
     try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, 20));
     try std.testing.expectEqual(@as(u16, 1), visibleNavigationItemsForBudget(projection, 0, 20));
+}
+
+test "a help menu header cut at the row's edge leaves no style open" {
+    // From #4803's review: the header was cut inside a tab's style with no
+    // reset after it, so on a narrow row the next row drew in that style.
+    const alloc = std.testing.allocator;
+    const categories = [_]?command_specs.SlashPresentationCategory{ null, .general, .session };
+    for (categories) |category| {
+        const projection: render_input.HelpMenuProjection = .{ .active = true, .registry = help_menu_test_registry, .category = category };
+        var width: u16 = 1;
+        while (width <= 60) : (width += 1) {
+            errdefer std.debug.print("category {?} at {d} columns\n", .{ category, width });
+            var row = try composeHelpMenuRow(alloc, projection, 0, width, menuRowCount(projection, width, 8));
+            defer row.deinit(alloc);
+            var grid = try vt_emulator.Grid.init(alloc, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            try std.testing.expect(grid.current_style.eql(.{}));
+        }
+    }
 }

@@ -42,8 +42,12 @@
 \* in within one publish, so the model sets the view in the owner's step. A
 \* session that lost its owner hears it later (lost) and takes the loss in
 \* (TakeLoss): its view goes to idle, and if it showed the server
-\* ready it joins again on its own (rejoin), with no call. A session finds and
-\* joins an owner only when it wants one: a call to make, or a rejoin. That a
+\* ready it joins again on its own (rejoin), with no call. The code keeps the
+\* join as its own state (heal) beside the slots that wait for it (rejoin); a
+\* session may drop the server while it has no owner (Drop), as a config
+\* change or a server handed back to the session does, and then no heal is
+\* left. A session finds and joins an owner only when it wants one: a call to
+\* make, or a heal. That a
 \* joining session's need is answered from the list the owner kept, with no
 \* start, is the engine's rule (`tests/tla/mcp/Engine.tla`), not this model's.
 \*
@@ -52,8 +56,10 @@
 \* ViewFollowsOwner: a connected user shows the server's phase.
 \* NoReadyAfterLoss: a session that lost its owner and took the loss in never
 \*   shows the server ready.
+\* HealOnlyForRelist: a heal waits only while the session has the server to
+\*   list again, so no owner is started for servers it dropped.
 \* HealsWithoutCall: a session that lost an owner it showed ready joins an
-\*   owner again, with no call.
+\*   owner again, with no call, unless it drops the server first.
 \* QuestionToCaller: a question shows only in the session whose call it is.
 \* IdleEndsNothing: an idle stop ends no session's call ("cut").
 \* ExitEndsOwnOnly: a session's exit, or its dropping the server, ends only its
@@ -110,9 +116,10 @@ VARIABLES
     crashes,   \* owner crashes so far, of every build
     view,      \* [Sessions -> Views]: what the session shows for the server
     lost,      \* [Sessions -> BOOLEAN]: its owner went away and it has not taken that in
-    rejoin     \* [Sessions -> BOOLEAN]: it joins again on its own, with no call
+    rejoin,    \* [Sessions -> BOOLEAN]: it has the server to list again after a loss
+    heal       \* [Sessions -> BOOLEAN]: it joins an owner again on its own, with no call
 
-vars == <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+vars == <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 SessionsOf(b) == {x \in Sessions: Build(x) = b}
 CallsOf(b) == {c \in Calls: Build(CallSession(c)) = b}
@@ -126,8 +133,8 @@ QuietOn(b) == \A x \in SessionsOf(b): QuietFor(x)
 NoClientsOf(b) == \A x \in SessionsOf(b): ~conn[x]
 NoUsersOf(b) == \A x \in SessionsOf(b): ~using[x]
 
-\* It wants an owner: a call it has not made yet, or a rejoin after a loss.
-Wants(x) == rejoin[x] \/ \E c \in Calls: CallSession(c) = x /\ call[c] = "none"
+\* It wants an owner: a call it has not made yet, or a heal after a loss.
+Wants(x) == heal[x] \/ \E c \in Calls: CallSession(c) = x /\ call[c] = "none"
 
 \* Every connected user of build b's server hears the server's new phase p.
 Tell(b, p) == [y \in Sessions |-> IF Build(y) = b /\ conn[y] /\ using[y] THEN p ELSE view[y]]
@@ -158,6 +165,7 @@ TypeOK ==
     /\ view \in [Sessions -> Views]
     /\ lost \in [Sessions -> BOOLEAN]
     /\ rejoin \in [Sessions -> BOOLEAN]
+    /\ heal \in [Sessions -> BOOLEAN]
 
 Init ==
     /\ version \in Versions
@@ -182,13 +190,14 @@ Init ==
     /\ view = [x \in Sessions |-> "idle"]
     /\ lost = [x \in Sessions |-> FALSE]
     /\ rejoin = [x \in Sessions |-> FALSE]
+    /\ heal = [x \in Sessions |-> FALSE]
 
 \* ---- Finding and starting the owner ----
 
 Probe(x) ==
     /\ alive[x] /\ Wants(x) /\ ~conn[x] /\ ~saw[x] /\ wait[x] = "none" /\ serving[Build(x)] = 0
     /\ saw' = [saw EXCEPT ![x] = TRUE]
-    /\ UNCHANGED <<version, owners, lock, serving, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* It found none a moment ago, so it starts one of its build with a ready
 \* pipe. Two processes may overlap while the first is still exiting.
@@ -199,7 +208,7 @@ StartOwner(x) ==
     /\ owners' = [owners EXCEPT ![b] = @ + 1]
     /\ saw' = [saw EXCEPT ![x] = FALSE]
     /\ wait' = [wait EXCEPT ![x] = "waiting"]
-    /\ UNCHANGED <<version, lock, serving, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, lock, serving, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* The owner takes its build's lock itself as its first step. The one that
 \* finds it free takes it, listens, and signals ready on its pipe; the lock is
@@ -211,7 +220,7 @@ OwnerTake(b) ==
     /\ IF \E x \in SessionsOf(b): wait[x] = "waiting"
        THEN \E x \in SessionsOf(b): wait[x] = "waiting" /\ wait' = [wait EXCEPT ![x] = "ready"]
        ELSE UNCHANGED wait
-    /\ UNCHANGED <<version, owners, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* A second process, started while the first still held the lock, exits, giving
 \* EOF on its pipe.
@@ -221,13 +230,13 @@ OwnerBusy(b) ==
     /\ IF \E x \in SessionsOf(b): wait[x] = "waiting"
        THEN \E x \in SessionsOf(b): wait[x] = "waiting" /\ wait' = [wait EXCEPT ![x] = "eof"]
        ELSE UNCHANGED wait
-    /\ UNCHANGED <<version, lock, serving, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, lock, serving, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* A session whose spawned owner exited sees EOF on its pipe and stops waiting.
 WaitEof(x) ==
     /\ alive[x] /\ wait[x] = "eof"
     /\ wait' = [wait EXCEPT ![x] = "none"]
-    /\ UNCHANGED <<version, owners, lock, serving, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* It registers the server as it connects: registration is lazy in fx, but no
 \* call can go out before it, so the two steps collapse.
@@ -242,6 +251,7 @@ Connect(x) ==
     /\ wait' = [wait EXCEPT ![x] = "none"]
     /\ view' = JoinView(x, phase[Build(x)])
     /\ rejoin' = [rejoin EXCEPT ![x] = FALSE]
+    /\ heal' = [heal EXCEPT ![x] = FALSE]
     /\ UNCHANGED <<version, owners, lock, serving, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, lost>>
 
 \* It takes the server up again after dropping it, as re-adding a removed or
@@ -251,7 +261,7 @@ Register(x) ==
     /\ alive[x] /\ conn[x] /\ ~using[x] /\ serving[Build(x)] >= 1
     /\ using' = [using EXCEPT ![x] = TRUE]
     /\ view' = JoinView(x, phase[Build(x)])
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, lost, rejoin, heal>>
 
 \* ---- Calls ----
 
@@ -261,7 +271,7 @@ Ask(c) ==
         b == Build(x) IN
     /\ alive[x] /\ conn[x] /\ using[x] /\ serving[b] >= 1 /\ call[c] = "none"
     /\ call' = [call EXCEPT ![c] = IF phase[b] = "ready" THEN "sent" ELSE "waiting"]
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* The first waiting call starts the build's server; once ready, every
 \* waiting call of the build goes out.
@@ -270,7 +280,7 @@ ServerStart(b) ==
     /\ phase' = [phase EXCEPT ![b] = "ready"]
     /\ call' = [c \in Calls |-> IF c \in CallsOf(b) /\ call[c] = "waiting" THEN "sent" ELSE call[c]]
     /\ view' = Tell(b, "ready")
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, ended, ended_by, armed, q, qFor, qTo, crashes, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, ended, ended_by, armed, q, qFor, qTo, crashes, lost, rejoin, heal>>
 
 \* A call waiting on its question answers only once the question is over.
 Answer(c) ==
@@ -278,7 +288,7 @@ Answer(c) ==
     /\ ~(qFor = c /\ q \in {"asked", "shown"})
     /\ call' = [call EXCEPT ![c] = "done"]
     /\ ended' = [ended EXCEPT ![c] = "answered"]
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* ---- Questions ----
 
@@ -286,7 +296,7 @@ ServerAsks(c) ==
     /\ q = "none" /\ call[c] = "sent"
     /\ q' = "asked"
     /\ qFor' = c
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qTo, crashes, view, lost, rejoin, heal>>
 
 \* A 2026 question names its call, so it shows in that call's session. A
 \* 2025 one names none: the owner shows it only when one session alone has
@@ -303,12 +313,12 @@ Route ==
             /\ qTo' = CHOOSE x \in callers: TRUE
        ELSE /\ q' = "declined"
             /\ qTo' = None
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qFor, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qFor, crashes, view, lost, rejoin, heal>>
 
 AnswerQ ==
     /\ q = "shown" /\ alive[qTo]
     /\ q' = "answered"
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* The call it was for ended, or the session it showed in left or dropped the
 \* server.
@@ -317,7 +327,7 @@ Withdraw ==
     /\ call[qFor] = "done" \/ (q = "shown" /\ (~alive[qTo] \/ ~using[qTo]))
     /\ q' = "declined"
     /\ qTo' = None
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qFor, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, qFor, crashes, view, lost, rejoin, heal>>
 
 \* ---- The idle timer, in the owner ----
 
@@ -328,7 +338,7 @@ IdleArm(x) ==
     LET b == Build(x) IN
     /\ serving[b] >= 1 /\ phase[b] = "ready" /\ armed[b] = None /\ conn[x] /\ QuietOn(b)
     /\ armed' = [armed EXCEPT ![b] = x]
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* It fires; the server stops only if no session's call is in flight now.
 \* Were it to stop, the calls in flight would go with the process.
@@ -341,7 +351,7 @@ IdleFire(b) ==
             /\ ended' = [c \in Calls |-> IF c \in CallsOf(b) /\ call[c] = "sent" THEN "cut" ELSE ended[c]]
             /\ view' = Tell(b, "idle")
        ELSE UNCHANGED <<phase, call, ended, view>>
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, ended_by, q, qFor, qTo, crashes, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, ended_by, q, qFor, qTo, crashes, lost, rejoin, heal>>
 
 \* No session uses the server: the owner stops it now, with the normal stop,
 \* so no server outlives its last user. The idle timer is for a server a
@@ -349,7 +359,7 @@ IdleFire(b) ==
 StopWithoutUsers(b) ==
     /\ serving[b] >= 1 /\ phase[b] = "ready" /\ NoUsersOf(b)
     /\ phase' = [phase EXCEPT ![b] = "idle"]
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* ---- Leaving and failing ----
 
@@ -369,7 +379,7 @@ Unregister(x) ==
        /\ armed' = IF last THEN [armed EXCEPT ![b] = None] ELSE armed
        \* The session keeps no slot for a server it dropped.
        /\ view' = [view EXCEPT ![x] = "idle"]
-    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, alive, q, qFor, qTo, crashes, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, alive, q, qFor, qTo, crashes, lost, rejoin, heal>>
 
 \* The owner ends the session's own calls: they were cancelled. A session
 \* whose leaving leaves nobody using the server also stops it, in the same
@@ -391,6 +401,7 @@ Exit(x) ==
        /\ armed' = IF last THEN [armed EXCEPT ![b] = None] ELSE armed
        /\ lost' = [lost EXCEPT ![x] = FALSE]
        /\ rejoin' = [rejoin EXCEPT ![x] = FALSE]
+       /\ heal' = [heal EXCEPT ![x] = FALSE]
        /\ view' = [view EXCEPT ![x] = "idle"]
     /\ UNCHANGED <<version, owners, lock, serving, q, qFor, qTo, crashes>>
 
@@ -420,7 +431,7 @@ Crash(b) ==
     /\ armed' = [armed EXCEPT ![b] = None]
     \* Each connected session of the build hears the close later.
     /\ lost' = [y \in Sessions |-> IF Build(y) = b /\ conn[y] THEN TRUE ELSE lost[y]]
-    /\ UNCHANGED <<version, saw, alive, ended_by, q, qFor, qTo, view, rejoin>>
+    /\ UNCHANGED <<version, saw, alive, ended_by, q, qFor, qTo, view, rejoin, heal>>
 
 \* No client and its server stopped: the owner closes its listening socket,
 \* and with it the socket file, but still holds the lock.
@@ -429,7 +440,7 @@ OwnerClose(b) ==
     /\ serving' = [serving EXCEPT ![b] = @ - 1]
     /\ wait' = [x \in Sessions |-> IF Build(x) = b /\ wait[x] = "ready" THEN "eof" ELSE wait[x]]
     /\ armed' = [armed EXCEPT ![b] = None]
-    /\ UNCHANGED <<version, owners, lock, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, owners, lock, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* Only now does it release the lock and exit. An owner that never took the
 \* lock has nothing to release: it takes it (OwnerTake) or exits busy.
@@ -441,7 +452,7 @@ OwnerExit(b) ==
     /\ wait' = IF owners[b] = 1
                THEN [x \in Sessions |-> IF Build(x) = b /\ wait[x] = "waiting" THEN "eof" ELSE wait[x]]
                ELSE wait
-    /\ UNCHANGED <<version, serving, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin>>
+    /\ UNCHANGED <<version, serving, saw, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost, rejoin, heal>>
 
 \* ---- What the session shows ----
 
@@ -451,12 +462,26 @@ TakeLoss(x) ==
     /\ alive[x] /\ lost[x]
     /\ view' = [view EXCEPT ![x] = "idle"]
     /\ rejoin' = [rejoin EXCEPT ![x] = (view[x] = "ready")]
+    /\ heal' = [heal EXCEPT ![x] = (view[x] = "ready")]
     /\ lost' = [lost EXCEPT ![x] = FALSE]
     /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes>>
 
+\* With no owner, the session drops the server it was to list again: a config
+\* change removes the entry, or a call the heal could not serve hands the
+\* server to the session (`shared_servers.zig` `refuseToSession`, `remove`).
+\* A join already under way ends first: the code takes a connect's outcome
+\* before it looks at the heal again (`driveConnect`), and either outcome
+\* leaves no heal for a dropped server.
+Drop(x) ==
+    /\ alive[x] /\ ~conn[x] /\ rejoin[x] /\ wait[x] = "none" /\ ~saw[x]
+    /\ rejoin' = [rejoin EXCEPT ![x] = FALSE]
+    \* No server is left to list again, so no heal waits.
+    /\ heal' = [heal EXCEPT ![x] = FALSE]
+    /\ UNCHANGED <<version, owners, lock, serving, saw, wait, conn, connBuild, using, alive, phase, call, ended, ended_by, armed, q, qFor, qTo, crashes, view, lost>>
+
 Next ==
     \/ \E x \in Sessions: Probe(x) \/ StartOwner(x) \/ WaitEof(x) \/ Connect(x) \/ Register(x) \/ Unregister(x) \/ IdleArm(x) \/ Exit(x)
-    \/ \E x \in Sessions: TakeLoss(x)
+    \/ \E x \in Sessions: TakeLoss(x) \/ Drop(x)
     \/ \E c \in Calls: Ask(c) \/ Answer(c) \/ ServerAsks(c)
     \/ \E b \in Builds: OwnerTake(b) \/ OwnerBusy(b) \/ ServerStart(b) \/ IdleFire(b) \/ StopWithoutUsers(b) \/ Crash(b) \/ OwnerClose(b) \/ OwnerExit(b)
     \/ Route \/ AnswerQ \/ Withdraw
@@ -505,6 +530,8 @@ ViewFollowsOwner == \A x \in Sessions: alive[x] /\ conn[x] /\ using[x] => view[x
 
 NoReadyAfterLoss == \A x \in Sessions: alive[x] /\ ~conn[x] /\ ~lost[x] => view[x] # "ready"
 
+HealOnlyForRelist == \A x \in Sessions: heal[x] => rejoin[x]
+
 \* ---- Properties ----
 
 WaitEnds == \A x \in Sessions: wait[x] \in {"waiting", "ready", "eof"} ~> wait[x] = "none"
@@ -513,7 +540,8 @@ LostNotRetried == [][\A c \in Calls: call[c] = "done" => call'[c] = "done"]_vars
 
 EveryCallEnds == \A c \in Calls: InFlight(c) ~> call[c] = "done"
 
-HealsWithoutCall == \A x \in Sessions: (alive[x] /\ rejoin[x]) ~> (conn[x] \/ ~alive[x])
+\* A session that drops the server first (Drop) has nothing left to join for.
+HealsWithoutCall == \A x \in Sessions: (alive[x] /\ rejoin[x]) ~> (conn[x] \/ ~alive[x] \/ ~rejoin[x])
 
 \* A server never outlives its last session: with no session of its build
 \* connected, its process stops (or no owner of the build serves at all).

@@ -419,6 +419,20 @@ pub fn settingsMenuProjection(
     };
 }
 
+/// `/settings` and the model list under its Model row, for the composer
+/// text `text`. While the list is open it owns the search, so the setting
+/// rows list as for an empty one.
+pub fn settingsMenuWithModels(
+    menu: *const settings_catalog.Menu,
+    snapshot: settings_catalog.Snapshot,
+    cache: *const model_cache_runtime.Runtime,
+    text: []const u8,
+) SettingsMenuProjection {
+    var projection = settingsMenuProjection(menu, snapshot, if (cache.menu.active) "" else text);
+    projection.models = modelMenuProjection(cache, text);
+    return projection;
+}
+
 pub fn helpMenuProjection(
     menu: *const command_specs.HelpMenu,
     registry: command_specs.SlashRegistry,
@@ -434,20 +448,22 @@ pub fn helpMenuProjection(
     };
 }
 
-pub fn skillsMenuProjection(skills: *const skill_runtime.Runtime) SkillsMenuProjection {
+/// `text` is the composer text, which holds the menu's search.
+pub fn skillsMenuProjection(skills: *const skill_runtime.Runtime, text: []const u8) SkillsMenuProjection {
     return .{
-        .active = skills.menuVisible(),
+        .active = skills.menuVisible(text),
         .items = skills.items,
         .actual_indices = skills.menu_index.actual_indices.items,
         .index_ready = skills.menu_index_ready,
         .source_filter = skills.menu.source_filter,
         .selected_index = skills.menu.selected_index,
         .window_start = skills.menu.window_start,
-        .query = skills.menu.query(),
+        .query = skills.menu.query(text),
     };
 }
 
-pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuProjection {
+/// `query` is the menu's search, the composer text.
+pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []const u8) ModelMenuProjection {
     return .{
         .active = cache.menu.active,
         .load_state = cache.menu.load_state,
@@ -457,7 +473,7 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuP
         .provider_index = cache.menu.provider_index,
         .selected_index = cache.menu.selected_index,
         .window_start = cache.menu.window_start,
-        .query = cache.menu.query(),
+        .query = query,
         .token_pass = cache.tokenPassStatus() == .active,
     };
 }
@@ -1275,9 +1291,8 @@ test "skillsMenuProjection mirrors runtime menu state" {
     runtime.menu.source_filter = .workspace;
     runtime.menu.selected_index = 1;
     runtime.menu.window_start = 1;
-    runtime.menu.setQuery("work");
 
-    const projection = skillsMenuProjection(&runtime);
+    const projection = skillsMenuProjection(&runtime, "work");
 
     try std.testing.expect(projection.active);
     try std.testing.expectEqual(@as(usize, skills.len), projection.items.len);
@@ -1293,14 +1308,12 @@ test "skillsMenuProjection hides zero-result mentions and preserves command menu
     };
     var runtime: skill_runtime.Runtime = .{ .items = &skills };
 
-    runtime.openMenuWithQuery(.dollar, .{ .start = 0, .end = "$missing".len }, "missing");
-    try std.testing.expect(!skillsMenuProjection(&runtime).active);
+    runtime.openMenuAt(.dollar, .{ .start = 0, .end = "$missing".len }, "$missing");
+    try std.testing.expect(!skillsMenuProjection(&runtime, "$missing").active);
+    try std.testing.expect(skillsMenuProjection(&runtime, "$man").active);
 
-    runtime.menu.setQuery("man");
-    try std.testing.expect(skillsMenuProjection(&runtime).active);
-
-    runtime.openMenuWithQuery(.command, null, "missing");
-    try std.testing.expect(skillsMenuProjection(&runtime).active);
+    runtime.openMenuAt(.command, null, "missing");
+    try std.testing.expect(skillsMenuProjection(&runtime, "missing").active);
 }
 
 test "modelMenuProjection mirrors cache-owned catalog state" {
@@ -1314,7 +1327,7 @@ test "modelMenuProjection mirrors cache-owned catalog state" {
         .failure = .{ .category = .transport, .retryable = true },
     };
 
-    const projection = modelMenuProjection(&cache);
+    const projection = modelMenuProjection(&cache, "");
 
     try std.testing.expectEqual(cache.menu.load_state, projection.load_state);
     try std.testing.expectEqual(cache.menu.catalog_state, projection.catalog_state);

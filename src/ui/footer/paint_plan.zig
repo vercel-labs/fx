@@ -1008,7 +1008,7 @@ pub fn composeFooterFrame(
             .can_tab = skill_runtime.skillMenuHasOtherSource(ctx.skills_menu.items, ctx.skills_menu.source_filter),
         })
     else if (input.show_picker and input.picker_kind == .settings)
-        try input_presentation.composeSettingsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeSettingsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.settings_menu.models.active)
     else if (input.show_picker and input.picker_kind == .mcp and ctx.mcp_host_menu.active())
         try input_presentation.composeVariantHintRow(
             alloc,

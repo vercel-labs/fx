@@ -1105,13 +1105,20 @@ test "wrapCutIgnoringAnsi keeps whole a sequence that ends in a space or a tab" 
     // From #4741's review: the trim of the spaces before a break took the
     // tab off `ESC` and a tab, and the space and the tab off `ESC`, a
     // space, and a tab, which left the line inside the sequence.
-    for ([_][]const u8{ "ab\x1b\t cd", "ab\x1b \t cd", "ab \x1b\t cd" }) |text| {
-        errdefer std.debug.print("text: {s}\n", .{text[1..]});
-        const wrapped = wrapCutIgnoringAnsi(text, 2);
-        try std.testing.expect(isAnsiScanBoundary(text, wrapped.len));
-        try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(wrapped));
+    // At 3 columns the sequence after the space is inside the cut.
+    const Case = struct { text: []const u8, width: usize, visible: usize };
+    for ([_]Case{
+        .{ .text = "ab\x1b\t cd", .width = 2, .visible = 2 },
+        .{ .text = "ab\x1b \t cd", .width = 2, .visible = 2 },
+        .{ .text = "ab \x1b\t cd", .width = 3, .visible = 3 },
+    }) |case| {
+        errdefer std.debug.print("text: {f} at {d}\n", .{ std.ascii.hexEscape(case.text, .lower), case.width });
+        const wrapped = wrapCutIgnoringAnsi(case.text, case.width);
+        try std.testing.expect(isAnsiScanBoundary(case.text, wrapped.len));
+        try std.testing.expectEqual(case.visible, visibleWidthIgnoringAnsi(wrapped));
     }
     try std.testing.expectEqualStrings("ab\x1b\t", wrapCutIgnoringAnsi("ab\x1b\t cd", 2));
+    try std.testing.expectEqualStrings("ab \x1b\t", wrapCutIgnoringAnsi("ab \x1b\t cd", 3));
     // Spaces and tabs of their own still go, and a space before a sequence
     // at the end stays.
     try std.testing.expectEqualStrings("ab", withoutSpacesAtEnd("ab \t "));

@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, present, profile_evidence, resolve_executable, sha256_file
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -341,15 +341,14 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             control,
             paths.logs / "control-load-commands.json",
         )
-        control_sha256 = sha256_file(control)
+        control_record = hash_and_size(control, "control binary")
         recorder.stage(
             stage,
             "passed",
             {
                 "control": {
                     "path": str(control),
-                    "sha256": control_sha256,
-                    "size_bytes": control.stat().st_size,
+                    **control_record,
                     **control_identity,
                 }
             },
@@ -394,7 +393,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             {
                 "instrumented": {
                     "path": str(paths.instrumented_binary),
-                    "sha256": sha256_file(paths.instrumented_binary),
+                    "sha256": read_sha256(paths.instrumented_binary, "instrumented binary"),
                     "smoke_profiles": merged_raw_profiles,
                     "smoke_profile": profile_evidence(
                         paths.merged_profile,
@@ -428,14 +427,13 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         profile_summary = _profile_summary(toolchain, paths)
         training_profile = {
             "path": str(paths.merged_profile),
-            "sha256": sha256_file(paths.merged_profile),
-            "size_bytes": paths.merged_profile.stat().st_size,
+            **hash_and_size(paths.merged_profile, "merged profile"),
             "merged_raw_profiles": merged_raw_profiles,
             "summary": profile_summary,
         }
         if startup_exclude_scenarios:
             training_profile["startup_profiles"] = {
-                name: sha256_file(paths.startup_profiles / f"{name}.profdata")
+                name: read_sha256(paths.startup_profiles / f"{name}.profdata", "startup profile")
                 for name in startup_exclude_scenarios
             }
         recorder.stage(
@@ -513,8 +511,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         artifacts = {
             "control": {
                 "path": str(control),
-                "sha256": control_sha256,
-                "size_bytes": control.stat().st_size,
+                **control_record,
                 **control_identity,
             },
             "candidate": {
@@ -526,20 +523,16 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             },
             "warnings": 0,
             "linker": json.loads(
-                (paths.logs / "candidate-layout.json").read_text(encoding="utf-8")
+                read_text(paths.logs / "candidate-layout.json", "candidate layout")
             ),
         }
         supplement_evidence = profile_linked_benchmark_evidence(
             linked_benchmarks,
-            paths.profile_use_ir.read_text(
-                encoding="utf-8",
-                errors="replace",
-            ),
+            read_text(paths.profile_use_ir, "production profile-use IR", errors="replace"),
         )
         profile = {
             "path": str(paths.merged_profile),
-            "sha256": sha256_file(paths.merged_profile),
-            "size_bytes": paths.merged_profile.stat().st_size,
+            **hash_and_size(paths.merged_profile, "merged profile"),
             "merged_raw_profiles": merged_raw_profiles,
             "summary": _profile_summary(toolchain, paths),
             "supplements": supplement_evidence,

@@ -5303,13 +5303,24 @@ pub const Session = struct {
         return damaged;
     }
 
-    /// The log's newest line, where a paged load's pages end; null when the
-    /// line can't be read.
-    pub fn historyEnd(self: *Session, alloc: Allocator) !?LogCursor {
+    /// Where a paged load's pages end.
+    pub const HistoryEnd = union(enum) {
+        /// No line yet: a new session that no turn has written, which fx
+        /// holds in memory until its first turn.
+        empty,
+        /// The log's newest line.
+        at: LogCursor,
+        /// The newest line can't be read.
+        damaged,
+    };
+
+    /// The log's newest line, where a paged load's pages end.
+    pub fn historyEnd(self: *Session, alloc: Allocator) !HistoryEnd {
         var page = try self.source().readTo(alloc, .end, .backward, 1);
         defer page.deinit();
-        if (page.damaged or page.entries.len == 0) return null;
-        return .{ .offset = page.entries[0].offset, .seq = page.entries[0].seq };
+        if (page.damaged) return .damaged;
+        if (page.entries.len == 0) return .empty;
+        return .{ .at = .{ .offset = page.entries[0].offset, .seq = page.entries[0].seq } };
     }
 
     /// Whether the line at `cursor` is still there with its seq, as a cursor
@@ -5454,8 +5465,14 @@ pub const Session = struct {
         var from: sm.From = .start;
         // Set from line 1, the session's `session_created`, as `stateAt` reads it: a later one does not move it.
         var fork_seq: u64 = 0;
+        // Each page is read into its own arena, so a long log costs one page
+        // at a time and only the report lines stay in `arena`.
+        var page_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer page_arena.deinit();
         while (true) {
-            var page = try src.read(arena, from, replay_page_lines);
+            _ = page_arena.reset(.retain_capacity);
+            const pa = page_arena.allocator();
+            var page = try src.read(pa, from, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
@@ -5477,12 +5494,15 @@ pub const Session = struct {
                     } }),
                     .item => |piece| {
                         if (!std.mem.eql(u8, piece.type, child_report_type)) continue;
-                        const data = try src.pieceData(arena, piece);
-                        const taken = (try decodeChildReport(arena, data)) orelse {
+                        const data = try src.pieceData(pa, piece);
+                        const taken = (try decodeChildReport(pa, data)) orelse {
                             debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
                             continue;
                         };
-                        try lines.append(arena, .{ .taken = .{ .child = taken.child, .work_id = taken.work_id } });
+                        try lines.append(arena, .{ .taken = .{
+                            .child = try arena.dupe(u8, taken.child),
+                            .work_id = try arena.dupe(u8, taken.work_id),
+                        } });
                     },
                     else => {},
                 }
@@ -10891,6 +10911,57 @@ test "a turn someone other than the user opened keeps its author across a resume
     try testing.expectEqual(@as(usize, 2), restored.history.len);
     try testing.expectEqual(types.MessageAuthor.user, restored.history[0].assistant.user.author);
     try testing.expectEqual(types.MessageAuthor.child, restored.history[1].assistant.user.author);
+}
+
+test "the report lines keep only the reports in the caller's arena, not the log they read" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    var counted: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const s = try Session.create(counted.allocator(), &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const child = "01J00000000000000000000002";
+    try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("inspect") }, .assistant = @constCast("started a reviewer") } }, types.ConversationLanguage.default());
+    try s.appendChildLines(&.{
+        .{ .spawned = .{ .child = child, .work_id = "w1" } },
+    });
+    // A long session: about 2 MB of log, all of it read to find the reports.
+    var reply: [2048]u8 = @splat('x');
+    for (0..1000) |turn| {
+        // Every other turn takes a report, so the scan decodes 500 of them.
+        var opened: [256]u8 = undefined;
+        const user: types.UserTurn = if (turn % 2 == 0)
+            .{ .text = @constCast(try std.mem.print(&opened, agent_frame.report_header ++ "{{\"agent\":\"reviewer\",\"child_id\":\"{s}\",\"work_id\":\"r{d}\"}}\n", .{ child, turn })), .author = .child }
+        else
+            .{ .text = @constCast("go on") };
+        try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = &reply } }, types.ConversationLanguage.default());
+    }
+    try s.appendChildLines(&.{
+        .{ .finished = .{ .child = child, .work_id = "w1", .outcome = .ok } },
+    });
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var kept: testing_allocator.LiveBytes = .{ .child = arena.allocator() };
+    const live_before = counted.live;
+    counted.peak = live_before;
+    const lines = try s.reportLines(kept.allocator());
+    try testing.expectEqual(@as(usize, 502), lines.len);
+    try testing.expectEqualStrings("r0", lines[1].taken.work_id);
+    try testing.expectEqualStrings("w1", lines[501].finished.work_id);
+    // The caller's arena holds the lines and their strings, and nothing the
+    // scan read or decoded on the way.
+    var needed: usize = lines.len * @sizeOf(ReportLine);
+    for (lines) |line| needed += switch (line) {
+        .spawned => |spawned| spawned.child.len + spawned.work_id.len + if (spawned.data) |data| data.len else 0,
+        .finished => |finished| finished.child.len + finished.work_id.len + if (finished.data) |data| data.len else 0,
+        .taken => |taken| taken.child.len + taken.work_id.len,
+    };
+    try testing.expect(kept.live <= needed + 1024);
+    // The pages it read went back one at a time: a page here is about
+    // 1 MB, and the whole log it read is about 10 MB once parsed.
+    try testing.expect(counted.peak - live_before < 2 * 1024 * 1024);
 }
 
 test "a report taken into a turn is marked once, and the report lines read it back in log order" {
@@ -17100,7 +17171,11 @@ fn writePagedHistory(t: *TestHome, a: Allocator, seed: u64, count: usize) ![]u8 
 /// oldest first: what a client that pages to the top is handed. Stops at a
 /// damaged line and says so.
 fn pagedTurnLines(s: *Session, lines: *TurnLines) !bool {
-    const last = (try s.historyEnd(testing.allocator)) orelse return true;
+    const last = switch (try s.historyEnd(testing.allocator)) {
+        .at => |cursor| cursor,
+        .empty => return false,
+        .damaged => return true,
+    };
     var stop = last.offset + 1;
     var before: ?sm.Cursor = null;
     var pages: std.ArrayList(TurnLines) = .empty;
@@ -17176,6 +17251,35 @@ test "a history page start is a turn whose turn before it ended with its own pie
     try testing.expect(try s.historyPageStart(a, newest.at.cursor) == .start);
     try testing.expect(!try s.isHistoryPageStart(a, .{ .offset = 0, .seq = 1 }));
     try testing.expect(try s.isHistoryPageStart(a, newest.at.cursor));
+}
+
+test "the history's end is empty for a new session no turn has written, its newest line after a turn, and damaged when that line breaks" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    // fx holds a new session in memory until its first turn: nothing to
+    // page, and nothing damaged.
+    try testing.expect(try s.historyEnd(a) == .empty);
+    try s.commitTurn(assistantTurn("one", "a"), types.ConversationLanguage.default());
+    const end = (try s.historyEnd(a)).at;
+    try testing.expect(try s.hasHistoryLine(a, end));
+    // A newest line that no longer reads is damaged, not empty.
+    const io = io_mod.getIo();
+    const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{s.id()});
+    defer testing.allocator.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, path, testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(bytes);
+    var last = bytes.len - 2;
+    while (bytes[last] != '"') last -= 1;
+    bytes[last - 1] ^= 0x01;
+    try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+    try testing.expect(try s.historyEnd(a) == .damaged);
 }
 
 test "a turn start after a turn a closed window stopped begins no history page" {
