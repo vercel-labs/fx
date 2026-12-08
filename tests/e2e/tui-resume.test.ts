@@ -13094,6 +13094,10 @@ test.skipIf(!tmuxAvailable())(
         expect(filteredPicker).not.toContain(sessionId);
       }
       await active.sendKeys("Enter");
+      // The session works in workspace B, so the picker asks first, and n
+      // opens it here (D112).
+      await active.waitForText("Restart fx there?", TIMEOUT);
+      await active.sendLiteralText("n");
       const resumed = await waitForScrollback(active, workspaceBMarker);
       expect(resumed).toContain("* session resumed: Save the workspace B transcript.");
       expect(resumed).toContain(workspaceBMarker);

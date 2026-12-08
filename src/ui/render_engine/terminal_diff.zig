@@ -41,6 +41,12 @@ pub const FrameSink = struct {
     /// never in place of them (`transcript/io.zig` OwedBytes). False when the
     /// sink cannot keep it; null for a sink that never does.
     owe_bytes: ?*const fn (ctx: *anyopaque, bytes: []const u8) bool = null,
+    /// Owes the exact unsent tail of a frame whose first bytes a non-blocking
+    /// terminal already accepted before returning `error.WouldBlock`. The sink
+    /// writes these bytes next, in order, before any control byte or later
+    /// frame (`transcript/io.zig` OwedBytes.oweFrameTail). Null for sinks that
+    /// fall back to `recoverPartialFrame`.
+    owe_frame_bytes: ?*const fn (ctx: *anyopaque, alloc: Allocator, bytes: []const u8) bool = null,
 };
 
 pub const FrameTerminalTransition = union(enum) {
@@ -595,12 +601,64 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     );
 
     const sink_result = input.sink.write_frame(input.sink.ctx, input.metrics, wire_frame_bytes);
+    const frame_owed_tail = switch (sink_result) {
+        .complete => false,
+        .partial => |partial| owed_tail: {
+            if (partial.err == error.WouldBlock) {
+                if (input.sink.owe_frame_bytes) |owe_frame| {
+                    const sink_accepted = try acceptedBytesForSinkResult(wire_frame_bytes, sink_result);
+                    if (sink_accepted == 0) {
+                        debug_trace.logf(
+                            "frame_commit",
+                            "wire_frame bytes={d} accepted_bytes=0 applied_scroll_rows=0 cleanup={s} err=WouldBlock",
+                            .{ wire_frame_bytes.len, @tagName(CleanupState.none) },
+                        );
+                        return retry_result(
+                            .terminal_partial_write,
+                            input.surface.plan,
+                            input.scroll_plan.commitWithExpectedRows(0, movement.scroll_rows.expected_scroll_rows),
+                            input.repaint_window,
+                            .partial_write,
+                            changed_cells,
+                            full_repaint,
+                            0,
+                            .{},
+                            false,
+                            null,
+                        );
+                    }
+                    if (sink_accepted == wire_frame_bytes.len) break :owed_tail false;
+                    if (owe_frame(input.sink.ctx, alloc, wire_frame_bytes[sink_accepted..])) {
+                        debug_trace.logf(
+                            "frame_commit",
+                            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err=WouldBlock owed_bytes={d}",
+                            .{
+                                wire_frame_bytes.len,
+                                sink_accepted,
+                                complete_scroll_attribution.totalScrollRows(),
+                                @tagName(CleanupState.none),
+                                wire_frame_bytes.len - sink_accepted,
+                            },
+                        );
+                        break :owed_tail true;
+                    }
+                    debug_trace.logf(
+                        "frame_commit",
+                        "owed frame tail refused bytes={d} accepted_bytes={d}: falling back to cut recovery",
+                        .{ wire_frame_bytes.len, sink_accepted },
+                    );
+                }
+            }
+            break :owed_tail false;
+        },
+    };
+    const effective_sink_result: FrameSinkWriteResult = if (frame_owed_tail) .complete else sink_result;
     var cleanup_buf: CutCleanupBuffer = undefined;
-    const cut_write: CutWrite = switch (sink_result) {
+    const cut_write: CutWrite = switch (effective_sink_result) {
         .complete => undefined,
         .partial => |partial| cutWrite(&cleanup_buf, wire_frame_bytes, partial.accepted_bytes, partial.err, input.synchronized_update, input.previous.autowrap),
     };
-    const terminal_result: FrameSinkWriteResult = switch (sink_result) {
+    const terminal_result: FrameSinkWriteResult = switch (effective_sink_result) {
         .complete => .complete,
         .partial => |partial| .{ .partial = .{
             .accepted_bytes = cut_write.frame_taken,
@@ -627,7 +685,7 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         accepted_write.applied_scroll_rows,
         movement.scroll_rows.expected_scroll_rows,
     );
-    switch (sink_result) {
+    switch (effective_sink_result) {
         .complete => {},
         .partial => |partial| {
             debug_trace.logf(
@@ -707,14 +765,20 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     input.previous.* = fed_shadow;
     fed_shadow_initialized = false;
 
-    debug_trace.logf(
-        "frame_commit",
-        "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
-        .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none) },
-    );
+    if (!frame_owed_tail) {
+        debug_trace.logf(
+            "frame_commit",
+            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
+            .{ wire_frame_bytes.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.none) },
+        );
+    }
 
+    const reported_bytes = if (frame_owed_tail) switch (sink_result) {
+        .partial => |partial| partial.accepted_bytes,
+        .complete => accepted_write.accepted_bytes,
+    } else accepted_write.accepted_bytes;
     return committed_result(
-        accepted_write.accepted_bytes,
+        reported_bytes,
         changed_cells,
         full_repaint,
         scroll_commit,

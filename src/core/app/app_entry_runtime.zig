@@ -20,6 +20,7 @@ const provider_set = @import("../gateway/provider_set.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const crash_panic = @import("crash_panic.zig");
 const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
@@ -399,14 +400,25 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
-    // A quit the user chose removes the terminal's resume record. An upgrade
-    // relaunch keeps it, since the process and its pid continue. A hang-up or a
-    // signal never reaches this line.
+    var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
+        null
+    else if (comptime @hasDecl(App, "takeSessionFolderRelaunch"))
+        app.takeSessionFolderRelaunch()
+    else
+        null;
+    defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
+    // A quit the user chose removes the terminal's resume record. A relaunch
+    // keeps it, since the process and its pid continue. A hang-up or a signal
+    // never reaches this line.
     if (!cooperative and relaunch_request == null) {
         debug_trace.logf("shutdown", "stage_begin name=exit_records_clear", .{});
-        if (comptime @hasDecl(App, "clearProgramResume")) app.clearProgramResume();
-        // The same quit leaves no monitors to restart. An upgrade relaunch and a
-        // crash keep the record, so the resumed session can tell the agent.
+        if (comptime @hasDecl(App, "clearProgramResume")) {
+            if (folder_relaunch == null) app.clearProgramResume();
+        }
+        // The same quit leaves no monitors to restart, and so does a restart
+        // into another session's folder, which leaves this session as a quit
+        // does. An upgrade relaunch and a crash keep the record, so the
+        // resumed session can tell the agent.
         if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
     }
     app_needs_deinit = false;
@@ -461,6 +473,16 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
                 "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `" ++ doctor_areas.Area.command(.sessions) ++ "`.\n",
             );
         }
+        return .{ .exit = 1 };
+    }
+    if (folder_relaunch) |*relaunch| {
+        // The restart opens another session, so the resume command for this
+        // one is not shown; it is saved, and the picker lists it.
+        if (handoff_value) |value| {
+            var handoff = value;
+            handoff.deinit(alloc);
+        }
+        relaunchInSessionFolder(App, alloc, deps, relaunch);
         return .{ .exit = 1 };
     }
     if (handoff_value) |value| {
@@ -542,6 +564,49 @@ fn replaceProcessDefault(
 ) std.process.ReplaceError {
     markFdsCloseOnExec();
     return std.process.replace(zio, options);
+}
+
+/// Starts fx again as `fx <launch flags> --resume <id>` in the session's
+/// folder, which the picker's folder question chose (D112). The launch then
+/// reads that folder's settings, instructions, skills, hooks, and MCP
+/// servers, as any launch there does, but keeps this launch's flags and the
+/// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
+/// the start failed, after it says how to resume by hand.
+fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    const zio = io_mod.getIo();
+    var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const exe_len = std.process.executablePath(zio, &exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    // `std.process.replace` keeps the process folder on Linux whatever its
+    // `cwd` says, so the folder changes here.
+    std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    defer alloc.free(argv);
+    var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
+        relaunchEnvironWithResumeToken(App, alloc)
+    else
+        null;
+    defer if (relaunch_environ) |*environ| environ.deinit();
+    const err = deps.replace_process(deps.replace_ctx, zio, .{
+        .argv = argv,
+        .environ_map = if (relaunch_environ) |*environ| environ else null,
+    });
+    writeFolderRelaunchFailure(deps, err, relaunch);
+}
+
+fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    debug_trace.logf("session", "event=folder_relaunch_failed err={s}", .{@errorName(err)});
+    var buffer: [std.Io.Dir.max_path_bytes + 512]u8 = undefined;
+    var words: [128]u8 = undefined;
+    const message = std.mem.print(
+        &buffer,
+        "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n",
+        .{
+            text_utils.terminalSafe(relaunch.folder()),
+            types.plainErrorText(@errorName(err), &words),
+            relaunch.sessionId(),
+        },
+    ) catch "fx: couldn't start again in the session's folder; run `fx --resume` there.\n";
+    writeStderr(deps, message);
 }
 
 fn writeUpgradeRelaunchFailure(

@@ -93,6 +93,7 @@ const TitleGenerationLoad = session_persistence.TitleGenerationLoad;
 const JsHostSessionStore = session_persistence.JsHostSessionStore;
 const PendingCancelledCommand = session_persistence.PendingCancelledCommand;
 pub const Persistence = session_persistence.Persistence;
+pub const FolderRelaunch = session_persistence.FolderRelaunch;
 
 /// Starts an agent's `storage`, with fx-term.wasm's host snapshot store.
 /// Only the terminal app gives the host's store: a `JsHostSessionStore`
@@ -2144,6 +2145,69 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
         }
 
+        pub const FolderAnswer = enum { restart, here, back };
+
+        /// Whether the picker asks where the session it opens works.
+        pub fn sessionPickerAsks(agent: *AppAgent) bool {
+            return agent.session_persistence.session_picker_open.question != null;
+        }
+
+        /// The person's answer to the picker's folder question (D112):
+        /// restart fx in the session's folder, open the session here, or go
+        /// back to the list. The restart is refused while it would stop
+        /// other work here (I5), and the question then says what to do.
+        pub fn answerFolderQuestion(app: *App, agent: *AppAgent, answer: FolderAnswer) void {
+            const open = &agent.session_persistence.session_picker_open;
+            const question = open.asking() orelse return;
+            defer requestPickerFrame(app);
+            switch (answer) {
+                .back => open.dropQuestion("escape"),
+                .here => {
+                    const v2_store = agent.session_persistence.v2_store orelse return open.dropQuestion("no_store");
+                    open.answerHere(v2_store) catch |err| {
+                        debug_trace.logf("session", "event=picker_open_failed stage=start err={s}", .{@errorName(err)});
+                        const picker = &agent.session_persistence.session_picker;
+                        if (picker.active) picker.selection_failure = session_catalog.classifyResumeFailure(err);
+                    };
+                },
+                .restart => {
+                    if (folderRestartStopsWork(app)) {
+                        debug_trace.logf("session", "event=picker_folder_restart_refused session={s}", .{question.request.session_id});
+                        question.refused = true;
+                        return;
+                    }
+                    var relaunch = session_persistence.FolderRelaunch.init(question.folder, question.request.session_id) catch |err| {
+                        debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
+                        question.refused = true;
+                        return;
+                    };
+                    const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
+                    const mode = app_permission_runtime.Runtime(App).modeOf(app, agent);
+                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, mode) catch |err| {
+                        debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
+                        question.refused = true;
+                        return;
+                    };
+                    debug_trace.logf("session", "event=picker_folder_restart session={s}", .{question.request.session_id});
+                    if (comptime @hasField(App, "session_folder_relaunch")) {
+                        if (app.session_folder_relaunch) |*old| old.deinit(app.alloc);
+                        app.session_folder_relaunch = relaunch;
+                    } else relaunch.deinit(app.alloc);
+                    open.dropQuestion("restart");
+                    if (comptime @hasField(App, "should_exit")) app.should_exit = true;
+                },
+            }
+        }
+
+        fn folderRestartStopsWork(app: *App) bool {
+            const instances: usize = if (comptime @hasField(App, "child_agents"))
+                @import("app_agents_runtime.zig").Runtime(App).openInstanceCount(app)
+            else
+                1;
+            const turn_running = if (comptime @hasDecl(App, "anyTurnRunning")) app.anyTurnRunning() else false;
+            return session_persistence.FolderRelaunch.stopsWork(instances, turn_running);
+        }
+
         /// One loop turn of the picker's open: takes a finished worker
         /// stage, or replays a slice of the session's newest cycle, and
         /// installs the session once its transcript is finalized
@@ -2155,12 +2219,17 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             const task = open.completed() orelse return;
-            switch (session_persistence.SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure)) {
+            switch (session_persistence.SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure, task.other_folder != null)) {
                 .drop => {
                     debug_trace.logf("session", "event=picker_open_dropped reason=cancelled stage={s} session={s}", .{ @tagName(task.stage), task.request.session_id });
                     finishPickerOpen(app, agent);
                 },
                 .fail => failPickerOpen(app, agent, task, task.failure.?),
+                .ask => {
+                    debug_trace.logf("session", "event=picker_folder_question session={s}", .{task.request.session_id});
+                    open.ask() catch |err| return failPickerOpen(app, agent, task, err);
+                    requestPickerFrame(app);
+                },
                 .replay => {
                     if (comptime !@hasDecl(App, "beginResumeProjection")) {
                         // A host without a detached transcript replays into
@@ -3324,6 +3393,7 @@ pub fn Runtime(comptime App: type) type {
                 .current_workspace => .all_workspaces,
                 .all_workspaces => .current_workspace,
             };
+            agent.session_persistence.session_picker_open.dropQuestion("scope_changed");
             try openSessionPickerWithScope(app, agent, next);
             return true;
         }
@@ -3547,6 +3617,8 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn moveSessionPicker(app: *App, agent: *AppAgent, delta: i32, visible_items: u16) bool {
             const moved = agent.session_persistence.session_picker.moveVisibleItems(delta, visible_items);
+            // The question is about the row it asked on; moving off it goes back.
+            if (moved) agent.session_persistence.session_picker_open.dropQuestion("selection_moved");
             maybePrefetchMoreSessions(app, agent);
             return moved;
         }

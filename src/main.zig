@@ -730,6 +730,16 @@ const App = struct {
     approval_screen: ApprovalScreenState = .{},
 
     should_exit: bool = false,
+    /// The restart the picker's folder question asked for, which the exit runs.
+    session_folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
+    /// This launch's flags as argv words, for the restart in a session's
+    /// folder (`LaunchModifiers.relaunch_args`, D112). Owned.
+    launch_args: [][]u8 = &.{},
+    /// The permission mode this launch named (`--permission-mode` and its
+    /// shortcuts), which wins over a profile's own mode, as `--model` wins
+    /// over a profile's model. The folder restart names the mode in use, so
+    /// a mode the person narrowed stays narrowed (D112).
+    launch_permission_override: ?PermissionMode = null,
     input_runtime: InputRuntime = .{},
     terminal_input_runtime: TerminalInputRuntime = .{},
     /// The clipboard image read for /paste and Ctrl+V, off the input loop.
@@ -908,6 +918,9 @@ const App = struct {
             launch.requested_resume = null;
         }
         errdefer if (app.requested_resume) |*target| target.deinit(alloc);
+        // A copy: a failed init runs again on the same launch.
+        app.launch_args = try cli_surface.dupeArgs(alloc, launch.modifiers.relaunch_args);
+        errdefer cli_surface.freeArgs(alloc, app.launch_args);
         // The `fx "<prompt>"` prompt is the first instance's.
         app.main_agent.submission.launch_prompt = launch.initial_prompt;
         launch.initial_prompt = null;
@@ -954,6 +967,7 @@ const App = struct {
             },
         );
         errdefer app.deinit();
+        app.launch_permission_override = launch.modifiers.permission_override;
         if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(&app);
         // The first instance is launched; startup opens the rest once the
         // app has its final address.
@@ -1354,6 +1368,12 @@ const App = struct {
         return UpgradeAppRuntime.takeRelaunchForExit(self);
     }
 
+    pub fn takeSessionFolderRelaunch(self: *App) ?app_session_runtime.FolderRelaunch {
+        const relaunch = self.session_folder_relaunch;
+        self.session_folder_relaunch = null;
+        return relaunch;
+    }
+
     /// Native interactive exit. Runs only the work whose effects outlive the
     /// process: restoring the terminal, persisting the session, finishing
     /// durable credential saves, and terminating child processes. Memory and
@@ -1582,6 +1602,10 @@ const App = struct {
             target.deinit(self.alloc);
             self.requested_resume = null;
         }
+        if (self.session_folder_relaunch) |*relaunch| relaunch.deinit(self.alloc);
+        self.session_folder_relaunch = null;
+        cli_surface.freeArgs(self.alloc, self.launch_args);
+        self.launch_args = &.{};
         main_agent.session.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
         app_permission_runtime.Runtime(App).deinitSessionGrants(self, main_agent);
