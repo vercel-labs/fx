@@ -37,6 +37,12 @@
 #   today-grok-clears       a Grok refresh that failed for any reason, a 503
 #                           from user info after a rotation too, deleted the
 #                           saved login                                       ClearOnlyWithCause
+#   today-lifetime-after-take  a Grok refresh took the rotated token before
+#                           it checked the lifetime, and its parser refused a
+#                           lifetime of zero or less, so the kept login held
+#                           the refresh token xAI had spent              RotatedTokenKept
+#   today-failed-save-spent a Grok refresh whose replacement's save failed kept
+#                           the spent refresh token, not the rotated one RotatedTokenKept
 #   mutation-keep-login     a Codex refresh that fails keeps the saved login  BadReplySignsOut
 #   mutation-old-token      a refresh that rotated the token saves the old one RotatedTokenSaved
 #   mutation-drop-rotated   a kept Grok login leaves out the rotated refresh
@@ -94,6 +100,8 @@ SubscriptionRefresh refresh-today-late-clear NoDoubleFree
 SubscriptionRefresh refresh-today-checked-deadline NoAbort
 SubscriptionRefresh refresh-today-plain-skew NoAbort
 SubscriptionRefresh refresh-today-grok-clears ClearOnlyWithCause
+SubscriptionRefresh refresh-today-lifetime-after-take RotatedTokenKept
+SubscriptionRefresh refresh-today-failed-save-spent RotatedTokenKept
 SubscriptionRefresh refresh-mutation-keep-login BadReplySignsOut
 SubscriptionRefresh refresh-mutation-old-token RotatedTokenSaved
 SubscriptionRefresh refresh-mutation-drop-rotated RotatedTokenKept

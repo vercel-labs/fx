@@ -7,11 +7,13 @@
 // expiries at the edges of i64 and of the one-minute margin. The ask runs
 // start from an expired login, and the fake issuer answers the refresh with
 // every reply the model knows: a rotated refresh token or none, a usable,
-// missing, or overflowing lifetime, the same account or another, and a save
-// that works or fails because the auth file was made read-only. For Grok the
-// fake user-info endpoint also answers 503, with a rotation or without and
-// with a save that works or fails. Two more ask runs start from the smallest
-// i64.
+// missing, overflowing, zero, or negative lifetime, the same account or
+// another, and a save that works or fails because the auth file was made
+// read-only. For Grok the fake user-info endpoint also answers 503, with a
+// rotation or without and with a save that works or fails. Two more ask runs
+// start from the smallest i64. A save that fails once and then works is the
+// model's too, but a run cannot make one: the unit tests in
+// src/core/auth/grok_oauth.zig cover it.
 //
 // Each MCP run is one `fx mcp show fixture --json` on a fresh profile whose
 // saved MCP login has a chosen expires_at_ms and skew_ms, both at the edges of
@@ -28,8 +30,10 @@
 // login. TLC replays the runs through the model's own actions. --self-check
 // also replays them through the model of fx before the subscription fix
 // (ClearAtTake and Saturating FALSE, SendAdd "plain"), the model of fx before
-// the MCP fix (SendAdd "plain"), and the model of fx before Grok asked
-// src/core/auth/plan.zig (GrokPlan FALSE), which must each reject them.
+// the MCP fix (SendAdd "plain"), the model of fx before Grok asked
+// src/core/auth/plan.zig (GrokPlan FALSE), and the model of fx before Grok
+// checked the lifetime first (LifetimeFirst and KeepRotatedOnFailedSave
+// FALSE), which must each reject them.
 //
 // fx runs only through `env -i` with every variable written out: a temporary
 // HOME and FX_HOME, FX_DISABLE_KEYCHAIN=1, FX_SOUND=0, the fake endpoints, and
@@ -50,7 +54,7 @@ import { binary, targetHelpers, targetModule } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
 
 type Provider = "codex" | "grok";
-type Lifetime = "ok" | "missing" | "overflow";
+type Lifetime = "ok" | "missing" | "overflow" | "nonpositive";
 type ReplySpec = {
   rotated: boolean;
   lifetime: Lifetime;
@@ -63,7 +67,8 @@ type Outcome =
   | "expired" | "live" | "due" | "sent" | "answered" | "signed_out" | "temporary"
   | "account_changed" | "save_failed" | "abort" | "crash" | "unknown";
 type FileState = "saved" | "rotated" | "deleted" | "unknown";
-type SubscriptionCase = { id: string; cmd: "status" | "ask"; provider: Provider; expiry: Expiry; reply: ModelReply };
+// expiresIn is the lifetime a "nonpositive" reply sends: "0" or "-1".
+type SubscriptionCase = { id: string; cmd: "status" | "ask"; provider: Provider; expiry: Expiry; reply: ModelReply; expiresIn?: string };
 type McpCase = { id: string; cmd: "send"; provider: "mcp"; expiry: Expiry; skew: Skew; reply: ModelReply };
 type Case = SubscriptionCase | McpCase;
 type Observation = Case & {
@@ -141,16 +146,25 @@ function cases(): Case[] {
       replies.push({ rotated, lifetime: "ok", account: "same", save: "fail", userinfo: "ok" });
       replies.push({ rotated, lifetime: "missing", account: "same", save: "ok", userinfo: "ok" });
       replies.push({ rotated, lifetime: "overflow", account: "same", save: "ok", userinfo: "ok" });
+      replies.push({ rotated, lifetime: "nonpositive", account: "same", save: "ok", userinfo: "ok" });
       replies.push({ rotated, lifetime: "ok", account: "changed", save: "ok", userinfo: "ok" });
       if (provider === "grok") {
         replies.push({ rotated, lifetime: "ok", account: "same", save: "ok", userinfo: "temporary" });
         replies.push({ rotated, lifetime: "ok", account: "same", save: "fail", userinfo: "temporary" });
+        replies.push({ rotated, lifetime: "missing", account: "same", save: "fail", userinfo: "ok" });
+        replies.push({ rotated, lifetime: "nonpositive", account: "same", save: "fail", userinfo: "ok" });
       }
     }
     for (const reply of replies) {
       const userinfo = reply.userinfo === "temporary" ? "-userinfo-503" : "";
       const id = `ask-${provider}-${reply.rotated ? "rotated" : "kept"}-${reply.lifetime}-${reply.account}-save-${reply.save}${userinfo}`;
-      out.push({ id, cmd: "ask", provider, expiry: byName("hour-ago"), reply });
+      if (reply.lifetime !== "nonpositive") {
+        out.push({ id, cmd: "ask", provider, expiry: byName("hour-ago"), reply });
+        continue;
+      }
+      for (const [name, expiresIn] of [["zero", "0"], ["negative", "-1"]]) {
+        out.push({ id: `${id}-${name}`, cmd: "ask", provider, expiry: byName("hour-ago"), reply, expiresIn });
+      }
     }
     out.push({
       id: `ask-${provider}-i64-min-rotated-ok`, cmd: "ask", provider, expiry: byName("i64-min"),
@@ -174,6 +188,7 @@ function tokenReply(c: SubscriptionCase): string {
   if (reply.rotated) body += `,"refresh_token":"${c.provider}-refresh-next"`;
   if (reply.lifetime === "ok") body += `,"expires_in":3600`;
   if (reply.lifetime === "overflow") body += `,"expires_in":9223372036854775807`;
+  if (reply.lifetime === "nonpositive") body += `,"expires_in":${c.expiresIn}`;
   return body + "}";
 }
 
@@ -610,20 +625,24 @@ function observedModule(observations: Observation[]): string {
 }
 
 // The model the runs are replayed through: the design, or fx as it was.
-type Model = "design" | "before-pr" | "before-mcp-fix" | "before-plan";
-const MODELS: Record<Model, { fixed: "TRUE" | "FALSE"; sendAdd: string; grokPlan: "TRUE" | "FALSE" }> = {
-  design: { fixed: "TRUE", sendAdd: "saturate", grokPlan: "TRUE" },
-  "before-pr": { fixed: "FALSE", sendAdd: "plain", grokPlan: "TRUE" },
+type Model = "design" | "before-pr" | "before-mcp-fix" | "before-plan" | "before-lifetime-first";
+type Flag = "TRUE" | "FALSE";
+const MODELS: Record<Model, { fixed: Flag; sendAdd: string; grokPlan: Flag; lifetimeFirst: Flag }> = {
+  design: { fixed: "TRUE", sendAdd: "saturate", grokPlan: "TRUE", lifetimeFirst: "TRUE" },
+  "before-pr": { fixed: "FALSE", sendAdd: "plain", grokPlan: "TRUE", lifetimeFirst: "TRUE" },
   // fx before the MCP fix: the subscription logins were fixed.
-  "before-mcp-fix": { fixed: "TRUE", sendAdd: "plain", grokPlan: "TRUE" },
+  "before-mcp-fix": { fixed: "TRUE", sendAdd: "plain", grokPlan: "TRUE", lifetimeFirst: "TRUE" },
   // fx before a Grok refresh asked src/core/auth/plan.zig whether to keep the login.
-  "before-plan": { fixed: "TRUE", sendAdd: "saturate", grokPlan: "FALSE" },
+  "before-plan": { fixed: "TRUE", sendAdd: "saturate", grokPlan: "FALSE", lifetimeFirst: "TRUE" },
+  // fx before a Grok refresh checked the lifetime before it took the rotated
+  // token, and before a failed save kept the rotated token.
+  "before-lifetime-first": { fixed: "TRUE", sendAdd: "saturate", grokPlan: "TRUE", lifetimeFirst: "FALSE" },
 };
 
 async function runTrace(observations: Observation[], model: Model, parent: string): Promise<{ verdict: Verdict; dir: string }> {
   const dir = mkdtempSync(join(parent, `trace-${model}-`));
   writeFileSync(join(dir, "SubscriptionRefreshObserved.tla"), observedModule(observations));
-  const { fixed, sendAdd, grokPlan } = MODELS[model];
+  const { fixed, sendAdd, grokPlan, lifetimeFirst } = MODELS[model];
   writeFileSync(join(dir, "trace.cfg"), [
     "SPECIFICATION TraceSpec",
     "CONSTANTS",
@@ -639,6 +658,8 @@ async function runTrace(observations: Observation[], model: Model, parent: strin
     "    SaveRotated = TRUE",
     `    GrokPlan = ${grokPlan}`,
     "    KeepRotated = TRUE",
+    `    LifetimeFirst = ${lifetimeFirst}`,
+    `    KeepRotatedOnFailedSave = ${lifetimeFirst}`,
     `    SendAdd = "${sendAdd}"`,
     "INVARIANT NotAllMatched",
     "CHECK_DEADLOCK FALSE",
@@ -714,6 +735,7 @@ async function main(): Promise<number> {
       ["before-pr", "fx before the subscription fix"],
       ["before-mcp-fix", "fx before the MCP fix"],
       ["before-plan", "fx before Grok asked plan.zig"],
+      ["before-lifetime-first", "fx before Grok checked the lifetime before the take"],
     ] as const;
     for (const [model, name] of older) {
       const old = await runTrace(observations, model, out);
