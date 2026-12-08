@@ -1410,23 +1410,28 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
     def tmux_dir_with_a_folder_that_goes(self, after_its_check: bool) -> tuple[pathlib.Path, pathlib.Path, contextlib.AbstractContextManager]:
         """A tmux folder with one server, and a tmux-gone folder that is
-        removed when its is_dir() is asked: before the answer, or after it,
-        so it is gone at its own listing. Returns the folder, the server's
-        socket, and the patch that removes tmux-gone."""
+        removed when it is first checked, by is_dir() or lstat(): before the
+        answer, or after it, so it is gone at its own listing. Returns the
+        folder, the server's socket, and the patch that removes tmux-gone."""
         tmux_dir, default = self.tmux_dir_with_a_server()
         gone = tmux_dir / "tmux-gone"
         gone.mkdir(mode=0o700)
-        real_is_dir = pathlib.Path.is_dir
 
-        def is_dir(path, *args, **kwargs):
-            if path == gone and not after_its_check:
-                shutil.rmtree(gone, ignore_errors=True)
-            found = real_is_dir(path, *args, **kwargs)
-            if path == gone and after_its_check:
-                shutil.rmtree(gone, ignore_errors=True)
-            return found
+        def removing(real):
+            def check(path, *args, **kwargs):
+                if path == gone and not after_its_check:
+                    shutil.rmtree(gone, ignore_errors=True)
+                found = real(path, *args, **kwargs)
+                if path == gone and after_its_check:
+                    shutil.rmtree(gone, ignore_errors=True)
+                return found
 
-        return tmux_dir, default, mock.patch.object(pathlib.Path, "is_dir", is_dir)
+            return check
+
+        patches = contextlib.ExitStack()
+        for method in ("is_dir", "lstat"):
+            patches.enter_context(mock.patch.object(pathlib.Path, method, removing(getattr(pathlib.Path, method))))
+        return tmux_dir, default, patches
 
     def test_a_tmux_folder_that_is_gone_after_the_listing_is_skipped(self) -> None:
         from scripts.pgso import corpus
@@ -1478,6 +1483,81 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
         if mode_holds(lambda: os.stat(locked / "folder")):
             with self.subTest(case="a target in a real mode 000 folder"):
                 self.assertEqual([default], corpus._tmux_sockets(tmux_dir))
+
+    @staticmethod
+    def unsearchable_entry(target: pathlib.Path):
+        """What Python 3.14 shows for `target` in a folder that can be read
+        but not searched: lstat() raises PermissionError, and is_symlink(),
+        is_dir() and is_socket() say False."""
+        real_lstat = pathlib.Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == target:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        def false(real):
+            return lambda path, *args, **kwargs: False if path == target else real(path, *args, **kwargs)
+
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(pathlib.Path, "lstat", lstat))
+        for method in ("is_symlink", "is_dir", "is_socket"):
+            patches.enter_context(mock.patch.object(pathlib.Path, method, false(getattr(pathlib.Path, method))))
+        return patches
+
+    def test_a_tmux_folder_that_cannot_be_searched_is_named(self) -> None:
+        # The deep review of #4958: with tmux_dir or tmux-<uid> at mode 0400,
+        # the names were listed, and on Python 3.14 every Path predicate said
+        # False, so no server was found and no error was given.
+        from scripts.pgso import corpus
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        tmux_dir, default = self.tmux_dir_with_a_server()
+        servers = default.parent
+        outer = f"could not read tmux directory: {tmux_dir}: {servers}: Permission denied"
+        inner = f"could not read tmux directory: {tmux_dir}: {default}: Permission denied"
+        for folder, target, message in ((tmux_dir, servers, outer), (servers, default, inner)):
+            with self.subTest(folder=folder.name, case="3.14"):
+                with self.unsearchable_entry(target), self.assertRaises(PgsoError) as raised:
+                    corpus._tmux_sockets(tmux_dir)
+                self.assertEqual(message, str(raised.exception))
+            folder.chmod(0o400)
+            try:
+                if mode_holds(lambda: os.lstat(target)):
+                    with self.subTest(folder=folder.name, case="a real mode 0400 folder"):
+                        with self.assertRaises(PgsoError) as raised:
+                            corpus._tmux_sockets(tmux_dir)
+                        self.assertEqual(message, str(raised.exception))
+            finally:
+                folder.chmod(0o700)
+        self.assertEqual([default], corpus._tmux_sockets(tmux_dir))
+
+    def test_a_tmux_folder_that_cannot_be_removed_after_a_read_error_is_noted(self) -> None:
+        # The first error stays the one raised, and the folder that rmtree
+        # left is noted on it, not dropped.
+        from scripts.pgso import corpus
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        tmux_dir, default = self.tmux_dir_with_a_server()
+        message = f"could not read tmux directory: {tmux_dir}: {default}: Permission denied"
+        left = [f"the tmux directory {tmux_dir} could not be removed"]
+        refused = mock.patch.object(corpus.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied", str(tmux_dir)))
+        with self.subTest(case="3.14"):
+            with self.unsearchable_entry(default), refused, self.assertRaises(PgsoError) as raised:
+                corpus._cleanup_tmux({}, tmux_dir)
+            self.assertEqual(message, str(raised.exception))
+            self.assertEqual(left, raised.exception.__notes__)
+        default.parent.chmod(0o400)
+        try:
+            if mode_holds(lambda: os.lstat(default)):
+                with self.subTest(case="a real mode 0400 tmux-<uid>"):
+                    with self.assertRaises(PgsoError) as raised:
+                        corpus._cleanup_tmux({}, tmux_dir)
+                    self.assertEqual(message, str(raised.exception))
+                    self.assertEqual(left, raised.exception.__notes__)
+                    self.assertTrue(tmux_dir.exists())
+        finally:
+            default.parent.chmod(0o700)
 
     def test_a_tmux_folder_that_cannot_be_listed_is_named(self) -> None:
         # The deep review of #4954: Path.glob gave nothing for a tmux folder

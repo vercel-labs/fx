@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -588,20 +589,30 @@ def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
     """The tmux sockets under `tmux_dir`, one for each server started there. A
     link, to a folder or to a socket, could lead to a server outside it, so
     only a real socket in a real folder counts, as in
-    tests/e2e/ci-run-files.sh reset_tmux. A link is skipped before anything
-    follows it, so a link to a target that cannot be read is skipped too. A
-    folder that cannot be listed is an error that names it: Path.glob would
-    give nothing for it, and a server there would outlive the run. A folder
-    that is not there, or is gone before it is listed, has no servers."""
+    tests/e2e/ci-run-files.sh reset_tmux. Each entry is checked by itself
+    (`_entry_is`), so a link is skipped and a link to a target that cannot
+    be read is skipped too. A folder that cannot be listed or searched is an
+    error that names it: a server there would outlive the run. A folder that
+    is not there, or is gone before it is listed, has no servers."""
     sockets: list[pathlib.Path] = []
     try:
         for folder in _entries(tmux_dir):
-            if not folder.name.startswith("tmux-") or folder.is_symlink() or not folder.is_dir():
-                continue
-            sockets += [path for path in _entries(folder) if not path.is_symlink() and path.is_socket()]
+            if folder.name.startswith("tmux-") and _entry_is(folder, stat.S_ISDIR):
+                sockets += [path for path in _entries(folder) if _entry_is(path, stat.S_ISSOCK)]
     except OSError as error:
         raise PgsoError(f"could not read tmux directory: {path_error(tmux_dir, error)}") from error
     return sorted(sockets)
+
+
+def _entry_is(path: pathlib.Path, kind: Callable[[int], bool]) -> bool:
+    """Whether `path` itself, never what a link leads to, is of `kind`, such
+    as stat.S_ISDIR. An entry removed since it was listed is not. Any other
+    error is raised: Path.is_dir(), is_socket() and is_symlink() say False
+    on Python 3.14 for an entry in a folder without search permission."""
+    try:
+        return kind(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
 
 
 def _entries(folder: pathlib.Path) -> list[pathlib.Path]:
@@ -663,7 +674,11 @@ def _cleanup_tmux(
 
     if cleanup_failure is not None:
         message, error = cleanup_failure
-        raise PgsoError(message) from error
+        raised = PgsoError(message)
+        if removal_failure is not None:
+            # The first error stays the one raised; the folder left is noted.
+            raised.add_note(f"the tmux directory {display(str(tmux_dir))} could not be removed")
+        raise raised from error
     if removal_failure is not None:
         raise PgsoError(
             f"could not remove tmux directory: {tmux_dir}"
