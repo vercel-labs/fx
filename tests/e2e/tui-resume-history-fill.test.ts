@@ -175,6 +175,18 @@ describe("the harness reads tmux only while fx owes the terminal nothing", () =>
     expect(paintedRead(pane, cutTurnEnd, cutTurnEnd, turnEnded)).toBe(false);
   });
 
+  test("a cut whose cleanup is owed and drains while tmux answers does not count", () => {
+    // A cut that falls back to an owed cleanup (no frame tail) traces
+    // `cleanup=owed`, not `frame owed bytes=`; fx's tty writer still traces
+    // the cleanup it owes, and then the drain.
+    const after = drained +
+      "2 [frame_commit] wire_frame bytes=3712 accepted_bytes=1024 applied_scroll_rows=1 cleanup=owed err=WouldBlock\n" +
+      "2 [terminal] terminal_state owed_bytes=48 blocked=true\n" +
+      "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
+    expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
+    expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
+  });
+
   test("a frame cut and drained while tmux answered does not count either", () => {
     const after = cutTurnEnd + "3 [terminal] terminal_state owed_bytes=0 blocked=false\n3 [terminal] owed bytes drained\n";
     expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
