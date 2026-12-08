@@ -10633,7 +10633,8 @@ test "the report lines keep only the reports in the caller's arena, not the log 
     try t.init();
     defer t.deinit();
     var model = "m".*;
-    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    var counted: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const s = try Session.create(counted.allocator(), &t.store, "/w", .ask, testSeed(&model));
     defer s.close();
     const child = "01J00000000000000000000002";
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("inspect") }, .assistant = @constCast("started a reviewer") } }, types.ConversationLanguage.default());
@@ -10651,10 +10652,15 @@ test "the report lines keep only the reports in the caller's arena, not the log 
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
+    const live_before = counted.live;
+    counted.peak = live_before;
     const lines = try s.reportLines(arena.allocator());
     try testing.expectEqual(@as(usize, 2), lines.len);
     try testing.expectEqualStrings("w1", lines[1].finished.work_id);
     try testing.expect(arena.queryCapacity() < 64 * 1024);
+    // The pages it read went back one at a time: a page here is about
+    // 1 MB, and the whole log it read is about 10 MB once parsed.
+    try testing.expect(counted.peak - live_before < 2 * 1024 * 1024);
 }
 
 test "a report taken into a turn is marked once, and the report lines read it back in log order" {
