@@ -3227,48 +3227,58 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     );
   }
 
-  test.skipIf(!tmuxAvailable())(
-    "the TUI names a run's tool that went away before it ran by the session's record, for a server whose name has a _",
-    async () => {
-      // my_srv's list changes after the open, so no catalog has echo when the
-      // model runs it. my_srv's echo could be my's srv_echo, so only the
-      // names the session recorded at the open say which tool it was.
-      const root = createRoot("tui-gone-named", MODERN_FIXTURE, { mode: "subscription_cache", recoveredToolName: "fresh", expectedElicitation: "both" });
-      const releasePath = join(root.root, "list-change-release");
-      configureFixtureServer(root, "my_srv", { FX_MCP_LIST_CHANGE_RELEASE_PATH: releasePath });
-      const alias = aliasOf("my_srv", "echo");
-      const finalText = "GONE_NAMED_DONE";
-      const maxSearches = 50;
-      let searches = 0;
-      const activeGateway = startDynamicFakeGateway((body) => {
-        if (body.includes('"toolCallId":"call_old"')) return fakeGatewayFinalText(finalText);
-        if (searches === 0 && !body.includes('"toolCallId":"select_old"')) return fakeGatewayToolCall("select_old", "toolbox", { open: alias });
-        // Once the tool is open, the server changes its list. The model
-        // searches until fx's own list no longer has echo, then runs it.
-        if (searches === 0) writeFileSync(releasePath, "ready");
-        if (searches > 0 && !toolResultText(body, `search_${searches}`).includes(alias)) {
-          return fakeGatewayToolCall("call_old", "toolbox", { run: alias, arguments: { text: "old" } });
-        }
-        if (searches >= maxSearches) return fakeGatewayFinalText("GONE_NAMED_LIST_NEVER_CHANGED");
-        searches += 1;
-        return fakeGatewayToolCall(`search_${searches}`, "toolbox", { search: "echo", server: "my_srv" });
-      }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-      gateway = activeGateway;
-      const stderrPath = join(root.root, "stderr.log");
-      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, stderrPath, env: fixtureEnv(root, activeGateway) });
-      await tui.waitForComposer(15_000);
-      await tui.sendText("Call the tool.");
-      await tui.waitForReplyAndTurnEnd(finalText, 30_000);
-      const screen = await tui.captureFullScrollback();
-      // The model hears toolbox's words, with the alias it called.
-      expect(toolResultText(activeGateway.requests.at(-1)!.body, "call_old")).toBe(`No tool named ${alias} is in the toolbox. Use toolbox search to find it.`);
-      expect(screen).toContain("└ Couldn't use My_srv to echo · fx can't find My_srv to echo");
-      expect(screen).not.toContain("an MCP tool");
-      expect(screen).not.toContain(alias);
-      expect(readFileSync(stderrPath, "utf8")).toBe("");
-    },
-    60_000,
-  );
+  // The servers whose alias says least: my_srv's echo could be my's
+  // srv_echo, and a server name of 56 bytes or more gives an alias cut at 64
+  // bytes, which has lost the end of the tool's name.
+  const goneNamedServers = [
+    { label: "a server whose name has a _", server: "my_srv" },
+    { label: "a server whose name cuts its alias", server: `long_server_${"n".repeat(44)}` },
+  ];
+  for (const named of goneNamedServers) {
+    test.skipIf(!tmuxAvailable())(
+      `the TUI names a run's tool that went away before it ran by the session's record, for ${named.label}`,
+      async () => {
+        // The server's list changes after the open, so no catalog has echo
+        // when the model runs it: only the names the session recorded at the
+        // open say which tool it was.
+        const root = createRoot("tui-gone-named", MODERN_FIXTURE, { mode: "subscription_cache", recoveredToolName: "fresh", expectedElicitation: "both" });
+        const releasePath = join(root.root, "list-change-release");
+        configureFixtureServer(root, named.server, { FX_MCP_LIST_CHANGE_RELEASE_PATH: releasePath });
+        const alias = aliasOf(named.server, "echo");
+        const words = `${named.server.charAt(0).toUpperCase()}${named.server.slice(1)} to echo`;
+        const finalText = "GONE_NAMED_DONE";
+        const maxSearches = 50;
+        let searches = 0;
+        const activeGateway = startDynamicFakeGateway((body) => {
+          if (body.includes('"toolCallId":"call_old"')) return fakeGatewayFinalText(finalText);
+          if (searches === 0 && !body.includes('"toolCallId":"select_old"')) return fakeGatewayToolCall("select_old", "toolbox", { open: alias });
+          // Once the tool is open, the server changes its list. The model
+          // searches until fx's own list no longer has echo, then runs it.
+          if (searches === 0) writeFileSync(releasePath, "ready");
+          if (searches > 0 && !toolResultText(body, `search_${searches}`).includes(alias)) {
+            return fakeGatewayToolCall("call_old", "toolbox", { run: alias, arguments: { text: "old" } });
+          }
+          if (searches >= maxSearches) return fakeGatewayFinalText("GONE_NAMED_LIST_NEVER_CHANGED");
+          searches += 1;
+          return fakeGatewayToolCall(`search_${searches}`, "toolbox", { search: "echo", server: named.server });
+        }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        gateway = activeGateway;
+        const stderrPath = join(root.root, "stderr.log");
+        tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 240, height: 40, stderrPath, env: fixtureEnv(root, activeGateway) });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("Call the tool.");
+        await tui.waitForReplyAndTurnEnd(finalText, 30_000);
+        const screen = await tui.captureFullScrollback();
+        // The model hears toolbox's words, with the alias it called.
+        expect(toolResultText(activeGateway.requests.at(-1)!.body, "call_old")).toBe(`No tool named ${alias} is in the toolbox. Use toolbox search to find it.`);
+        expect(screen).toContain(`└ Couldn't use ${words} · fx can't find ${words}`);
+        expect(screen).not.toContain("an MCP tool");
+        expect(screen).not.toContain(alias);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      },
+      60_000,
+    );
+  }
 
   // A subagent's status names the call it is in by the catalog's names, as
   // its rows do: fx ask's subagents through their own adapter, the TUI's

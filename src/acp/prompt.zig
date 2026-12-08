@@ -820,15 +820,21 @@ const AcpContext = struct {
         };
     }
 
-    /// The names of the MCP tool `call` runs: from the catalog, else from
-    /// the session's record of the tools it called, which outlives a tool
-    /// that went away. Null for any other call. Lives in `arena`.
+    /// The identity of MCP tool `name`: from the catalog, else from the
+    /// session's record of the tools it called, which outlives a tool that
+    /// went away, as session/load reads it. Every card and every result of
+    /// a call names its tool by this one rule (R1.4). Lives in `arena`.
+    fn knownMcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
+        if (try self.mcpToolIdentity(arena, name)) |identity| return identity;
+        const session = if (self.state.active_session) |*active| active else return null;
+        return session.tool_identities.lookup(arena, name);
+    }
+
+    /// The names of the MCP tool `call` runs (`knownMcpToolIdentity`). Null
+    /// for any other call. Lives in `arena`.
     fn executionMcpToolName(self: *AcpContext, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpToolName {
         const target = try toolbox.mcpToolTarget(arena, call.name, call.arguments_json) orelse return null;
-        const identity = try self.mcpToolIdentity(arena, target) orelse recorded: {
-            const session = if (self.state.active_session) |*active| active else return null;
-            break :recorded try session.tool_identities.lookup(arena, target) orelse return null;
-        };
+        const identity = try self.knownMcpToolIdentity(arena, target) orelse return null;
         return .{ .server = identity.server, .tool = identity.tool };
     }
 
@@ -852,7 +858,7 @@ const AcpContext = struct {
         // A toolbox run shows as the tool it runs.
         const shown = try tool_call_presentation.shownCall(arena, call);
         const mcp_target = try tool_call_presentation.mcpTarget(registry, arena, shown);
-        const mcp_identity = if (mcp_target) |target| try self.mcpToolIdentity(arena, target) else null;
+        const mcp_identity = if (mcp_target) |target| try self.knownMcpToolIdentity(arena, target) else null;
         if (mcp_identity) |identity| self.rememberToolIdentity(mcp_target.?, identity);
         const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
         const name = acpToolName(shown.name);

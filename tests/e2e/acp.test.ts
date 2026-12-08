@@ -11080,6 +11080,87 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // A toolbox run of a tool that went away after its open: no catalog has
+  // it, so its card names it by the session's record, as its text does
+  // ("fx can't find ..."), live and on session/load. my_srv's echo could be
+  // my's srv_echo, and a server name of 56 bytes or more gives an alias cut
+  // at 64 bytes, so the alias says neither.
+  for (const named of [
+    { label: "a server whose name has a _", server: "my_srv" },
+    { label: "a server whose name cuts its alias", server: `long_server_${"n".repeat(44)}` },
+  ]) {
+    test(
+      `ACP names a run's tool that went away before it ran by the session's record, for ${named.label}`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-gone-named-");
+        const releasePath = join(root.root, "list-change-release");
+        const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+        const alias = `mcp_${spell(named.server)}_echo`.slice(0, 64);
+        const words = `${named.server.charAt(0).toUpperCase()}${named.server.slice(1)} to echo`;
+        const servers = [{
+          name: named.server,
+          command: process.execPath,
+          args: [MCP_STDIO_FIXTURE],
+          env: [
+            { name: "FX_MCP_MODE", value: "subscription_cache" },
+            { name: "FX_MCP_RECOVERED_TOOL_NAME", value: "fresh" },
+            { name: "FX_MCP_LIST_CHANGE_RELEASE_PATH", value: releasePath },
+          ],
+        }];
+        const maxSearches = 50;
+        let searches = 0;
+        const gateway = startDynamicFakeGateway((body) => {
+          if (body.includes('"toolCallId":"call_old"')) return finalText("ACP_GONE_NAMED_DONE");
+          if (searches === 0 && !body.includes('"toolCallId":"select_old"')) return fakeGatewayToolCall("select_old", "toolbox", { open: alias });
+          // Once the tool is open, the server changes its list. The model
+          // searches until fx's own list no longer has echo, then runs it.
+          if (searches === 0) writeFileSync(releasePath, "ready");
+          if (searches > 0 && !acpToolResultText(body, `search_${searches}`).includes(alias)) {
+            return fakeGatewayToolCall("call_old", "toolbox", { run: alias, arguments: { text: "old" } });
+          }
+          if (searches >= maxSearches) return finalText("ACP_GONE_NAMED_LIST_NEVER_CHANGED");
+          searches += 1;
+          return fakeGatewayToolCall(`search_${searches}`, "toolbox", { search: "echo", server: named.server });
+        });
+        const card = (messages: any[]) => messages.map((message) => message.params?.update).find((update) => update?.sessionUpdate === "tool_call" && update.toolCallId === "call_old");
+        const cardText = (messages: any[]) => JSON.stringify(messages.map((message) => message.params?.update).filter((update) => update?.toolCallId === "call_old"));
+        try {
+          const env = fakeGatewayEnv(root, gateway);
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+          expect(created.error).toBeUndefined();
+          const sessionId = created.result.sessionId;
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          const prompt = await runPrompt(client, "Call the tool.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          // The model hears toolbox's words, with the alias it called.
+          expect(acpToolResultText(gateway.requests.at(-1)!.body, "call_old")).toBe(`No tool named ${alias} is in the toolbox. Use toolbox search to find it.`);
+          const live = card(prompt.messages);
+          expect({ title: live?.title, mcp: live?._meta?.fx?.toolCall?.mcp }).toEqual({ title: "echo", mcp: { server: named.server, tool: "echo" } });
+          expect(cardText(prompt.messages)).toContain(`fx can't find ${words}.`);
+          expect(cardText(prompt.messages)).not.toContain("an MCP tool");
+          await client.close();
+
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+          const loaded = await readUntilResponses(client, [2]);
+          expect(loaded.responses.get(2)!.error).toBeUndefined();
+          const replayed = card(loaded.messages);
+          expect({ title: replayed?.title, mcp: replayed?._meta?.fx?.toolCall?.mcp }).toEqual({ title: "echo", mcp: { server: named.server, tool: "echo" } });
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
   // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
   // those, falls back to the tool's name; a tool with no usable title shows its annotation title.
   test(
