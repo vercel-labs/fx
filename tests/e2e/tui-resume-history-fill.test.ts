@@ -218,9 +218,13 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   }, TIMEOUT * 6);
 
   test("Esc and a second prompt during the fill: both prompts land once, after the history", async () => {
-    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true });
+    // A small budget keeps the fill going until Esc's "Cancelled" lands, so
+    // the rewrite meets rows the fill still owes. With the default budget a
+    // fast build wrote every row first and never met them.
+    const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true, sliceBytes: 4096 });
     expectFacts(result, 3000);
     expect(result.second_rows).toBe(1);
+    expect(result.kept_owed_rewrites).toBeGreaterThan(0);
   }, TIMEOUT * 6);
 
   test("a busy terminal stopped at fx's start: the unsent tail of the partial frame is owed, drains in order, and the fill finishes once", async () => {
