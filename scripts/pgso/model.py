@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import os
 import pathlib
+import shutil
 
 from scripts.zig_imports import display
 
@@ -75,6 +76,32 @@ def path_error(path: pathlib.Path, error: OSError) -> str:
     return f"{display(str(path))}: {inside}{error.strerror or error}"
 
 
+def resolve_executable(command: str, kind: str, label: str) -> pathlib.Path:
+    """The executable file that shutil.which finds for `command`, with links
+    resolved. Errors name `kind` and `label`: `missing <kind>: <label>`,
+    `could not read <kind>: <label>: <path>: ...` and `<kind> is not usable:
+    <label>: <path>`. which() gives None also for a path it cannot check,
+    such as one in a folder without search permission, so a `command` with a
+    folder part that is there and cannot be checked is not missing."""
+    found = shutil.which(command)
+    if found is None:
+        if os.path.dirname(command):
+            given = pathlib.Path(command)
+            try:
+                present(given)
+            except OSError as error:
+                raise PgsoError(f"could not read {kind}: {label}: {path_error(given, error)}") from error
+        raise PgsoError(f"missing {kind}: {label}")
+    resolved = pathlib.Path(found).resolve()
+    try:
+        usable = checked_is_file(resolved) and os.access(resolved, os.X_OK)
+    except OSError as error:
+        raise PgsoError(f"could not read {kind}: {label}: {path_error(resolved, error)}") from error
+    if not usable:
+        raise PgsoError(f"{kind} is not usable: {label}: {resolved}")
+    return resolved
+
+
 COPY_CHUNK_BYTES = 1 << 20
 
 
@@ -83,8 +110,10 @@ def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, w
     in its own step, so a failure names its own side: `could not read
     <read_what>: <source>: ...` or `could not write <write_what>:
     <destination>: ...`. shutil's copies cannot say this: their fast paths
-    give one error with both file names, also for a full disk. A partial
-    copy is removed."""
+    give one error with both file names, also for a full disk. A
+    `destination` that is `source` itself, by another name or a link, is an
+    error, since opening it for writing would empty it. A partial copy is
+    removed, and when it cannot be, the error says so."""
 
     def read_failed(error: OSError) -> PgsoError:
         return PgsoError(f"could not read {read_what}: {path_error(source, error)}")
@@ -98,35 +127,58 @@ def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, w
         raise read_failed(error) from error
     with reader:
         try:
+            same = present(destination) and os.path.samefile(source, destination)
+        except OSError as error:
+            raise write_failed(error) from error
+        if same:
+            raise PgsoError(f"{write_what} is the same file as {read_what}: {display(str(destination))}")
+        try:
             writer = open(destination, "wb")
         except OSError as error:
             raise write_failed(error) from error
         try:
-            while True:
-                try:
-                    chunk = reader.read(COPY_CHUNK_BYTES)
-                except OSError as error:
-                    raise read_failed(error) from error
-                if not chunk:
-                    break
-                try:
-                    writer.write(chunk)
-                except OSError as error:
-                    raise write_failed(error) from error
-            try:
-                writer.close()
-            except OSError as error:
-                raise write_failed(error) from error
-        except BaseException:
-            try:
-                writer.close()
-            except OSError:
-                pass
-            try:
-                destination.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+            _copy_chunks(reader, writer, read_failed, write_failed)
+        except BaseException as error:
+            # An interrupt stays as it is; only a copy error gets the note.
+            if _remove_partial_copy(writer, destination) or not isinstance(error, PgsoError):
+                raise
+            raise PgsoError(
+                f"{error}; the partial copy {display(str(destination))} could not be removed"
+            ) from error.__cause__
+
+
+def _copy_chunks(reader, writer, read_failed, write_failed) -> None:
+    """Writes every chunk `reader` gives to `writer` and closes `writer`. Each
+    failed step raises the PgsoError of its side."""
+    while True:
+        try:
+            chunk = reader.read(COPY_CHUNK_BYTES)
+        except OSError as error:
+            raise read_failed(error) from error
+        if not chunk:
+            break
+        try:
+            writer.write(chunk)
+        except OSError as error:
+            raise write_failed(error) from error
+    try:
+        writer.close()
+    except OSError as error:
+        raise write_failed(error) from error
+
+
+def _remove_partial_copy(writer, destination: pathlib.Path) -> bool:
+    """Closes `writer` and removes `destination`. False when the copy is left."""
+    try:
+        writer.close()
+    except OSError:
+        # The copy is removed next; a close that fails changes nothing there.
+        pass
+    try:
+        destination.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def sha256_file(path: pathlib.Path) -> str:

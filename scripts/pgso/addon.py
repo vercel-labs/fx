@@ -39,7 +39,7 @@ from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_sa
 from scripts.pgso.qualify import percentile
 from scripts.zig_imports import display
 from scripts.pgso.repository_copy import repository_copy
-from scripts.pgso.runner import cancellation_guard, emit_progress, hermetic_environment, run_checked
+from scripts.pgso.runner import cancellation_guard, emit_progress, error_with_notes, hermetic_environment, run_checked
 from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
 
 
@@ -797,7 +797,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped line, not a traceback.
         # emit_progress makes the message safe to show, as for every caller.
-        emit_progress(f"error: {error}")
+        emit_progress(f"error: {error_with_notes(error)}")
         return 1
 
 

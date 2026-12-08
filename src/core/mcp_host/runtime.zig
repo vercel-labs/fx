@@ -2179,7 +2179,8 @@ pub const Runtime = struct {
                 }
                 // The login worked until now, and this answer refused it: a drop, said once.
                 const seen = reasonOf(required, io_mod.milliTimestamp());
-                const dropped = !r.flags[i].needs_login and seen.kind.dropped();
+                // A login that only asked for more scopes still worked, so its drop is news too.
+                const dropped = !r.flags[i].login.kind.dropped() and seen.kind.dropped();
                 r.flags[i].needs_login = true;
                 // Only a step-up keeps the login working for what it had;
                 // otherwise the saved one, if any, doesn't sign anything in.
@@ -3371,7 +3372,7 @@ pub const Runtime = struct {
             if (f.lock) |*l| l.release();
             f.lock = null;
             try r.engine.signOut(s.name);
-            const was_working = !r.flags[f.server].needs_login;
+            const was_working = !r.flags[f.server].login.kind.dropped();
             r.flags[f.server] = flagsAfterLoginGone(record);
             const now = r.flags[f.server].login.view();
             if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });

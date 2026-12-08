@@ -30,6 +30,7 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_file,
     path_error,
+    resolve_executable,
     sha256_file,
     verify_identity,
 )
@@ -57,7 +58,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -583,10 +584,7 @@ def _require_version(
     label: str,
     log: pathlib.Path,
 ) -> pathlib.Path:
-    resolved = shutil.which(command)
-    if resolved is None:
-        raise PgsoError(f"missing runtime executable: {label}")
-    executable = pathlib.Path(resolved).resolve()
+    executable = resolve_executable(command, "runtime executable", label)
     result = run_checked(
         (str(executable), "--version") if label != "tmux" else (str(executable), "-V"),
         cwd=REPO_ROOT,
@@ -1490,13 +1488,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "status": "failed",
                         "eligible": False,
                         "command": arguments.command,
-                        "error": str(error),
+                        "error": error_with_notes(error),
                     },
                 )
             except OSError as write_error:
                 # The error still prints when its record cannot be written.
                 show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
-        show(sys.stderr, f"Distributed PGSO failed: {entry_text(str(error))}\n")
+        show(sys.stderr, f"Distributed PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 
