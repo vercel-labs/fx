@@ -1796,8 +1796,9 @@ fn sendActiveHistoryUpdates(
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 ) !void {
     const active = &state.active_session.?;
-    // Every saved turn, not only those in memory.
-    if (active.sink.keeps(.turns)) {
+    // Every saved turn, not only those in memory. A journal folds its events
+    // into memory when it opens, so memory holds its whole history.
+    if (active.sink.keeps(.saved_history)) {
         const Visitor = struct {
             state: *server.ServerState,
             alloc: Allocator,
@@ -4697,6 +4698,59 @@ test "libfx/new rejects a session id that is not header and path safe" {
     }
     const long = "{\"sessionId\":\"" ++ text_utils.repeat("a", 256) ++ "\"}";
     try std.testing.expectError(error.InvalidSessionId, requestedLibfxSessionId(alloc, long));
+}
+
+test "a load of the active journaled libfx session replays the history its journal folded in" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.cfg.allow_acp_mcp = false;
+
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "libfx/new",
+        .params_raw = "{\"sessionId\":\"journal-reload\"}",
+    };
+    try handleNewLibfxSession(&state, arena, &new_msg);
+    const active = &state.active_session.?;
+    try active.sink.openJournalForTest(arena, active.session_id, prompt_handler.journalWire(&state), false);
+    try active.session_rt.appendAssistantHistoryTurn(arena, "journaled question", "journaled answer");
+
+    var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
+    defer load_capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = load_capture };
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"journal-reload\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&state, arena, &load_msg);
+    try load_capture.sync(io_mod.getIo());
+
+    var read_load = try tmp.dir.openFile(io_mod.getIo(), "acp-load.jsonl", .{});
+    defer read_load.close(io_mod.getIo());
+    const load_out = try io_mod.readFileToEnd(alloc, &read_load, 64 * 1024);
+    defer alloc.free(load_out);
+    try std.testing.expect(std.mem.find(u8, load_out, "\"error\"") == null);
+    try std.testing.expect(std.mem.find(u8, load_out, "journaled question") != null);
+    try std.testing.expect(std.mem.find(u8, load_out, "journaled answer") != null);
 }
 
 test "eb03: formatPendingInputsNotice formats singular and plural notices with prompt texts" {

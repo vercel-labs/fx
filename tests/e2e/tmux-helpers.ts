@@ -305,7 +305,7 @@ const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
 // The row of a prompt that waits to start, or of a turn that waits for the model list, with its seconds (`Name.words` in src/core/wait/wait.zig).
 const LIVE_WAIT_ROW =
-  /^(?:•\s+|\s*)(?:Starting|Reading saved sign-in|Refreshing sign-in|Switching provider|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
+  /^(?:•\s+|\s*)(?:Starting|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,

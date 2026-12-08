@@ -1115,20 +1115,27 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says "Cancelled" for a cancel whose transcript says "Cancelling…",
-        /// once the turn's cancel mark is synced or the worker is done with
-        /// the turn, whose own end is saved by then (D108,
-        /// `tests/tla/recovery/Resume.tla` ShownCancelKept). A turn's tools'
-        /// rows that its end already finished keep what the end showed.
+        /// once the turn's cancel mark is synced or the turn's own end is
+        /// saved (D108, `tests/tla/recovery/Resume.tla` ShownCancelKept). A
+        /// turn's tools' rows that its end already finished keep what the end
+        /// showed.
         fn finishCancelNotice(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasField(AppAgent, "cancel_notice") or
                 !@hasDecl(@TypeOf(agent.worker), "cancelMarkSynced")) return;
             const notice = agent.cancel_notice orelse return;
-            const turn_done = !agent.worker.isProcessing() or agent.worker.activeTurnId() != notice.turn_id;
-            if (!agent.worker.cancelMarkSynced() and !turn_done) return;
+            // Read in this order: the worker pushes the turn's finish before
+            // it is done with the turn, and this loop saves the turn's end
+            // only when it commits that finish.
+            const worker_done = !agent.worker.isProcessing() or agent.worker.activeTurnId() != notice.turn_id;
+            const end_saved = worker_done and !agent.worker.hasUnsavedFinish();
+            if (!agent.worker.cancelMarkSynced() and !end_saved) return;
             agent.cancel_notice = null;
             // The line belongs to the screen that showed it; a view that
             // moved on to another agent rebuilds this one's when it comes back.
-            if (agents.screenAgentOf(app) != agent) return;
+            if (agents.screenAgentOf(app) != agent) {
+                debug_trace.logf("interrupt", "cancel notice settled off screen turn_id={d} shown_on={s} reason=view_on_another_agent", .{ notice.turn_id, @tagName(notice.shown_on) });
+                return;
+            }
             const Shell = @TypeOf(app.shell);
             switch (notice.shown_on) {
                 .tool_rows => if (comptime @hasDecl(Shell, "presentActiveToolCancellation")) {
@@ -6648,6 +6655,49 @@ const GateApp = struct {
         events.deinit(std.heap.c_allocator);
     }
 };
+
+test "a cancel whose mark is not synced says Cancelled only once the loop saved its turn's end (D108)" {
+    const App = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+        } = .{},
+        shell: struct {
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: App = .{ .alloc = std.testing.allocator };
+    const agent = app.agent();
+    defer agent.worker.deinit(std.heap.c_allocator);
+    agent.worker.enableCommitGate();
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    agent.cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+
+    // The worker ended the cancelled turn and is done with it, but the loop
+    // has not drained its finish, so the turn's end is not in the log yet.
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn } });
+    agent.worker.finishProcessing();
+    try Runtime(App).finishCancelNotice(&app, agent);
+    // `tests/tla/recovery/Resume.tla` ShownCancelKept: a kill now lets the
+    // next launch continue the turn, so it still says "Cancelling…".
+    try std.testing.expect(agent.cancel_notice != null);
+
+    // The loop commits the turn's end.
+    var events = agent.worker.takeEvents();
+    for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    events.deinit(std.heap.c_allocator);
+    agent.worker.acknowledgeFinishCommitted();
+    try Runtime(App).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+}
 
 test "clearing or replacing a deferred presentation in the pacer does not drop or touch the worker commit gate" {
     const alloc = std.testing.allocator;

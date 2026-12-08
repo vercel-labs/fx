@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import argparse
+import errno
 import json
 import os
 import pathlib
@@ -25,6 +26,9 @@ from scripts.pgso.corpus import (
 from scripts.pgso.model import (
     BuildIdentity,
     PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    path_error,
     sha256_file,
     verify_identity,
 )
@@ -405,9 +409,9 @@ def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
     try:
-        # is_file() is inside: before Python 3.14 it raises PermissionError
-        # for a file in a folder without search permission.
-        if not path.is_file():
+        # A file in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(path):
             raise PgsoError(f"{label} does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -430,6 +434,23 @@ def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
         # __main__.ensure_fresh_output gives, not only the command's net.
         raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
+
+
+def _copy_seed_control_link(seed_logs: pathlib.Path, logs: pathlib.Path) -> None:
+    """Linux links the candidate by replaying the seed control's link, which
+    names the seed's C runtime and libc by path and checks their hashes. A
+    seed with no record has none to copy; a record that cannot be checked or
+    read, such as one without read permission, is an error that names it, and
+    so is a copy that cannot be written to `logs`."""
+    control_link = seed_logs / "control-link.json"
+    copy = logs / control_link.name
+    try:
+        if checked_is_file(control_link):
+            shutil.copy2(control_link, copy)
+    except OSError as error:
+        if error.filename is not None and pathlib.Path(os.fsdecode(error.filename)) == copy:
+            raise PgsoError(f"could not write seed control link copy: {path_error(copy, error)}") from error
+        raise PgsoError(f"could not read seed control link record: {path_error(control_link, error)}") from error
 
 
 def _parse_names(value: str) -> tuple[str, ...]:
@@ -458,10 +479,9 @@ def _require_hash(path: pathlib.Path, expected: object, label: str) -> str:
     if not isinstance(expected, str) or len(expected) != 64:
         raise PgsoError(f"{label} has an invalid expected hash")
     try:
-        # Before Python 3.14, is_file() raises PermissionError for a file in a
-        # folder without search permission; that, and a file that cannot be
-        # read for its hash, is an error that names it.
-        missing = not path.is_file() or path.stat().st_size == 0
+        # A file in a folder without search permission, or one that cannot
+        # be read for its hash, is an error that names it.
+        missing = not checked_is_file(path) or path.stat().st_size == 0
         actual = "" if missing else sha256_file(path)
     except OSError as error:
         raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
@@ -778,8 +798,9 @@ def _artifact_document_paths(
         return _artifact_documents_under(root, filename)
     except OSError as error:
         # A shard folder that cannot be listed, or one in a folder without
-        # search permission, is an error that names the artifacts' root.
-        raise PgsoError(f"could not read shard artifacts under {display(str(root))}: {error.strerror or error}") from error
+        # search permission, is an error that names the artifacts' root and
+        # the folder that failed.
+        raise PgsoError(f"could not read shard artifacts under {path_error(root, error)}") from error
 
 
 def _documents_in(directory: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
@@ -799,8 +820,23 @@ def _documents_in(directory: pathlib.Path, filename: str) -> tuple[pathlib.Path,
     return tuple(found)
 
 
+def _root_document(direct: pathlib.Path) -> bool:
+    """Whether the shard root holds its own document. A link to a file counts,
+    as it did with `is_file()`; a link that loops, like a dangling one, is a
+    stray link and not a document, not an error (`checked_is_file` raises for
+    it). Any other failure, such as a locked folder, raises."""
+    try:
+        return checked_is_file(direct)
+    except OSError as error:
+        if error.errno == errno.ELOOP and direct.is_symlink():
+            return False
+        raise
+
+
 def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathlib.Path, ...]:
-    if not root.is_dir():
+    # Every check here raises for a folder it cannot search (`checked_is_dir`),
+    # so a shard is not called missing or dropped for it on Python 3.14.
+    if not checked_is_dir(root):
         raise PgsoError(f"no shard manifests found under {root}")
     selected: dict[str, tuple[int, pathlib.Path]] = {}
     for entry in sorted(root.iterdir()):
@@ -809,7 +845,9 @@ def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathli
             name, attempt = version.group(1), int(version.group(2))
             if attempt < 1:
                 raise PgsoError(f"invalid artifact attempt: {entry.name}")
-        elif entry.is_dir() and not entry.is_symlink():
+        # A link is skipped before its target is checked, so a stray link,
+        # even a loop, in the shard root is not a shard and not an error.
+        elif not entry.is_symlink() and checked_is_dir(entry):
             name, attempt = entry.name, 0
         else:
             continue
@@ -820,9 +858,9 @@ def _artifact_documents_under(root: pathlib.Path, filename: str) -> tuple[pathli
             selected[name] = attempt, entry
 
     direct = root / filename
-    paths = [direct] if direct.is_file() else []
+    paths = [direct] if _root_document(direct) else []
     for attempt, directory in selected.values():
-        if attempt and (directory.is_symlink() or not directory.is_dir()):
+        if attempt and (directory.is_symlink() or not checked_is_dir(directory)):
             raise PgsoError(f"unsafe artifact directory: {directory}")
         documents = _documents_in(directory, filename)
         if attempt and not documents:
@@ -987,11 +1025,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         paths.startup_profiles,
     )
 
-    # Linux links the candidate by replaying the seed control's link, which
-    # names the seed's C runtime and libc by path and checks their hashes.
-    control_link = seed_paths.logs / "control-link.json"
-    if control_link.is_file():
-        shutil.copy2(control_link, paths.logs / control_link.name)
+    _copy_seed_control_link(seed_paths.logs, paths.logs)
 
     linked_benchmarks = build_profile_linked_benchmarks(
         toolchain,

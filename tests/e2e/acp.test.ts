@@ -8160,6 +8160,8 @@ describe("acp: model-independent", () => {
         expect(toolCall("select_http")?._meta.fx.toolCall).toEqual({ internal: true });
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
+        // An open names the tool by its server and name, never its alias.
+        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
@@ -25532,6 +25534,9 @@ test(
       { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
       { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
       { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
+      // A url that is not a string shows none of it (FXC-3432).
+      { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
+      { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: unreadable },
       // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
       // a `&` never show their secret (FXC-3429).
       { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },

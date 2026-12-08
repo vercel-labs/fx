@@ -119,9 +119,8 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) KeychainError!bool {
     return native_keychain.deleteOAuthSession(alloc);
 }
 
-fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) StorageBackend {
-    if (os_tag == .macos and !keychain_disabled) return .macos_keychain;
-    return .profile_file;
+fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) StorageBackend {
+    return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
@@ -141,7 +140,7 @@ fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
     if (comptime builtin.is_test) return if (test_keychain != null) .macos_keychain else .profile_file;
-    return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
+    return if (native_keychain.mayUseKeychain()) .macos_keychain else .profile_file;
 }
 
 fn keychainBackend() KeychainBackend {
@@ -1344,10 +1343,12 @@ test "oauth session stringifies and parses" {
 }
 
 test "OAuth storage backend selection is platform scoped and explicitly disableable" {
-    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, false));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, true));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, false));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, false));
+    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
+    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, null));
 }
 
 test "OAuth test builds use profile file storage" {

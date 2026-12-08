@@ -32,11 +32,12 @@
 \*     logged out: it signs out too, rather than saving its refresh back.
 \*     With SaveFaults the save of what it got may fail: it keeps using it,
 \*     and the saved login it had stays its own.
-\*   - The record of a dropped login (`dropped`): a drop that leaves no login
-\*     saved records why, in the same step, under the store's lock; a save
-\*     (sign-in or refresh) and a logout clear it in theirs. Other processes
-\*     and the next run read it to say why the server needs a login, so it
-\*     must never outlive a login saved since (DroppedOnlyWhileNoLogin).
+\*   - The record of a dropped login (`dropped`): a drop that removes the
+\*     process's own saved login records why, in the same step, under the
+\*     store's lock; a save (sign-in or refresh) and a logout clear it in
+\*     theirs. Other processes and the next run read it to say why the server
+\*     needs a login, so it must never outlive a login saved since
+\*     (DroppedOnlyWhileNoLogin), nor follow a logout (LogoutLeavesNoRecord).
 EXTENDS Naturals
 
 CONSTANTS
@@ -118,8 +119,9 @@ Drop(p) ==
     /\ needs' = [needs EXCEPT ![p] = TRUE]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ store' = IF store = tried[p] THEN 0 ELSE store
-    \* removeIfSame records why when no login is saved after it.
-    /\ dropped' = (dropped \/ store' = 0)
+    \* removeIfSame records why only when it removed p's own saved login; a
+    \* login gone already, as after a logout, records nothing.
+    /\ dropped' = (dropped \/ (store # 0 /\ store = tried[p]))
     /\ erased' = (erased \/ (store > tried[p] /\ store' = 0))
     /\ stale' = (stale \/ (store' # 0 /\ store' < held[p] /\ store' \in dead /\ chain[store'] = chain[held[p]]))
 
@@ -260,4 +262,8 @@ LogoutRevokesSaved == ~leftValid
 \* The record of why a login was dropped exists only while no login is saved,
 \* so no surface says a saved login is gone.
 DroppedOnlyWhileNoLogin == dropped => store = 0
+
+\* A logout is a logout: no refused refresh of a login it removed records a
+\* drop, until someone signs in again (`credentials.zig` removeIfSame).
+LogoutLeavesNoRecord == out => ~dropped
 ====

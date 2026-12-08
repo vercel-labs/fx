@@ -88,7 +88,7 @@ async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed
       FX_TRACE_LOG: join(root, "trace.log"), FX_TRACE_SCOPES: "doctor",
     };
     const started = performance.now();
-    const proc = Bun.spawn([fxBin(), "doctor", "--json"], { env, cwd: ws, stdout: "pipe", stderr: "ignore" });
+    const proc = Bun.spawn([fxBin(), "doctor", "--all", "--json"], { env, cwd: ws, stdout: "pipe", stderr: "ignore" });
     const [out] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     const ms = performance.now() - started;
     const exited = Date.now();
@@ -195,7 +195,7 @@ describe("fx doctor along Doctor.tla", () => {
       for (let i = 0; i < 12; i++) mcp[`s${run}_${i}`] = { command: ["/bin/sh", "-c", `trap '' TERM; exec /bin/${server}`] };
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
       const env = { HOME: home, PATH: "/usr/bin:/bin", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_TEST_DOCTOR_DEADLINE_MS: "30000" };
-      const proc = Bun.spawn([fxBin(), "doctor"], { env, cwd: root, stdout: "ignore", stderr: "ignore" });
+      const proc = Bun.spawn([fxBin(), "doctor", "--all"], { env, cwd: root, stdout: "ignore", stderr: "ignore" });
       const started = performance.now();
       while (running(check) === "" && performance.now() - started < 10_000) await Bun.sleep(1);
       proc.kill("SIGTERM");

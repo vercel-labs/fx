@@ -24,7 +24,7 @@ import shlex
 from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, path_error, sha256_file
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -112,7 +112,13 @@ def discover_tools(
     found: dict[str, pathlib.Path] = {}
     for name in ("ld.lld", "llvm-readelf"):
         candidate = llvm_root / name
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+        try:
+            usable = checked_is_file(candidate) and os.access(candidate, os.X_OK)
+        except OSError as error:
+            # A tool that is there and cannot be checked is not a missing one,
+            # as in Toolchain.discover.
+            raise PgsoError(f"could not read LLVM tool: {path_error(candidate, error)}") from error
+        if not usable:
             raise PgsoError(f"missing executable: {name}")
         resolved = candidate.resolve()
         if resolved.parent != llvm_root:
@@ -164,11 +170,14 @@ def record_control_build(toolchain: Toolchain, result: CommandResult, paths: Pip
     if argv.count("-o") != 1:
         raise PgsoError("control link must name one output")
     inputs = sorted({item for item in argv[1:] if item.endswith((".o", ".a")) and item != objects[0]})
-    record = {
-        "argv": argv,
-        "zig_object": objects[0],
-        "inputs": {item: sha256_file(pathlib.Path(item)) for item in inputs},
-    }
+    hashes: dict[str, str] = {}
+    for item in inputs:
+        try:
+            hashes[item] = sha256_file(pathlib.Path(item))
+        except OSError as error:
+            # The same error _control_link gives when it checks the input.
+            raise PgsoError(f"could not read control link input: {display(item)}: {error.strerror or error}") from error
+    record = {"argv": argv, "zig_object": objects[0], "inputs": hashes}
     (paths.logs / "control-link.json").write_text(
         json.dumps(record, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -181,18 +190,17 @@ def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
         record = json.loads(path.read_text(encoding="utf-8"))
         argv, zig_object, inputs = record["argv"], record["zig_object"], record["inputs"]
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise PgsoError(f"missing or invalid control link record: {path}") from error
+        raise PgsoError(f"missing or invalid control link record: {display(str(path))}") from error
     for item, digest in inputs.items():
         input_path = pathlib.Path(item)
         try:
-            # Before Python 3.14, is_file() raises PermissionError for a file
-            # in a folder without search permission, and the hash read can
-            # fail too: an error that names the input, not a traceback.
-            changed = not input_path.is_file() or sha256_file(input_path) != digest
+            # An input in a folder without search permission, or one the hash
+            # read fails on, is an error that names it, not a changed input.
+            changed = not checked_is_file(input_path) or sha256_file(input_path) != digest
         except OSError as error:
             raise PgsoError(f"could not read control link input: {display(str(item))}: {error.strerror or error}") from error
         if changed:
-            raise PgsoError(f"control link input changed: {item}")
+            raise PgsoError(f"control link input changed: {display(str(item))}")
     return argv, zig_object
 
 
