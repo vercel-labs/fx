@@ -46,6 +46,8 @@ fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     defer resumed.deinit(alloc);
     const plain = try transcript_store.renderPlainEntries(runtime, alloc, runtime.layout.cols);
     defer alloc.free(plain);
+    // The compact render checks each resumed render against a full one itself.
+    alloc.free(try source_preparation.renderCompactTranscriptBytes(runtime, alloc));
 
     var empty: frozen_prefix.FrozenPrefix = .{};
     defer empty.deinit();
