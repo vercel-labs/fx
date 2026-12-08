@@ -10695,6 +10695,71 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // Each case binds another folder that exists before the restore, so the
+  // folder the server works in is no longer the one `fx acp` started in.
+  const otherFolderBinds = [
+    { bind: "session/new", restore: "session/load", paged: false },
+    { bind: "session/new", restore: "session/resume", paged: false },
+    { bind: "session/new", restore: "session/load", paged: true },
+    { bind: "a load of another saved session", restore: "session/load", paged: false },
+    { bind: "a load of the same session", restore: "session/load", paged: false },
+  ] as const;
+  for (const { bind, restore, paged } of otherFolderBinds) {
+    test(
+      `ACP ${paged ? "paged " : ""}${restore} whose cwd is gone, after ${bind} bound another folder, opens in the folder fx acp started in (D112)`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-gone-cwd-after-bind-");
+        const gone = join(root.root, "gone-project");
+        const other = join(root.root, "other-project");
+        mkdirSync(gone);
+        mkdirSync(other);
+        writeFileSync(join(root.workspace, "AGENTS.md"), "SERVER_FOLDER_RULES_MARKER\n");
+        writeFileSync(join(other, "AGENTS.md"), "OTHER_PROJECT_RULES_MARKER\n");
+        writeFileSync(join(root.workspace, "note.txt"), "SERVER_FOLDER_NOTE\n");
+        writeFileSync(join(other, "note.txt"), "OTHER_PROJECT_NOTE\n");
+        const savedReplies = bind === "a load of another saved session" ? 2 : 1;
+        const gateway = startFakeGateway([
+          ...Array.from({ length: savedReplies }, () => finalText("SAVED_BEFORE_THE_BIND")),
+          fakeGatewayToolCall("here_read", "read_file", { path: "note.txt" }),
+          finalText("CARRIED_ON_IN_THE_SERVER_FOLDER"),
+        ]);
+        try {
+          const sessionId = await saveAcpSessionIn(root, gateway, gone);
+          const otherId = bind === "a load of another saved session" ? await saveAcpSessionIn(root, gateway, other) : null;
+          rmSync(gone, { recursive: true, force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const bound = bind === "session/new"
+            ? await client.request("session/new", { cwd: other, mcpServers: [] }, 2) as any
+            : await client.request("session/load", { sessionId: otherId ?? sessionId, cwd: other, mcpServers: [] }, 2) as any;
+          expect(bound.error).toBeUndefined();
+
+          const before = client.rawLines.length;
+          const params: Record<string, unknown> = { sessionId, cwd: gone, mcpServers: [] };
+          if (paged) params._meta = { fx: { historyPages: true } };
+          const restored = await client.request(restore, params, 3) as any;
+          expect(restored.error).toBeUndefined();
+          const texts = agentTexts(client.rawLines.slice(before), sessionId);
+          expect(texts.filter((text) => text.includes("no longer exists"))).toEqual([goneCwdLine(gone, root.workspace)]);
+          expect(savedFolderMoves(root, sessionId).at(-1)).toBe(root.workspace);
+
+          const next = await runPrompt(client, "Read note.txt.", TIMEOUT);
+          expect(next.promptResult.result.stopReason).toBe("end_turn");
+          const body = gateway.requests.at(-1)!.body;
+          expect(body).toContain("SERVER_FOLDER_RULES_MARKER");
+          expect(body).not.toContain("OTHER_PROJECT_RULES_MARKER");
+          expect(acpToolResultText(body, "here_read")).toContain("SERVER_FOLDER_NOTE");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
   // ---- the test client's reader ----
   //
   // A read that times out must leave nothing behind: the next line goes to the next read. Each

@@ -22,7 +22,7 @@ pub const PrepareError = Allocator.Error || error{
     InvalidCwd,
     CwdNotAbsolute,
     /// `cwd` names nothing, or a file: it names no folder, so a restore of a
-    /// saved session opens in the server's folder instead (D112).
+    /// saved session opens in the folder `fx acp` started in instead (D112).
     CwdMissing,
     CwdUnavailable,
     WorkspaceSettingsUnavailable,
@@ -77,6 +77,18 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
 
     const access = try loadAccess(state, alloc, root);
     root_owned = false;
+    return .{ .root = root, .access = access };
+}
+
+/// Stages the folder `fx acp` started in, for a restore whose `cwd` names no
+/// folder, whatever folder an earlier session bound (D112). Returns null when
+/// the server works there already.
+pub fn prepareLaunchFolder(state: *const server.ServerState, alloc: Allocator) PrepareError!?Binding {
+    const launch_root = state.launch_workspace_root;
+    if (launch_root.len == 0 or std.mem.eql(u8, launch_root, state.workspace_root)) return null;
+    const root = try alloc.dupe(u8, launch_root);
+    errdefer alloc.free(root);
+    const access = try loadAccess(state, alloc, root);
     return .{ .root = root, .access = access };
 }
 

@@ -806,8 +806,9 @@ fn handleRestoreSession(
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     };
 
-    // A saved session whose client folder is gone opens in the server's
-    // folder, and the client is told; `session/new` still refuses (D112).
+    // A saved session whose client folder is gone opens in the folder `fx
+    // acp` started in, not one another session bound, and the client is
+    // told; `session/new` still refuses (D112).
     var gone_cwd: ?[]const u8 = null;
     var workspace = workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -817,7 +818,13 @@ fn handleRestoreSession(
                 .message = workspace_binding.prepareErrorMessage(err),
             });
             debug_trace.logf("acp", "event=restore_cwd_missing bytes={d}", .{gone_cwd.?.len});
-            break :missing null;
+            break :missing workspace_binding.prepareLaunchFolder(state, alloc) catch |launch_err| switch (launch_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_params,
+                    .message = workspace_binding.prepareErrorMessage(launch_err),
+                }),
+            };
         },
         else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -1312,14 +1319,14 @@ test "a restore whose cwd names no folder opens only a saved session (D112)" {
     try std.testing.expect(!namesNoSavedSession(error.InvalidSessionFormat));
 }
 
-/// The client's `cwd` named no folder, so the session opened in the
-/// server's (D112). The client reads it after the replay, as an agent
-/// message, on the channel of the other restore notices.
+/// The client's `cwd` named no folder, so the session opened in the folder
+/// `fx acp` started in (D112). The client reads it after the replay, as an
+/// agent message, on the channel of the other restore notices.
 fn sendGoneCwdNotice(state: *server.ServerState, alloc: Allocator, session_id: []const u8, gone_cwd: ?[]const u8) void {
     const cwd = gone_cwd orelse return;
     var line: std.Io.Writer.Allocating = .init(alloc);
     defer line.deinit();
-    resume_folder.writeGone(&line.writer, cwd, state.workspace_root) catch |err| {
+    resume_folder.writeGone(&line.writer, cwd, state.launch_workspace_root) catch |err| {
         debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
         return;
     };

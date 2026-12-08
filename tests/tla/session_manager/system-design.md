@@ -2747,7 +2747,8 @@ not drop the cached prompt):
 
   ACP stays client-led: a `cwd` that exists still wins on `session/load`
   and `session/resume` (D43), and one that names no folder opens a saved
-  session in the server's folder instead of refusing, with the line that
+  session in the folder `fx acp` started in, whatever folder an earlier
+  session bound, instead of refusing, with the line that
   names both as an agent message after the replay, the channel of the other
   restore notices (`src/acp/sessions.zig` `sendGoneCwdNotice`); a session
   that is not saved, and `session/new`, still refuse it.
