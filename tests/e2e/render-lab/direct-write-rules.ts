@@ -41,6 +41,8 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/ask_presentation.zig", "init", /fixed_descriptor/, "terminal_probe", "ask stdout geometry probe"),
   rule("src/ui/ask_presentation.zig", "init", /stdio_acquisition/, "interactive_terminal_owner", "stored ask presenter stdout handle"),
   rule("src/ui/ask_presentation.zig", "writeTerminalBytes", /stdio_write/, "initialization_teardown", "ask terminal prepare and restore control"),
+  rule("src/ui/ask_presentation.zig", "giveBackTerminal", /fixed_fd_write/, "crash_recovery", "async-signal-safe ask terminal give-back on a close signal or a suspend"),
+  rule("src/ui/ask_presentation.zig", "(?:initBare|publishColors|restoreTerminal)", /fixed_descriptor/, "initialization_teardown", "ask presenter arms and disarms the signal give-back only when its stdout is fd 1"),
   rule("src/acp/jsonrpc.zig", ".+", /stdio_(?:acquisition|write)/, "acp_protocol_transport", "ACP JSON-RPC transport"),
   rule("src/core/execution/command_runner.zig", "(?:runForegroundSessionBootstrap|writeForegroundSessionReplaceFailure)", /stdio_acquisition_write/, "subprocess_protocol_transport", "foreground command bootstrap protocol"),
   rule("src/core/terminal/native_session.zig", "(?:acceptMarker|runLauncher)", /fixed_descriptor/, "subprocess_protocol_transport", "private native launcher PTY and control descriptors"),

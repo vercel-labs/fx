@@ -171,6 +171,14 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         session_adapter.wakeCancelMarker();
     }
 
+    /// The close's last step: the terminal gets back what the presentation
+    /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
+    /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
+    fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
+        ask_presentation.giveBackTerminal();
+        hooks_host.exitBySignal(sig);
+    }
+
     const Scope = struct {
         old_sigint_action: std.posix.Sigaction = undefined,
         old_sigterm_action: std.posix.Sigaction = undefined,
@@ -191,7 +199,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             };
             // Without the closer thread, fx still stops the hook groups and
             // ends by the signal, but saves nothing marked clean.
-            const finish: closer.Finish = hooks_host.exitBySignal;
+            const finish: closer.Finish = closeFinish;
             const close_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
                 .mask = std.posix.sigemptyset(),

@@ -15,7 +15,6 @@
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
-    ir_size.py --libllvm <libLLVM.dylib> cold-arm64-scheduling <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -135,12 +134,6 @@ per line in the --functions file. Linux uses it before profile use on the cold
 startup functions whose profile records were removed, so they compile for size
 at -Os without minsize codegen or cold-memops rewriting. It fails when no
 listed function is defined.
-
-cold-arm64-scheduling updates `target-features` on defined `minsize` functions
-to set `-use-postra-scheduler` and `+disable-latency-sched-heuristic`. On Linux
-arm64 (`generic` CPU), the post-RA scheduler reorders instructions inside cold
-blocks before the machine outliner runs, breaking outlineable sequences; hot
-`-O2` and exempted `optsize` functions lack `minsize` and stay untouched.
 
 Every command prints a JSON summary on stdout and exits nonzero when the
 input cannot be read. outline-helpers also fails when no allocator free helper
@@ -307,9 +300,6 @@ class Llvm:
         self.EnumAttrKind = f("LLVMGetEnumAttributeKindForName", C.c_uint, C.c_char_p, C.c_size_t)
         self.CreateEnumAttr = f("LLVMCreateEnumAttribute", P, P, C.c_uint, C.c_ulonglong)
         self.CreateStringAttr = f("LLVMCreateStringAttribute", P, P, C.c_char_p, C.c_uint, C.c_char_p, C.c_uint)
-        self.GetStringAttrAt = f("LLVMGetStringAttributeAtIndex", P, P, C.c_uint, C.c_char_p, C.c_uint)
-        self.GetStringAttrValue = f("LLVMGetStringAttributeValue", C.c_void_p, P, C.POINTER(C.c_uint))
-        self.RemoveStringAttrAt = f("LLVMRemoveStringAttributeAtIndex", None, P, C.c_uint, C.c_char_p, C.c_uint)
         self.AddAttr = f("LLVMAddAttributeAtIndex", None, P, C.c_uint, P)
         self.AddCallSiteAttr = f("LLVMAddCallSiteAttribute", None, P, C.c_uint, P)
         self.GetEnumAttrAt = f("LLVMGetEnumAttributeAtIndex", P, P, C.c_uint, C.c_uint)
@@ -2317,85 +2307,6 @@ def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> di
     return {"pass": "name-functions", "named_functions": named}
 
 
-COLD_ARM64_SCHED_FEATURES = (
-    "-use-postra-scheduler",
-    "+disable-latency-sched-heuristic",
-)
-
-
-def _update_target_features(existing: str, overrides: tuple[str, ...]) -> str:
-    """Apply +/- feature overrides to a comma-separated LLVM target-features string
-    without creating conflicting or duplicate entries."""
-    tokens = [token for token in existing.split(",") if token]
-    for override in overrides:
-        feature = override[1:]
-        replaced = False
-        updated: list[str] = []
-        for token in tokens:
-            if len(token) > 1 and token[0] in ("+", "-") and token[1:] == feature:
-                if not replaced:
-                    updated.append(override)
-                    replaced = True
-            else:
-                updated.append(token)
-        if not replaced:
-            updated.append(override)
-        tokens = updated
-    return ",".join(tokens)
-
-
-def cold_arm64_scheduling(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
-    """Disable post-RA and latency-driven scheduling on Linux arm64 `minsize`
-    functions so instruction sequences stay canonical for the machine outliner.
-
-    Hot `-O2` and exempted startup `optsize` functions lack `minsize` and keep
-    their original `target-features` unchanged.
-    """
-    ctx, mod = llvm.load(source)
-    minsize_kind = llvm.kind("minsize")
-    key = b"target-features"
-    minsize_functions = 0
-    updated_functions = 0
-    unchanged_minsize = 0
-    skipped_non_minsize = 0
-    fn = llvm.FirstFunction(mod)
-    while fn:
-        if not llvm.IsDeclaration(fn):
-            if not llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind):
-                skipped_non_minsize += 1
-            else:
-                minsize_functions += 1
-                attr = llvm.GetStringAttrAt(fn, FUNCTION_INDEX, key, len(key))
-                existing = ""
-                if attr:
-                    length = C.c_uint(0)
-                    ptr = llvm.GetStringAttrValue(attr, C.byref(length))
-                    if ptr and length.value:
-                        existing = C.string_at(ptr, length.value).decode("utf-8")
-                updated = _update_target_features(existing, COLD_ARM64_SCHED_FEATURES)
-                if updated == existing:
-                    unchanged_minsize += 1
-                else:
-                    if attr:
-                        llvm.RemoveStringAttrAt(fn, FUNCTION_INDEX, key, len(key))
-                    raw = updated.encode("utf-8")
-                    llvm.AddAttr(
-                        fn,
-                        FUNCTION_INDEX,
-                        llvm.CreateStringAttr(ctx, key, len(key), raw, len(raw)),
-                    )
-                    updated_functions += 1
-        fn = llvm.NextFunction(fn)
-    llvm.save(mod, output)
-    return {
-        "pass": "cold-arm64-scheduling",
-        "minsize_functions": minsize_functions,
-        "updated_functions": updated_functions,
-        "unchanged_minsize": unchanged_minsize,
-        "skipped_non_minsize": skipped_non_minsize,
-    }
-
-
 def cold_memops(
     llvm: Llvm,
     source: pathlib.Path,
@@ -2755,7 +2666,6 @@ def main(argv: list[str] | None = None) -> int:
             "name-functions",
             "tail-merge-strings",
             "cold-memops",
-            "cold-arm64-scheduling",
         ),
     )
     parser.add_argument("source", type=pathlib.Path)
@@ -2795,7 +2705,6 @@ def main(argv: list[str] | None = None) -> int:
                 "minsize-functions": minsize_functions,
                 "name-functions": name_functions,
                 "tail-merge-strings": tail_merge_strings,
-                "cold-arm64-scheduling": cold_arm64_scheduling,
             }[args.command]
             summary = run(llvm, args.source, args.output)
     except (OSError, PassError) as error:

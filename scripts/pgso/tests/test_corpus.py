@@ -1096,6 +1096,88 @@ class PgsoCorpusTests(unittest.TestCase):
         with self.assertRaisesRegex(CorpusRunError, "produced no raw profile"):
             self.run_fixture(corpus, omit_profile_for="missing-profile")
 
+    def unlistable_profile_folder(self, profile_dir: pathlib.Path, *, once_it_has_a_profile: bool):
+        """`profile_dir` cannot be listed, as with mode 000: os.scandir
+        raises PermissionError and Path.glob gives nothing for it. With
+        `once_it_has_a_profile`, only after a scenario wrote a raw profile."""
+        real_scandir, real_glob, real_listdir = os.scandir, pathlib.Path.glob, os.listdir
+
+        def locked(path) -> bool:
+            if not (isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == profile_dir):
+                return False
+            return not once_it_has_a_profile or any(name.endswith(".profraw") for name in real_listdir(profile_dir))
+
+        def scandir(path=".", *args, **kwargs):
+            if locked(path):
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real_scandir(path, *args, **kwargs)
+
+        def glob(path, *args, **kwargs):
+            return iter(()) if locked(path) else real_glob(path, *args, **kwargs)
+
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(os, "scandir", scandir))
+        patches.enter_context(mock.patch.object(pathlib.Path, "glob", glob))
+        return patches
+
+    def test_a_raw_profile_folder_that_cannot_be_listed_is_named(self) -> None:
+        # The #4958 gate: Path.glob gave no raw profiles for a profile folder
+        # it could not list, so the scenario "produced no raw profile".
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        profile_dir = self.root / "output" / "profiles" / "raw"
+        message = f"training corpus scenario failed: first: could not read raw profile folder: {profile_dir}: Permission denied"
+        for case, after in (("before the scenario", False), ("after the scenario", True)):
+            with self.subTest(case=case):
+                shutil.rmtree(self.root / "output", ignore_errors=True)
+                profile_dir.mkdir(parents=True)
+                with self.unlistable_profile_folder(profile_dir, once_it_has_a_profile=after), self.assertRaises(CorpusRunError) as raised:
+                    self.run_fixture(self.make_corpus(self.make_scenario("first")))
+                self.assertEqual(message, str(raised.exception))
+        shutil.rmtree(self.root / "output", ignore_errors=True)
+        profile_dir.mkdir(parents=True)
+        profile_dir.chmod(0)
+        try:
+            if mode_holds(lambda: os.listdir(profile_dir)):
+                with self.subTest(case="a real mode 000 folder"):
+                    with self.assertRaises(CorpusRunError) as raised:
+                        self.run_fixture(self.make_corpus(self.make_scenario("first")))
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            profile_dir.chmod(0o755)
+
+    def test_the_raw_profile_listing_finds_what_glob_found(self) -> None:
+        profile_dir = self.root / "raw"
+        profile_dir.mkdir()
+        (profile_dir / "folder.profraw").mkdir()
+        for name in ("a.profraw", ".hidden.profraw", "B.PROFRAW", "c.profraw.tmp", "line\nfeed.profraw", "d.profdata"):
+            (profile_dir / name).write_bytes(b"x")
+        (profile_dir / "link.profraw").symlink_to(profile_dir / "a.profraw")
+        (profile_dir / "broken.profraw").symlink_to(profile_dir / "gone")
+        found = set(profile_dir.glob("*.profraw"))
+        self.assertEqual(6, len(found))
+        self.assertEqual(found, corpus_module._raw_profiles(profile_dir))
+        self.assertEqual(set(), corpus_module._raw_profiles(self.root / "missing"))
+
+    def test_a_raw_profile_that_cannot_be_checked_is_not_called_missing(self) -> None:
+        # The deep review of #4954: the bare is_file() raised a raw
+        # PermissionError on Python 3.12 and 3.13, and on 3.14 said the
+        # scenario produced no raw profile.
+        from scripts.pgso.tests.test_unreadable_paths import denied, unsearchable_on_3_14
+
+        raw = self.root / "output" / "profiles" / "raw" / "first-module-1-.profraw"
+        message = f"training corpus scenario failed: first: could not read raw profile: {raw}: Permission denied"
+        for name, patch in (
+            ("is_file", lambda: denied("is_file", raw)),
+            ("stat", lambda: denied("stat", raw)),
+            ("3.14", lambda: unsearchable_on_3_14(raw)),
+        ):
+            with self.subTest(case=name):
+                shutil.rmtree(self.root / "output", ignore_errors=True)
+                with patch(), self.assertRaises(CorpusRunError) as raised:
+                    self.run_fixture(self.make_corpus(self.make_scenario("first")))
+                self.assertEqual(message, str(raised.exception))
+
     def test_behavior_corpus_restores_the_previous_canonical_binary(self) -> None:
         corpus = self.make_corpus(self.make_scenario("first"))
         canonical = self.root / "zig-out" / "bin" / "fx"
@@ -1298,6 +1380,156 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
             with self.assertRaises(PgsoError) as raised:
                 corpus._cleanup_tmux({}, tmux_dir)
         self.assertEqual("cannot run tmux: Permission denied", str(raised.exception))
+        self.assertFalse(tmux_dir.exists())
+
+    def tmux_dir_with_a_server(self) -> tuple[pathlib.Path, pathlib.Path]:
+        """A new tmux folder with one real socket at tmux-<uid>/default.
+        Returns the folder and the socket."""
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        servers = tmux_dir / f"tmux-{os.getuid()}"
+        servers.mkdir(mode=0o700)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(servers / "default"))
+        listener.close()
+        return tmux_dir, servers / "default"
+
+    def test_a_tmux_folder_that_is_not_there_has_no_servers(self) -> None:
+        # A cleanup of a tmux folder that is already gone passes, as on main:
+        # rmtree's FileNotFoundError is passed on purpose. Only a folder that
+        # is there and cannot be listed is an error (the test below).
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        shutil.rmtree(tmux_dir)
+        self.assertEqual([], corpus._tmux_sockets(tmux_dir))
+        corpus._cleanup_tmux({}, tmux_dir)
+        self.assertFalse(tmux_dir.exists())
+
+    def tmux_dir_with_a_folder_that_goes(self, after_its_check: bool) -> tuple[pathlib.Path, pathlib.Path, contextlib.AbstractContextManager]:
+        """A tmux folder with one server, and a tmux-gone folder that is
+        removed when its is_dir() is asked: before the answer, or after it,
+        so it is gone at its own listing. Returns the folder, the server's
+        socket, and the patch that removes tmux-gone."""
+        tmux_dir, default = self.tmux_dir_with_a_server()
+        gone = tmux_dir / "tmux-gone"
+        gone.mkdir(mode=0o700)
+        real_is_dir = pathlib.Path.is_dir
+
+        def is_dir(path, *args, **kwargs):
+            if path == gone and not after_its_check:
+                shutil.rmtree(gone, ignore_errors=True)
+            found = real_is_dir(path, *args, **kwargs)
+            if path == gone and after_its_check:
+                shutil.rmtree(gone, ignore_errors=True)
+            return found
+
+        return tmux_dir, default, mock.patch.object(pathlib.Path, "is_dir", is_dir)
+
+    def test_a_tmux_folder_that_is_gone_after_the_listing_is_skipped(self) -> None:
+        from scripts.pgso import corpus
+
+        tmux_dir, default, patch = self.tmux_dir_with_a_folder_that_goes(after_its_check=False)
+        with patch:
+            self.assertEqual([default], corpus._tmux_sockets(tmux_dir))
+        tmux_dir, _default, patch = self.tmux_dir_with_a_folder_that_goes(after_its_check=False)
+        with patch, mock.patch.object(corpus.child_process, "run") as run:
+            corpus._cleanup_tmux({}, tmux_dir)
+        self.assertEqual(1, run.call_count)
+        self.assertFalse(tmux_dir.exists())
+
+    def test_a_tmux_folder_that_is_gone_at_its_own_listing_is_skipped(self) -> None:
+        # The folder passed its is_dir() check and was gone when it was
+        # listed. On main this raised a raw FileNotFoundError.
+        from scripts.pgso import corpus
+
+        tmux_dir, default, patch = self.tmux_dir_with_a_folder_that_goes(after_its_check=True)
+        with patch:
+            self.assertEqual([default], corpus._tmux_sockets(tmux_dir))
+
+    def test_a_link_to_a_target_that_cannot_be_read_is_skipped(self) -> None:
+        # The deep review of #4954: is_dir() and is_socket() followed a link
+        # before is_symlink() was asked, so on Python 3.12 and 3.13 a link to
+        # a target that could not be checked failed the cleanup.
+        from scripts.pgso import corpus
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        tmux_dir, default = self.tmux_dir_with_a_server()
+        locked = pathlib.Path(tempfile.mkdtemp(prefix="fxp-locked-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, locked, True)
+        (locked / "folder").mkdir()
+        (locked / "socket").write_text("x", encoding="utf-8")
+        links = {tmux_dir / "tmux-linked", default.parent / "linked"}
+        (tmux_dir / "tmux-linked").symlink_to(locked / "folder", target_is_directory=True)
+        (default.parent / "linked").symlink_to(locked / "socket")
+        real_stat = os.stat
+
+        def stat(path, *args, follow_symlinks=True, **kwargs):
+            if follow_symlinks and isinstance(path, (str, os.PathLike)) and pathlib.Path(path) in links:
+                raise PermissionError(13, "Permission denied", os.fspath(path))
+            return real_stat(path, *args, follow_symlinks=follow_symlinks, **kwargs)
+
+        with self.subTest(case="a target that cannot be checked"), mock.patch.object(os, "stat", stat):
+            self.assertEqual([default], corpus._tmux_sockets(tmux_dir))
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if mode_holds(lambda: os.stat(locked / "folder")):
+            with self.subTest(case="a target in a real mode 000 folder"):
+                self.assertEqual([default], corpus._tmux_sockets(tmux_dir))
+
+    def test_a_tmux_folder_that_cannot_be_listed_is_named(self) -> None:
+        # The deep review of #4954: Path.glob gave nothing for a tmux folder
+        # it could not list, so the cleanup stopped no server there.
+        from scripts.pgso import corpus
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        tmux_dir, default = self.tmux_dir_with_a_server()
+        real_scandir, real_listdir = os.scandir, os.listdir
+
+        def refused(real, target):
+            def fake(path=".", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return real(path, *args, **kwargs)
+
+            return fake
+
+        def unlistable(target):
+            patches = contextlib.ExitStack()
+            patches.enter_context(mock.patch.object(os, "scandir", refused(real_scandir, target)))
+            patches.enter_context(mock.patch.object(os, "listdir", refused(real_listdir, target)))
+            return patches
+
+        top = f"could not read tmux directory: {tmux_dir}: Permission denied"
+        inner = f"could not read tmux directory: {tmux_dir}: {default.parent}: Permission denied"
+        for target, message in ((tmux_dir, top), (default.parent, inner)):
+            with self.subTest(folder=target.name):
+                with unlistable(target), self.assertRaises(PgsoError) as raised:
+                    corpus._tmux_sockets(tmux_dir)
+                self.assertEqual(message, str(raised.exception))
+        default.parent.chmod(0)
+        try:
+            if mode_holds(lambda: os.listdir(default.parent)):
+                with self.subTest(case="a real mode 000 folder"):
+                    with self.assertRaises(PgsoError) as raised:
+                        corpus._tmux_sockets(tmux_dir)
+                    self.assertEqual(inner, str(raised.exception))
+        finally:
+            default.parent.chmod(0o700)
+        tmux_dir.chmod(0)
+        try:
+            if mode_holds(lambda: os.listdir(tmux_dir)):
+                with self.subTest(case="a real mode 000 tmux folder"):
+                    with self.assertRaises(PgsoError) as raised:
+                        corpus._tmux_sockets(tmux_dir)
+                    self.assertEqual(top, str(raised.exception))
+        finally:
+            tmux_dir.chmod(0o700)
+        with unlistable(tmux_dir), self.assertRaises(PgsoError) as raised:
+            corpus._cleanup_tmux({}, tmux_dir)
+        self.assertEqual(top, str(raised.exception))
         self.assertFalse(tmux_dir.exists())
 
     @unittest.skipUnless(shutil.which("tmux"), "needs tmux")

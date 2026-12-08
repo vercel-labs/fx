@@ -734,6 +734,48 @@ print('{}')""",
             kept.chmod(0o644)
         self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
 
+    def test_a_kept_unoptimized_bitcode_that_cannot_be_checked_is_not_skipped(self) -> None:
+        # The deep review of #4954: the bare kept.is_file() raised a raw
+        # PermissionError on Python 3.12 and 3.13, and on 3.14 it was False,
+        # so the module compiled again with no word.
+        import os
+
+        from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds, unsearchable_on_3_14
+
+        actions = self.root / "emit-kept-check"
+        toolchain = dataclasses.replace(
+            self.toolchain,
+            zig=self.write_unreproducible_zig(actions),
+            ir_size=self.write_passthrough_ir_size(),
+        )
+        self.spec.repo_root.mkdir(parents=True)
+        kept_folder = self.paths.ir_cache / "pgso-unoptimized"
+        digest = emit_bitcode(toolchain, self.spec, self.paths)
+        (kept,) = kept_folder.iterdir()
+        message = f"could not read kept unoptimized bitcode: {kept}: Permission denied"
+
+        def compiles() -> int:
+            return sum(line.startswith("zig build-exe ") for line in actions.read_text().splitlines())
+
+        for name, patch in (("is_file", lambda: denied("is_file", kept)), ("3.14", lambda: unsearchable_on_3_14(kept))):
+            with self.subTest(case=name):
+                with patch(), self.assertRaises(PgsoError) as raised:
+                    emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+                self.assertEqual(message, str(raised.exception))
+                self.assertEqual(1, compiles())
+        kept_folder.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(kept)):
+                with self.subTest(case="a real mode 000 kept folder"):
+                    with self.assertRaises(PgsoError) as raised:
+                        emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest)
+                    self.assertEqual(message, str(raised.exception))
+                    self.assertEqual(1, compiles())
+        finally:
+            kept_folder.chmod(0o755)
+        self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
+        self.assertEqual(1, compiles())
+
     def test_unoptimized_bitcode_argv_reruns_the_one_printed_compile(self) -> None:
         bitcode = pathlib.Path("/tmp/out/fx.bc")
         output = (
@@ -1787,6 +1829,52 @@ print('{{}}')""",
         self.assertFalse(any("opt-size" in line for line in mac_lines))
         self.assertFalse(any("no-outline" in line for line in mac_lines))
 
+    def test_apply_profile_names_a_staged_opt_size_module_it_cannot_remove(self) -> None:
+        # The deep review of #4954: staged_opt_size.exists() was False on
+        # Python 3.14 for a path it could not check, so the module was left
+        # with no word, and an unlink that failed raised raw, in place of
+        # the profile-use error when there was one.
+        from scripts.pgso import pipeline
+        from scripts.pgso.tests.test_unreadable_paths import denied, unsearchable_on_3_14
+
+        toolchain = self.profile_use_toolchain(self.root / "optsize-remove-actions.log")
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_text("startup.cold\n")
+        staged = self.paths.candidate / f"{self.paths.binary_name}.opt-size.bc"
+
+        def apply() -> None:
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                opt_size_functions=self.paths.startup_exempt,
+            )
+
+        with self.subTest(case="a refused removal"):
+            with denied("unlink", staged), self.assertRaises(PgsoError) as raised:
+                apply()
+            self.assertEqual(f"could not remove staged opt-size bitcode: {staged}: Permission denied", str(raised.exception))
+            self.assertTrue(staged.exists())
+        with self.subTest(case="a path 3.14 cannot check"):
+            with unsearchable_on_3_14(staged):
+                apply()
+            self.assertFalse(staged.exists())
+        failed = mock.patch.object(pipeline, "check_profile_use_stderr", side_effect=PgsoError("profile use failed"))
+        with self.subTest(case="a failed profile use and a refused removal"):
+            with failed, denied("unlink", staged), self.assertRaises(PgsoError) as raised:
+                apply()
+            self.assertEqual("profile use failed", str(raised.exception))
+            self.assertEqual([f"the staged opt-size bitcode {staged} could not be removed"], raised.exception.__notes__)
+            self.assertTrue(staged.exists())
+        with self.subTest(case="a failed profile use"):
+            failed_again = mock.patch.object(pipeline, "check_profile_use_stderr", side_effect=PgsoError("profile use failed"))
+            with failed_again, self.assertRaises(PgsoError) as raised:
+                apply()
+            self.assertEqual("profile use failed", str(raised.exception))
+            self.assertFalse(hasattr(raised.exception, "__notes__"))
+            self.assertFalse(staged.exists())
+
     def test_apply_profile_refuses_an_opt_size_list_that_is_not_utf_8(self) -> None:
         # The deep review of #4691: the list was read as UTF-8 with no
         # handler, so a list that is not ended the run in a traceback.
@@ -2074,38 +2162,6 @@ print('{{"pass": "merge-similar-cold"}}')""",
             )
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
-
-    def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
-        from scripts.pgso import linux
-        from scripts.pgso.pipeline import rewrite_sparse_constants
-
-        cases = (
-            ("aarch64-linux", linux.ARM64, "fx", True),
-            ("aarch64-linux", linux.ARM64, "unit_tests", True),
-            ("aarch64-linux", linux.ARM64, "ui_activity", False),
-            ("x86_64-linux", linux.X86_64, "fx", False),
-            ("aarch64-macos", macos, "fx", False),
-        )
-        for target, plat, selector, expected in cases:
-            with self.subTest(target=target, selector=selector):
-                actions = self.root / f"sched-actions-{target}-{selector}"
-                paths = PipelinePaths.create(self.root / f"sched-{target}-{selector}", selector=selector)
-                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
-                toolchain = dataclasses.replace(
-                    self.profile_use_toolchain(actions),
-                    target=target,
-                    platform=plat,
-                )
-                rewrite_sparse_constants(toolchain, paths)
-                lines = actions.read_text().splitlines()
-                ran = any("cold-arm64-scheduling " in line for line in lines)
-                self.assertEqual(expected, ran, lines)
-                self.assertEqual(expected, (paths.logs / "cold-arm64-scheduling.json").is_file())
-                self.assertFalse(
-                    paths.profile_use_bitcode.with_name(
-                        paths.profile_use_bitcode.name + ".cold-sched"
-                    ).exists()
-                )
 
     def test_no_merge_functions_collects_benchmark_and_startup_profiles_and_forwards_flag(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions

@@ -447,7 +447,9 @@ test "FXC-2627: a FIFO theme file counts as present and reads as not a file, wit
 
 /// What `name`'s file in `dir_path` gives a terminal of that mode: the file
 /// itself, or the sibling file in the same folder when the file is for the
-/// other mode. `mod_name` names the mod the folder belongs to.
+/// other mode, or else the file itself when it sets its own background, as
+/// the terminal's mode does not change how that reads. `mod_name` names the
+/// mod the folder belongs to.
 fn resolveFromDir(
     alloc: std.mem.Allocator,
     dir_path: []const u8,
@@ -458,6 +460,7 @@ fn resolveFromDir(
 ) LoadError!Resolved {
     // A mod's file is read only as itself: a link could reach outside the mod.
     const links: io_mod.FinalSymlinkPolicy = if (mod_name == null) .follow else .no_follow;
+    var own_background: ?shared_theme.Theme = null;
     switch (try readThemeFile(alloc, dir_path, name, options, links)) {
         // Removed since the folder was read.
         .absent => return .missing,
@@ -465,8 +468,12 @@ fn resolveFromDir(
             debug_trace.logf("theme", "custom_theme_load_failed name={s} problem={s}", .{ name, @tagName(failure.problem) });
             return .{ .broken = Broken.init(failure.problem, name, mod_name).withDetail(failure.detail) };
         },
-        .theme => |theme| if (theme.light == terminal_light) return .{ .theme = theme },
+        .theme => |theme| {
+            if (theme.light == terminal_light) return .{ .theme = theme };
+            if (theme.background != null) own_background = theme;
+        },
     }
+    const own_file = if (options.report) |report| report.file else "";
     if (siblingName(alloc, name, terminal_light) catch null) |sibling| {
         defer alloc.free(sibling);
         switch (try readThemeFile(alloc, dir_path, sibling, options, links)) {
@@ -485,6 +492,11 @@ fn resolveFromDir(
                 debug_trace.logf("theme", "theme_sibling_variant_mismatch name={s}", .{sibling});
             },
         }
+    }
+    if (own_background) |theme| {
+        if (options.report) |report| report.file = own_file;
+        debug_trace.logf("theme", "theme_variant_kept name={s} reason=own_background", .{name});
+        return .{ .theme = theme };
     }
     debug_trace.logf("theme", "theme_variant_fallback name={s} terminal_light={s}", .{ name, if (terminal_light) "true" else "false" });
     return .other_mode;
@@ -1116,6 +1128,36 @@ test "a broken sibling file is named, so a light terminal says which file to fix
     const light = try src.resolveIn(arena, arena, user_dir, null, "cursor-dark", true, .{});
     try std.testing.expectEqual(Problem.not_json, light.broken.problem);
     try std.testing.expectEqualStrings("cursor-light", light.broken.file());
+}
+
+test "a theme file with its own background shows in a terminal of either mode, and its type is the mode" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/xmas.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\",\"colors\":{\"hint\":\"#c8102e\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/plain.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#c8102e\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\",\"colors\":{\"hint\":\"#101010\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\",\"colors\":{\"hint\":\"#202020\"}}" });
+    const user_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "themes");
+    var src: PinnedSource = .{};
+    defer src.deinit(arena);
+
+    for ([_]bool{ false, true }) |terminal_light| {
+        const xmas = (try src.resolveIn(arena, arena, user_dir, null, "xmas", terminal_light, .{})).loaded() orelse return error.TestExpectedTheme;
+        try std.testing.expect(!xmas.light);
+    }
+    // Without a background, a file for the other mode still gives way to fx's own theme.
+    try std.testing.expect((try src.resolveIn(arena, arena, user_dir, null, "plain", true, .{})) == .other_mode);
+    // A pair still picks the file for the terminal's mode.
+    const light = (try src.resolveIn(arena, arena, user_dir, null, "holly-dark", true, .{})).loaded().?;
+    try std.testing.expect(light.light);
+    const dark = (try src.resolveIn(arena, arena, user_dir, null, "holly-light", false, .{})).loaded().?;
+    try std.testing.expect(!dark.light);
 }
 
 test "a theme file fx can't read carries the parser's first error, for every notice that names it" {

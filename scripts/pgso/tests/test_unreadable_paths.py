@@ -107,6 +107,21 @@ def refused_open(target) -> contextlib.AbstractContextManager:
     return mock.patch.object(model, "open", fake, create=True)
 
 
+def refused_chmod(target) -> contextlib.AbstractContextManager:
+    """os.chmod refuses `target` (see is_target): PermissionError, as for a
+    file of another user's or on a file system that keeps no modes."""
+    import os
+
+    real_chmod = os.chmod
+
+    def fake(path, *args, **kwargs):
+        if is_target(path, target):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_chmod(path, *args, **kwargs)
+
+    return mock.patch.object(os, "chmod", fake)
+
+
 def mode_holds(attempt) -> bool:
     """Whether a permission mode the test set refuses `attempt`. A user that
     reads any file, such as root or the Linux sandbox's user with its read
@@ -150,6 +165,48 @@ def unsearchable_on_3_14(target: pathlib.Path) -> Iterator[None]:
         patches.enter_context(mock.patch.object(os, "scandir", raising(os.scandir)))
         patches.enter_context(mock.patch.object(os, "access", false(os.access)))
         yield
+
+
+SHUTIL_COPIES = ("copy", "copy2", "copyfile", "copyfileobj", "copytree")
+
+
+def shutil_copies(source: str, name: str) -> list[str]:
+    """Each place in `source` that names a copy of shutil's, as `name:line:
+    what`: `shutil.copy*`, written out, through `import shutil as X`, or as
+    `getattr(shutil, "copy*")` with the name written out, and a `from shutil
+    import` of one, with or without `as`, or of `*`. A copy there names both
+    files for one failure, so PGSO copies through model.copy_file."""
+    import ast
+
+    tree = ast.parse(source)
+    modules = {"shutil"} | {
+        alias.asname for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names if alias.name == "shutil" and alias.asname
+    }
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "shutil":
+            found += [f"{name}:{node.lineno}: from shutil import {alias.name}" for alias in node.names if alias.name in (*SHUTIL_COPIES, "*")]
+        elif isinstance(node, ast.Attribute) and node.attr in SHUTIL_COPIES and isinstance(node.value, ast.Name) and node.value.id in modules:
+            found.append(f"{name}:{node.lineno}: {ast.unparse(node)}")
+        elif is_getattr_of_a_copy(node, modules):
+            found.append(f"{name}:{node.lineno}: {ast.unparse(node)}")
+    return sorted(found, key=lambda item: int(item.split(":")[1]))
+
+
+def is_getattr_of_a_copy(node, modules: set[str]) -> bool:
+    """Whether `node` is `getattr(<shutil>, "<copy>")` or the same with a
+    default, its name a string written out."""
+    import ast
+
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2):
+        return False
+    module, attribute = node.args[0], node.args[1]
+    return (
+        isinstance(module, ast.Name)
+        and module.id in modules
+        and isinstance(attribute, ast.Constant)
+        and attribute.value in SHUTIL_COPIES
+    )
 
 
 class UnreadablePathTests(unittest.TestCase):
@@ -231,7 +288,7 @@ class UnreadablePathTests(unittest.TestCase):
         listed = self.root / "out"
         listed.mkdir()
         made = self.root / "new"
-        for method, path in (("iterdir", listed), ("exists", listed), ("mkdir", made)):
+        for method, path in (("iterdir", listed), ("stat", listed), ("mkdir", made)):
             with self.subTest(method=method), denied(method, path), self.assertRaises(PgsoError) as raised:
                 distributed._fresh_directory(path)
             self.assert_named_error(raised.exception, path)
@@ -1526,7 +1583,7 @@ class UnreadablePathTests(unittest.TestCase):
     # PermissionError for a binary that cannot be read.
 
     def test_a_startup_binary_that_cannot_be_copied(self) -> None:
-        from scripts.pgso import model, qualify
+        from scripts.pgso import qualify
 
         binary = self.root / "control" / "fx"
         binary.parent.mkdir()
@@ -1534,10 +1591,9 @@ class UnreadablePathTests(unittest.TestCase):
         binary.chmod(0o755)
         directory = self.root / "binaries" / "control"
         copy = directory / "fx"
-        refused_mode = PermissionError(13, "Permission denied", str(copy))
         cases = (
             ("open", refused_open(binary), directory, f"could not read startup binary: {binary}: Permission denied"),
-            ("mode", mock.patch.object(model.shutil, "copymode", side_effect=refused_mode), directory, f"could not write startup copy: {copy}: Permission denied"),
+            ("mode", refused_chmod(copy), directory, f"could not write startup copy: {copy}: Permission denied"),
             ("same file", contextlib.nullcontext(), binary.parent, f"startup copy is the same file as startup binary: {binary}"),
         )
         for name, patch, into, message in cases:
@@ -1878,15 +1934,47 @@ class UnreadablePathTests(unittest.TestCase):
     # used shutil, which raised raw, or named both files for one failure.
 
     def test_every_pgso_copy_names_the_side_that_failed(self) -> None:
-        import ast
-
         found = []
         for path in sorted(pathlib.Path(corpus.__file__).parent.glob("*.py")):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                function = node.func if isinstance(node, ast.Call) else None
-                if isinstance(function, ast.Attribute) and function.attr in ("copy", "copy2", "copyfile") and ast.unparse(function.value) == "shutil":
-                    found.append(f"{path.name}:{node.lineno}: {ast.unparse(function)}")
+            found += shutil_copies(path.read_text(encoding="utf-8"), path.name)
         self.assertEqual([], found, "copy through model.copy_file or model.copy_executable")
+
+    def test_the_copy_scan_finds_every_way_to_name_a_shutil_copy(self) -> None:
+        # FXC-3516: the scan saw only `shutil.copy*` written out, so an import
+        # of the function or of the module under another name passed it.
+        cases = {
+            "import shutil\nshutil.copy2(a, b)\n": ["m.py:2: shutil.copy2"],
+            "import shutil\nshutil.copytree(a, b)\n": ["m.py:2: shutil.copytree"],
+            "import shutil\ncopy_function = shutil.copy\n": ["m.py:2: shutil.copy"],
+            "import shutil as sh\nsh.copyfile(a, b)\n": ["m.py:2: sh.copyfile"],
+            "import os, shutil as files\nfiles.copy(a, b)\n": ["m.py:2: files.copy"],
+            "from shutil import copy\n": ["m.py:1: from shutil import copy"],
+            "from shutil import copy2 as replicate\n": ["m.py:1: from shutil import copy2"],
+            "from shutil import rmtree, copyfile\n": ["m.py:1: from shutil import copyfile"],
+            "from shutil import copytree\n": ["m.py:1: from shutil import copytree"],
+            "from shutil import *\n": ["m.py:1: from shutil import *"],
+            "def f():\n    import shutil as s\n    s.copy2(a, b)\n": ["m.py:3: s.copy2"],
+            # The deep review of #4948, FOLLOW-UP 2: copyfileobj in each form.
+            "import shutil\nshutil.copyfileobj(a, b)\n": ["m.py:2: shutil.copyfileobj"],
+            "import shutil as sh\nsh.copyfileobj(a, b)\n": ["m.py:2: sh.copyfileobj"],
+            "from shutil import copyfileobj\n": ["m.py:1: from shutil import copyfileobj"],
+            "from shutil import copyfileobj as stream_copy\n": ["m.py:1: from shutil import copyfileobj"],
+            # The #4954 gate: getattr with the copy's name written out.
+            "import shutil\ncopy = getattr(shutil, 'copy2')\n": ["m.py:2: getattr(shutil, 'copy2')"],
+            "import shutil as sh\ngetattr(sh, 'copyfileobj', None)(a, b)\n": ["m.py:2: getattr(sh, 'copyfileobj', None)"],
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(expected, shutil_copies(source, "m.py"))
+        for source in (
+            "import shutil\nshutil.rmtree(a)\nshutil.which('zig')\n",
+            "from shutil import rmtree, which\n",
+            "import copy\ncopy.copy(a)\n",
+            "data.copy()\nfiles.copy2(a)\n",
+            "import shutil\ngetattr(shutil, 'which')\ngetattr(data, 'copy2')\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual([], shutil_copies(source, "m.py"))
 
     def test_the_control_addon_copy_names_its_side(self) -> None:
         import types
@@ -1965,6 +2053,586 @@ class UnreadablePathTests(unittest.TestCase):
         copy.unlink(missing_ok=True)
         self.assertEqual({"direct-help": document["startup_profiles"]["direct-help"]}, collect())
         self.assertEqual(b"profile", copy.read_bytes())
+
+    # The deep review of #4938, FOLLOW-UP 1: the failure records kept only
+    # str(error), so a note on it, such as where the old binary is, was lost.
+
+    NOTED = "the old binary is at /b/.fx.pgso-backup-1"
+
+    def test_a_failed_shard_record_keeps_the_notes(self) -> None:
+        import argparse
+
+        from scripts.pgso.model import BuildIdentity
+
+        identity = BuildIdentity(
+            source_sha="s", target="aarch64-linux", host_arch="aarch64", zig_version="0.17.1", llvm_version="22.1.8",
+            bitcode_sha256="b" * 64, corpus_sha256="c" * 64, update_channel="dev", generation_flags=(),
+        )
+        failed = corpus.CorpusRunError("training corpus scenario failed: a: boom", corpus._result([], 0))
+        failed.add_note(self.NOTED)
+
+        def common():
+            return (
+                mock.patch.object(distributed, "load_corpus"),
+                mock.patch.object(distributed, "_require_version", return_value=pathlib.Path("/bun")),
+                mock.patch.object(distributed, "select_corpus"),
+            )
+
+        cases = (
+            ("training", distributed.run_training_shard, lambda: (
+                mock.patch.object(distributed, "_load_seed", return_value=(mock.Mock(), {"instrumented": {"sha256": "i" * 64}}, identity)),
+                mock.patch.object(distributed.Toolchain, "discover", return_value=mock.Mock(platform=mock.Mock(STARTUP_SCENARIOS=()))),
+                mock.patch.object(distributed, "_validate_toolchain"),
+                mock.patch.object(distributed, "run_corpus", side_effect=failed),
+            )),
+            ("behavior", distributed.run_behavior_shard, lambda: (
+                mock.patch.object(distributed, "_load_candidate", return_value=(mock.Mock(), {}, identity, "h" * 64)),
+                mock.patch.object(distributed, "run_behavior_corpus", side_effect=failed),
+            )),
+        )
+        for phase, run, patches in cases:
+            with self.subTest(phase=phase):
+                output = self.root / phase
+                arguments = argparse.Namespace(
+                    output_dir=output, corpus=self.root / "corpus.json", seed_dir=self.root / "seed", candidate_dir=self.root / "candidate",
+                    zig="zig", llvm_bin="/llvm", bun="bun", scenarios="a", shard_id="1",
+                )
+                with contextlib.ExitStack() as stack:
+                    for patch in (*common(), *patches()):
+                        stack.enter_context(patch)
+                    with self.assertRaises(corpus.CorpusRunError):
+                        run(arguments)
+                record = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(("failed", f"training corpus scenario failed: a: boom\n{self.NOTED}"), (record["status"], record["error"]))
+
+    def test_a_failed_stage_record_and_line_keep_the_notes(self) -> None:
+        import io
+
+        from scripts.pgso import qualify
+
+        error = PgsoError("first error from the run")
+        error.add_note(self.NOTED)
+        error.add_note("forged\n::error::x ##[add-mask]y")
+        manifest = self.root / "manifest.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            recorder = qualify.EvidenceRecorder(manifest, command="build", configuration={})
+            recorder.stage("candidate-corpus", "running")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            recorder.fail("candidate-corpus", error)
+        record = json.loads(manifest.read_text(encoding="utf-8"))
+        self.assertEqual(f"first error from the run\n{self.NOTED}\nforged\n::error::x ##[add-mask]y", record["error"])
+        lines = stdout.getvalue().splitlines()
+        self.assertRegex(lines[0], r"^\[pgso\] stage failed in \d+\.\d{3}s: candidate-corpus: first error from the run$")
+        self.assertEqual([f"     | {self.NOTED}", "     | forged", "     | ::error::x ##\\x5badd-mask]y"], lines[1:])
+
+    # The deep review of #4938, FOLLOW-UP 2: bare checks that Python 3.14
+    # answers with False for a path in a folder without search permission.
+
+    def test_a_merged_profile_accumulator_that_cannot_be_checked(self) -> None:
+        # exists() said False, so the merge went on without the profiles
+        # merged so far.
+        import os
+
+        raw = self.root / "a.profraw"
+        merged = self.root / "locked" / "merged.profdata"
+        merged.parent.mkdir()
+        merged.write_bytes(b"merged")
+
+        def merge_batch():
+            raw.write_bytes(b"raw")
+            return pipeline.merge_profile_batch(mock.Mock(), [raw], merged, self.root / "merge.json")
+
+        with mock.patch.object(pipeline, "_merge_profiles") as merge:
+            for name, patch in (("stat", denied("stat", merged)), ("3.14", unsearchable_on_3_14(merged))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        merge_batch()
+                    self.assert_could_not_read(raised.exception, "could not read merged profile accumulator: ", merged)
+            merged.parent.chmod(0)
+            try:
+                if mode_holds(lambda: os.stat(merged)):
+                    with self.subTest(case="a real mode 000 folder"):
+                        with self.assertRaises(PgsoError) as raised:
+                            merge_batch()
+                        self.assertEqual(f"could not read merged profile accumulator: {merged}: Permission denied", str(raised.exception))
+            finally:
+                merged.parent.chmod(0o755)
+            with self.subTest(case="merges without the accumulator"):
+                merge.assert_not_called()
+            self.assertEqual(1, merge_batch())
+            self.assertEqual([merged, raw], merge.call_args.args[1])
+            merged.unlink()
+            merge_batch()
+            self.assertEqual([raw], merge.call_args.args[1])
+
+    def test_an_ir_pass_script_that_cannot_be_checked(self) -> None:
+        from scripts.pgso import platforms, toolchain
+
+        llvm_bin = self.llvm_tree()
+        host = mock.Mock(LIBLLVM_NAME="libLLVM.dylib")
+        host.check_host.return_value = "arm64"
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(platforms, "for_target", return_value=host))
+        patches.enter_context(mock.patch.object(toolchain, "_resolve_executable", return_value=pathlib.Path("/zig")))
+        patches.enter_context(mock.patch.object(toolchain, "_capture", return_value=toolchain.REQUIRED_ZIG_VERSION))
+        patches.enter_context(mock.patch.object(toolchain, "require_llvm_version", return_value=toolchain.REQUIRED_LLVM_VERSION))
+
+        def discover():
+            return toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
+
+        scripts = (("IR_SIZE_SCRIPT", "IR size passes"), ("IR_MERGE_SIMILAR_SCRIPT", "IR merge-similar pass"))
+        with patches:
+            for attribute, what in scripts:
+                script = getattr(toolchain, attribute)
+                for name, patch in (("is_file", denied("is_file", script)), ("3.14", unsearchable_on_3_14(script))):
+                    with self.subTest(script=attribute, case=name):
+                        with patch, self.assertRaises(PgsoError) as raised:
+                            discover()
+                        self.assert_could_not_read(raised.exception, f"could not read {what}: ", script)
+            for attribute, what in scripts:
+                gone = self.root / f"{attribute}.py"
+                with self.subTest(script=attribute, case="missing"):
+                    with mock.patch.object(toolchain, attribute, gone), self.assertRaises(PgsoError) as raised:
+                        discover()
+                    self.assertEqual(f"missing {what}: {gone}", str(raised.exception))
+
+    def test_an_external_o2_control_that_cannot_be_checked(self) -> None:
+        import types
+
+        from scripts.pgso import linux, qualify
+
+        toolchain = types.SimpleNamespace(opt="opt", llc="llc", zig="zig", target="aarch64-linux", platform=linux, tools=None)
+
+        def build(name: str, writes: bool, patch_for) -> tuple[pathlib.Path, PgsoError]:
+            paths = pipeline.PipelinePaths.create(self.root / f"run-{name}", selector="ui_activity")
+            binary = paths.root / "external-control" / paths.binary_name
+
+            def run(argv, **_kwargs):
+                if writes and "-o" in argv:
+                    pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"artifact")
+                return mock.Mock(stdout="", stderr="")
+
+            with mock.patch.object(qualify, "run_checked", side_effect=run), patch_for(binary), self.assertRaises(PgsoError) as raised:
+                qualify.build_external_o2_control(toolchain, paths)
+            return binary, raised.exception
+
+        for name, patch_for in (("is_file", lambda binary: denied("is_file", binary)), ("3.14", unsearchable_on_3_14)):
+            with self.subTest(case=name):
+                binary, raised = build(name, True, patch_for)
+                self.assert_could_not_read(raised, "could not read external O2 control: ", binary)
+        with self.subTest(case="missing"):
+            binary, raised = build("missing", False, lambda _binary: contextlib.nullcontext())
+            self.assertEqual(f"external O2 control is missing or empty: {binary}", str(raised))
+
+    def test_a_prebuilt_benchmark_binary_that_cannot_be_checked(self) -> None:
+        from scripts.pgso import qualify
+
+        control = self.root / "heavy" / "control"
+        candidate = self.root / "heavy" / "candidate"
+        control.parent.mkdir()
+        for path in (control, candidate):
+            path.write_bytes(b"executable")
+        pair = qualify.BenchmarkPair(selector="ui_activity", control_binary=control, candidate_binary=candidate, bitcode_sha256="b" * 64, merged_raw_profiles=1)
+        runs = iter(range(100))
+
+        def measure():
+            qualify.measure_heavy_workloads(
+                toolchain=None, repo_root=self.root, output_dir=self.root / f"measure-{next(runs)}", samples=50, timeout_s=10,
+                workload_names=("ui-activity",), prebuilt_pairs={"ui_activity": pair},
+            )
+
+        for label, binary in (("control", control), ("candidate", candidate)):
+            for name, patch in (("is_file", denied("is_file", binary)), ("3.14", unsearchable_on_3_14(binary))):
+                with self.subTest(label=label, case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        measure()
+                    self.assert_could_not_read(raised.exception, f"could not read prebuilt benchmark {label}: ", binary)
+        # Both binaries are there: the check passes, and the next one stops it.
+        with self.assertRaisesRegex(PgsoError, "^microbenchmark measurement requires Hyperfine: ui_activity$"):
+            measure()
+        candidate.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            measure()
+        self.assertEqual(f"prebuilt benchmark candidate is missing: {candidate}", str(raised.exception))
+
+    # The deep review of #4938, FOLLOW-UP 3: the removal checked a link's
+    # target before it checked for the link, so a link to a target in a
+    # locked folder failed and stayed.
+
+    def test_a_training_binary_link_is_removed_without_reading_its_target(self) -> None:
+        import os
+
+        canonical = self.reset_canonical_folder(None)
+        target = self.root / "locked" / "fx"
+        target.parent.mkdir()
+        target.write_bytes(b"target")
+        real_stat = pathlib.Path.stat
+
+        def stat(path, *args, follow_symlinks=True, **kwargs):
+            # A target in a locked folder: the link itself can be read.
+            if path == canonical and follow_symlinks:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_stat(path, *args, follow_symlinks=follow_symlinks, **kwargs)
+
+        canonical.symlink_to(target)
+        with self.subTest(case="a target that cannot be read"):
+            with mock.patch.object(pathlib.Path, "stat", stat):
+                corpus._restore_canonical_binary(canonical, None, None)
+            self.assertFalse(canonical.is_symlink())
+            self.assertEqual(b"target", target.read_bytes())
+        canonical.unlink(missing_ok=True)
+        canonical.symlink_to(target)
+        target.parent.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(canonical)):
+                with self.subTest(case="a link into a real mode 000 folder"):
+                    corpus._restore_canonical_binary(canonical, None, None)
+                    self.assertFalse(canonical.is_symlink())
+        finally:
+            target.parent.chmod(0o755)
+        canonical.unlink(missing_ok=True)
+        canonical.write_bytes(b"training")
+        corpus._restore_canonical_binary(canonical, None, None)
+        self.assertFalse(canonical.exists())
+
+    # The deep review of #4938, FOLLOW-UP 4: the hashes of the startup copy
+    # had no handler.
+
+    def test_a_startup_copy_that_cannot_be_hashed(self) -> None:
+        from scripts.pgso import qualify
+
+        binary = self.root / "control" / "fx"
+        binary.parent.mkdir()
+        binary.write_bytes(b"binary")
+        binary.chmod(0o755)
+        directory = self.root / "binaries" / "control"
+        copy = directory / "fx"
+        real_hash = qualify.sha256_file
+        for side, refused in (("copy", copy), ("binary", binary)):
+
+            def hash_refused(path, refused=refused):
+                if path == refused:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_hash(path)
+
+            with self.subTest(side=side):
+                with mock.patch.object(qualify, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+                    qualify._fresh_copy(binary, directory)
+                self.assertEqual(f"could not read startup {side}: {refused}: Permission denied", str(raised.exception))
+        real_copy = qualify.copy_executable
+
+        def copy_then_lock(source, destination, read_what, write_what):
+            # The copy keeps a mode that does not let its owner read it, as a
+            # copy of another user's binary can.
+            real_copy(source, destination, read_what, write_what)
+            destination.chmod(0o311)
+
+        copy.unlink(missing_ok=True)
+        with mock.patch.object(qualify, "copy_executable", copy_then_lock):
+            try:
+                if mode_holds(lambda: (copy_then_lock(binary, copy, "", ""), copy.open("rb").close())):
+                    with self.subTest(side="a real mode 311 copy"):
+                        with self.assertRaises(PgsoError) as raised:
+                            qualify._fresh_copy(binary, directory)
+                        self.assertEqual(f"could not read startup copy: {copy}: Permission denied", str(raised.exception))
+            finally:
+                copy.chmod(0o755)
+        self.assertEqual(copy, qualify._fresh_copy(binary, directory))
+
+    # The deep review of #4948, FOLLOW-UP 1: copy_executable set the mode
+    # with shutil.copymode from the source's path after the copy. A source
+    # gone by then was "could not write", and a refused mode left a copy that
+    # could not run.
+
+    @staticmethod
+    def mode_of(path: pathlib.Path) -> int:
+        import stat
+
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def test_copy_executable_gives_the_copy_the_mode_of_the_bytes_it_read(self) -> None:
+        import builtins
+        import os
+
+        from scripts.pgso import model
+
+        source = self.root / "tool"
+        source.write_bytes(b"#!/bin/sh\n")
+        source.chmod(0o750)
+        destination = self.root / "copy"
+        with self.subTest(case="the source's mode"):
+            model.copy_executable(source, destination, "the tool", "the copy")
+            self.assertEqual((0o750, b"#!/bin/sh\n"), (self.mode_of(destination), destination.read_bytes()))
+        destination.unlink()
+        real_open = builtins.open
+
+        def open_then_remove(path, *args, **kwargs):
+            file = real_open(path, *args, **kwargs)
+            if is_target(path, source):
+                source.unlink()
+            return file
+
+        with self.subTest(case="a source removed once it was opened"):
+            with mock.patch.object(model, "open", open_then_remove, create=True):
+                model.copy_executable(source, destination, "the tool", "the copy")
+            self.assertFalse(source.exists())
+            self.assertEqual((0o750, b"#!/bin/sh\n"), (self.mode_of(destination), destination.read_bytes()))
+        # The deep review of #4956: with the destination already there, as
+        # corpus's NamedTemporaryFile and qualify._fresh_copy over an older
+        # copy leave it, the sameness check stated the source by its path,
+        # and the copy failed with "could not write the copy: <source>: No
+        # such file or directory".
+        for name, copy in (
+            ("copy_executable", lambda: model.copy_executable(source, destination, "the tool", "the copy")),
+            ("copy_file", lambda: model.copy_file(source, destination, "the tool", "the copy")),
+        ):
+            with self.subTest(case=f"{name} over an older copy of a source removed once it was opened"):
+                source.write_bytes(b"#!/bin/sh\n")
+                source.chmod(0o750)
+                destination.write_bytes(b"older copy")
+                with mock.patch.object(model, "open", open_then_remove, create=True):
+                    copy()
+                self.assertFalse(source.exists())
+                self.assertEqual(b"#!/bin/sh\n", destination.read_bytes())
+                if name == "copy_executable":
+                    self.assertEqual(0o750, self.mode_of(destination))
+        source.write_bytes(b"#!/bin/sh\n")
+        with self.subTest(case="a destination that cannot be checked"):
+            with denied("stat", destination), self.assertRaises(PgsoError) as raised:
+                model.copy_executable(source, destination, "the tool", "the copy")
+            self.assertEqual(f"could not write the copy: {destination}: Permission denied", str(raised.exception))
+        with self.subTest(case="a destination that is the source by a link"):
+            link = self.root / "link"
+            link.symlink_to(source)
+            with self.assertRaises(PgsoError) as raised:
+                model.copy_executable(source, link, "the tool", "the copy")
+            self.assertEqual(f"the copy is the same file as the tool: {link}", str(raised.exception))
+            self.assertEqual(b"#!/bin/sh\n", source.read_bytes())
+        for path in (self.root / "missing" / "copy", source / "copy", self.root / "a\0b"):
+            with self.subTest(case="a destination that is not there", path=str(path)):
+                self.assertFalse(model._is_file_of(os.stat(source), path, lambda error: self.fail(f"not a write error: {error}")))
+
+    def test_copy_executable_removes_a_copy_whose_mode_cannot_be_set(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "tool"
+        source.write_bytes(b"#!/bin/sh\n")
+        source.chmod(0o755)
+        destination = self.root / "copy"
+
+        def copy():
+            model.copy_executable(source, destination, "the tool", "the copy")
+
+        with self.subTest(case="a refused mode"):
+            with refused_chmod(destination), self.assertRaises(PgsoError) as raised:
+                copy()
+            self.assertEqual(f"could not write the copy: {destination}: Permission denied", str(raised.exception))
+            self.assertFalse(destination.exists())
+        with self.subTest(case="a refused mode and a copy that cannot be removed"):
+            with refused_chmod(destination), denied("unlink", destination), self.assertRaises(PgsoError) as raised:
+                copy()
+            self.assertEqual(
+                f"could not write the copy: {destination}: Permission denied; the partial copy {destination} could not be removed",
+                str(raised.exception),
+            )
+            self.assertTrue(destination.exists())
+        destination.unlink(missing_ok=True)
+        with self.subTest(case="a source whose mode cannot be read"):
+            with mock.patch.object(model.os, "fstat", side_effect=OSError(5, "Input/output error")), self.assertRaises(PgsoError) as raised:
+                copy()
+            self.assertEqual(f"could not read the tool: {source}: Input/output error", str(raised.exception))
+            self.assertFalse(destination.exists())
+
+    def test_every_executable_copy_keeps_the_source_mode(self) -> None:
+        # The callers of copy_executable that this test can reach: the
+        # training binary and the startup copy. distributed's control binary
+        # and aggregated candidate call the same function.
+        from scripts.pgso import qualify
+
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        binary.chmod(0o750)
+        with corpus._installed_training_binary(loaded, binary) as canonical:
+            self.assertEqual(0o750, self.mode_of(canonical))
+        self.assertEqual(0o750, self.mode_of(qualify._fresh_copy(binary, self.root / "binaries")))
+
+    # The #4954 gate: _fresh_directory still used a bare exists(), which is
+    # False on Python 3.14 for a path in a folder without search permission.
+
+    def test_a_distributed_output_directory_in_a_locked_folder(self) -> None:
+        import os
+
+        output = self.root / "locked" / "out"
+        output.mkdir(parents=True)
+        message = f"could not read output directory: {output}: Permission denied"
+        for name, patch in (("stat", denied("stat", output)), ("3.14", unsearchable_on_3_14(output))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    distributed._fresh_directory(output)
+                self.assertEqual(message, str(raised.exception))
+        output.parent.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(output)):
+                with self.subTest(case="a real mode 000 folder"):
+                    with self.assertRaises(PgsoError) as raised:
+                        distributed._fresh_directory(output)
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            output.parent.chmod(0o755)
+        self.assertEqual(output, distributed._fresh_directory(output))
+        self.assertEqual(self.root / "new", distributed._fresh_directory(self.root / "new"))
+        (output / "kept").write_text("x", encoding="utf-8")
+        file = self.root / "file"
+        file.write_text("x", encoding="utf-8")
+        for path, expected in ((output, f"output directory is not empty: {output}"), (file, f"output is not a directory: {file}")):
+            with self.subTest(path=path.name), self.assertRaises(PgsoError) as raised:
+                distributed._fresh_directory(path)
+            self.assertEqual(expected, str(raised.exception))
+
+    # The deep review of #4954: the hash of the aggregated candidate, right
+    # after copy_executable gave it the source's mode, had no handler.
+
+    def aggregate(self, source: pathlib.Path, output: pathlib.Path) -> pathlib.Path:
+        """distributed.run_aggregate up to the copy of `source`, with every
+        shard and the candidate manifest given, and a candidate hash that
+        the copy never matches."""
+        import argparse
+
+        evidence = {
+            "profile": {"sha256": "p" * 64, "supplements": {plan.selector: {} for plan in distributed.BENCHMARK_PLANS}},
+            "training": {},
+        }
+        candidate = (mock.Mock(candidate_binary=source), evidence, object(), "h" * 64)
+        arguments = argparse.Namespace(
+            output_dir=output,
+            corpus=self.root / "corpus.json",
+            candidate_dir=self.root / "candidate",
+            behavior_dir=self.root / "behavior",
+            startup_dir=self.root / "startup",
+            heavy_dir=self.root / "heavy",
+        )
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(distributed, "load_corpus", return_value=mock.Mock(candidate_scenarios=())))
+            patches.enter_context(mock.patch.object(distributed, "_load_candidate", return_value=candidate))
+            patches.enter_context(mock.patch.object(distributed, "_load_documents", return_value=()))
+            patches.enter_context(mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}))
+            patches.enter_context(mock.patch.object(distributed, "aggregate_measurement_shards", return_value={}))
+            return distributed.run_aggregate(arguments)
+
+    def test_an_aggregated_candidate_that_cannot_be_hashed(self) -> None:
+        import builtins
+        import os
+
+        from scripts.pgso import model
+
+        source = self.root / "fx"
+        source.write_bytes(b"candidate")
+        source.chmod(0o755)
+        outputs = iter(self.root / f"aggregate-{index}" for index in range(10))
+        real_sha256 = model.sha256_file
+
+        def refused_sha256(path):
+            if path.name == "fx" and path.parent.name == "candidate":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_sha256(path)
+
+        with self.subTest(case="a refused read"):
+            output = next(outputs)
+            destination = output / "candidate" / "fx"
+            with mock.patch.object(model, "sha256_file", refused_sha256), mock.patch.object(distributed, "sha256_file", refused_sha256):
+                with self.assertRaises(PgsoError) as raised:
+                    self.aggregate(source, output)
+            self.assertEqual(f"could not read aggregated candidate binary: {destination}: Permission denied", str(raised.exception))
+        probe = self.root / "probe"
+        probe.write_bytes(b"x")
+        probe.chmod(0o311)
+        if mode_holds(lambda: probe.open("rb").close()):
+            # The source loses its read bit once it is open, so the copy
+            # gets mode 0311 from it and cannot be read back.
+            real_open = builtins.open
+
+            def open_then_lock(path, *args, **kwargs):
+                file = real_open(path, *args, **kwargs)
+                if is_target(path, source):
+                    os.chmod(source, 0o311)
+                return file
+
+            with self.subTest(case="a real mode 0311 copy"):
+                output = next(outputs)
+                destination = output / "candidate" / "fx"
+                try:
+                    with mock.patch.object(model, "open", open_then_lock, create=True), self.assertRaises(PgsoError) as raised:
+                        self.aggregate(source, output)
+                finally:
+                    source.chmod(0o755)
+                self.assertEqual(f"could not read aggregated candidate binary: {destination}: Permission denied", str(raised.exception))
+                self.assertEqual(0o311, self.mode_of(destination))
+        with self.subTest(case="a copy that can be read"):
+            with self.assertRaises(PgsoError) as raised:
+                self.aggregate(source, next(outputs))
+            self.assertEqual("aggregated candidate hash changed during copy", str(raised.exception))
+
+    # The deep review of #4956, FOLLOW-UP 2: addon.fresh_output and
+    # PipelinePaths.create still used a bare exists(), which is False on
+    # Python 3.14 for a path in a folder without search permission.
+
+    def test_addon_and_pipeline_output_directories_in_a_locked_folder(self) -> None:
+        import os
+
+        from scripts.pgso import addon
+
+        cases = (
+            ("addon", addon.fresh_output, "could not read output directory: ", "output directory is not empty: "),
+            ("pipeline", pipeline.PipelinePaths.create, "could not read pipeline output directory: ", "pipeline output directory is not empty: "),
+        )
+        for name, fresh, could_not_read, not_empty in cases:
+            output = self.root / name / "locked" / "out"
+            output.mkdir(parents=True)
+            message = f"{could_not_read}{output}: Permission denied"
+            for case, patch in (("stat", lambda: denied("stat", output)), ("3.14", lambda: unsearchable_on_3_14(output))):
+                with self.subTest(command=name, case=case):
+                    with patch(), self.assertRaises(PgsoError) as raised:
+                        fresh(output)
+                    self.assertEqual(message, str(raised.exception))
+            output.parent.chmod(0)
+            try:
+                if mode_holds(lambda: os.stat(output)):
+                    with self.subTest(command=name, case="a real mode 000 folder"):
+                        with self.assertRaises(PgsoError) as raised:
+                            fresh(output)
+                        self.assertEqual(message, str(raised.exception))
+            finally:
+                output.parent.chmod(0o755)
+            with self.subTest(command=name, case="the messages that stay"):
+                plain = self.root / name / "plain"
+                plain.mkdir()
+                fresh(plain)
+                fresh(self.root / name / "new")
+                with self.assertRaises(PgsoError) as raised:
+                    fresh(plain)
+                self.assertEqual(f"{not_empty}{plain}", str(raised.exception))
+
+    # The #4958 gate: run_candidate's sizes were a bare stat() right after
+    # the named hash.
+
+    def test_a_candidate_artifact_whose_size_cannot_be_read(self) -> None:
+        import hashlib
+        import inspect
+
+        artifact = self.root / "fx"
+        artifact.write_bytes(b"binary")
+        self.assertEqual(
+            {"sha256": hashlib.sha256(b"binary").hexdigest(), "size_bytes": 6},
+            distributed._hash_and_size(artifact, "candidate control binary"),
+        )
+        with denied("stat", artifact), self.assertRaises(PgsoError) as raised:
+            distributed._hash_and_size(artifact, "candidate control binary")
+        self.assertEqual(f"could not read candidate control binary: {artifact}: Permission denied", str(raised.exception))
+        source = inspect.getsource(distributed.run_candidate)
+        self.assertNotIn(".stat().st_size", source)
+        self.assertEqual(2, source.count("_hash_and_size("))
 
 
 class CommandSafetyNetTests(unittest.TestCase):

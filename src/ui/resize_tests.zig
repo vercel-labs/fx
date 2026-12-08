@@ -9467,6 +9467,36 @@ test "with NO_COLOR a resize that replays sent messages writes no color to the t
     try std.testing.expect(found > 0);
 }
 
+test "a replayed terminal shows a theme's background while it is on screen and its own after a switch" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const holly = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{});
+    const plain = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\" }", .{});
+
+    var h = try Harness.init(alloc, 40, 10, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    ui_render.applyTheme(holly, null);
+    try h.shell.writeTranscript(alloc, &h.metrics, "merry\n", true);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const shown = try readEmittedSince(&h, 0);
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "\x1b]11;#0b3d0b\x1b\\") != null);
+    const before_switch = try h.file.length(io_mod.getIo());
+
+    // The cells stay the same; only the background changes.
+    ui_render.applyTheme(plain, null);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const switched = try readEmittedSince(&h, before_switch);
+    defer alloc.free(switched);
+    try std.testing.expect(std.mem.find(u8, switched, "\x1b]111\x1b\\") != null);
+}
+
 test "theme reset retints fx entries and replays the retained transcript once" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 24, 4);

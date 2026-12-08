@@ -7,7 +7,7 @@
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
-import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
+import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, owesTerminal, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -75,6 +75,19 @@ describe("the harness reads only what fx traces after the stop", () => {
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
   });
+
+  // The reader stops only where fx owes the terminal nothing: stopped while a
+  // cut frame's tail is owed, fx writes nothing more, so no refusal follows.
+  test("fx owes the terminal from a cut until it traces the drain", () => {
+    expect(owesTerminal(beforeStop)).toBe(false);
+    expect(owesTerminal(beforeStop + owed("4"))).toBe(true);
+    expect(owesTerminal(beforeStop + owed("4") + "5 [terminal] owed bytes sent bytes=2048 remaining=111952\n")).toBe(true);
+    expect(owesTerminal(beforeStop + owed("4") + "5 [terminal] owed bytes drained\n")).toBe(false);
+  });
+
+  test("a progress report the terminal has not taken is owed too", () => {
+    expect(owesTerminal(beforeStop + "4 [terminal] progress owed bytes=71 owed_total=71 owed_progress=1 owed_titles=0\n")).toBe(true);
+  });
 });
 
 describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while the live turn stays on screen", () => {
@@ -141,11 +154,15 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // The turn's tool rows and the first lines of its reply arrive while the
     // terminal is stopped and a frame tail is owed; once the owed tail drains,
     // the next frame paints them cleanly on top of the post-tail shadow.
+    // The stop must come while the history is still being written, or no
+    // write is refused: in 16 KiB slices, 6,000 lines were written whole
+    // before the turn started on the macOS arm64 PGSO build. 4 KiB slices make
+    // the fill four times longer, so it outlasts the turn's start.
     const result = await resumeWithLiveTurn({
       lines: 6000,
       send: "launch",
       busyTerminal: true,
-      sliceBytes: 16 * 1024,
+      sliceBytes: 4 * 1024,
       stopReader: "after_turn_starts",
       toolWhileStopped: true,
       textWhileStopped: "reply line one\nreply line two\nreply line three\n",

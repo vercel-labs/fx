@@ -7600,3 +7600,153 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
     TEST_TIMEOUT,
   );
 });
+
+describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
+  const longId = `acme/${"a".repeat(300)}`;
+  const searchModels = [
+    { id: "openai/gpt-alpha", type: "language", released: 300, tags: ["tool-use"], context_window: 128_000 },
+    { id: "anthropic/claude-beta", type: "language", released: 200, tags: ["tool-use"], context_window: 128_000 },
+    { id: longId, type: "language", released: 100, tags: ["tool-use"], context_window: 128_000 },
+  ];
+  // A row of the model list that `/settings` draws under its Model row,
+  // which holds only the model's id.
+  const nestedModelRow = (pane: string, id: string) =>
+    pane.split("\n").some((line) => !isComposerLine(line) && line.trim() === id && /^\s{4,}/.test(line));
+  const longSearch = `${"a".repeat(256)}zz`;
+
+  async function start() {
+    const fixture = createSkillRankingFixture();
+    mkdirSync(join(fixture.home, ".fx", "skills", "long-notes"), { recursive: true });
+    writeFileSync(
+      join(fixture.home, ".fx", "skills", "long-notes", "SKILL.md"),
+      `---\nname: long-notes\ndescription: ${"a".repeat(300)}\n---\n\nLong body\n`,
+    );
+    gateway = startFakeGateway([], { models: searchModels });
+    session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      env: {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "fake-menu-search-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: "openai/gpt-alpha",
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 120,
+      height: 40,
+      stderrPath: fixture.stderrPath,
+    });
+    await session.waitForComposer(10_000);
+    return { fixture, open: session };
+  }
+
+  async function quit(open: TmuxSession, fixture: ReturnType<typeof createSkillRankingFixture>) {
+    expect(open.isAlive()).toBe(true);
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    await open.sendKeys("Escape");
+    await open.sendKeys("C-u");
+    await open.waitForPane(hasEmptyComposer, 5_000);
+    await open.sendText("/quit");
+    expect(await open.waitForSessionEnd(TIMEOUT)).toBe(true);
+    session = null;
+  }
+
+  async function openSettingsModelList(open: TmuxSession) {
+    await open.sendText("/settings");
+    await waitForSettingsMenu(open);
+    await open.sendLiteralText("model");
+    await open.waitForPane((pane) => /^\s*Model\s+openai\/gpt-alpha/m.test(pane) && !pane.includes("Permission mode"), 5_000);
+    await open.sendKeys("Enter");
+  }
+
+  test(
+    "the /settings Model list opens with the composer cleared and owns the search",
+    async () => {
+      const { fixture, open } = await start();
+      await openSettingsModelList(open);
+      await open.waitForPane(
+        (pane) =>
+          hasEmptyComposer(pane) &&
+          nestedModelRow(pane, "openai/gpt-alpha") &&
+          nestedModelRow(pane, "anthropic/claude-beta"),
+        5_000,
+      );
+
+      // The search filters the model list, not the setting rows.
+      await open.sendLiteralText("beta");
+      const filtered = await open.waitForPane(
+        (pane) => composerContains(pane, "beta") && nestedModelRow(pane, "anthropic/claude-beta") && !nestedModelRow(pane, "openai/gpt-alpha"),
+        5_000,
+      );
+      expect(filtered).toContain("Permission mode");
+      await open.sendKeys("BSpace");
+      await open.waitForPane(
+        (pane) => composerContains(pane, "bet") && nestedModelRow(pane, "anthropic/claude-beta") && pane.includes("Permission mode"),
+        5_000,
+      );
+
+      // Choosing a model gives the search back to the setting rows, empty.
+      await open.sendKeys("Enter");
+      const chosen = await open.waitForPane(
+        (pane) => /^\s*Model\s+anthropic\/claude-beta/m.test(pane) && hasEmptyComposer(pane),
+        5_000,
+      );
+      expect(chosen).toContain("Permission mode");
+      expect(nestedModelRow(chosen, "openai/gpt-alpha")).toBe(false);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "Tab in the /settings Model list changes the provider tab, as in the /model catalog",
+    async () => {
+      const { fixture, open } = await start();
+      await openSettingsModelList(open);
+      await open.waitForPane((pane) => nestedModelRow(pane, "openai/gpt-alpha") && nestedModelRow(pane, "anthropic/claude-beta"), 5_000);
+
+      await open.sendKeys("Tab");
+      const anthropic = await open.waitForPane(
+        (pane) => nestedModelRow(pane, "anthropic/claude-beta") && !nestedModelRow(pane, "openai/gpt-alpha"),
+        5_000,
+      );
+      expect(anthropic).toContain("models  < Anthropic >");
+      expect(anthropic).toContain("tab provider");
+      await open.sendKeys("BTab");
+      await open.waitForPane((pane) => nestedModelRow(pane, "openai/gpt-alpha") && nestedModelRow(pane, "anthropic/claude-beta"), 5_000);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a /model search longer than 256 bytes filters with the whole text",
+    async () => {
+      const { fixture, open } = await start();
+      await open.sendText("/model");
+      await waitForModelsMenu(open, 3);
+      // Only the first 256 bytes match the long id: the whole text matches nothing.
+      await open.pasteText(longSearch);
+      await waitForModelsMenu(open, 0);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a /skills search longer than 256 bytes filters with the whole text",
+    async () => {
+      const { fixture, open } = await start();
+      await open.sendText("/skills");
+      await open.waitForPane((pane) => pane.includes("long-notes"), 5_000);
+      await open.pasteText(longSearch.slice(0, 256));
+      await waitForSkillsMenu(open, 1);
+      await open.sendLiteralText("zz");
+      await waitForSkillsMenu(open, 0);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+});

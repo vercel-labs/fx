@@ -85,9 +85,10 @@ export type Scenario = {
   /// them in its transcript (`assistant tail applied`).
   textWhileStopped?: string;
   /// With `stopReader: "after_turn_starts"`: the turn's reply streams this
-  /// many rows right after the reader stops, so the first write the stopped
-  /// terminal refuses is the live append of the reply's rows. The run
-  /// reports whether each reply row landed once, in order (`reply`).
+  /// many rows right after the reader stops, then one row of its text more
+  /// each time fx has painted, until the stopped terminal refuses a write, so
+  /// the first write it refuses is the live append of the reply. The run
+  /// reports whether each numbered reply row landed once, in order (`reply`).
   replyWhileStopped?: number;
   /// What each row `replyWhileStopped` streams shows after its number; by
   /// default plain words. The run reports the rows whose text did not reach
@@ -179,8 +180,15 @@ export function historyWritten(trace: string): boolean {
   const commits = [...trace.matchAll(/transcript_transition_commit state=(\w+)(?: start=\d+ visual_offset=(\d+) history_visual_offset=(\d+))?/g)];
   const last = commits.at(-1);
   if (last === undefined || last[1] !== "stable" || last[2] === undefined || last[2] !== last[3]) return false;
+  return !owesTerminal(trace);
+}
+
+/// Whether fx owes the terminal bytes it has not taken yet: a cut frame's
+/// tail or cleanup (`frame owed bytes=`, `cleanup=owed`) or a report
+/// (`progress owed bytes=`), with no `owed bytes drained` after it.
+export function owesTerminal(trace: string): boolean {
   const lastOwed = Math.max(trace.lastIndexOf("cleanup=owed"), trace.lastIndexOf(" owed bytes="));
-  return lastOwed === -1 || lastOwed < trace.lastIndexOf("owed bytes drained");
+  return lastOwed !== -1 && lastOwed > trace.lastIndexOf("owed bytes drained");
 }
 
 /// Where the commit of the frame a stopped terminal refused begins in `trace`:
@@ -197,6 +205,28 @@ export function refusalAfterStop(trace: string, stoppedAt: number): number | nul
 }
 
 const REPLY_TEXT = LINE_FILL.slice(0, 60);
+
+/// Waits until the stopped terminal refuses a write fx traces after
+/// `stoppedAt`, and returns where the commit of that frame begins. A row of
+/// an open reply (`more`) makes fx paint again: each time fx has committed
+/// a frame since the last row, one more row goes out, so the refusal never
+/// rests on how many bytes a row or a frame takes. With no open reply, what
+/// fx still owes the terminal (the history) must fill it.
+async function refusalOfStoppedTerminal(trace: () => string, stoppedAt: number, more?: () => void): Promise<number> {
+  const deadline = Date.now() + TIMEOUT;
+  let paintedFrom = stoppedAt;
+  for (;;) {
+    const now = trace();
+    const refusedAt = refusalAfterStop(now, stoppedAt);
+    if (refusedAt !== null) return refusedAt;
+    if (Date.now() > deadline) throw new Error("Timed out waiting for a write the stopped terminal refused.");
+    if (more !== undefined && now.indexOf("transcript_transition_commit state=", paintedFrom) !== -1) {
+      paintedFrom = now.length;
+      more();
+    }
+    await Bun.sleep(25);
+  }
+}
 
 /// The rows `replyWhileStopped` streams, numbered from 1.
 function replyRows(count: number, text = REPLY_TEXT): string {
@@ -427,19 +457,27 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         // The reply's rows must be the live rows of the frame the stop cuts.
         await waitFor(() => held && historyWritten(trace()), "the turn's reply request after every history row", TIMEOUT);
       }
-      const owedAtStop = !historyWritten(trace());
       const before = cpuSeconds(fxPid);
-      // Only what fx traces after the stop counts: a refused write or a
-      // reply row from before it must not satisfy a wait below.
-      const stoppedAt = trace().length;
+      // The reader stops at a trace where fx owes the terminal nothing, so the
+      // write it refuses is traced after `stoppedAt`. Stopped while a cut
+      // frame's tail is still owed, fx rightly writes nothing more until the
+      // terminal takes bytes again (a macOS pty holds about 1 KiB), so no
+      // refusal would follow. Only what fx traces after the stop counts: a
+      // refused write or a reply row from before it must not satisfy a wait.
+      let atStop = trace();
+      await waitFor(() => !owesTerminal(atStop = trace()), "a moment fx owes the terminal nothing, to stop it", TIMEOUT);
+      const owedAtStop = !historyWritten(atStop);
+      const stoppedAt = atStop.length;
       const sinceStop = () => trace().slice(stoppedAt);
       process.kill(serverPid, "SIGSTOP");
       try {
-        if (scenario.replyWhileStopped !== undefined) hold.send(replyRows(scenario.replyWhileStopped, scenario.replyRowText));
-        // The refused write, and the commit of the frame it cut.
-        await waitFor(() => refusalAfterStop(trace(), stoppedAt) !== null, "a write the stopped terminal refused", TIMEOUT);
-        // Frames fx plans from here on, while nothing reads the terminal.
-        const refusedAt = refusalAfterStop(trace(), stoppedAt)!;
+        const reply = scenario.replyWhileStopped;
+        if (reply !== undefined) hold.send(replyRows(reply, scenario.replyRowText));
+        else if (!owedAtStop) throw new Error("The history was written before the reader stopped, so fx had nothing left for the stopped terminal to refuse.");
+        const replyText = scenario.replyRowText ?? REPLY_TEXT;
+        // The refused write, and the commit of the frame it cut. Frames fx
+        // plans from there on, while nothing reads the terminal, count below.
+        const refusedAt = await refusalOfStoppedTerminal(trace, stoppedAt, reply === undefined ? undefined : () => hold.send(`${replyText}\n`));
         terminalRefused();
         if (scenario.toolWhileStopped) await waitFor(() => held, "the turn's tool rows while the terminal is stopped", TIMEOUT);
         if (scenario.resizeWhileStopped) {
