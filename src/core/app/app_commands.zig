@@ -631,6 +631,12 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             closeFooterMenus(app);
+            setDraftAsideForQueryMenu(app);
+            // A picker that does not open, such as while a response streams,
+            // gives the draft back at once.
+            defer if (!agents.screenAgentOf(app).session_persistence.session_picker.active) {
+                _ = giveBackQueryMenuDraft(app, "menu_not_opened");
+            };
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
         }
 
@@ -1236,6 +1242,7 @@ pub fn Handlers(comptime App: type) type {
             // a `\`, which is part of the last word.
             if (rest.len > 0) return app.runMcpVerbs(rest);
             closeFooterMenus(app);
+            setDraftAsideForQueryMenu(app);
             app.openMcpHostMenu();
             app.shell.render_requests.request(.footer);
         }
@@ -1366,8 +1373,11 @@ pub fn Handlers(comptime App: type) type {
                 .show => |name| switch (skill_runtime.resolveSkill(app.skills.items, name, null)) {
                     .ambiguous_name => {
                         closeFooterMenus(app);
+                        // The name is the menu's query, so the draft is set
+                        // aside first and comes back when the menu closes.
+                        setDraftAsideForQueryMenu(app);
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
-                        app.skills.openMenuWithQuery(.command, null, name);
+                        app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
                         app.shell.render_requests.request(.footer);
                         return;
                     },
@@ -1434,13 +1444,17 @@ pub fn Handlers(comptime App: type) type {
             switch (result.*) {
                 .open_menu => {
                     closeFooterMenus(app);
-                    app.skills.openMenu();
+                    setDraftAsideForQueryMenu(app);
+                    app.skills.openMenu(app.input_runtime.edit_state.input.items);
                     app.shell.render_requests.request(.footer);
                 },
                 .focus_menu => |name| {
                     closeFooterMenus(app);
-                    if (app.skills.openMenuFocusedByName(name)) {
+                    setDraftAsideForQueryMenu(app);
+                    if (app.skills.openMenuFocusedByName(name, app.input_runtime.edit_state.input.items)) {
                         app.shell.render_requests.request(.footer);
+                    } else {
+                        _ = giveBackQueryMenuDraft(app, "menu_not_opened");
                     }
                 },
                 .notice => |notice| {
@@ -1608,6 +1622,7 @@ pub fn Handlers(comptime App: type) type {
                     len += name.len;
                 }
                 clearClosedMenuQuery(app, reason, names[0..len]);
+                _ = giveBackQueryMenuDraft(app, reason);
             }
             // A model picker that set the person's draft aside (Ctrl+P, in its
             // catalog or its inline stages, or the picker opened for an
@@ -1627,13 +1642,39 @@ pub fn Handlers(comptime App: type) type {
         };
 
         /// Clears the composer that a closed menu searched with, so its query
-        /// is never kept as the draft. Only for menus that a typed command
-        /// opens over an empty composer and that set no draft aside: no
-        /// shortcut opens them over a draft (`command_router.chordCommandRoute`).
+        /// is never kept as the draft. A draft the menu set aside when it
+        /// opened comes back after it (`giveBackQueryMenuDraft`); no
+        /// shortcut opens these menus over a draft
+        /// (`command_router.chordCommandRoute`).
         fn clearClosedMenuQuery(app: *App, reason: []const u8, menu: []const u8) void {
             debug_trace.logf("input", "menu closed and its query cleared reason={s} menu={s} query_bytes={d}", .{ reason, menu, app.input_runtime.edit_state.input.items.len });
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+        }
+
+        /// A menu that searches with the composer never takes the person's
+        /// draft as its query: one opened over a draft, such as the images a
+        /// command typed after them keeps, sets it aside first, as `/help`,
+        /// `/effort`, and `/usage` do, and gets it back when it closes
+        /// (`giveBackQueryMenuDraft`). The images stay staged meanwhile.
+        pub fn setDraftAsideForQueryMenu(app: *App) void {
+            if (comptime !@hasField(App, "input_runtime") or
+                !@hasDecl(@TypeOf(app.input_runtime), "setDraftAsideForQueryMenu")) return;
+            app.input_runtime.setDraftAsideForQueryMenu();
+        }
+
+        /// Gives back the draft a closed query menu set aside, with a trace.
+        /// False when none waits.
+        pub fn giveBackQueryMenuDraft(app: *App, reason: []const u8) bool {
+            if (comptime !@hasField(App, "input_runtime") or
+                !@hasDecl(@TypeOf(app.input_runtime), "giveBackQueryMenuDraft")) return false;
+            if (!app.input_runtime.giveBackQueryMenuDraft(app.alloc)) return false;
+            debug_trace.logf("input", "query menu draft given back reason={s} bytes={d} image_tokens={d}", .{
+                reason,
+                app.input_runtime.edit_state.input.items.len,
+                app.input_runtime.entities.image_tokens.items.len,
+            });
+            return true;
         }
 
         fn closeInlineCommandMenusIfPresent(app: *App) void {
@@ -1723,6 +1764,7 @@ pub fn Handlers(comptime App: type) type {
                 };
                 settings.deinit(app.alloc);
                 closeFooterMenus(app);
+                setDraftAsideForQueryMenu(app);
                 app.input_runtime.settings_menu.open();
                 app.shell.render_requests.request(.footer);
                 return;
@@ -2440,7 +2482,12 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
             // The list also holds files whose name /theme cannot take.
             const broken: ?themes.Broken = switch (result) {
                 .broken => |found| found,
-                else => if (list.find(parsed.named)) |entry| themes.brokenOf(entry) else null,
+                else => broken: {
+                    // The list keeps such a name escaped.
+                    const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.named)});
+                    defer app.alloc.free(escaped);
+                    break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
+                },
             };
             var body: std.Io.Writer.Allocating = .init(app.alloc);
             defer body.deinit();
@@ -3417,7 +3464,7 @@ test "help command opens the catalog without writing transcript output" {
     const alloc = std.testing.allocator;
     var app = SkillsInstallReplayApp{ .alloc = alloc };
     defer app.deinit();
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
 
     try Handlers(SkillsInstallReplayApp).commandShowHelp(@ptrCast(&app));
 
@@ -3517,7 +3564,7 @@ test "skills show focuses matching menu row without transcript body" {
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, app.skills.menu.source_filter);
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.selected_index);
-    try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill(app.input_runtime.edit_state.input.items).?.name);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
@@ -3545,13 +3592,42 @@ test "skills show exposes duplicate rows without focusing a precedence winner" {
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
     try std.testing.expectEqual(@as(usize, 0), app.write_count);
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expectEqualStrings("review", app.skills.menu.query());
+    try std.testing.expectEqualStrings("review", app.skills.menu.query(app.input_runtime.edit_state.input.items));
     try std.testing.expectEqualStrings("review", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(
         @as(usize, 2),
-        app.skills.menu.filteredItemCount(app.skills.items),
+        app.skills.menu.filteredItemCount(app.skills.items, app.input_runtime.edit_state.input.items),
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "a typed /skills over the images a command kept searches with its own query and gives the images back when it closes" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_shared },
+    };
+    // `show review` names two skills, so the menu opens with the name as its query.
+    for ([_][]const u8{ "list", "show review" }) |rest| {
+        var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "[Image #1] ");
+        try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+
+        try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), rest);
+
+        const query = if (std.mem.eql(u8, rest, "list")) "" else "review";
+        try std.testing.expect(app.skills.menu.active);
+        try std.testing.expectEqualStrings(query, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
+        try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.query_menu_draft.?.edit.input.items);
+
+        try std.testing.expect(Handlers(SkillsInstallReplayApp).closeQueryMenus(&app, {}, "escape"));
+        try std.testing.expect(!app.skills.menu.active);
+        try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+        try std.testing.expect(app.input_runtime.query_menu_draft == null);
+    }
 }
 
 test "skills remove prefers a managed match after a workspace duplicate" {

@@ -1806,7 +1806,7 @@ pub const ThemeListSnapshot = struct {
         name_width = @min(name_width, theme_list_name_columns);
         for (self.themes) |theme| {
             try out.writer.writeAll(if (theme.current) "* " else "  ");
-            try writeSafeInline(&out.writer, arena, theme.name, 128);
+            try writeThemeText(&out.writer, arena, theme.name, theme_text_max_bytes);
             const width = text_utils.terminalSafeVisibleWidth(theme.name);
             try out.writer.splatByteAll(' ', (if (width < name_width) name_width - width else 0) + 2);
             try writeSafeInline(&out.writer, arena, theme.about, 240);
@@ -1842,6 +1842,11 @@ pub const ThemeListSnapshot = struct {
     }
 };
 
+/// Most bytes of a theme file path, or of a sentence that names one, in text
+/// output: a path of up to 4096 bytes with each byte escaped in up to 4, and
+/// the words around it, so a long name is never cut before its reason.
+const theme_text_max_bytes = 20 * 1024;
+
 /// One problem with a theme: why its value does not show as set, or a key
 /// or value in its file. `fx theme show` and `fx theme check` list these.
 pub const ThemeProblemSnapshot = struct {
@@ -1869,15 +1874,15 @@ pub const ThemeProblemSnapshot = struct {
     /// `colors.divider "red" is not a color: ...; did you mean ...?`, or
     /// `why` alone when there is no key.
     fn writeSentence(self: ThemeProblemSnapshot, w: *std.Io.Writer, arena: Allocator) !void {
-        const key = self.key orelse return writeSafeInline(w, arena, self.why, 1024);
-        try writeSafeInline(w, arena, key, 256);
+        const key = self.key orelse return writeThemeText(w, arena, self.why, theme_text_max_bytes);
+        try writeThemeText(w, arena, key, 256);
         if (self.value) |value| {
             try w.writeAll(" \"");
-            try writeSafeInline(w, arena, value, 256);
+            try writeThemeText(w, arena, value, 256);
             try w.writeByte('"');
         }
         try w.writeByte(' ');
-        try writeSafeInline(w, arena, self.why, 1024);
+        try writeThemeText(w, arena, self.why, theme_text_max_bytes);
         if (self.suggestion) |name| try w.print("; did you mean {s}?", .{name});
     }
 
@@ -1934,7 +1939,7 @@ pub const ThemeCheckSnapshot = struct {
         const arena = arena_state.allocator();
         const w = &out.writer;
         for (self.files) |file| {
-            try writeSafeInline(w, arena, file.file, 1024);
+            try writeThemeText(w, arena, file.file, theme_text_max_bytes);
             if (file.mode) |mode| try w.print(", {s}", .{mode});
             try w.writeByte('\n');
             for (file.problems) |problem| {
@@ -1944,7 +1949,7 @@ pub const ThemeCheckSnapshot = struct {
             }
             if (file.left_out > 0) try w.print("  and {d} more\n", .{file.left_out});
         }
-        try writeSafeInline(w, arena, self.summary, 4096);
+        try writeThemeText(w, arena, self.summary, 4096);
         try w.writeByte('\n');
         return try out.toOwnedSlice();
     }
@@ -2004,6 +2009,9 @@ pub const ThemeShowSnapshot = struct {
     mod: ?[]const u8 = null,
     /// `light` or `dark`: the mode of the colors fx shows.
     mode: []const u8,
+    /// The `#rrggbb` background the theme that shows gives the terminal, or
+    /// null when the terminal keeps its own.
+    background: ?[]const u8 = null,
     /// `light`, `dark`, or null when nothing says.
     terminal_mode: ?[]const u8,
     /// `pin`, `colorfgbg`, or `unknown`.
@@ -2027,7 +2035,7 @@ pub const ThemeShowSnapshot = struct {
         const arena = arena_state.allocator();
         const w = &out.writer;
         try w.writeAll("theme     ");
-        try writeSafeInline(w, arena, self.value, 128);
+        try writeThemeText(w, arena, self.value, 128);
         try w.writeAll(if (std.mem.eql(u8, self.origin, "env"))
             ", from FX_THEME\n"
         else if (std.mem.eql(u8, self.origin, "global"))
@@ -2037,16 +2045,20 @@ pub const ThemeShowSnapshot = struct {
         else
             ", the default\n");
         try w.writeAll("shows     ");
-        try writeSafeInline(w, arena, self.shown, 128);
+        try writeThemeText(w, arena, self.shown, 128);
         if (self.file) |file| {
             try w.writeAll(", ");
-            try writeSafeInline(w, arena, file, 1024);
+            try writeThemeText(w, arena, file, theme_text_max_bytes);
         } else if (self.mod) |mod| {
             try w.writeAll(", from mod ");
-            try writeSafeInline(w, arena, mod, 128);
+            try writeThemeText(w, arena, mod, 128);
         }
         try w.writeAll("\nmode      ");
         try w.writeAll(self.mode);
+        if (self.background) |background| {
+            try w.writeAll(", with background ");
+            try w.writeAll(background);
+        }
         try w.writeAll("\nterminal  ");
         if (self.terminal_mode) |mode| {
             try w.writeAll(mode);
@@ -2081,6 +2093,7 @@ pub const ThemeShowSnapshot = struct {
             .file = self.file,
             .mod = self.mod,
             .mode = self.mode,
+            .background = self.background,
             .terminal_mode = self.terminal_mode,
             .terminal_mode_from = self.terminal_mode_from,
             .left_out = self.left_out,
@@ -2721,6 +2734,12 @@ pub const ModInstallPreviewSnapshot = struct {
         return try out.toOwnedSlice();
     }
 };
+
+/// Theme names, paths, and sentences as `fx theme --json` gives them: escaped,
+/// with each space kept.
+noinline fn writeThemeText(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
+    try w.writeAll((try text_utils.encodeTerminalSafe(arena, value, max_len)).bytes);
+}
 
 noinline fn writeSafeInline(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
     try w.writeAll((try text_utils.encodeTerminalSafeInline(arena, value, max_len)).bytes);
@@ -4317,6 +4336,8 @@ pub const DoctorSnapshot = struct {
     agent_step_limit: usize,
     checks: []const doctor_runtime.Check,
     mcp: ?McpLocalSnapshot = null,
+    /// The areas this run checked.
+    areas: doctor_runtime.Selection = .full,
 
     pub fn render(self: DoctorSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -4383,16 +4404,16 @@ pub const DoctorSnapshot = struct {
             try writeDoctorField(w, alloc, "MCP", value.written(), style.columns);
         }
 
-        for (std.enums.values(DoctorGroup)) |group| {
+        for (std.enums.values(doctor_runtime.Area)) |area| {
             var shown = false;
             for (self.checks) |entry| {
-                if (DoctorGroup.of(entry.name) != group) continue;
+                if (entry.name.area() != area) continue;
                 // The header already names the workspace.
-                if (std.mem.eql(u8, entry.name, "workspace") and entry.status == .ok) continue;
+                if (entry.name == .workspace and entry.status == .ok) continue;
                 if (!shown) {
                     try w.writeByte('\n');
                     try paint.begin(w, .bold);
-                    try w.writeAll(group.title());
+                    try w.writeAll(area.heading());
                     try paint.end(w);
                     try w.writeByte('\n');
                     shown = true;
@@ -4407,9 +4428,10 @@ pub const DoctorSnapshot = struct {
                 try paint.end(w);
                 try w.writeByte(' ');
                 try paint.begin(w, .dim);
-                try writeTerminalSafe(w, alloc, entry.name);
+                const name = @tagName(entry.name);
+                try w.writeAll(name);
                 try paint.end(w);
-                try w.splatByteAll(' ', @max(1, doctor_name_width -| entry.name.len));
+                try w.splatByteAll(' ', @max(1, doctor_name_width -| name.len));
                 try writeDoctorWrapped(w, alloc, entry.detail, doctor_detail_column, style.columns);
                 try w.writeByte('\n');
                 if (entry.fix) |fix| {
@@ -4475,12 +4497,22 @@ pub const DoctorSnapshot = struct {
         }
         try writer.writeAll(",\"permission_mode\":");
         try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
-        try writer.print(",\"agent_step_limit\":{d},\"checks\":[", .{self.agent_step_limit});
+        try writer.print(",\"agent_step_limit\":{d},\"areas\":[", .{self.agent_step_limit});
+        var first_area = true;
+        for (std.enums.values(doctor_runtime.Area)) |area| {
+            if (!self.areas.contains(area)) continue;
+            if (!first_area) try writer.writeByte(',');
+            first_area = false;
+            try text_utils.writeJsonCompact(@tagName(area), writer);
+        }
+        try writer.writeAll("],\"checks\":[");
 
         for (self.checks, 0..) |entry, i| {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
-            try text_utils.writeJsonCompact(entry.name, writer);
+            try text_utils.writeJsonCompact(@tagName(entry.name), writer);
+            try writer.writeAll(",\"area\":");
+            try text_utils.writeJsonCompact(@tagName(entry.name.area()), writer);
             try writer.writeAll(",\"status\":");
             try text_utils.writeJsonCompact(checkStatusLabel(entry.status), writer);
             try writer.writeAll(",\"detail\":");
@@ -4500,6 +4532,110 @@ pub const DoctorSnapshot = struct {
         try writer.writeByte('}');
     }
 };
+
+/// The usage error of a `fx doctor` that names nothing to check: the problem,
+/// then every area with what it checks and what it reaches, so a person or a
+/// model can pick. It exits 2 and checks nothing.
+pub const DoctorAreaUsageSnapshot = struct {
+    /// The word that names no area, from the command line; null when no area
+    /// was named at all.
+    unknown: ?[]const u8 = null,
+    /// The area closest to `unknown`, if one is close.
+    suggestion: ?doctor_runtime.Area = null,
+
+    const Area = doctor_runtime.Area;
+    const example = "fx doctor mcp sessions";
+    const name_width = blk: {
+        var widest: usize = 0;
+        for (std.enums.values(Area)) |area| widest = @max(widest, @tagName(area).len);
+        break :blk widest + 3;
+    };
+    const summary_width = blk: {
+        var widest: usize = 0;
+        for (std.enums.values(Area)) |area| widest = @max(widest, area.summary().len);
+        break :blk widest + 3;
+    };
+
+    pub fn code(self: DoctorAreaUsageSnapshot) []const u8 {
+        return if (self.unknown == null) "DoctorAreaMissing" else "DoctorAreaUnknown";
+    }
+
+    fn writeProblem(self: DoctorAreaUsageSnapshot, w: *std.Io.Writer, alloc: Allocator, terminal_safe: bool) !void {
+        const word = self.unknown orelse return w.writeAll("name what to check, or use --all");
+        try w.writeAll("unknown area ");
+        if (terminal_safe) try writeTerminalSafe(w, alloc, word) else try w.writeAll(word);
+        if (self.suggestion) |area| try w.print(" (did you mean {s}?)", .{@tagName(area)});
+    }
+
+    /// The lines for stderr.
+    pub fn renderText(self: DoctorAreaUsageSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("fx doctor: ");
+        try self.writeProblem(w, alloc, true);
+        try w.writeAll("\n\n");
+        for (std.enums.values(Area)) |area| {
+            try w.writeAll("  ");
+            try w.writeAll(@tagName(area));
+            try w.splatByteAll(' ', name_width - @tagName(area).len);
+            try w.writeAll(area.summary());
+            try w.splatByteAll(' ', summary_width - area.summary().len);
+            try w.writeAll(area.reach().label());
+            try w.writeByte('\n');
+        }
+        try w.writeAll("\nExample: " ++ example ++ "\n");
+        return try out.toOwnedSlice();
+    }
+
+    /// The usage error shape every command shares, with the areas added.
+    pub fn renderJson(self: DoctorAreaUsageSnapshot, alloc: Allocator) ![]u8 {
+        var problem: std.Io.Writer.Allocating = .init(alloc);
+        defer problem.deinit();
+        try self.writeProblem(&problem.writer, alloc, false);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer };
+        try j.beginObj();
+        const Failure = struct { kind: []const u8, @"error": []const u8, code: []const u8 };
+        try j.fields(Failure{ .kind = "doctor", .@"error" = problem.written(), .code = self.code() });
+        try j.beginArrayField("areas");
+        const Entry = struct { name: []const u8, summary: []const u8, reaches: []const u8 };
+        for (std.enums.values(Area), 0..) |area, i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try j.obj(Entry{ .name = @tagName(area), .summary = area.summary(), .reaches = @tagName(area.reach()) });
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
+test "doctor's area usage error lists every area in text and JSON" {
+    const alloc = std.testing.allocator;
+    const missing: DoctorAreaUsageSnapshot = .{};
+    const text = try missing.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "fx doctor: name what to check, or use --all\n\n  install    this fx and any other fx on PATH"));
+    try std.testing.expect(std.mem.find(u8, text, "  mcp        MCP config, and each approved server's tools     starts servers\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "\nExample: fx doctor mcp sessions\n"));
+
+    const unknown: DoctorAreaUsageSnapshot = .{ .unknown = "m\x1b[31mpc", .suggestion = .mcp };
+    const unknown_text = try unknown.renderText(alloc);
+    defer alloc.free(unknown_text);
+    try std.testing.expect(std.mem.findScalar(u8, unknown_text, 0x1b) == null);
+    const json = try unknown.renderJson(alloc);
+    defer alloc.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("DoctorAreaUnknown", root.get("code").?.string);
+    try std.testing.expectEqualStrings("unknown area m\x1b[31mpc (did you mean mcp?)", root.get("error").?.string);
+    const areas = root.get("areas").?.array.items;
+    try std.testing.expectEqual(std.enums.values(doctor_runtime.Area).len, areas.len);
+    try std.testing.expectEqualStrings("mcp", areas[3].object.get("name").?.string);
+    try std.testing.expectEqualStrings("servers", areas[3].object.get("reaches").?.string);
+}
 
 pub const CreditsSnapshot = struct {
     balance: ?[]const u8 = null,
@@ -4848,54 +4984,6 @@ fn countDoctorChecks(checks: []const doctor_runtime.Check) DoctorCheckCounts {
     }
     return counts;
 }
-
-/// The groups `fx doctor` shows its checks under, in this order.
-const DoctorGroup = enum {
-    install,
-    config,
-    auth,
-    sessions,
-    mcp,
-    tools,
-    other,
-
-    fn of(check_name: []const u8) DoctorGroup {
-        const names = [_]struct { []const u8, DoctorGroup }{
-            .{ "workspace", .install },
-            .{ "install", .install },
-            .{ "config", .config },
-            .{ "env", .config },
-            .{ "hooks", .config },
-            .{ "startup", .config },
-            .{ "mcp_config", .mcp },
-            .{ "auth", .auth },
-            .{ "login", .auth },
-            .{ "provider", .auth },
-            .{ "model", .auth },
-            .{ "state", .sessions },
-            .{ "session", .sessions },
-            .{ "sessions", .sessions },
-            .{ "mcp", .mcp },
-            .{ "git", .tools },
-            .{ "gh", .tools },
-            .{ "skills", .tools },
-        };
-        for (names) |entry| if (std.mem.eql(u8, entry[0], check_name)) return entry[1];
-        return .other;
-    }
-
-    fn title(group: DoctorGroup) []const u8 {
-        return switch (group) {
-            .install => "Install",
-            .config => "Config",
-            .auth => "Auth and model",
-            .sessions => "Sessions",
-            .mcp => "MCP servers",
-            .tools => "Tools",
-            .other => "Other",
-        };
-    }
-};
 
 fn doctorStatusMark(status: doctor_runtime.CheckStatus) []const u8 {
     return switch (status) {
@@ -6154,7 +6242,7 @@ test "core session list snapshot text and json stay stable" {
         .skipped_invalid = 2,
     }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(warning_text);
-    try std.testing.expect(std.mem.endsWith(u8, warning_text, "\nSkipped 2 unreadable saved sessions; run `fx doctor` for recovery guidance\n"));
+    try std.testing.expect(std.mem.endsWith(u8, warning_text, "\nSkipped 2 unreadable saved sessions; run `fx doctor sessions` for recovery guidance\n"));
 
     const warning_json = try (SessionListSnapshot{
         .sessions = &.{},
@@ -6689,8 +6777,8 @@ test "session recovery and fork text draw escapes in session ids as text" {
 
 test "core doctor snapshot text and json stay stable" {
     const checks = [_]doctor_runtime.Check{
-        .{ .name = @constCast("auth"), .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
-        .{ .name = @constCast("gh"), .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
+        .{ .name = .auth, .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
+        .{ .name = .gh, .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
     };
     const snapshot = DoctorSnapshot{
         .version = "0.0.16",
@@ -6716,7 +6804,7 @@ test "core doctor snapshot text and json stay stable" {
             "Auth and model\n" ++
             "  \u{2713} auth       AI_GATEWAY_API_KEY is configured\n" ++
             "\n" ++
-            "Tools\n" ++
+            "Git\n" ++
             "  ! gh         GitHub CLI not found in PATH\n" ++
             "               fix: install gh from https://cli.github.com\n" ++
             "\n" ++
@@ -6733,14 +6821,43 @@ test "core doctor snapshot text and json stay stable" {
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"checks\":[{\"name\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
+        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"areas\":[\"install\",\"config\",\"auth\",\"mcp\",\"sessions\",\"git\",\"skills\",\"themes\"],\"checks\":[{\"name\":\"auth\",\"area\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"area\":\"git\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
         json,
+    );
+}
+
+test "doctor shows each check under its area's heading, in the areas' order" {
+    const checks = [_]doctor_runtime.Check{
+        .{ .name = .themes, .status = .warn, .detail = "theme t", .fix = "f" },
+        .{ .name = .skills, .status = .warn, .detail = "skill s", .fix = "f" },
+        .{ .name = .gh, .status = .ok, .detail = "gh g" },
+        .{ .name = .git, .status = .ok, .detail = "git g" },
+        .{ .name = .session, .status = .warn, .detail = "session s", .fix = "f" },
+        .{ .name = .mcp, .status = .ok, .detail = "mcp m" },
+        .{ .name = .model, .status = .ok, .detail = "model m" },
+        .{ .name = .profiles, .status = .warn, .detail = "profile p", .fix = "f" },
+        .{ .name = .install, .status = .ok, .detail = "install i" },
+    };
+    const snapshot = DoctorSnapshot{ .workspace_root = "/tmp/fx", .model = "alpha", .permission_mode = .ask, .agent_step_limit = 0, .checks = &checks };
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    const body = text[std.mem.find(u8, text, "\nInstall\n").?..std.mem.find(u8, text, "\n5 ok").?];
+    try std.testing.expectEqualStrings(
+        "\nInstall\n  \u{2713} install    install i\n" ++
+            "\nConfig\n  ! profiles   profile p\n               fix: f\n" ++
+            "\nAuth and model\n  \u{2713} model      model m\n" ++
+            "\nMCP servers\n  \u{2713} mcp        mcp m\n" ++
+            "\nSessions\n  ! session    session s\n               fix: f\n" ++
+            "\nGit\n  \u{2713} gh         gh g\n  \u{2713} git        git g\n" ++
+            "\nSkills\n  ! skills     skill s\n               fix: f\n" ++
+            "\nThemes\n  ! themes     theme t\n               fix: f\n",
+        body,
     );
 }
 
 test "doctor text wraps long values, details, and fixes under their own columns on a narrow terminal" {
     const checks = [_]doctor_runtime.Check{.{
-        .name = "install",
+        .name = .install,
         .status = .warn,
         .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead",
         .fix = "remove the copy you do not use, so one fx is on PATH",
@@ -6784,7 +6901,7 @@ test "doctor text wraps every header value, and breaks a long word between whole
     // 18 two-column emoji in one word: 36 columns, more than the 35 left
     // after the 15-column indent at a width of 50.
     const emoji_word = text_utils.repeat(smile, 18);
-    const checks = [_]doctor_runtime.Check{.{ .name = "skills", .status = .warn, .detail = emoji_word, .fix = "rename it" }};
+    const checks = [_]doctor_runtime.Check{.{ .name = .skills, .status = .warn, .detail = emoji_word, .fix = "rename it" }};
     const snapshot = DoctorSnapshot{
         .workspace_root = "/tmp/fx",
         .model = "example/a-model-with-a-long-name and-more-words-after-it",
@@ -6807,7 +6924,7 @@ test "doctor text wraps every header value, and breaks a long word between whole
 
 test "doctor text escapes hostile check details while json preserves data" {
     const checks = [_]doctor_runtime.Check{.{
-        .name = "mcp_config",
+        .name = .mcp_config,
         .status = .warn,
         .detail = "warning key=bad\n\x1b]0;pwn\x07",
     }};

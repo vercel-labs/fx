@@ -1350,6 +1350,12 @@ test.skipIf(!tmuxAvailable())(
       const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
       expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
       expect(stepBegins[1]).toContain("stage_begin name=terminal_release");
+      // The release has one begin. The stop of the `/mods` jobs, which can wait, is named inside the MCP step.
+      expect(stepBegins.filter((line) => line.includes("stage_begin name=terminal_release"))).toHaveLength(1);
+      const mcpBegin = lines.findIndex((line) => line.includes("stage_begin name=mcp_children_terminate"));
+      const modsBegin = lines.findIndex((line) => line.includes("stage_begin name=mods_stop"));
+      expect(modsBegin).toBeGreaterThan(mcpBegin);
+      expect(lines.findIndex((line) => line.includes("stage name=mcp_children_terminated"))).toBeGreaterThan(modsBegin);
       const released = lines.findIndex((line) => line.includes("stage name=terminal_released"));
       expect(released).toBeGreaterThan(lines.indexOf(stepBegins[1]!));
       const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));

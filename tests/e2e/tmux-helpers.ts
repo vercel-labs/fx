@@ -303,6 +303,9 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+// The row of a prompt that waits to start, or of a turn that waits for the model list, with its seconds (`Name.words` in src/core/wait/wait.zig).
+const LIVE_WAIT_ROW =
+  /^(?:•\s+|\s*)(?:Starting|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills|Loading models) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
@@ -375,10 +378,11 @@ function isLiveCauseStatusRow(row: string[]): boolean {
   );
 }
 
-/** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
+/** The pane shows no running turn: none of the live turn, wait, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
   if (
     LIVE_TURN_STATUS_ROW.test(pane) ||
+    LIVE_WAIT_ROW.test(pane) ||
     LIVE_TURN_RECOVERY_ROWS.some((pattern) => pattern.test(pane))
   ) {
     return false;
@@ -1130,6 +1134,8 @@ export class TmuxSession {
     startupWaitMs?: number;
     isolated?: boolean;
     socketName?: string;
+    /** The pane's background, as tmux reports it to a background query (OSC 11), set before fx starts. */
+    paneBackground?: string;
   }): Promise<TmuxSession> {
     const {
       cmd = shellQuote(FX_BIN),
@@ -1143,6 +1149,7 @@ export class TmuxSession {
       startupWaitMs = 1000,
       isolated = false,
       socketName,
+      paneBackground,
     } = opts ?? {};
 
     if (
@@ -1165,7 +1172,7 @@ export class TmuxSession {
     rmSync(exitStatusPath, { force: true });
     rmSync(launchScriptPath, { force: true });
 
-    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined;
+    const gatedLaunch = remainOnExit || minimumHistoryLines !== undefined || paneBackground !== undefined;
     const { sessionEnvArgs, launchScript, tmuxCommand } = buildTmuxLaunchCommand({
       cmd,
       cwd,
@@ -1353,6 +1360,10 @@ export class TmuxSession {
             `tmux history limit ${inherited} is below required minimum ${minimumHistoryLines}`,
           );
         }
+      }
+
+      if (paneBackground !== undefined) {
+        execFileSync("tmux", [...tmuxPrefix, "select-pane", "-t", `${name}:0`, "-P", `bg=${paneBackground}`], { stdio: "pipe" });
       }
 
       if (gatedLaunch) {

@@ -521,7 +521,8 @@ describe("modern MCP stdio compatibility", () => {
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Call the MCP fixture three times.");
-      const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
+      // The tool's own row; the open before it names the tool too.
+      const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW) && !line.includes(`Opened ${TOOL_ROW}`));
       // The held call's arguments name its tool and nothing more: it waits
       // in that tool's row, which says it runs, and shows no row of its own.
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Using ${TOOL_ROW} ×3`), 20_000);
@@ -586,7 +587,9 @@ describe("modern MCP stdio compatibility", () => {
         20_000,
       );
       expect(approval).toContain("Allow this MCP tool call?");
-      expect(approval).toContain(TOOL_NAME);
+      // The approval names the tool by its server and name, not its alias.
+      expect(approval).toContain(`${TOOL_ROW} · Arguments for this request`);
+      expect(approval).not.toContain(TOOL_NAME);
       expect(approval).toContain(
         "This MCP tool needs approval before fx can send the request.",
       );
@@ -1104,6 +1107,26 @@ describe("modern MCP stdio compatibility", () => {
       expect(new Set(readWire(root.wireLogPath).map((entry) => entry.pid))).toEqual(pidsBefore);
     },
     60_000,
+  );
+
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "an open /mcp shows the idle stop as it happens, with no key pressed",
+    async () => {
+      const root = createRoot("idle-redraw", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      // Long enough for the open list to show the server ready before it stops.
+      const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "2000" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/fixture +ready · 1 tool +profile/, 10_000);
+      expect(existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "").not.toContain("MCP server stopped while idle server=fixture");
+      // No key from here on: the stop alone redraws the row.
+      await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
+      await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 2_000);
+    },
+    40_000,
   );
 
   for (const matchingPath of [false, true]) {
@@ -2854,7 +2877,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       // Ctrl+O shows that line.
       expect(compactRows(await tui.captureFullScrollback())).toEqual(live);
       await tui.sendKeys("C-o");
-      await tui.waitForText(`Failed ${TOOL_NAME}: Invalid input: labels require at least one item retry rejected`, 10_000);
+      await tui.waitForText(`Couldn't use ${TOOL_ROW}: Invalid input: labels require at least one item retry rejected`, 10_000);
       await tui.sendKeys("Escape");
       await tui.waitForComposer(10_000);
       expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
@@ -2866,8 +2889,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   );
 
   // A call that did not run names its server and tool, as a call that ran
-  // does, live and after a resume. The toolbox open before it keeps the
-  // alias, as an open does.
+  // does, live and after a resume, and so does the toolbox open before it.
   async function expectUnrunCallRows(
     root: FixtureRoot,
     activeGateway: ReturnType<typeof startFakeGateway>,
@@ -2887,7 +2909,8 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     await tui.waitForReplyAndTurnEnd(finalText, 20_000);
     const live = compactRows(await tui.captureFullScrollback());
     expect(live).toContain(`└ ${row}`);
-    expect(live.filter((line) => line.includes(alias))).toEqual([`├ Opened ${alias}`]);
+    expect(live.filter((line) => line.startsWith("├ Opened "))).toHaveLength(1);
+    expect(live.filter((line) => line.includes(alias))).toEqual([]);
     expect(readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")).toEqual([]);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await tui.sendText("/quit");
@@ -3103,7 +3126,8 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   }
 
   // Runs one call of `alias`, then checks its row live, the same rows after a
-  // resume, and that Ctrl+O still shows core's own line with the alias.
+  // resume, and that Ctrl+O shows core's own line, which names the tool as
+  // the row does.
   async function expectNamedCallRow(root: FixtureRoot, alias: string, decision: "clear" | "caution", row: string, coreLine: string) {
     const finalText = "NAMED_CALL_DONE";
     const activeGateway = startFakeGateway([
@@ -3166,7 +3190,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         const root = createRoot("tui-named-call", MODERN_FIXTURE, { expectedElicitation: "both" });
         configureFixtureServer(root, call.server, { FX_MCP_INITIAL_TOOL_NAME: call.tool });
         const alias = aliasOf(call.server, call.tool);
-        await expectNamedCallRow(root, alias, call.decision, call.row, `${call.decision === "caution" ? "Safety caution" : "Ran MCP"} ${alias}`);
+        await expectNamedCallRow(root, alias, call.decision, call.row, call.row.slice("└ ".length));
       },
       60_000,
     );
@@ -3181,7 +3205,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const alias = aliasOf(server, "echo");
       // fx serves no tool of a server with that name, so the call fails and
       // its row, which no catalog or record names, names no server.
-      await expectNamedCallRow(root, alias, "clear", `└ Couldn't use an MCP tool · No tool named ${alias} is in the toolbox`, `Failed ${alias}`);
+      await expectNamedCallRow(root, alias, "clear", "└ Couldn't use an MCP tool · fx can't find an MCP tool", "Couldn't use an MCP tool: fx can't find an MCP tool.");
     },
     60_000,
   );
@@ -3195,7 +3219,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const tool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
       const list = { resultType: "complete", tools: [tool("get.item"), tool("get_item")], ttlMs: 60_000, cacheScope: "public" };
       configureFixtureServer(root, "fixture", { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` });
-      await expectNamedCallRow(root, "mcp_fixture_get_item_2", "clear", "└ Used Fixture to get item", "Ran MCP mcp_fixture_get_item_2");
+      await expectNamedCallRow(root, "mcp_fixture_get_item_2", "clear", "└ Used Fixture to get item", "Used Fixture to get item");
       const calls = readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call");
       expect(calls.map((entry) => (entry.message.params as { name?: string }).name)).toEqual(["get_item"]);
     },
@@ -5285,7 +5309,11 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
           .filter((line) => /^\s*[●├└▪] /.test(line));
       const expectFullTranscriptShows = async (session: TmuxSession) => {
         await session.sendKeys("C-o");
-        await session.waitForText(`Cancelled ${TOOL_NAME}`, 10_000);
+        // The live row reads the same, so wait for the Ctrl+O view itself.
+        await session.waitForPane(
+          (pane) => pane.includes("esc close · pgup/pgdn scroll") && pane.includes(`▪ Cancelled using ${TOOL_ROW}\n`),
+          10_000,
+        );
         await session.sendKeys("Escape");
         await session.waitForStableComposer(10_000);
       };
@@ -5381,7 +5409,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
 
       const cancelStarted = Date.now();
       await tui.sendInterruptEscapePair(5_000);
-      await tui.waitForText("Cancelled mcp_fixture_echo", 5_000);
+      // The toolbox open is what waits for the restart, so the open is what
+      // Esc cancels: its row names the tool it opened, with no "using".
+      await tui.waitForText(new RegExp(`^● Cancelled ${TOOL_ROW}$`, "m"), 5_000);
       expect(Date.now() - cancelStarted).toBeLessThan(5_000);
 
       await tui.kill();
@@ -5944,7 +5974,9 @@ describe("fx mcp call", () => {
       // Then its `fx mcp call` asks while the command waits, and nothing
       // reaches the server before the answer.
       const approval = await tui.waitForText("Allow this MCP tool call?", 20_000);
-      expect(approval).toContain(TOOL_NAME);
+      // The approval names the tool by its server and name, not its alias.
+      expect(approval).toContain(`${TOOL_ROW} · Arguments for this request`);
+      expect(approval).not.toContain(TOOL_NAME);
       expect(toolCalls(root)).toHaveLength(0);
       await tui.sendKeys("1");
 
@@ -7350,7 +7382,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       // Ctrl+O shows each call's row, and neither the arguments the
       // command sent nor the pages the tool returned.
       await tui.sendKeys("C-o");
-      const full = await tui.waitForPane((pane) => pane.split(`Ran MCP ${TOOL_NAME}`).length === 4, 10_000);
+      const full = await tui.waitForPane((pane) => pane.split(`● Used ${TOOL_ROW}`).length === 4, 10_000);
       expect(full).not.toContain('"text":"1"');
       expect(full).not.toContain("item-0");
       await tui.sendKeys("C-o");

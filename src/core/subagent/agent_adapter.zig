@@ -702,15 +702,16 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
     };
 }
 
-/// A stop or a cancel of the child's work sets the flag of the worker that
-/// runs its turn (`WorkerRuntime.noteDurableCancel`), and the child's own
-/// session writes the cancel's durable mark by it, in the child's log
-/// (D108). A hosted run's child agent saves its turns, and wires its own.
+/// The child's own session writes the cancel's durable mark, in the child's
+/// log, by its work's flag (D108): a stop or a cancel that came before the
+/// turn began stays set, which the worker's own flag does not, and the slot
+/// that holds it outlives the session. A hosted run's child agent saves its
+/// turns, and wires its own.
 fn watchChildCancel(context: *Context) ?*const std.atomic.Value(bool) {
     const child = context.turn.child orelse return null;
-    const worker = context.turn.workerRuntime();
-    child.watchCancel(&worker.cancel_intent);
-    return &worker.cancel_intent;
+    const flag = context.turn.durable_cancel orelse return null;
+    child.watchCancel(flag);
+    return flag;
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -828,7 +829,16 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .cancel = &cancel,
         .subagent_id = 1,
     };
+    // The work's slot holds its cancel (`managed_owner.zig` Slot.durable_cancel).
+    var work_cancel = std.atomic.Value(bool).init(false);
+    turn.durable_cancel = &work_cancel;
     const deps = runtimeDeps(&context);
+    // The child's session and the turn's request read the work's flag, never
+    // the worker's in the turn's context: that is freed before the child's
+    // session closes, and the turn's start cleared it after an early stop
+    // (D108).
+    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), deps.cancel_intent);
+    try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &work_cancel), child.cancel_intent.load(.acquire));
     // A child's tool context never starts remote setup (spec U2).
     try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
@@ -1234,7 +1244,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
         .assistant_started => {},
-        .assistant_source => {},
+        .assistant_source, .answer_break => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
         .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
@@ -1805,12 +1815,6 @@ const RoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStorePresence {
         const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -2056,7 +2060,6 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .secret_store = .{
                 .context = &observed,
                 .backend_label = "counting store",
-                .is_disabled_fn = RoutedChildForTest.storeDisabled,
                 .presence_fn = RoutedChildForTest.storePresence,
                 .load_fn = RoutedChildForTest.storeLoad,
                 .store_fn = RoutedChildForTest.storeWrite,

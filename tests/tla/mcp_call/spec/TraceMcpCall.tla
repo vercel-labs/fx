@@ -17,16 +17,21 @@
 (* a step of McpCall's Next, so each trace is a behavior of the model; the *)
 (* law names below re-export the model's laws, checked on what the code    *)
 (* did.                                                                    *)
+(*                                                                         *)
+(* The core takes no context request yet and serves one session, so        *)
+(* TraceMcpCall.cfg sets ContextOps = {} and Sessions = {"s1"}, and the    *)
+(* driver records each registration in s1 and no status (lib.ts            *)
+(* `withoutContext`).                                                      *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TraceData
 
-CONSTANTS MaxInFlight, MaxEntries, MaxIds
+CONSTANTS MaxInFlight, MaxEntries, MaxIds, ContextOps, Sessions
 
-VARIABLES open, registered, turning, next, entries, out, act, trace, at
+VARIABLES open, registered, turning, next, entries, out, act, statuses, trace, at
 
 MC == INSTANCE McpCall
 
-vars == <<open, registered, turning, next, entries, out, act>>
+vars == <<open, registered, turning, next, entries, out, act, statuses>>
 
 ToSet(s) == {s[i] : i \in DOMAIN s}
 
@@ -38,6 +43,7 @@ Load(s) ==
     /\ entries = ToSet(s.entries)
     /\ out = ToSet(s.out)
     /\ act = s.act
+    /\ statuses = s.statuses
 
 LoadNext(s) ==
     /\ open' = s.open
@@ -47,6 +53,7 @@ LoadNext(s) ==
     /\ entries' = ToSet(s.entries)
     /\ out' = ToSet(s.out)
     /\ act' = s.act
+    /\ statuses' = s.statuses
 
 TraceInit == trace \in 1..Len(Traces) /\ at = 1 /\ Load(Traces[trace][1])
 

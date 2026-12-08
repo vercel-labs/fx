@@ -2,6 +2,7 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
+const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -306,8 +307,7 @@ fn hookStatusText(app: anytype) []const u8 {
 fn pendingPromptActivityVisible(app: anytype) bool {
     if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
-    // A held prompt shows its own state: the credential or the hook check's working line.
-    return pending.phase != .awaiting_auth and pending.phase != .awaiting_hook_check;
+    return !pending.showsOwnState();
 }
 
 fn buildPendingSteeringCardProjection(
@@ -538,8 +538,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
-            if (!ui_render.themeNeedsUpdate(light, rgb)) return;
+            if (!needs_update) return;
             _ = try redrawInTheme(app, light, rgb);
         }
 
@@ -961,6 +962,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
+            const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
@@ -987,6 +989,8 @@ pub fn Runtime(comptime App: type) type {
                 .stream = visible_stream,
                 .compaction = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{},
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
+                .shown_wait = wait.shown(&waits, now_ms),
+                .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -1040,7 +1044,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     false,
                 .skills_menu = if (comptime @hasField(App, "skills"))
-                    render_input.skillsMenuProjection(&app.skills)
+                    render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
                     .{},
                 .mcp_host_menu = if (comptime @hasField(App, "mcp")) .{
@@ -1057,19 +1061,21 @@ pub fn Runtime(comptime App: type) type {
                     app.slashRegistry(),
                     app.input_runtime.edit_state.input.items,
                 ),
-                .settings_menu = blk: {
-                    var projection = render_input.settingsMenuProjection(
+                .settings_menu = if (comptime @hasField(App, "model_cache"))
+                    render_input.settingsMenuWithModels(
+                        &app.input_runtime.settings_menu,
+                        settings_snapshot,
+                        &app.model_cache,
+                        app.input_runtime.edit_state.input.items,
+                    )
+                else
+                    render_input.settingsMenuProjection(
                         &app.input_runtime.settings_menu,
                         settings_snapshot,
                         app.input_runtime.edit_state.input.items,
-                    );
-                    if (comptime @hasField(App, "model_cache")) {
-                        projection.models = render_input.modelMenuProjection(&app.model_cache);
-                    }
-                    break :blk projection;
-                },
+                    ),
                 .model_menu = if (comptime @hasField(App, "model_cache"))
-                    render_input.modelMenuProjection(&app.model_cache)
+                    render_input.modelMenuProjection(&app.model_cache, app.input_runtime.edit_state.input.items)
                 else
                     .{},
                 .session_menu = if (comptime agents.hasAgentField(App, "session_persistence")) .{
@@ -1081,10 +1087,15 @@ pub fn Runtime(comptime App: type) type {
                     .scope = agent.session_persistence.session_picker.scope,
                     .selected_index = agent.session_persistence.session_picker.selected,
                     .window_start = agent.session_persistence.session_picker.window_start,
-                    .query = agent.session_persistence.session_picker.query(),
+                    .query = app.input_runtime.edit_state.input.items,
                     .now_ms = now_ms,
                     .selection_failure = agent.session_persistence.session_picker.selection_failure,
                     .opening_id = agent.session_persistence.session_picker_open.openingId(),
+                    .folder_question = if (agent.session_persistence.session_picker_open.question) |question| .{
+                        .folder = question.folder,
+                        .session_id = question.request.session_id,
+                        .refused = question.refused,
+                    } else null,
                     .rest_loading = agent.session_persistence.pickerListingRest(),
                     .marker_phase = shimmer_pos,
                 } else .{},
@@ -1197,7 +1208,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
             // Owed bytes go out as soon as the terminal takes bytes, before
             // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) app.shell.drainOwedBytes(&app.metrics);
+            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
+            // At most one frame is in flight: while an in-flight frame tail is
+            // still owed, plan no new frame; changes coalesce into the next
+            // frame once the tail lands.
+            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
+                if (app.shell.hasOwedFrameBytes()) return;
+            }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
             }
@@ -2180,7 +2197,9 @@ pub fn Runtime(comptime App: type) type {
             }
             return .{
                 .shadow_state = result.state(),
-                .animation_visible = frame_ctx.activity_result.painted or footer_frame.composed.loading_marker_visible,
+                // A wait row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
+                .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
+                    footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
                 // The committed pending UI permits adoption even when its preview
@@ -2392,7 +2411,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn skillsMenuActive(app: *const App) bool {
-            if (comptime @hasField(App, "skills")) return app.skills.menuVisible();
+            if (comptime @hasField(App, "skills")) return app.skills.menuVisible(app.input_runtime.edit_state.input.items);
             return false;
         }
 
@@ -2841,7 +2860,7 @@ fn promptTurnReservation(
         shell.fullTranscriptActive()) return .{};
     if (comptime @hasField(@TypeOf(app.*), "skills")) {
         if (comptime @hasDecl(@TypeOf(app.skills), "menuVisible")) {
-            if (app.skills.menuVisible()) return .{};
+            if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return .{};
         }
     }
 
@@ -3872,12 +3891,22 @@ fn expectPendingCardFramesAfter(
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, message[0..text_utils.utf8BackwardBoundary(message, 40)]));
 }
 
+/// The activity row under a pending card: a submitted prompt that waits to
+/// start shows only its bullet until its wait has lasted the grace
+/// (`wait.wait_grace_ms`), and steering joins a turn whose model runs.
+inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
+    return switch (kind) {
+        .submitted_prompt => "•",
+        .steering => "• Thinking",
+    };
+}
+
 test "a pending card keeps the blank row above the thinking row" {
     const message = "it's really nice now . were u able to animate favicon?";
     const summary = "  6m 25s (↑14 ↓30k)\n";
     const card = "┃ it's really nice now . were u able to animate favicon?\n";
-    const activity_and_footer = "• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        const activity_and_footer = pendingCardActivityRow(kind) ++ "\n\n┃\n\nrun /login · ask · test-model\n";
         // Eight rows leave the card no row between the summary's separator and
         // the gap, so the card waits for the transcript instead of touching
         // the thinking row.
@@ -3900,39 +3929,39 @@ test "a pending card keeps the blank row above the thinking row" {
 
 test "a pending card on an empty transcript keeps the blank row above the thinking row" {
     const message = "the first prompt of the session";
-    // The card starts at the top row, with no separator above it, and the
-    // transcript writes it at the same rows.
-    const frame = "┃ the first prompt of the session\n" ++
-        "\n" ++
-        "• Thinking\n" ++
-        "\n" ++
-        "┃\n" ++
-        "\n" ++
-        "run /login · ask · test-model\n" ++
-        text_utils.repeat("\n", 17);
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        // The card starts at the top row, with no separator above it, and the
+        // transcript writes it at the same rows.
+        const frame = "┃ the first prompt of the session\n" ++
+            "\n" ++
+            pendingCardActivityRow(kind) ++ "\n" ++
+            "\n" ++
+            "┃\n" ++
+            "\n" ++
+            "run /login · ask · test-model\n" ++
+            text_utils.repeat("\n", 17);
         try expectPendingCardFramesAfter(.empty, kind, 24, message, frame, frame);
     }
 }
 
 test "a wrapped pending card keeps its rows when the transcript writes it" {
     const message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
-    const card_to_footer =
-        "  6m 25s (↑14 ↓30k)\n" ++
-        "\n" ++
-        "┃ let's take it further though, and have astra implement it. have it be super\n" ++
-        "┃ careful, with lots of tests\n" ++
-        "\n" ++
-        "• Thinking\n" ++
-        "\n" ++
-        "┃\n" ++
-        "\n" ++
-        "run /login · ask · test-model\n";
-    // A full pane: the frame scrolls the transcript up to fit both card rows.
-    const full = "previous answer\n" ++ "\n" ++ card_to_footer;
-    // A pane with room below the summary: nothing scrolls.
-    const roomy = text_utils.repeat("previous answer\n", 10) ++ "\n" ++ card_to_footer ++ "\n\n\n";
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        const card_to_footer =
+            "  6m 25s (↑14 ↓30k)\n" ++
+            "\n" ++
+            "┃ let's take it further though, and have astra implement it. have it be super\n" ++
+            "┃ careful, with lots of tests\n" ++
+            "\n" ++
+            pendingCardActivityRow(kind) ++ "\n" ++
+            "\n" ++
+            "┃\n" ++
+            "\n" ++
+            "run /login · ask · test-model\n";
+        // A full pane: the frame scrolls the transcript up to fit both card rows.
+        const full = "previous answer\n" ++ "\n" ++ card_to_footer;
+        // A pane with room below the summary: nothing scrolls.
+        const roomy = text_utils.repeat("previous answer\n", 10) ++ "\n" ++ card_to_footer ++ "\n\n\n";
         // The frame before the transcript writes the card and the frame after
         // it hold the same rows, so nothing above the composer moves.
         try expectPendingCardFrames(kind, 12, message, full, full);
@@ -3941,18 +3970,18 @@ test "a wrapped pending card keeps its rows when the transcript writes it" {
     // Wide characters and an emoji: the card wraps by display width, and the
     // transcript check cuts the message on a character boundary.
     const wide = "日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みますので、ちゃんと二行になります。";
-    const wide_frame = "previous answer\n" ++ "\n" ++
-        "  6m 25s (↑14 ↓30k)\n" ++
-        "\n" ++
-        "┃ 日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みます\n" ++
-        "┃ ので、ちゃんと二行になります。\n" ++
-        "\n" ++
-        "• Thinking\n" ++
-        "\n" ++
-        "┃\n" ++
-        "\n" ++
-        "run /login · ask · test-model\n";
-    for ([_]PendingCardKind{ .submitted_prompt, .steering }) |kind| {
+    inline for (.{ PendingCardKind.submitted_prompt, PendingCardKind.steering }) |kind| {
+        const wide_frame = "previous answer\n" ++ "\n" ++
+            "  6m 25s (↑14 ↓30k)\n" ++
+            "\n" ++
+            "┃ 日本語のとても長いプロンプトで、行を折り返す必要があります。絵文字🎉も含みます\n" ++
+            "┃ ので、ちゃんと二行になります。\n" ++
+            "\n" ++
+            pendingCardActivityRow(kind) ++ "\n" ++
+            "\n" ++
+            "┃\n" ++
+            "\n" ++
+            "run /login · ask · test-model\n";
         try expectPendingCardFrames(kind, 12, wide, wide_frame, wide_frame);
     }
 }
@@ -7662,7 +7691,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     app.skills.items = @constCast(&skills);
-    app.skills.openMenuWithQuery(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, "pure");
+    app.skills.openMenuAt(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, app.input_runtime.edit_state.input.items);
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     try app.shell.writeTranscript(alloc, &app.metrics, "transcript stays visible behind the picker\n", true);
@@ -7743,7 +7772,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript stays visible"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "background transcript update"));
 
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.terminal.catalogMenuScreenActive());
@@ -8052,7 +8081,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         try app.input_runtime.textReplacementState().replace(alloc, "");
         switch (menu_case.kind) {
             .slash => try app.input_runtime.textReplacementState().replace(alloc, "/"),
-            .skills => app.skills.openMenu(),
+            .skills => app.skills.openMenu(app.input_runtime.edit_state.input.items),
             .settings => app.input_runtime.settings_menu.open(),
             .help => app.input_runtime.help_menu.open(),
             .sessions => app.agent().session_persistence.session_picker.active = true,
@@ -8278,7 +8307,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     app.skills.items = @constCast(&skills);
-    app.skills.openMenuWithQuery(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, "pure");
+    app.skills.openMenuAt(.dollar, .{ .start = 0, .end = app.input_runtime.edit_state.input.items.len }, app.input_runtime.edit_state.input.items);
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     try app.shell.writeTranscript(alloc, &app.metrics, "transcript behind inline skills\n", true);
@@ -8295,7 +8324,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
 
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.file_approval, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("pure", app.skills.menu.query());
+    try std.testing.expectEqualStrings("pure", app.skills.menu.query(app.input_runtime.edit_state.input.items));
 
     app.agent().approval_prompt.clear(alloc);
     app.shell.render_requests.request(.modal);
@@ -8304,7 +8333,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
 
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, app.terminal.alternate_screen_owner);
     try std.testing.expectEqualStrings("$pure", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("pure", app.skills.menu.query());
+    try std.testing.expectEqualStrings("pure", app.skills.menu.query(app.input_runtime.edit_state.input.items));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "skills   < All >"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "transcript behind inline skills"));
 
@@ -9314,7 +9343,7 @@ test "an approval screen larger than any one write a busy terminal takes still r
     try std.testing.expect(app.agent().worker.submitted_permission == null);
 
     tty.budget = std.math.maxInt(usize);
-    app.shell.drainOwedBytes(&app.metrics);
+    try app.shell.drainOwedBytes(&app.metrics);
     try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
     const want = try readApprovalTestWire(alloc, whole_file);
     defer alloc.free(want);
@@ -9433,7 +9462,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
     }
     app.shell.render_requests.request(.transcript);
     var frames: usize = 0;
-    while (app.shell.render_requests.hasPending() or app.shell.terminal_owed.len > 0) : (frames += 1) {
+    while (app.shell.render_requests.hasPending() or app.shell.hasOwedBytes()) : (frames += 1) {
         // The frames never finish when each one sends the whole band again.
         if (frames >= max_frames) return error.TestBusyRowsNeverFinished;
         tty.budget = budget;

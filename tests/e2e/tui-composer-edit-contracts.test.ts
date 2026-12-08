@@ -41,6 +41,7 @@ const SUFFIX_IGNORED_NOTICE = "Input that arrived right after the paste was igno
 const UNSUPPORTED_BYTES_NOTICE = "Pasted text contains unsupported bytes and was not added to the draft.";
 const CLIPBOARD_CHECK_TRACE = "composer paste empty action=clipboard_image";
 const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_composer";
+const SEARCH_NO_TEXT_NOTICE = "the search takes only text, and the clipboard holds no text";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
 const STALLED_PASTE_NOTICE = "The paste stopped before it finished, so fx dropped it. Paste again.";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
@@ -90,6 +91,12 @@ async function startFx(
     "#!/bin/sh",
     `state="${clipboardDir}"`,
     `if [ -f "$state/fail" ]; then echo "clipboard helper failed" >&2; exit 2; fi`,
+    // A clipboard that holds only an image has no text: xclip says so and
+    // fails, and pbpaste prints nothing.
+    `if [ -f "$state/image-only" ]; then`,
+    `  if [ "$(basename "$0")" = xclip ]; then echo "Error: target STRING not available" >&2; exit 1; fi`,
+    `  exit 0`,
+    `fi`,
     `if [ -f "$state/text" ]; then cat "$state/text"; fi`,
   ].join("\n") + "\n";
   writeShim(binDir, "osascript", "#!/bin/sh\nexit 1\n");
@@ -181,7 +188,15 @@ function writeShim(dir: string, name: string, script: string): void {
 function setFakeClipboardText(text: string): void {
   const clipboardDir = join(root!, "clipboard");
   rmSync(join(clipboardDir, "fail"), { force: true });
+  rmSync(join(clipboardDir, "image-only"), { force: true });
   writeFileSync(join(clipboardDir, "text"), text);
+}
+
+/// Makes the fake clipboard hold only an image, so its text reads find none.
+function setFakeClipboardImageOnly(): void {
+  const clipboardDir = join(root!, "clipboard");
+  rmSync(join(clipboardDir, "text"), { force: true });
+  writeFileSync(join(clipboardDir, "image-only"), "");
 }
 
 /// Makes the fake clipboard's text read exit 2 with its own stderr.
@@ -534,6 +549,59 @@ tmuxTest(
   },
   TIMEOUT,
 );
+
+for (const menu of [
+  { command: "/model", title: "models", clipboard: "zz-no-model", count: 0 },
+  { command: "/skills", title: "skills", clipboard: "review", count: 1 },
+]) {
+  tmuxTest(
+    `Ctrl+V pastes clipboard text into the ${menu.command} search`,
+    async () => {
+      const active = await startFx(true);
+      await active.sendText(menu.command);
+      await active.waitForPane(
+        (pane) => catalogMenuItemCount(pane.split("\n"), menu.title) !== null && pane.includes("esc close"),
+        TIMEOUT,
+      );
+      setFakeClipboardText(menu.clipboard);
+
+      await active.sendHexBytes(["16"]);
+      const pane = await active.waitForPane(
+        (pane) => composerContains(pane, menu.clipboard) && catalogMenuItemCount(pane.split("\n"), menu.title) === menu.count,
+        10_000,
+      );
+      expect(pane).not.toContain("[Image #");
+      expectCleanRuntime(active);
+    },
+    TIMEOUT,
+  );
+}
+
+for (const clipboard of [
+  { name: "an image-only", fill: setFakeClipboardImageOnly },
+  { name: "an empty", fill: () => setFakeClipboardText("") },
+]) {
+  tmuxTest(
+    `Ctrl+V in the /model search with ${clipboard.name} clipboard says the search takes only text`,
+    async () => {
+      const active = await startFx(true);
+      await active.sendText("/model");
+      await active.waitForPane(
+        (pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && pane.includes("esc close"),
+        TIMEOUT,
+      );
+      clipboard.fill();
+
+      await active.sendHexBytes(["16"]);
+      const pane = await active.waitForText(SEARCH_NO_TEXT_NOTICE, 10_000);
+      expect(pane).not.toContain("no image or text found on clipboard");
+      expect(catalogMenuItemCount(pane.split("\n"), "models")).toBe(1);
+      expect(hasEmptyComposer(pane)).toBe(true);
+      expectCleanRuntime(active);
+    },
+    TIMEOUT,
+  );
+}
 
 tmuxTest(
   "Ctrl+V filters escape bytes from clipboard text",

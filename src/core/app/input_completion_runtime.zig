@@ -105,7 +105,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn slashCompletionQueryActive(app: *App, agent: *AppAgent) bool {
-            if (app.input_runtime.picker.isInlinePickerSuppressed(.slash)) return false;
+            if (app.input_runtime.picker.isInlinePickerHidden(&app.input_runtime.edit_state)) return false;
             if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .slash) return false;
             // Model query always owns this slot. Mid-turn bare `/model` does too;
             // idle bare `/model` still surfaces slash rows.
@@ -145,7 +145,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Escaping the picker abandons the columns it had opened, so the
             // next `/provider` starts from the provider column again.
             if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
-            app.input_runtime.picker.dismissInlinePicker(kind);
+            app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, kind);
             return true;
         }
 
@@ -465,15 +465,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             const menu = &app.input_runtime.settings_menu;
             if (!menu.active) return false;
             const snapshot = app_commands.settingsCatalogSnapshot(app);
-            var projection = render_input.settingsMenuProjection(
-                menu,
-                snapshot,
-                app.input_runtime.edit_state.input.items,
-            );
+            const projection = if (comptime @hasField(App, "model_cache"))
+                render_input.settingsMenuWithModels(menu, snapshot, &app.model_cache, app.input_runtime.edit_state.input.items)
+            else
+                render_input.settingsMenuProjection(menu, snapshot, app.input_runtime.edit_state.input.items);
             if (comptime @hasField(App, "model_cache")) {
                 if (app.model_cache.menu.active) {
-                    projection.models = render_input.modelMenuProjection(&app.model_cache);
                     _ = app.model_cache.menu.moveVisibleItems(
+                        app.input_runtime.edit_state.input.items,
                         delta,
                         @max(
                             settings_menu_presentation.visibleModelItemsForBudget(
@@ -518,10 +517,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn routeModelMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (!app.model_cache.menu.active) return false;
+            const query = app.input_runtime.edit_state.input.items;
             _ = app.model_cache.menu.moveVisibleItems(
+                query,
                 delta,
                 model_menu_presentation.visibleNavigationItemsForBudget(
-                    render_input.modelMenuProjection(&app.model_cache),
+                    render_input.modelMenuProjection(&app.model_cache, query),
                     try inlineMenuRowBudget(app, agent, model_menu_presentation.max_inline_rows),
                 ),
             );
@@ -598,12 +599,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Each arrow key passes here, so a menu not drawn reads no
             // footer, and its keys go to the composer: a `$` mention can
             // keep the menu open with nothing drawn.
-            if (!app.skills.menuVisible()) return false;
-            return app.skills.moveMenuSelectionVisibleRows(delta, try skillsMenuVisibleRows(app, agent));
+            if (!app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return false;
+            return app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
         }
 
         fn skillsMenuVisibleRows(app: *App, agent: *AppAgent) !u16 {
-            const projection = render_input.skillsMenuProjection(&app.skills);
+            const projection = render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items);
             return skills_menu_presentation.inlineVisibleNavigationRowsForBudget(
                 projection,
                 try inlineMenuRowBudget(app, agent, input_presentation.max_model_picker_rows + 2),
@@ -663,12 +664,13 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn syncSessionPickerWindowStart(app: *App, agent: *AppAgent) !void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const picker = &agent.session_persistence.session_picker;
-            const item_count = picker.navigationItemCount();
+            const query = app.input_runtime.edit_state.input.items;
+            const item_count = picker.navigationItemCount(query);
             if (!picker.active or item_count == 0) {
                 picker.window_start = 0;
                 return;
             }
-            picker.syncWindowStart(try sessionPickerVisibleItems(app, agent));
+            picker.syncWindowStart(query, try sessionPickerVisibleItems(app, agent));
         }
 
         fn sessionPickerVisibleItems(app: *App, agent: *AppAgent) !u16 {
@@ -682,7 +684,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .scope = picker.scope,
                 .selected_index = picker.selected,
                 .window_start = picker.window_start,
-                .query = picker.query(),
+                .query = app.input_runtime.edit_state.input.items,
                 .selection_failure = picker.selection_failure,
             };
             return resume_menu_presentation.visibleNavigationItemsForBudget(
@@ -851,8 +853,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn visibleInlineSkillCompletion(app: *App, agent: *AppAgent) ?InlineSkillCompletion {
             if (comptime !@hasField(App, "skills")) return null;
             if (!inlineCompletionSurfaceAvailable(app, agent)) return null;
-            if (app.input_runtime.picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .skill) return null;
-            const query = app.input_runtime.picker.activeInlineSkillQuery(&app.input_runtime.edit_state) orelse return null;
+            const editor = &app.input_runtime.edit_state;
+            // The suffix draws after the cursor, so as the slash one it shows
+            // only at the end of the text, never over the text after it.
+            if (editor.cursor != editor.input.items.len) return null;
+            if (app.input_runtime.picker.inlinePickerTriggerKind(editor) != .skill) return null;
+            const query = app.input_runtime.picker.activeInlineSkillQuery(editor) orelse return null;
             const match = skill_runtime.firstSkillNameCompletion(app.skills.items, query.query) orelse return null;
             if (!inlineSuffixCanRender(app, agent, match.suffix)) return null;
             return .{
@@ -970,7 +976,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             if (comptime @hasField(App, "skills")) {
                 if (comptime @hasField(@TypeOf(app.skills), "menu")) {
-                    if (app.skills.menuVisible()) return true;
+                    if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return true;
                 }
             }
             if (comptime @hasField(App, "model_cache")) {
@@ -1330,23 +1336,36 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// The rows of the `/model` column for `query`, the one it highlights,
         /// and the first row it shows. The footer draws it and the keys act
-        /// on it, so both always agree on the highlighted model.
+        /// on it, so both always agree on the highlighted model. The footer
+        /// fits `window_start` to the rows it draws, so it stays as stored.
         pub const ModelColumn = struct {
             rows: []const []const u8,
             index: usize,
             window_start: usize,
+            /// The highlight is on the model the arrows moved to.
+            follows_arrows: bool = false,
         };
 
         pub fn modelColumn(app: *App, query: []const u8, buf: *[32][]const u8) ModelColumn {
             const rows = buf[0..modelPickerCompletions(app, query, buf)];
+            const typed = std.mem.trim(u8, query, " \t");
             const highlighted = if (app.input_runtime.picker.modelHighlight()) |model| modelCompletionIndex(rows, model) else null;
+            const exact = if (typed.len > 0) modelRowNamed(rows, typed) else null;
             const current = if (comptime provider_runtime.supported(App)) modelCompletionIndex(rows, pickerTargetModel(app)) else null;
-            const index = picker_columns.highlightRow(highlighted, current, isBlank(query));
             return .{
                 .rows = rows,
-                .index = index,
-                .window_start = list_window.updateEdgeStart(app.input_runtime.picker.model_completion_window_start, rows.len, index, list_window.default_max_picker_rows),
+                .index = picker_columns.highlightRow(highlighted, exact, current, typed.len == 0),
+                .window_start = app.input_runtime.picker.model_completion_window_start,
+                .follows_arrows = highlighted != null,
             };
+        }
+
+        /// The row of the model `typed` names in full, in any case.
+        fn modelRowNamed(rows: []const []const u8, typed: []const u8) ?usize {
+            for (rows, 0..) |row, index| {
+                if (std.ascii.eqlIgnoreCase(row, typed)) return index;
+            }
+            return null;
         }
 
         fn isBlank(text: []const u8) bool {
@@ -1452,7 +1471,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const model = try app.alloc.dupe(u8, query.model);
                     defer app.alloc.free(model);
                     const raw = query.capabilities;
-                    const effort = exactEffortCompletionFrom(raw, query.query) orelse return false;
+                    const effort = exactEffortCompletionFrom(query.command, raw, query.query) orelse return false;
                     const capabilities = pickerCapabilitiesFrom(model, raw);
                     if (!capabilities.supports_fast_mode and !capabilities.supports_ultrafast_mode) return false;
 
@@ -1502,10 +1521,10 @@ pub fn CompletionRuntime(comptime App: type) type {
                     // Read before the composer changes: a level the person
                     // moved to or typed is their own.
                     const untouched = app.input_runtime.picker.effort_highlight == null and isBlank(query.query);
-                    if (capabilities.supports_fast_mode) {
+                    if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                         // The speed column starts on the speed in use.
                         try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.displayLabel() });
-                        if (untouched) app.input_runtime.picker.untouched_effort = effort;
+                        if (untouched) app.input_runtime.picker.untouched_effort = .of(effort, app.input_runtime.edit_state.input.items);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         const saved = if (untouched) pickedEffort(app, agent, raw, effort) else effort;
@@ -1549,11 +1568,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// The model Enter and Tab pick: the highlighted one when the arrows
+        /// moved there, else the one typed in full, else the highlighted one.
         fn selectedModelCompletion(app: *App, query: picker_state.ModelPickerQuery) ?[]const u8 {
             if (query.stage != .model) return null;
-            if (exactModelCompletion(app, query.query)) |model| return model;
             var buf: [32][]const u8 = undefined;
             const column = modelColumn(app, query.query, &buf);
+            if (column.follows_arrows) return column.rows[column.index];
+            if (exactModelCompletion(app, query.query)) |model| return model;
             if (column.rows.len == 0) return null;
             return column.rows[column.index];
         }
@@ -1683,10 +1705,10 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         /// Whether the level the speed column's text holds is the one an
-        /// untouched Enter in the effort column wrote.
+        /// untouched Enter in the effort column wrote, in text not edited since.
         fn untouchedEffortPick(app: *App, query: picker_state.ModelPickerQuery) bool {
             const untouched = app.input_runtime.picker.untouched_effort orelse return false;
-            return untouched.eql(query.effort);
+            return untouched.level.eql(query.effort) and untouched.holds(app.input_runtime.edit_state.input.items);
         }
 
         /// The effort an untouched pick of `picked` saves: the saved effort
@@ -1776,6 +1798,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             count: usize = 0,
             index: usize = 0,
             window_start: usize = 0,
+            /// The highlight is on the level the arrows moved to.
+            follows_arrows: bool = false,
 
             pub fn highlighted(self: *const EffortColumn) ?types.ReasoningEffort {
                 if (self.count == 0) return null;
@@ -1795,9 +1819,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             column.count = effortCompletionValuesFrom(query.command, capabilities, typed, &column.values);
             const rows = column.values[0..column.count];
             const highlighted = if (app.input_runtime.picker.effort_highlight) |level| effortRow(rows, level) else null;
+            const exact = if (exactEffortCompletionFrom(query.command, capabilities, typed)) |level| effortRow(rows, level) else null;
             const current = if (effortInUse(app, query.command, capabilities)) |level| effortRow(rows, level) else null;
-            column.index = picker_columns.highlightRow(highlighted, current, typed.len == 0);
-            column.window_start = list_window.updateEdgeStart(app.input_runtime.picker.model_picker_effort_window_start, column.count, column.index, list_window.default_max_picker_rows);
+            column.index = picker_columns.highlightRow(highlighted, exact, current, typed.len == 0);
+            column.window_start = app.input_runtime.picker.model_picker_effort_window_start;
+            column.follows_arrows = highlighted != null;
             return column;
         }
 
@@ -1858,13 +1884,27 @@ pub fn CompletionRuntime(comptime App: type) type {
             return count;
         }
 
-        /// The level the query names exactly, when `capabilities` offers it.
-        fn exactEffortCompletionFrom(capabilities: model_capabilities.Capabilities, raw_query: []const u8) ?types.ReasoningEffort {
-            if (capabilities.reasoning_efforts.len == 0) return null;
+        /// The level the query names exactly, when the column `command` opens
+        /// lists it for a model with `capabilities`.
+        fn exactEffortCompletionFrom(
+            command: picker_state.ModelPickerCommand,
+            capabilities: model_capabilities.Capabilities,
+            raw_query: []const u8,
+        ) ?types.ReasoningEffort {
             const query = std.mem.trim(u8, raw_query, " \t");
-            const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
-            if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
-            return effort;
+            return switch (command) {
+                // The same rule that tells whether the effort word is picked
+                // (`modelPickerQuery`), so a model without levels takes
+                // `default` and `auto`, the row its column lists.
+                .model => modelLevelNamed(capabilities, query),
+                // `/effort ` lists no row for a model without levels.
+                .effort => {
+                    if (capabilities.reasoning_efforts.len == 0) return null;
+                    const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
+                    if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
+                    return effort;
+                },
+            };
         }
 
         fn selectedEffortCompletion(app: *App, query: picker_state.ModelPickerQuery) ?types.ReasoningEffort {
@@ -1876,9 +1916,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// `selectedEffortCompletion` for the model whose levels `capabilities` describes, read once by the caller.
         pub fn selectedEffortCompletionFrom(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
             if (query.stage != .effort) return null;
-
-            if (exactEffortCompletionFrom(capabilities, query.query)) |effort| return effort;
-            return effortColumnFrom(app, query, capabilities).highlighted();
+            // The level the arrows moved to, else the one typed in full,
+            // else the highlighted one: the row the footer shows.
+            const column = effortColumnFrom(app, query, capabilities);
+            if (column.follows_arrows) return column.highlighted();
+            if (exactEffortCompletionFrom(query.command, capabilities, query.query)) |effort| return effort;
+            return column.highlighted();
         }
 
         pub const SpeedSelection = struct {
@@ -1922,8 +1965,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             column.count = speedPickerLabelsFrom(capabilities, typed, &column.labels);
             const rows = column.labels[0..column.count];
             const highlighted = if (app.input_runtime.picker.speed_highlight) |label| speedRow(rows, label) else null;
-            column.index = picker_columns.highlightRow(highlighted, speedRow(rows, speedInUse(app)), typed.len == 0);
-            column.window_start = list_window.updateEdgeStart(app.input_runtime.picker.model_picker_fast_window_start, column.count, column.index, list_window.default_max_picker_rows);
+            const exact = if (speedSelection(typed)) |speed| speedRow(rows, speed.label) else null;
+            column.index = picker_columns.highlightRow(highlighted, exact, speedRow(rows, speedInUse(app)), typed.len == 0);
+            column.window_start = app.input_runtime.picker.model_picker_fast_window_start;
             return column;
         }
 
@@ -1959,17 +2003,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        /// The speed Enter picks in the `/model` speed column: the one typed in
-        /// full, else the highlighted one. `capabilities` is the picked
+        /// The speed Enter picks in the `/model` speed column: the row the
+        /// footer highlights (`speedColumn`). `capabilities` is the picked
         /// model's, read once by the caller.
         pub fn selectedSpeedCompletion(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?SpeedSelection {
             if (query.stage != .fast) return null;
             const column = speedColumn(app, query, capabilities);
             if (column.count == 0) return null;
-            if (speedSelection(std.mem.trim(u8, query.query, " \t"))) |typed| {
-                if (speedRow(column.rows(), typed.label) == null) return null;
-                return typed;
-            }
             return speedSelection(column.labels[column.index]);
         }
     };
@@ -2769,12 +2809,12 @@ test "root slash query is dismissible only while candidates are visible" {
 
     try std.testing.expectEqual(@as(usize, 0), rt.visibleSlashCompletionCount(&app, (&app).agent()));
     try std.testing.expect(!rt.dismissVisibleInlinePicker(&app, (&app).agent()));
-    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 
     try app.input_runtime.textReplacementState().replace(alloc, "/he");
     try std.testing.expect(rt.visibleSlashCompletionCount(&app, (&app).agent()) > 0);
     try std.testing.expect(rt.dismissVisibleInlinePicker(&app, (&app).agent()));
-    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
 }
 
 test "root slash completion follows multiline and command argument ownership" {
@@ -2870,7 +2910,7 @@ test "an arrow key reads no footer for the skills menu while it is closed" {
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
 
     // Open, the move reads the footer's rows once and moves the selection.
-    app.skills.openMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
     try std.testing.expect(try rt.routeSkillsMenuMove(&app, &app.main_agent, 1));
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.snapshot_calls);
     try std.testing.expectEqual(@as(usize, 1), app.skills.menu.selected_index);
@@ -2887,14 +2927,15 @@ test "an arrow key leaves a hidden $ mention menu alone and reads no footer" {
     var app = SkillsMoveTestApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
     defer app.input_runtime.deinit(alloc);
 
-    for ([_][]const u8{ "missing", "alpha." }) |query| {
-        app.skills.openMenuWithQuery(.dollar, null, query);
+    for ([_][]const u8{ "$missing", "$alpha." }) |mention| {
+        try app.input_runtime.edit_state.setText(alloc, mention);
+        app.skills.openMenuAt(.dollar, .{ .start = 0, .end = mention.len }, mention);
         try std.testing.expect(app.skills.menu.active);
-        try std.testing.expect(!app.skills.menuVisible());
+        try std.testing.expect(!app.skills.menuVisible(mention));
         try std.testing.expect(!try rt.routeSkillsMenuMove(&app, &app.main_agent, -1));
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.snapshot_calls);
     }
-    try std.testing.expect(app.skills.menuItemCount() > 0);
+    try std.testing.expect(app.skills.menuItemCount(app.input_runtime.edit_state.input.items) > 0);
 }
 
 test "model picker ownership suppresses inline skill completion" {

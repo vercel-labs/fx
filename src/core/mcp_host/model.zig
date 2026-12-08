@@ -164,7 +164,7 @@ pub const Catalog = struct {
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
         const ops = Operations(Catalog);
-        return .{ .context = c, .has_tool = ops.hasTool, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
+        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
     /// Points a tool context's MCP operations at this catalog. Every surface
@@ -183,6 +183,7 @@ pub const Catalog = struct {
         const ops = Operations(Source);
         tc.mcp_ctx = source;
         tc.mcp_has_tool = ops.hasTool;
+        tc.mcp_tool_name = ops.toolName;
         tc.mcp_access_changed = ops.accessChanged;
         tc.mcp_validate_tool = ops.validateTool;
         tc.mcp_call_tool = ops.callTool;
@@ -1047,24 +1048,14 @@ fn needsLoginText(alloc: Allocator, server: []const u8, how: SignIn, refused: ?[
     return fmt_rt.allocPrint(alloc, "MCP server '{s}' needs a login. Ask the user to {s}, then try again.", .{ server, step });
 }
 
-/// Where the user signs in: fx's shell takes `/mcp login`; `fx ask` and an
-/// editor have no slash commands, so it's a terminal. A server the editor
-/// supplied isn't in fx's config, so its credentials go in the editor's.
-const SignIn = enum { shell, terminal, editor };
+const SignIn = login_words.SignIn;
 
 fn signIn(slash_commands: bool, source: mcp_contract.ConfigSource) SignIn {
     if (source == .acp) return .editor;
     return if (slash_commands) .shell else .terminal;
 }
 
-/// What the user does, as the rest of a sentence. Caller owns the text.
-fn signInStep(alloc: Allocator, server: []const u8, how: SignIn) ![]u8 {
-    return switch (how) {
-        .shell => fmt_rt.allocPrint(alloc, "run /mcp login {s}", .{server}),
-        .terminal => fmt_rt.allocPrint(alloc, "run fx mcp login {s} in a terminal", .{server}),
-        .editor => fmt_rt.allocPrint(alloc, "add an Authorization header for {s} in the editor's MCP server settings", .{server}),
-    };
-}
+const signInStep = login_words.signInStep;
 
 /// The operations `wire` installs, for contexts whose `mcp_ctx` is a `Source`.
 fn Operations(comptime Source: type) type {
@@ -1074,6 +1065,15 @@ fn Operations(comptime Source: type) type {
             const c = source.acquireCatalog() orelse return false;
             defer source.releaseCatalog(c);
             return c.hasTool(name, access);
+        }
+
+        fn toolName(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return null;
+            defer source.releaseCatalog(c);
+            const identity = try c.toolIdentity(alloc, name) orelse return null;
+            if (identity.title) |title| alloc.free(title);
+            return .{ .server = identity.server, .tool = identity.tool };
         }
 
         fn accessChanged(raw: *anyopaque, access: Access) bool {

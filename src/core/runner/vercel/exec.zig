@@ -118,9 +118,13 @@ const Line = union(enum) {
 
 /// One line of a command's stream: an output chunk, the command line that gives the id, or
 /// the command line that gives the exit code. The line is outside bytes, so each field is
-/// checked. An empty output chunk is allowed.
+/// checked. An empty output chunk is allowed. The result is on `arena`.
 pub fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
-    const object = try reply.objectOf(try reply.parseRoot(arena, bytes));
+    return reply.parseWiped(Line, arena, bytes, lineOf);
+}
+
+fn lineOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!Line {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     if (object.get("command")) |command_value| {
         const command = try reply.objectOf(command_value);
         var ignored: reply.Problem = .{};
@@ -135,13 +139,18 @@ pub fn parseLine(arena: Allocator, bytes: []const u8) reply.ParseError!Line {
         .string => |text| text,
         else => return error.BadReply,
     };
-    if (!std.mem.eql(u8, name, "stdout") and !std.mem.eql(u8, name, "stderr")) return error.BadReply;
+    const stream_name: []const u8 = if (std.mem.eql(u8, name, "stdout"))
+        "stdout"
+    else if (std.mem.eql(u8, name, "stderr"))
+        "stderr"
+    else
+        return error.BadReply;
     const data = switch (object.get("data") orelse return error.BadReply) {
         .string => |text| text,
         else => return error.BadReply,
     };
     if (data.len > stream.max_log_line_bytes) return error.BadReply;
-    return .{ .output = .{ .stream = name, .data = try arena.dupe(u8, data) } };
+    return .{ .output = .{ .stream = stream_name, .data = try arena.dupe(u8, data) } };
 }
 
 /// The bytes of each stream that this run has written (V8 skips them on reattach).
@@ -581,7 +590,11 @@ fn waitForExit(ctx: *sandbox.Context, shared: *Shared, seen: *Seen, id: []const 
 
 /// The `command.exitCode` of a wait answer, or null while the command runs.
 fn exitCodeOf(arena: Allocator, bytes: []const u8) reply.ParseError!?i64 {
-    const object = try reply.objectOf(try reply.parseRoot(arena, bytes));
+    return reply.parseWiped(?i64, arena, bytes, exitCodeIn);
+}
+
+fn exitCodeIn(_: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!?i64 {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const command = try reply.objectOf(object.get("command") orelse return error.BadReply);
     return switch (command.get("exitCode") orelse .null) {
         .integer => |code| code,
@@ -1334,4 +1347,70 @@ test "a closed send gate stops the request before any byte is sent (V10)" {
 test "the stop budget is the grace less 200 ms, and never negative (V10)" {
     try testing.expectEqual(@as(i64, 29_800), stopBudget(30_000));
     try testing.expectEqual(@as(i64, 0), stopBudget(100));
+}
+
+// --- Wiped reply parses (R4.8) ------------------------------------------------
+// The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
+// decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
+// overwrite a block.
+
+const escaped_token = "\\u0066" ++ transport.test_token[1..];
+const quoted_escaped = "invalid token " ++ escaped_token;
+
+test "exec, logs and wait answers that quote the token leave no decoded copy in the arena (V6, V8, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    const started = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":null,\"note\":\"" ++ quoted_escaped ++ "\"}}\n" ++
+        "{\"stream\":\"stdout\",\"data\":\"a\",\"note\":\"" ++ quoted_escaped ++ "\"}\n";
+    const logs = "{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stdout\",\"data\":\"b\",\"note\":\"" ++ quoted_escaped ++ "\"}\n";
+    var server: test_server.Server = .{ .replies = &.{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_close, .body = logs },
+        .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_escaped ++ "\"}}" },
+    } };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+    const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
+    const exited_zero = outcome == .exited and outcome.exited == 0;
+    const kept_output = std.mem.eql(u8, "ab", out_stdout.written());
+    arena_state.deinit();
+
+    try testing.expect(exited_zero);
+    try testing.expect(kept_output);
+    try scan.expectWiped();
+}
+
+test "every field a command line or a wait answer gives stays readable after its parse is wiped (R4.8)" {
+    // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
+    // still pointed there would read as wiped bytes.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const output = try parseLine(arena, "{\"stream\":\"std\\u0065rr\",\"data\":\"\\u0068i\"}");
+    const started = try parseLine(arena, "{\"command\":{\"id\":\"cmd_\\u0031\",\"exitCode\":null}}");
+    const exited = try parseLine(arena, "{\"command\":{\"id\":\"cmd_\\u0032\",\"exitCode\":3}}");
+    const code = try exitCodeOf(arena, "{\"command\":{\"id\":\"cmd_\\u0032\",\"exitCode\":4}}");
+
+    try testing.expectEqualStrings("stderr", output.output.stream);
+    try testing.expectEqualStrings("hi", output.output.data);
+    try testing.expectEqualStrings("cmd_1", started.started);
+    try testing.expectEqualStrings("cmd_2", exited.exited.id);
+    try testing.expectEqual(@as(i64, 3), exited.exited.code);
+    try testing.expectEqual(@as(?i64, 4), code);
 }

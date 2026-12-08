@@ -4,13 +4,12 @@ import dataclasses
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 
 from typing import Any
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, resolve_executable
 
 
 REQUIRED_ZIG_VERSION = "0.17.1"
@@ -21,10 +20,19 @@ IR_MERGE_SIMILAR_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_merge_s
 
 
 def _resolve_executable(command: str, display_name: str) -> pathlib.Path:
-    resolved = shutil.which(command)
-    if resolved is None:
-        raise PgsoError(f"missing executable: {display_name}")
-    return pathlib.Path(resolved).resolve()
+    return resolve_executable(command, "executable", display_name)
+
+
+def _require_pass_script(script: pathlib.Path, what: str) -> None:
+    """`script`, one of the LLVM passes beside this file, must be a file. It
+    sits in the folder Python imported this module from, so that folder can
+    be searched, but a script that cannot be checked is still named as one."""
+    try:
+        found = checked_is_file(script)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(script, error)}") from error
+    if not found:
+        raise PgsoError(f"missing {what}: {script}")
 
 
 def _capture(argv: tuple[str, ...], stage: str) -> str:
@@ -53,7 +61,13 @@ def llvm_profile_runtime(clang: pathlib.Path, relative: str) -> pathlib.Path:
         _capture((str(clang), "--print-resource-dir"), "clang resource directory")
     ).expanduser().resolve()
     runtime = resource_dir / "lib" / relative
-    if not runtime.is_file() or runtime.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(runtime) or runtime.stat().st_size == 0
+    except OSError as error:
+        # A runtime that is there and cannot be checked is not a missing one,
+        # as in Toolchain.discover.
+        raise PgsoError(f"could not read LLVM profile runtime: {path_error(runtime, error)}") from error
+    if missing:
         raise PgsoError(f"missing LLVM profile runtime: {runtime}")
     return runtime
 
@@ -119,8 +133,14 @@ class Toolchain:
                 f"zig reported {zig_version}"
             )
 
+        # A folder, tool, or library that is there and cannot be checked is
+        # an error that names it, not a missing one (`checked_is_file`).
         llvm_root = pathlib.Path(llvm_bin).expanduser().resolve()
-        if not llvm_root.is_dir():
+        try:
+            found = checked_is_dir(llvm_root)
+        except OSError as error:
+            raise PgsoError(f"could not read LLVM bin root: {path_error(llvm_root, error)}") from error
+        if not found:
             raise PgsoError(f"LLVM bin root does not exist: {llvm_root}")
 
         llvm_tools: dict[str, pathlib.Path] = {}
@@ -135,7 +155,11 @@ class Toolchain:
             "clang",
         ):
             candidate = llvm_root / name
-            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            try:
+                usable = checked_is_file(candidate) and os.access(candidate, os.X_OK)
+            except OSError as error:
+                raise PgsoError(f"could not read LLVM tool: {path_error(candidate, error)}") from error
+            if not usable:
                 raise PgsoError(f"missing executable: {name}")
             resolved = candidate.resolve()
             if resolved.parent != llvm_root:
@@ -151,12 +175,14 @@ class Toolchain:
         llvm_version = versions["opt"]
 
         libllvm = (llvm_root.parent / "lib" / host.LIBLLVM_NAME).resolve()
-        if not libllvm.is_file() or libllvm.stat().st_size == 0:
+        try:
+            missing = not checked_is_file(libllvm) or libllvm.stat().st_size == 0
+        except OSError as error:
+            raise PgsoError(f"could not read LLVM C library: {path_error(libllvm, error)}") from error
+        if missing:
             raise PgsoError(f"missing LLVM C library: {libllvm}")
-        if not IR_SIZE_SCRIPT.is_file():
-            raise PgsoError(f"missing IR size passes: {IR_SIZE_SCRIPT}")
-        if not IR_MERGE_SIMILAR_SCRIPT.is_file():
-            raise PgsoError(f"missing IR merge-similar pass: {IR_MERGE_SIMILAR_SCRIPT}")
+        _require_pass_script(IR_SIZE_SCRIPT, "IR size passes")
+        _require_pass_script(IR_MERGE_SIMILAR_SCRIPT, "IR merge-similar pass")
 
         tools, profile_runtime = host.discover_tools(zig_path, llvm_tools["clang"])
 

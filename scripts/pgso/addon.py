@@ -26,19 +26,19 @@ import pathlib
 import platform
 import re
 import shlex
-import shutil
 import statistics
 import struct
 import sys
 from collections.abc import Mapping, Sequence
 
 from scripts.pgso import linux, macos
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, copy_file, path_error, present, raw_profiles, raw_profiles_under, resolved, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
+from scripts.zig_imports import display
 from scripts.pgso.repository_copy import repository_copy
-from scripts.pgso.runner import cancellation_guard, emit_progress, hermetic_environment, run_checked
+from scripts.pgso.runner import cancellation_guard, emit_progress, error_with_notes, hermetic_environment, run_checked
 from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
 
 
@@ -160,12 +160,26 @@ class Tools:
 
     @classmethod
     def discover(cls, zig: str, llvm_bin: str) -> Tools:
+        # os.access() says False for a tool in a folder without search
+        # permission too; a tool that is there and cannot be checked is an
+        # error that names it, not a missing one; and a tool must be a file,
+        # as Toolchain.discover asks, not a folder with a tool's name
+        # (`checked_is_file`).
         root = pathlib.Path(llvm_bin).expanduser().resolve()
         for name in LLVM_TOOLS:
-            if not os.access(root / name, os.X_OK):
-                raise PgsoError(f"missing LLVM tool: {root / name}")
+            tool = root / name
+            try:
+                usable = checked_is_file(tool) and os.access(tool, os.X_OK)
+            except OSError as error:
+                raise PgsoError(f"could not read LLVM tool: {path_error(tool, error)}") from error
+            if not usable:
+                raise PgsoError(f"missing LLVM tool: {tool}")
         libllvm = root.parent / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")
-        if not libllvm.is_file():
+        try:
+            found = checked_is_file(libllvm)
+        except OSError as error:
+            raise PgsoError(f"could not read LLVM C library: {path_error(libllvm, error)}") from error
+        if not found:
             raise PgsoError(f"missing LLVM C library: {libllvm}")
         return cls(zig=zig, llvm_bin=root, libllvm=libllvm)
 
@@ -348,7 +362,7 @@ def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], 
         raise PgsoError("zig build output was truncated before the addon compile")
     compile_argv = addon_compile_argv(result.stdout + "\n" + result.stderr)
     paths.control.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control)
+    copy_file(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control, "control addon", "control addon copy")
     return compile_argv
 
 
@@ -487,12 +501,12 @@ def train(tools: Tools, paths: AddonPaths) -> dict[str, object]:
                 scenario.argv, cwd=copy, env=scenario_environment(paths, scenario, folder / RAW_PROFILE_NAME),
                 timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"train-{scenario.name}.json",
             )
-            profiles = sorted(folder.glob("*.profraw"))
+            profiles = sorted(raw_profiles(folder))
             if not profiles:
                 raise PgsoError(f"training scenario {scenario.name} wrote no profile")
             evidence[scenario.name] = {"seconds": round(result.elapsed_seconds, 1), "profiles": len(profiles)}
     # Children that set their own environment write to the addon's built-in path.
-    profiles = sorted(paths.raw_profiles.rglob("*.profraw"))
+    profiles = sorted(raw_profiles_under(paths.raw_profiles, "raw profile folder"))
     _run(tools, (tools.llvm("llvm-profdata"), "merge", "--failure-mode=all", "-o", paths.profile, *profiles), paths, "merge-profiles")
     summary = profile_summary(_run(tools, (tools.llvm("llvm-profdata"), "show", paths.profile), paths, "profile-summary").stdout)
     if summary["functions"] == 0 or summary["maximum_count"] == 0:
@@ -712,11 +726,22 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
 
 
 def fresh_output(path: pathlib.Path) -> AddonPaths:
-    path = path.resolve()
-    if path.exists() and (not path.is_dir() or any(path.iterdir())):
-        raise PgsoError(f"output directory is not empty: {path}")
-    paths = AddonPaths(path)
-    paths.logs.mkdir(parents=True, exist_ok=True)
+    # A symlink loop is RuntimeError on Python 3.12 (`resolved`).
+    path = resolved(path, "output directory")
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        found = present(path)
+    except OSError as error:
+        raise PgsoError(f"could not read output directory: {path_error(path, error)}") from error
+    try:
+        if found and (not path.is_dir() or any(path.iterdir())):
+            raise PgsoError(f"output directory is not empty: {path}")
+        paths = AddonPaths(path)
+        paths.logs.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        # As __main__.ensure_fresh_output: a folder that cannot be listed or
+        # made is an error that names it, not only the command's net.
+        raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return paths
 
 
@@ -777,7 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped line, not a traceback.
         # emit_progress makes the message safe to show, as for every caller.
-        emit_progress(f"error: {error}")
+        emit_progress(f"error: {error_with_notes(error)}")
         return 1
 
 

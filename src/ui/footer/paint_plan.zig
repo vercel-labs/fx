@@ -1,6 +1,7 @@
 const std = @import("std");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const doctor_areas = @import("../../core/cli/doctor_areas.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
@@ -1007,7 +1008,7 @@ pub fn composeFooterFrame(
             .can_tab = skill_runtime.skillMenuHasOtherSource(ctx.skills_menu.items, ctx.skills_menu.source_filter),
         })
     else if (input.show_picker and input.picker_kind == .settings)
-        try input_presentation.composeSettingsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+        try input_presentation.composeSettingsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.settings_menu.models.active)
     else if (input.show_picker and input.picker_kind == .mcp and ctx.mcp_host_menu.active())
         try input_presentation.composeVariantHintRow(
             alloc,
@@ -1017,6 +1018,8 @@ pub fn composeFooterFrame(
         )
     else if (input.show_picker and input.picker_kind == .help)
         try input_presentation.composeHelpMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
+    else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.folder_question != null)
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.folder_question_hint_variants)
     else if (input.show_picker and input.picker_kind == .sessions)
         try input_presentation.composeResumeMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .fork and ctx.fork_menu.question != null)
@@ -1080,7 +1083,7 @@ fn composeTranscriptViewerFooterFrame(
             // fx doctor names the session and the command that copies its
             // good turns; the scroll hint goes, as for a failed read, so it
             // fits 80 columns.
-            "part of older history couldn't be read · fx doctor · esc close"
+            "part of older history couldn't be read · " ++ doctor_areas.Area.command(.sessions) ++ " · esc close"
         else
             "esc close · pgup/pgdn scroll",
         .inline_mode => unreachable,
@@ -1432,7 +1435,7 @@ test "transcript viewer footer says when older history could not load or is dama
         .{ .failed = true, .damaged = false, .text = "  couldn't load older history · pgup to retry · esc close" },
         // A failed read says to retry even when an earlier read hit damage.
         .{ .failed = true, .damaged = true, .text = "  couldn't load older history · pgup to retry · esc close" },
-        .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor · esc close" },
+        .{ .failed = false, .damaged = true, .text = "  part of older history couldn't be read · fx doctor sessions · esc close" },
         .{ .failed = false, .damaged = false, .text = "  esc close · pgup/pgdn scroll" },
     }) |case| {
         shell.transcript_archive_failed = case.failed;

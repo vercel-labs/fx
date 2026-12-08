@@ -3,13 +3,16 @@
 (* Trace validation for ResumeSnapshot.tla (the fold and its snapshots).  *)
 (*                                                                         *)
 (* One trace line per action:                                              *)
-(*   event  Set (with v) | Start | Commit | Snapshot                       *)
-(*   v      for Set: "v1" | "v2", the prefs value written                  *)
+(*   event  Set | Accept | Settle (each with v) | Start | Commit |         *)
+(*          Snapshot                                                       *)
+(*   v      for Set: "v1" | "v2", the prefs value written; for Accept and  *)
+(*          Settle: the input's id                                         *)
 (*   log    every modeled line on disk, parsed from log.jsonl:             *)
-(*          [k |-> "set" | "start" | "commit" | "snap", v, st]. For a      *)
-(*          snapshot, st is read from the snapshot's own state object:     *)
-(*          [pref, turns (committed), open]. Other kinds are outside this  *)
-(*          spec and left out.                                             *)
+(*          [k |-> "set" | "start" | "commit" | "accept" | "settle" |      *)
+(*          "snap", v, st]. For a snapshot, st is read from the snapshot's *)
+(*          own state object: [pref, turns (committed), open, inputs (the  *)
+(*          open input ids), known]. Other kinds are outside this spec and *)
+(*          left out.                                                      *)
 (* The Snapshot action requires st to equal the full fold at that point,   *)
 (* so a snapshot that stores the wrong state is rejected.                  *)
 (***************************************************************************)
@@ -21,6 +24,7 @@ tvars == <<vars, l>>
 TraceVals == {"v1", "v2"}
 TraceMaxLen == 64
 TraceNoVal == "none"
+TraceIds == 0..64
 
 ASSUME TLCSet(1, 0)
 
@@ -30,6 +34,8 @@ Act(e) ==
     CASE e.event = "Set"      -> Set(e.v)
       [] e.event = "Start"    -> Start
       [] e.event = "Commit"   -> Commit
+      [] e.event = "Accept"   -> Accept(e.v)
+      [] e.event = "Settle"   -> Settle(e.v)
       [] e.event = "Snapshot" -> Snapshot
 
 TraceInit == Init /\ l = 1

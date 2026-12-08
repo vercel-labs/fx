@@ -14,7 +14,7 @@ import posixpath
 import re
 from collections.abc import Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, sha256_file
 from scripts.pgso.pipeline import (
     _OUTLINED_IR_CALL,
     PipelinePaths,
@@ -86,7 +86,11 @@ def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
         raise PgsoError("Zig library directory must be absolute")
     sdk = (lib_dir / "libc" / "darwin").resolve()
     stub = sdk / "libSystem.tbd"
-    if not stub.is_file() or stub.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(stub) or stub.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read Zig libSystem stub: {path_error(stub, error)}") from error
+    if missing:
         raise PgsoError(f"missing Zig libSystem stub: {stub}")
     try:
         settings = json.loads((sdk / "SDKSettings.json").read_text(encoding="utf-8"))
@@ -130,7 +134,11 @@ def discover_tools(zig_path: pathlib.Path, clang: pathlib.Path) -> tuple[Tools, 
         "macOS SDK path",
     )
     sdk = pathlib.Path(sdk_output).expanduser().resolve()
-    if not sdk.is_dir():
+    try:
+        found = checked_is_dir(sdk)
+    except OSError as error:
+        raise PgsoError(f"could not read macOS SDK: {path_error(sdk, error)}") from error
+    if not found:
         raise PgsoError(f"macOS SDK does not exist: {sdk}")
     sdk_version = _capture(
         (str(xcrun), "--sdk", "macosx", "--show-sdk-version"),
@@ -344,6 +352,11 @@ def map_temporal_symbols(
     addresses: set[int] = set()
     bindings: list[dict[str, object]] = []
     unmapped: list[str] = []
+    # Apple ld matches an order file line to a symbol only when the name is
+    # printable ASCII; it lays out any other ordered name last, after every
+    # ordered function, and the order check then fails. Such a name, like a
+    # cold_blob instance that holds raw blob bytes, keeps its normal place.
+    unorderable: list[str] = []
     for name in names:
         candidates = tuple(
             value for value in ("_" + name, "l_" + name) if value in symbols
@@ -357,6 +370,9 @@ def map_temporal_symbols(
         selected = candidates[0]
         if any(character in selected for character in ("\r", "\n", "\0")):
             raise PgsoError("unrepresentable temporal symbol")
+        if not (selected.isascii() and selected.isprintable()):
+            unorderable.append(selected)
+            continue
         address = symbols[selected]
         bindings.append({
             "profile_name": name,
@@ -373,6 +389,7 @@ def map_temporal_symbols(
         "profile_functions": len(names),
         "bindings": bindings,
         "unmapped_symbols": unmapped,
+        "unorderable_symbols": unorderable,
     }
 
 
