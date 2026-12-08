@@ -62,10 +62,12 @@ pub const unnamed_server_tools = "an MCP server's tools";
 /// What an open shows when it names nothing.
 pub const unnamed_opened = "a skill or tool";
 
-/// The server a search names, or null for none or only spaces.
+/// The server a search names, without spaces around it, or null for none
+/// or only spaces.
 fn searchedServer(args: std.json.ObjectMap) ?[]const u8 {
     const server = tool_args.optionalStringArg(args, "server") orelse return null;
-    return if (std.mem.trim(u8, server, " \t\r\n").len == 0) null else server;
+    const name = std.mem.trim(u8, server, " \t\r\n");
+    return if (name.len == 0) null else name;
 }
 
 fn searchWords(args: std.json.ObjectMap) []const u8 {

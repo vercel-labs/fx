@@ -1946,8 +1946,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             count: usize = 0,
             index: usize = 0,
             window_start: usize = 0,
-            /// The highlight is on the speed the arrows moved to.
-            follows_arrows: bool = false,
 
             pub fn rows(self: *const SpeedColumn) []const []const u8 {
                 return self.labels[0..self.count];
@@ -1964,7 +1962,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             const exact = if (speedSelection(typed)) |speed| speedRow(rows, speed.label) else null;
             column.index = picker_columns.highlightRow(highlighted, exact, speedRow(rows, speedInUse(app)), typed.len == 0);
             column.window_start = app.input_runtime.picker.model_picker_fast_window_start;
-            column.follows_arrows = highlighted != null;
             return column;
         }
 

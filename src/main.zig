@@ -1042,11 +1042,17 @@ const App = struct {
         try NotificationAppRuntime.configure(self);
     }
 
+    pub fn installCooperativePulse(_: *App, agent: *agents.Agent) void {
+        app_callbacks.Bindings(App).installCooperativePulse(agent);
+    }
+
     pub fn rebindAfterInit(self: *App, agent: *agents.Agent) void {
         SessionAppRuntime.rebindAfterMove(self, agent);
         // The phase lives in the app, so main's worker can point at it only
         // at the app's final address.
         AgentsAppRuntime.shareRestartPhase(self, agent);
+        // The pulse points at main's agent, so it waits for the final address too.
+        self.installCooperativePulse(agent);
         self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
         // The bootstrap set the one tty writer on `init`'s local app. Left
         // there, every terminal query, mode, and title would change the
@@ -4889,6 +4895,8 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
         // The servers run here now, so a session's trace asks this process
         // for them; it starts in the session's directory.
         debug_trace.configureFromEnv(processAllocator(), ".");
+        // The owner's build is the session's: it names its socket and lock
+        // from this binary and the environment the session gave it.
         try mcp_owner.run(processAllocator(), std.mem.sliceTo(raw_args[2], 0), build_options.app_version);
         return;
     }
