@@ -34,6 +34,21 @@ from scripts.fuzz_nightly import (
 )
 from scripts import unit_test_shards, zig_facts, zig_text
 
+# CI sets ZIG_LOCAL_CACHE_DIR to the checkout's .zig-cache (mlugg/setup-zig),
+# and fuzz_nightly reads its cache from there, so each test runs without it
+# and sets the folder it needs.
+_environment = mock.patch.dict(os.environ)
+
+
+def setUpModule() -> None:
+    _environment.start()
+    os.environ.pop("ZIG_LOCAL_CACHE_DIR", None)
+
+
+def tearDownModule() -> None:
+    _environment.stop()
+
+
 TARGET = Target(
     name="sse_framing",
     module="fx",
