@@ -9,7 +9,7 @@ import re
 import uuid
 from collections.abc import Sequence
 
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, missing_or_empty
 from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
@@ -390,7 +390,7 @@ def _dump_profile_text(
         log_path=log_dir / f"{label}-profile-text.json",
         require_empty_stderr=True,
     )
-    if not destination.is_file() or destination.stat().st_size == 0:
+    if missing_or_empty(destination, f"{label} text profile"):
         raise PgsoError(f"{label} text profile is missing: {destination}")
 
 
@@ -411,7 +411,7 @@ def create_profile_supplement(
         (benchmark_profile, "benchmark profile"),
         (benchmark_ir, "benchmark profile-use IR"),
     ):
-        if not path.is_file() or path.stat().st_size == 0:
+        if missing_or_empty(path, label):
             raise PgsoError(f"{label} is missing or empty: {path}")
     output_text.parent.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -467,7 +467,7 @@ def create_mapped_benchmark_profile(
         (production_profile, "production profile"),
         (benchmark_profile, "benchmark profile"),
     ):
-        if not path.is_file() or path.stat().st_size == 0:
+        if missing_or_empty(path, label):
             raise PgsoError(f"{label} is missing or empty: {path}")
     output_text.parent.mkdir(parents=True, exist_ok=True)
     output_profile.parent.mkdir(parents=True, exist_ok=True)
@@ -510,7 +510,7 @@ def create_mapped_benchmark_profile(
             log_path=log_dir / "map-profile.json",
             require_empty_stderr=True,
         )
-        if not temporary.is_file() or temporary.stat().st_size == 0:
+        if missing_or_empty(temporary, "mapped benchmark profile"):
             raise PgsoError(
                 f"mapped benchmark profile is missing: {temporary}"
             )
@@ -547,6 +547,6 @@ def merge_profile_supplement(
         log_path=log_path,
         require_empty_stderr=True,
     )
-    if not temporary.is_file() or temporary.stat().st_size == 0:
+    if missing_or_empty(temporary, "merged production profile"):
         raise PgsoError(f"merged production profile is missing: {temporary}")
     os.replace(temporary, production_profile)

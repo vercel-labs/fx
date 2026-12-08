@@ -31,6 +31,7 @@ from scripts.pgso.model import (
     copy_file,
     path_error,
     present,
+    read_sha256,
     resolve_executable,
     sha256_file,
     verify_identity,
@@ -1083,7 +1084,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         )
     artifacts = {
         "control": {
-            "sha256": sha256_file(paths.control_binary),
+            "sha256": read_sha256(paths.control_binary, "candidate control binary"),
             "size_bytes": paths.control_binary.stat().st_size,
             **control_identity,
         },
@@ -1359,7 +1360,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     destination = output / "candidate" / "fx"
     destination.parent.mkdir(parents=True)
     copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
-    if sha256_file(destination) != candidate_hash:
+    if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
     payload = {
         "schema_version": 1,
