@@ -6,6 +6,7 @@
 
 test {
     _ = @import("acp/command_output_text.zig");
+    _ = @import("acp/history_pages.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("builtins/context.zig");
@@ -70,7 +71,7 @@ test {
     _ = @import("core/output/turn_clock.zig");
     _ = @import("core/mcp_host/credentials.zig");
     _ = @import("core/mcp_host/mcp_call_client.zig");
-    _ = @import("core/mcp_host/mcp_call_wire.zig");
+    _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
     _ = @import("core/mcp_host/wire_tests.zig");

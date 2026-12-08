@@ -51,8 +51,8 @@ const auto_classifier_context = @import("../core/permissions/auto_classifier_con
 const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
 const permission_prompter = @import("../core/permissions/permission_prompter.zig");
-const mcp_call_capability = @import("../core/tooling/mcp_call_capability.zig");
-const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_capability = @import("../core/tool_bridge/tool_bridge.zig").capability;
+const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
@@ -124,7 +124,6 @@ const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 const ToolExecutionResult = agent_runtime.ToolExecutionResult;
-const McpHasToolFn = tool_mcp_runtime.HasToolFn;
 
 pub const TerminalOutcome = union(enum) {
     stop_reason: acp_types.StopReason,
@@ -2405,7 +2404,7 @@ pub fn handlePromptWithInputId(
         // model request, whether the store holds the cancel or the host
         // does (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
         if (session.sink.leftTurnCancelled() or prompt_input.resume_cancelled) {
-            try endCancelledResume(alloc, session);
+            try endCancelledResume(alloc, state.alloc, session);
             return .{ .stop_reason = .cancelled };
         }
         var answered_step: ?usize = null;
@@ -4349,13 +4348,12 @@ fn writePermissionOption(
     try writer.writeByte('}');
 }
 
-fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
     });
 }
 
@@ -4371,43 +4369,25 @@ fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: T
     );
 }
 
-fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
     });
 }
 
-fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
+fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .{ .stopped = label })) |line| return line;
     const action = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = ctx.toolRegistry(),
         .call = call,
         .display_target = display_target,
-        .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
     });
     return arena.print("{s}: {s}", .{ label, action });
-}
-
-fn lifecycleDynamicMcpToolAvailable(ctx: *AcpContext, name: []const u8, advertised_dynamic_tool_names: []const []const u8) bool {
-    if (comptime host_target.is_wasm) return false;
-    if (ctx.mcpHost()) |h| {
-        const capabilities = h.catalog.runtimeCapabilities();
-        return dynamicMcpToolAvailable(ctx.toolRegistry(), name, advertised_dynamic_tool_names, capabilities.context, capabilities.has_tool, .unrestricted);
-    }
-    return false;
-}
-
-fn dynamicMcpToolAvailable(registry: tool_dispatch.Registry, name: []const u8, advertised_dynamic_tool_names: []const []const u8, mcp_ctx: ?*anyopaque, has_tool: ?McpHasToolFn, access: tool_mcp_runtime.Access) bool {
-    if (!tool_presentation.isAdvertisedDynamicMcpName(registry, name, advertised_dynamic_tool_names)) return false;
-    const raw_ctx = mcp_ctx orelse return false;
-    const has = has_tool orelse return false;
-    return has(raw_ctx, name, access);
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -5107,10 +5087,11 @@ fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.A
 }
 
 /// Ends the turn a stop left that its host cancelled, as a cancel ends a
-/// running turn: the steers it accepted and never placed go back to the host
-/// as withdrawn, and it commits as interrupted. Nothing reruns and no model
-/// request goes out.
-fn endCancelledResume(alloc: Allocator, session: *server.ActiveSessionState) !void {
+/// running turn: the steers it accepted and never placed, before the stop and
+/// during this resume, go back to the host as withdrawn, and it commits as
+/// interrupted. Nothing reruns and no model request goes out. `session_alloc`
+/// owns the queued steering.
+fn endCancelledResume(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
     {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -5119,7 +5100,7 @@ fn endCancelledResume(alloc: Allocator, session: *server.ActiveSessionState) !vo
     }
     var turn = session.sink.leftTurn().?;
     turn.interrupted.terminal_reason = .cancelled;
-    try persistAcpHistoryTurn(alloc, session, turn, null, null);
+    try persistAcpHistoryTurn(alloc, session, turn, null, session_alloc);
     session.sink.dropLeftTurn();
     debug_trace.logf("session", "event=libfx_journal_cancelled_turn_ended session={s} sent=none", .{session.session_id});
 }
@@ -6251,37 +6232,6 @@ test "ACP elicitation text: fx asks for the host, an MCP server names itself, an
         "fx received a form request from MCP server Profile. fx asks: Pick a project",
         spoof_text,
     );
-}
-
-test "ACP lifecycle action preserves dynamic MCP availability boundaries" {
-    const Fixture = struct {
-        calls: usize = 0,
-        available: bool = false,
-
-        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
-            self.calls += 1;
-            return self.available;
-        }
-    };
-    const alloc = std.testing.allocator;
-    const advertised = [_][]const u8{"mcp_lookup"};
-    var fixture = Fixture{};
-
-    const missing = dynamicMcpToolAvailable(builtin_tools.registry, "mcp_lookup", &advertised, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
-    try std.testing.expect(!missing);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    const missing_label = try tool_presentation.formatPlainAction(alloc, .{
-        .tool_registry = builtin_tools.registry,
-        .call = .{ .id = "missing", .name = "mcp_lookup", .arguments_json = "{}" },
-        .is_available_dynamic_mcp_tool = missing,
-    });
-    defer alloc.free(missing_label);
-    try std.testing.expectEqualStrings("Working: mcp_lookup", missing_label);
-
-    const builtin = dynamicMcpToolAvailable(builtin_tools.registry, "terminal", &.{"shell"}, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
-    try std.testing.expect(!builtin);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
 
 test "a native resume keeps a saved record that sends at once and drops one that would wait for the user" {
@@ -8568,12 +8518,6 @@ const AcpRoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) host.SecretStorePresence {
         const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -8656,7 +8600,6 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
     state.cfg.secret_store = .{
         .context = &observed,
         .backend_label = "counting store",
-        .is_disabled_fn = AcpRoutedChildForTest.storeDisabled,
         .presence_fn = AcpRoutedChildForTest.storePresence,
         .load_fn = AcpRoutedChildForTest.storeLoad,
         .store_fn = AcpRoutedChildForTest.storeWrite,

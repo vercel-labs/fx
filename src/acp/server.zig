@@ -17,6 +17,7 @@ const input_watch = @import("input_watch.zig");
 const catalog_update = @import("catalog_update.zig");
 const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
+const history_pages = @import("history_pages.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
 const startup_state = @import("../core/config/startup_state.zig");
@@ -39,7 +40,7 @@ const catalog_failure_text = @import("../core/gateway/catalog_failure_text.zig")
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
-const mcp_call_bridge = @import("../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
 pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -108,6 +109,7 @@ const AcpMethod = enum {
     libfx_journal_open,
     libfx_journal_images,
     mcp_message,
+    fx_session_history,
     unknown,
 
     fn parse(method: []const u8) AcpMethod {
@@ -135,6 +137,7 @@ const AcpMethod = enum {
         if (std.mem.eql(u8, method, "libfx/journal_open")) return .libfx_journal_open;
         if (std.mem.eql(u8, method, "libfx/journal_images")) return .libfx_journal_images;
         if (std.mem.eql(u8, method, "mcp/message")) return .mcp_message;
+        if (std.mem.eql(u8, method, "_fx/session/history")) return .fx_session_history;
         return .unknown;
     }
 
@@ -154,6 +157,8 @@ const AcpMethod = enum {
             .libfx_handoff,
             .libfx_yield,
             .libfx_follow_up,
+            // A page reads saved lines only, so it is answered while a turn runs.
+            .fx_session_history,
             => false,
             .session_list,
             .session_remove,
@@ -1194,16 +1199,35 @@ fn destroyActiveSession(state: *ServerState) void {
 }
 
 pub fn enableSubagentHost(state: *ServerState) void {
+    enableSubagentHostResuming(state, .now);
+}
+
+/// When a new host posts the reports a restart left owed.
+pub const OwedReports = enum {
+    now,
+    /// The caller posts them with `postOwedReports`: a paged load, once its
+    /// newest page is sent, since finding them reads the whole log.
+    later,
+};
+
+pub fn enableSubagentHostResuming(state: *ServerState, owed: OwedReports) void {
     if (!state.cfg.allowsNativeTools()) return;
     disableSubagentHost(state);
     const active = if (state.active_session) |*session| session else return;
     const children = subagent_child_state.V2Children.forSink(state.alloc, active.sink, active.workspace_root) orelse return;
-    enableSubagentHostV2(state, active, children);
+    enableSubagentHostV2(state, active, children, owed);
+}
+
+/// Posts the reports the active session's log still owes, for a host enabled
+/// with `.later`. They wait for the session's next prompt either way.
+pub fn postOwedReports(state: *ServerState) void {
+    if (state.subagent_host == null) return;
+    resumeOwedReports(state, state.subagent_v2_children orelse return);
 }
 
 /// Subagents on v2 keep their state in the session's log (D22). A host that
 /// cannot start leaves them off and says why, as on v1.
-fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children) void {
+fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children, owed: OwedReports) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
         return;
@@ -1224,9 +1248,14 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_v2_children = children;
-    // What a restart left owed reaches the session as its next turns. The
-    // notice of a subagent the host left out is held until the open sends
-    // it after the history it replays (`prompt.sendHeldStoreNotices`).
+    // What a restart left owed reaches the session as its next turns.
+    if (owed == .now) resumeOwedReports(state, children);
+}
+
+/// Posts the reports the log behind `children` still owes. The notice of a
+/// subagent the host left out is held until the open sends it after the
+/// history it replays (`prompt.sendHeldStoreNotices`).
+fn resumeOwedReports(state: *ServerState, children: *subagent_child_state.V2Children) void {
     state.clearStoreNotices();
     state.subagent_host.?.resumeReportsWithNotice(children, .{ .context = state, .emit = holdStoreNotice });
 }
@@ -2155,6 +2184,7 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
         .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
         .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
+        .fx_session_history => history_pages.handleHistory(state, alloc, msg),
         .initialize,
         .request_cancel,
         .session_cancel,
@@ -3094,6 +3124,19 @@ fn handleKernelSteer(
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
+/// Records that the input a prompt carried never ran, for a prompt that ends
+/// before its turn starts.
+fn withdrawUnstartedInput(state: *ServerState, input_id: ?u64) void {
+    const id = input_id orelse return;
+    const active_session = if (state.active_session) |*session| session else return;
+    if (!active_session.sink.keeps(.inputs)) return;
+    active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer active_session.session_write_mutex.unlock(io_mod.getIo());
+    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+    };
+}
+
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
@@ -3105,22 +3148,27 @@ fn startPromptWithInputId(
     v2_input_id: ?u64,
 ) !void {
     var unused_v2_input_id = v2_input_id;
-    errdefer if (unused_v2_input_id) |id| {
-        if (state.active_session) |*active_session| {
-            if (active_session.sink.keeps(.inputs)) {
-                active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-                };
-            }
-        }
-    };
+    errdefer withdrawUnstartedInput(state, unused_v2_input_id);
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
     // The turn reads the server's catalog, which the setup reply did not
     // wait for. Once the turn runs, the reader leaves the catalog alone.
-    catalog_update.beforePrompt(state, alloc);
+    catalog_update.beforePrompt(state, alloc) catch |err| switch (err) {
+        // EOF, a `session/cancel` of the session or a `$/cancel_request` of
+        // the prompt ended the wait (`input_watch`). The turn never starts,
+        // so no model request goes out after the cancel, and EOF finds no
+        // turn running. The prompt ends cancelled, as a cancelled turn does.
+        error.Cancelled => {
+            debug_trace.logf("acp", "event=prompt_cancelled_before_turn reason=catalog_wait_ended", .{});
+            withdrawUnstartedInput(state, unused_v2_input_id);
+            // A failed write below must not withdraw it a second time.
+            unused_v2_input_id = null;
+            var response: std.Io.Writer.Allocating = .init(alloc);
+            defer response.deinit();
+            try acp_types.writePromptResponseWithUsage(&response.writer, .cancelled, .{}, .of(state.cfg.minimalKernel()));
+            return state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+        },
+    };
     const session = if (state.active_session) |*active| active else unreachable;
     const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
@@ -4370,6 +4418,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         // HTTP.
         .mcp_over_acp = false,
         .mcp_sse = false,
+        .history_pages = session_sink.hostReadsHistoryPages(),
     });
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
@@ -5340,7 +5389,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
 /// yet, such as a `session/set_config_option` that checks its change against
 /// the catalog: EOF or a cancel of the request returns `error.Cancelled`, and
 /// the request is answered as cancelled.
-fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+pub fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
     // Not the session's own cancel flag: restoring the same session can leave
@@ -5368,6 +5417,16 @@ fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void
             return error.Cancelled;
         },
     };
+    // The load can end just after the watch saw EOF or a cancel of the
+    // request, and then the wait ends as if the load ended first. The catalog
+    // is kept, but the request is still cancelled. The watch stops before the
+    // check, so a cancel it reads up to then is not missed
+    // (`tests/tla/acp_eof/CatalogUpdate.tla` `NoTurnAfterWaitEnded`).
+    watch.stop();
+    if (watch.cancelled.load(.seq_cst)) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s} after=load_ended", .{request.session_id});
+        return error.Cancelled;
+    }
 }
 
 /// The active session's catalog request: its provider's catalog and its

@@ -1999,9 +1999,14 @@ def merge_similar_cold(
 
 
 def _read_exclude_functions(path: pathlib.Path | None) -> frozenset[str]:
+    """A list that cannot be read is an error that names it, which main
+    reports on one escaped line."""
     if path is None:
         return frozenset()
-    lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    try:
+        lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+    except OSError as error:
+        raise RuntimeError(f"could not read --exclude-functions list: {path}: {error.strerror or error}") from error
     return frozenset(line for line in lines if line.strip())
 
 

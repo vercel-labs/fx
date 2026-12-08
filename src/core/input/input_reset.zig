@@ -145,7 +145,7 @@ test "session input reset clears transient state and preserves prompt history" {
             4096,
         ),
     );
-    picker.dismissInlinePicker(.slash);
+    picker.dismissInlinePicker(&edit, .slash);
     try picker.highlightModel(alloc, "a/model");
     picker.model_completion_window_start = 2;
     picker.file_completion_index = 4;
@@ -208,7 +208,7 @@ test "session input reset clears transient state and preserves prompt history" {
     try std.testing.expect(history.activeIndex() == null);
     try std.testing.expectEqualStrings("one", history.entryText(0).?);
     try std.testing.expectEqualStrings("two", history.entryText(1).?);
-    try std.testing.expect(!picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!picker.isInlinePickerDismissed(&edit));
     try std.testing.expect(picker.modelHighlight() == null);
     try std.testing.expectEqual(@as(usize, 0), picker.model_completion_window_start);
     try std.testing.expectEqual(@as(usize, 0), picker.file_completion_index);

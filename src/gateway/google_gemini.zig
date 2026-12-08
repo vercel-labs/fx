@@ -661,6 +661,7 @@ pub fn streamPrepared(
         else
             null;
         var transfer: [error_transfer_buffer_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const reader = response.reader(&transfer);
         const body: ?[]u8 = secret.allocRemaining(alloc, reader, .limited(max_error_body_bytes)) catch |err| switch (err) {
             error.StreamTooLong => null,
@@ -705,7 +706,9 @@ pub fn streamPrepared(
         };
     }
 
+    // Its frames, an error event's too, can quote the key.
     var transfer_buffer: [stream_transfer_buffer_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer_buffer);
     const consumed = gemini_interactions_protocol.consume_stream(
         alloc,
         response.reader(&transfer_buffer),
@@ -1727,6 +1730,35 @@ test "Google Gemini wipes a stream's unmasked failure detail when a cancel or de
     try std.testing.expectError(error.Cancelled, finishConsumedStream(scan.allocator(), consumed, error.Cancelled, "SECRET_MARK"));
     try std.testing.expectEqual(@as(usize, 1), scan.released);
     try scan.expectWiped();
+}
+
+fn expectStreamErrorWiped(comptime error_sse: []const u8) !void {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const run = try TestServerRun.start(scan.allocator(), .{ .ok_sse = interaction_created_sse ++ error_sse });
+    defer run.deinit();
+
+    var result = try run.stream("SECRET_MARK", .gemini_api_key);
+    try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+    try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "SECRET_MARK") == null);
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
+const interaction_created_sse = "event: interaction.created\n" ++
+    "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"status\":\"in_progress\"}}\n\n";
+
+test "Google Gemini wipes every copy of the key that a stream's error event quotes" {
+    // The event's frame, its parse, and its detail before the mask each hold the key.
+    try expectStreamErrorWiped("event: error\n" ++
+        "data: {\"event_type\":\"error\",\"error\":{\"message\":\"refused SECRET_MARK\",\n" ++
+        "data: \"code\":\"unauthenticated\"}}\n\n");
+}
+
+test "Google Gemini wipes the key that a stream's error event writes as a JSON escape" {
+    // Only the parse decodes `\u0053ECRET_MARK` into the key.
+    try expectStreamErrorWiped("event: error\n" ++
+        "data: {\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n");
 }
 
 test "Google Gemini cancel stops an open stream fast" {

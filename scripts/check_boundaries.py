@@ -43,6 +43,11 @@ from scripts.zig_imports import ImportPathError, display, import_path, real_path
 # A generated, test-only list that imports every file with tests for the unit
 # test shards; it is not a dependency.
 UNIT_TEST_LIST = "src/unit_test_files.zig"
+# The root of the `zig build fuzz` test binary. It imports the very file that
+# holds each fuzz target (scripts/tests/test_fuzz_nightly.py), which can be an
+# inner file of a module, and holds only that test block of imports; it is not
+# a dependency either.
+FUZZ_ROOT = "src/fuzz_targets.zig"
 # How long `git ls-files` may take. A git that hangs, such as on a lock or a
 # file system that does not answer, fails the check instead.
 GIT_SECONDS = 60
@@ -325,6 +330,27 @@ SESSION_LOG_NAMES = (
 )
 
 
+# WorkerRuntime's wait methods, the one door to its condition: a one-thread
+# host runs its pulse there instead of waiting on a condition no other thread
+# can wake.
+WORKER_WAIT_DOOR: tuple[tuple[str, str], ...] = (
+    ("src/core/agent/worker_runtime.zig", "waitForChange"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeTimeout"),
+    ("src/core/agent/worker_runtime.zig", "waitForChangeUntil"),
+)
+
+
+def waits_on_worker_condition(call: zig_facts.Call) -> bool:
+    """Whether `call` waits on a worker's condition, `worker_cond`: its wait,
+    waitUncancelable, or waitTimeout, or a cond_wait.waitUntil given it. The
+    check reads names, not types, so the same wait through another name
+    passes it."""
+    parts = call.callee.split(".")
+    if len(parts) > 1 and parts[-2] == "worker_cond" and parts[-1] in ("wait", "waitUncancelable", "waitTimeout"):
+        return True
+    return parts[-1] == "waitUntil" and any(arg.lstrip("&").split(".")[-1] == "worker_cond" for arg in call.args)
+
+
 def starts_thread(call: zig_facts.Call) -> bool:
     """A raw thread start or detach: std.Thread.spawn, under any name that ends
     in Thread, or a handle's detach."""
@@ -518,6 +544,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed_in=THREAD_STARTS_BEFORE,
         ),
     ),
+    "worker-wait": (
+        CallScan(
+            "src",
+            waits_on_worker_condition,
+            "Every wait on a worker's condition goes through WorkerRuntime.waitForChange, waitForChangeTimeout, or "
+            "waitForChangeUntil: on a one-thread host, the browser terminal, no other thread can wake the condition, so "
+            "those waits run the app's pulse instead, which shows a question, takes its answer, and stops the turn. "
+            "Wait there:",
+            allowed_in=WORKER_WAIT_DOOR,
+        ),
+    ),
     "tmux-door": (
         Scan(
             "src",
@@ -568,6 +605,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             # string, such as a comment, is not one (#4482 deep review F4).
             view="strings",
             allowed=("src/ui/tmux_command.zig",),
+        ),
+    ),
+    "tool-bridge": (
+        FrontDoor("src/core/tool_bridge", "tool_bridge.zig", "Only src/core/tool_bridge/tool_bridge.zig may be imported from outside the tool bridge module:"),
+        OwnImports(
+            "src/core/tool_bridge",
+            "The tool bridge may import only std, its own files, shared basics, the JSON depth limits, command_runner.zig, and the fx mcp call client that bridge.zig's tests drive:",
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "io", "fmt_rt", "debug_trace", "poll_once", "text_utils", "json_depth"))
+            + ("src/core/mcp/server_json_depth.zig", "src/core/execution/command_runner.zig", "src/core/mcp_host/mcp_call_client.zig"),
         ),
     ),
     "toolbox": (
@@ -817,7 +864,7 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
-    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}")
+    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
     tree.need(rule.folder, folder=True)
     tree.need(door)
     tree.load(sources)

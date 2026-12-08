@@ -99,6 +99,10 @@ const Extra = struct {
     max_items: ?usize = null,
     /// The key that replaced an older form fx still reads but no longer writes.
     superseded_by: ?[]const u8 = null,
+    /// The current name of a renamed setting. fx reads the older name
+    /// forever, the current one wins any value both set, and every save of
+    /// the settings store writes only the current one.
+    renamed_to: ?[]const u8 = null,
 };
 
 pub const Key = struct {
@@ -144,6 +148,10 @@ pub const Key = struct {
         return if (self.extra) |e| e.superseded_by else null;
     }
 
+    pub fn renamedTo(self: Key) ?[]const u8 {
+        return if (self.extra) |e| e.renamed_to else null;
+    }
+
     pub fn hasChild(self: Key, name: []const u8) bool {
         for (self.children()) |child| {
             if (std.mem.eql(u8, child, name)) return true;
@@ -159,9 +167,10 @@ pub const Key = struct {
         return false;
     }
 
-    /// Whether editors should mark the key as old: retired or superseded.
+    /// Whether editors should mark the key as old: retired, renamed, or
+    /// superseded.
     pub fn deprecated(self: Key) bool {
-        return self.where == .retired or self.supersededBy() != null;
+        return self.where == .retired or self.renamedTo() != null or self.supersededBy() != null;
     }
 };
 
@@ -213,6 +222,7 @@ pub const keys = [_]Key{
     .{ .name = "message_background", .where = .profile, .kind = .boolean, .description = "Fill the background behind your sent messages" },
     .{ .name = "model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.gateway" }, .description = "Older form of models.gateway" },
     .{ .name = "models", .where = .profile, .kind = .string_map, .map = true, .description = "The saved model for each provider or connection, such as {\"gateway\": \"<model id>\"}" },
+    .{ .name = "notifications", .where = .profile, .kind = .switches, .extra = &.{ .children = &sound_children, .child_descriptions = &sound_child_descriptions, .renamed_to = "sound" }, .description = "Older name of sound" },
     .{ .name = "permission", .where = .profile, .kind = .object, .map = true, .description = "Permission rules; manage them with /permissions" },
     .{ .name = "permission_mode", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "ask", "auto", "full-access", "yolo" } }, .description = "How fx handles tool calls that need permission; yolo is an older name for full-access" },
     .{ .name = "prompt_history", .where = .profile, .kind = .switches, .extra = &.{ .children = &.{"enabled"}, .child_descriptions = &.{"Save prompts and slash commands for input history"} }, .description = "Input history" },
@@ -234,6 +244,7 @@ pub const keys = [_]Key{
     .{ .name = "slash_menu_categories", .where = .profile, .kind = .boolean, .description = "Show command categories and skill sources in slash menu results" },
     .{ .name = "sound", .where = .profile, .kind = .switches, .extra = &.{ .children = &sound_children, .child_descriptions = &sound_child_descriptions }, .description = "Sounds" },
     .{ .name = "startup_scrollback", .where = .retired, .kind = .any, .description = retired_description },
+    .{ .name = "statusLine", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .renamed_to = "status_line" }, .description = "Older name of status_line" },
     .{ .name = "status_line", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions }, .description = "What the footer shows" },
     .{ .name = "theme", .where = .profile, .kind = .string, .description = "off for the terminal's own colors, fx for fx's own (the default), light, dark, a theme fx ships (see /theme), or the name of a theme file in ~/.fx/themes or an enabled mod" },
     .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "direct", "toolbox" } }, .description = "Where each built-in tool is offered: \"direct\" sends it with the tools, \"toolbox\" lists it in the toolbox menu" },
@@ -265,7 +276,92 @@ pub fn ignoredInProject(name: []const u8) bool {
     return key.where == .profile;
 }
 
+/// The older name fx still reads for the setting now called `current`, such
+/// as `statusLine` for `status_line`, or null when it has none.
+pub fn olderName(current: []const u8) ?[]const u8 {
+    for (keys) |key| {
+        const renamed_to = key.renamedTo() orelse continue;
+        if (std.mem.eql(u8, renamed_to, current)) return key.name;
+    }
+    return null;
+}
+
+/// `path` under a renamed setting's current name, such as
+/// `status_line.context` for `statusLine.context`. Any other path comes back
+/// unchanged. The result is `path` or a string in the list.
+pub fn currentPath(path: []const u8) []const u8 {
+    inline for (keys) |key| {
+        if (comptime key.renamedTo()) |current| {
+            if (std.mem.eql(u8, path, key.name)) return current;
+            inline for (comptime key.children()) |child| {
+                if (std.mem.eql(u8, path, key.name ++ "." ++ child)) return current ++ "." ++ child;
+            }
+        }
+    }
+    return path;
+}
+
 pub const File = enum { profile, project };
+
+/// Whether fx skips `value` under `child` of a group saved under its older
+/// name, such as `context` in `statusLine`, when the current group doesn't set
+/// that child: a switch fx knows that isn't true or false. An older group
+/// never makes fx refuse the file, so fx ignores the value, `fx doctor` warns
+/// about it, and the next save drops it. A child fx doesn't know is kept as
+/// data. `key` is the renamed key or its current one; both have the same
+/// children.
+pub fn badOlderSwitch(key: Key, child: []const u8, value: std.json.Value) bool {
+    return key.hasChild(child) and value != .bool;
+}
+
+pub const OlderName = struct {
+    older: []const u8,
+    current: []const u8,
+    /// The older group's value, borrowed from the parsed settings.
+    value: std.json.Value = .null,
+    /// The current group when it is set beside the older one as an object, so
+    /// its values win; borrowed from the parsed settings.
+    shadow: ?std.json.ObjectMap = null,
+    /// The workspace override holding it, borrowed from the parsed settings,
+    /// or null at the top level.
+    workspace: ?[]const u8 = null,
+
+    pub fn both(self: OlderName) bool {
+        return self.shadow != null;
+    }
+};
+
+/// Lists the settings that `root` saves under an older name, at the top level
+/// and inside each `workspaces` override. Only a profile `settings.json` is
+/// checked: the settings store renames them at its next save, and fx never
+/// writes a project `.fx.json`. Caller owns the returned slice; its strings
+/// borrow from `root` and the list.
+pub fn findOlderNames(alloc: Allocator, root: std.json.Value, file: File) ![]OlderName {
+    var found: std.ArrayList(OlderName) = .empty;
+    errdefer found.deinit(alloc);
+    if (root != .object or file != .profile) return found.toOwnedSlice(alloc);
+    try appendOlderNames(alloc, &found, root.object, null);
+    if (root.object.get("workspaces")) |workspaces| {
+        if (workspaces == .object) {
+            var iterator = workspaces.object.iterator();
+            while (iterator.next()) |entry| {
+                if (entry.value_ptr.* != .object) continue;
+                try appendOlderNames(alloc, &found, entry.value_ptr.object, entry.key_ptr.*);
+            }
+        }
+    }
+    return found.toOwnedSlice(alloc);
+}
+
+fn appendOlderNames(alloc: Allocator, found: *std.ArrayList(OlderName), object: std.json.ObjectMap, workspace: ?[]const u8) !void {
+    for (keys) |key| {
+        const current = key.renamedTo() orelse continue;
+        const value = object.get(key.name) orelse continue;
+        // fx ignores a current group that isn't an object.
+        const shadow: ?std.json.ObjectMap = if (object.get(current)) |group| (if (group == .object) group.object else null) else null;
+        try found.append(alloc, .{ .older = key.name, .current = current, .value = value, .shadow = shadow, .workspace = workspace });
+    }
+}
 
 pub const UnknownKey = struct {
     /// The key, borrowed from the parsed settings.
@@ -352,7 +448,7 @@ pub fn unknownPart(path: []const u8) ?UnknownPart {
     const at = dot orelse return null;
     if (key.map) return null;
     const rest = path[at + 1 ..];
-    const parent = key.name;
+    const parent = key.renamedTo() orelse key.name;
     if (key.children().len == 0) return .{ .name = rest, .parent = parent, .known = &.{} };
     if (std.mem.findScalar(u8, rest, '.') == null and key.hasChild(rest)) return null;
     return .{ .name = rest, .parent = parent, .known = key.children() };
@@ -374,6 +470,71 @@ test "every key says what it holds and what it does" {
             try std.testing.expect(find(path[0..dot]) != null);
         }
     }
+}
+
+test "renamed settings point to a current key with the same children" {
+    var renamed: usize = 0;
+    for (keys) |key| {
+        const current = find(key.renamedTo() orelse continue).?;
+        renamed += 1;
+        try std.testing.expect(current.renamedTo() == null);
+        try std.testing.expect(key.deprecated() and !current.deprecated());
+        try std.testing.expectEqual(key.where, current.where);
+        try std.testing.expectEqual(key.kind, current.kind);
+        try std.testing.expectEqual(key.children().len, current.children().len);
+        for (key.children()) |child| try std.testing.expect(current.hasChild(child));
+        try std.testing.expectEqualStrings(key.name, olderName(current.name).?);
+    }
+    try std.testing.expectEqual(@as(usize, 2), renamed);
+    try std.testing.expect(olderName("fast_mode") == null);
+}
+
+test "older names map to the current ones, in paths and in files" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { path: []const u8, expected: []const u8 }{
+        .{ .path = "statusLine.context", .expected = "status_line.context" },
+        .{ .path = "statusLine", .expected = "status_line" },
+        .{ .path = "notifications.max", .expected = "sound.max" },
+        .{ .path = "status_line.context", .expected = "status_line.context" },
+        .{ .path = "statusLine.contxt", .expected = "statusLine.contxt" },
+        .{ .path = "fast_mode", .expected = "fast_mode" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case.expected, currentPath(case.path));
+    // A mistyped child of an older name is reported under the current one.
+    try std.testing.expectEqualStrings("status_line", unknownPart("statusLine.contxt").?.parent.?);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"statusLine":{"context":true},"status_line":{"context":false},"notifications":{"max":true},"sound":7,
+        \\ "workspaces":{"/w":{"notifications":{},"sound":{}},"/x":{"sound":{}}}}
+    , .{});
+    defer parsed.deinit();
+    const found = try findOlderNames(alloc, parsed.value, .profile);
+    defer alloc.free(found);
+    try std.testing.expectEqual(@as(usize, 3), found.len);
+    // `sound` isn't an object, so fx ignores it and uses `notifications` alone.
+    try std.testing.expectEqualStrings("notifications", found[0].older);
+    try std.testing.expectEqualStrings("sound", found[0].current);
+    try std.testing.expect(!found[0].both() and found[0].workspace == null);
+    try std.testing.expectEqualStrings("statusLine", found[1].older);
+    try std.testing.expectEqualStrings("status_line", found[1].current);
+    try std.testing.expect(found[1].both() and found[1].workspace == null);
+    try std.testing.expect(found[1].value.object.get("context").?.bool);
+    try std.testing.expectEqualStrings("notifications", found[2].older);
+    try std.testing.expect(found[2].both());
+    try std.testing.expectEqualStrings("/w", found[2].workspace.?);
+
+    // fx never rewrites a project file, so its older names are not listed.
+    const project = try findOlderNames(alloc, parsed.value, .project);
+    defer alloc.free(project);
+    try std.testing.expectEqual(@as(usize, 0), project.len);
+}
+
+test "an older group's switch is bad only when fx knows it and it isn't true or false" {
+    const older = find("statusLine").?;
+    try std.testing.expect(badOlderSwitch(older, "context", .{ .integer = 1 }));
+    try std.testing.expect(badOlderSwitch(older, "session", .{ .string = "yes" }));
+    try std.testing.expect(!badOlderSwitch(older, "context", .{ .bool = false }));
+    try std.testing.expect(!badOlderSwitch(older, "future", .{ .integer = 1 }));
 }
 
 test "keys are unique and sorted so the list stays easy to scan" {
@@ -408,23 +569,23 @@ test "unknown keys are found at the top level, in fixed objects, and in workspac
 
     const unknown = try findUnknown(alloc, parsed.value, .profile);
     defer alloc.free(unknown);
-    try std.testing.expectEqual(@as(usize, 5), unknown.len);
+    try std.testing.expectEqual(@as(usize, 4), unknown.len);
 
     try std.testing.expectEqualStrings("fast_mdoe", unknown[0].name);
     try std.testing.expect(unknown[0].parent == null and unknown[0].workspace == null);
     try std.testing.expectEqual(@as(usize, keys.len), unknown[0].known.len);
 
-    // The old group names are unknown keys now, like any other.
-    try std.testing.expectEqualStrings("statusLine", unknown[1].name);
-    try std.testing.expect(unknown[1].parent == null and unknown[1].workspace == null);
-    try std.testing.expectEqualStrings("notifications", unknown[2].name);
-    try std.testing.expect(unknown[2].parent == null and unknown[2].workspace == null);
+    // An older name is a known setting, so only a mistyped child is reported.
+    try std.testing.expectEqualStrings("contxt", unknown[1].name);
+    try std.testing.expectEqualStrings("statusLine", unknown[1].parent.?);
+    try std.testing.expectEqual(@as(usize, 3), unknown[1].known.len);
 
-    try std.testing.expectEqualStrings("efort", unknown[3].name);
+    try std.testing.expectEqualStrings("efort", unknown[2].name);
+    try std.testing.expectEqualStrings("/w", unknown[2].workspace.?);
+
+    try std.testing.expectEqualStrings("sesion", unknown[3].name);
+    try std.testing.expectEqualStrings("statusLine", unknown[3].parent.?);
     try std.testing.expectEqualStrings("/w", unknown[3].workspace.?);
-
-    try std.testing.expectEqualStrings("statusLine", unknown[4].name);
-    try std.testing.expectEqualStrings("/w", unknown[4].workspace.?);
 }
 
 test "a trusted flag that older dev builds saved in a workspace entry is not reported" {
@@ -464,14 +625,9 @@ test "a project file is checked at its top level only" {
 }
 
 test "dotted paths name listed keys, fixed children, and paths into maps" {
-    for ([_][]const u8{ "fast_mode", "status_line", "status_line.context", "models", "models.codex", "providers.local.base_url" }) |path| {
+    for ([_][]const u8{ "fast_mode", "status_line", "status_line.context", "statusLine.context", "notifications.max", "models", "models.codex", "providers.local.base_url" }) |path| {
         try std.testing.expect(unknownPart(path) == null);
     }
-
-    // The old group name is an unknown top-level key, not a child of a setting.
-    const old_group = unknownPart("statusLine.context").?;
-    try std.testing.expectEqualStrings("statusLine", old_group.name);
-    try std.testing.expect(old_group.parent == null);
 
     const top = unknownPart("fast_mdoe").?;
     try std.testing.expectEqualStrings("fast_mdoe", top.name);
