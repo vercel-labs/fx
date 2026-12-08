@@ -22,6 +22,7 @@ import {
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeShellRun,
   hasEmptyComposer,
   startDynamicFakeGateway,
   TmuxSession,
@@ -32,6 +33,7 @@ import { ignoresFileModes } from "./file-modes";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { execFxSync } from "./fx-spawn";
+import { stdoutFrames } from "./render-lab/tape";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
@@ -451,6 +453,63 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         }
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the agent's programs get the terminal's light or dark mode in COLORFGBG",
+    async () => {
+      // A pane with no background set answers no background query, so fx
+      // does not know the mode and gives the program nothing of its own.
+      for (const [background, want] of [["#ffffff", "0;15"], ["#000000", "15;0"], [undefined, "unset"]] as const) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-colorfgbg-")));
+        const home = join(root, "home");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(home, { recursive: true });
+        writeFileSync(stderrPath, "");
+        // The first request runs the command; the next one ends the turn.
+        const gateway = startDynamicFakeGateway(() =>
+          gateway.requests.length <= 1
+            ? fakeShellRun("colorfgbg-1", "printf 'CFB=%s' \"${COLORFGBG-unset}\"")
+            : fakeGatewayFinalText("COLORFGBG_DONE"));
+        try {
+          session = await TmuxSession.create({
+            cwd: root,
+            env: {
+              HOME: home,
+              // fx learns the mode from the terminal, as in the fx app, which sets no COLORFGBG.
+              COLORFGBG: undefined,
+              FX_THEME: undefined,
+              FX_AUTO_UPGRADE: "0",
+              FX_PERMISSION_MODE: "full-access",
+              AI_GATEWAY_API_KEY: "colorfgbg-fixture-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+            },
+            stderrPath,
+            width: 100,
+            height: 24,
+            paneBackground: background,
+          });
+          await session.waitForComposer(10_000);
+          await session.sendText("print the terminal mode");
+          await session.waitForReplyAndTurnEnd("COLORFGBG_DONE", 15_000);
+          expect(gateway.requests.length).toBeGreaterThanOrEqual(2);
+          expect(gateway.requests[1].body).toContain(`CFB=${want}`);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
       }
     },
     TIMEOUT,
@@ -1276,7 +1335,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
   async function startThemedSession(
     root: string,
     themeFiles: Record<string, unknown>,
-    options: { fxTheme?: string; settingsTheme?: string; colorFgBg: string },
+    options: { fxTheme?: string; settingsTheme?: string; colorFgBg: string; tape?: string; gateway?: { baseUrl: string; chatUrl: string } },
   ): Promise<{ pane: string; escapes: string; stderrPath: string }> {
     const home = join(root, "home");
     const stderrPath = join(root, "stderr.log");
@@ -1296,8 +1355,12 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
       cwd: root,
       env: {
         HOME: home,
-        AI_GATEWAY_API_KEY: undefined,
+        AI_GATEWAY_API_KEY: options.gateway ? "theme-fixture-key" : undefined,
         VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: options.gateway?.baseUrl,
+        FX_GATEWAY_CHAT_URL: options.gateway?.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: options.gateway?.chatUrl,
+        FX_MODEL: options.gateway ? FAKE_GATEWAY_MODEL : undefined,
         FX_AUTO_UPGRADE: "0",
         FX_DISABLE_KEYCHAIN: "1",
         FX_TEST_SKIP_ONBOARDING: "1",
@@ -1305,6 +1368,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         COLORFGBG: options.colorFgBg,
         COLORTERM: undefined,
         TERM_PROGRAM: "Apple_Terminal",
+        FX_RECORD: options.tape,
       },
       stderrPath,
       width: 100,
@@ -1447,6 +1511,46 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         expect(escapes).not.toContain("38;5;21");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a theme's background is set while fx runs and given back when it quits, in a terminal of the other mode too",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-background-")));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("HOLLY_REPLY_OK"));
+      try {
+        const tape = join(root, "background.fxtape");
+        const { pane, stderrPath } = await startThemedSession(
+          root,
+          { "xmas.json": { type: "dark", background: "#0b3d0b", colors: { hint: "#FF0000" } } },
+          { settingsTheme: "xmas", colorFgBg: "0;15", tape, gateway }, // a light terminal
+        );
+        expect(pane).toContain("Run /help for commands");
+        await session!.sendText("deck the halls");
+        await session!.waitForReplyAndTurnEnd("HOLLY_REPLY_OK", 10_000);
+        await session!.sendText("/quit");
+        expect(await session!.waitForSessionEnd(10_000)).toBe(true);
+        const written = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString("latin1");
+        const set = written.indexOf("\x1b]11;#0b3d0b\x1b\\");
+        const reply = written.lastIndexOf("HOLLY_REPLY_OK");
+        const reset = written.indexOf("\x1b]111\x1b\\");
+        // Set once before the reply, kept through the turn, given back at the end.
+        expect(set).toBeGreaterThanOrEqual(0);
+        expect(reply).toBeGreaterThan(set);
+        expect(reset).toBeGreaterThan(reply);
+        expect(written.indexOf("\x1b]11;", set + 1)).toBe(-1);
+        expect(gateway.requests).toHaveLength(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        gateway.stop();
         if (session) {
           await session.kill();
           session = null;

@@ -3004,6 +3004,128 @@ describe("acp: model-independent", () => {
     );
   }
 
+  for (const way of ["session/cancel", "$/cancel_request", "EOF"] as const) {
+    test(
+      `ACP starts no turn for a first session/prompt whose catalog wait ends by ${way} behind queued lines, and sends no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_NEVER_STARTED");
+        const root = createIsolatedRoot("fx-acp-prompt-wait-ended-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          // The end of the wait comes behind lines the reader handles only
+          // after it, so a turn started at the end of the wait would reach
+          // the model before the reader read the cancel.
+          const pad = "[" + Array(5000).fill("1").join(",") + "]";
+          for (let line = 0; line < 180; line++) client.send({ jsonrpc: "2.0", method: "fx/test_padding", params: { pad } });
+          if (way === "session/cancel") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          if (way === "$/cancel_request") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
+          if (way === "EOF") client.endStdin();
+          await waitForCondition("the wait to end", () => trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled"));
+          // The catalog lands while the reader still reads the queued lines.
+          late.held = false;
+          late.release();
+          const answered = await readResponse(client, 3, 8_000);
+          expect([way, answered.error, answered.result?.stopReason]).toEqual([way, undefined, "cancelled"]);
+          if (way === "EOF") {
+            expect([way, await client.waitForExit(8_000)]).toEqual([way, 0]);
+            // fx ended with no turn left open.
+            expect([way, trace().includes("cause=end_of_input")]).toEqual([way, false]);
+          } else {
+            // The session works on; the catalog's update still comes.
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+          }
+          expect([way, late.gateway.requests.length]).toEqual([way, 0]);
+          expect([way, client.stderr]).toEqual([way, ""]);
+        } finally {
+          late.release();
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      `ACP starts no turn for a first session/prompt whose catalog lands right after its ${way}, and sends no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_NEVER_STARTED");
+        const root = createIsolatedRoot("fx-acp-prompt-cancel-at-release-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          // The catalog lands in the same tick, so the load often ends
+          // before the wait reads the cancel flag again.
+          if (way === "session/cancel") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          if (way === "$/cancel_request") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
+          if (way === "EOF") client.endStdin();
+          late.held = false;
+          late.release();
+          const exitCode = way === "EOF" ? await client.waitForExit(8_000) : undefined;
+          const answered = way === "EOF"
+            ? client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 3)
+            : await readResponse(client, 3, 8_000);
+          const seen = trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled");
+          if (seen) {
+            // The watch read the cancel or EOF during the wait, so the turn
+            // must not start, though the catalog landed.
+            expect([way, answered?.error, answered?.result?.stopReason]).toEqual([way, undefined, "cancelled"]);
+            expect([way, trace().includes("event=prompt_cancelled_before_turn")]).toEqual([way, true]);
+            expect([way, late.gateway.requests.length]).toEqual([way, 0]);
+            if (way === "EOF") expect([way, exitCode, trace().includes("cause=end_of_input")]).toEqual([way, 0, false]);
+          } else if (way === "EOF") {
+            // The load ended first and the turn started; EOF then closes fx
+            // with the turn left open, as for any running turn (D108).
+            expect([way, exitCode, trace().includes("cause=end_of_input")]).toEqual([way, 0, true]);
+          } else {
+            // The load ended first and the turn started; the reader then
+            // reads the cancel, which ends the turn.
+            expect([way, answered?.result?.stopReason]).toEqual([way, "cancelled"]);
+          }
+          if (way !== "EOF") {
+            // The catalog was taken, so its update comes, once.
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+            expect([way, configOptionUpdates(client).length]).toEqual([way, 1]);
+          }
+          expect([way, client.stderr]).toEqual([way, ""]);
+        } finally {
+          late.release();
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   for (const catalog of ["held", "hung"] as const) {
     test(
       `ACP ends the first session/prompt at once on a session/cancel while it waits for a ${catalog} model catalog, with no model request`,

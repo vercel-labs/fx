@@ -50,7 +50,9 @@
 (* to its epoch, which the run-time recheck compares. A failed capture     *)
 (* sends the command to review. "auto_without_names" admits it on the     *)
 (* snapshot as it is, even before the first capture; "auto_no_recheck"    *)
-(* skips the run-time recheck for it.                                      *)
+(* skips the run-time recheck for it. A call that asks to reload the      *)
+(* startup files is not in AutoCmds: its own reload marks the snapshot     *)
+(* dirty after admission, so it goes to review, which binds no epoch.     *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets, TLC
 

@@ -1258,7 +1258,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
         .assistant_started => {},
-        .assistant_source => {},
+        .assistant_source, .answer_break => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
         .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
@@ -1830,12 +1830,6 @@ const RoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStorePresence {
         const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -2081,7 +2075,6 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .secret_store = .{
                 .context = &observed,
                 .backend_label = "counting store",
-                .is_disabled_fn = RoutedChildForTest.storeDisabled,
                 .presence_fn = RoutedChildForTest.storePresence,
                 .load_fn = RoutedChildForTest.storeLoad,
                 .store_fn = RoutedChildForTest.storeWrite,

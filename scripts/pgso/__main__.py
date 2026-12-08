@@ -5,13 +5,12 @@ import dataclasses
 import json
 import os
 import pathlib
-import shutil
 import sys
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, profile_evidence, sha256_file
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -37,7 +36,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -54,7 +53,9 @@ REQUIRED_HYPERFINE_VERSION = "1.20.0"
 def ensure_fresh_output(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
     try:
-        if path.exists():
+        # `present`, not exists(): on Python 3.14 exists() is False for a path
+        # in a folder without search permission, so that path passed as new.
+        if present(path):
             if not path.is_dir():
                 raise PgsoError(f"PGSO output is not a directory: {path}")
             if any(path.iterdir()):
@@ -216,13 +217,7 @@ def _configuration(arguments: argparse.Namespace) -> dict[str, object]:
 
 
 def _resolve_runtime_executable(command: str, label: str) -> pathlib.Path:
-    candidate = shutil.which(command)
-    if candidate is None:
-        raise PgsoError(f"missing runtime executable: {label}")
-    resolved = pathlib.Path(candidate).resolve()
-    if not resolved.is_file() or not os.access(resolved, os.X_OK):
-        raise PgsoError(f"runtime executable is not usable: {label}: {resolved}")
-    return resolved
+    return resolve_executable(command, "runtime executable", label)
 
 
 def _runtime_versions(
@@ -345,15 +340,14 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             control,
             paths.logs / "control-load-commands.json",
         )
-        control_sha256 = sha256_file(control)
+        control_record = hash_and_size(control, "control binary")
         recorder.stage(
             stage,
             "passed",
             {
                 "control": {
                     "path": str(control),
-                    "sha256": control_sha256,
-                    "size_bytes": control.stat().st_size,
+                    **control_record,
                     **control_identity,
                 }
             },
@@ -398,7 +392,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             {
                 "instrumented": {
                     "path": str(paths.instrumented_binary),
-                    "sha256": sha256_file(paths.instrumented_binary),
+                    "sha256": read_sha256(paths.instrumented_binary, "instrumented binary"),
                     "smoke_profiles": merged_raw_profiles,
                     "smoke_profile": profile_evidence(
                         paths.merged_profile,
@@ -428,14 +422,13 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         profile_summary = _profile_summary(toolchain, paths)
         training_profile = {
             "path": str(paths.merged_profile),
-            "sha256": sha256_file(paths.merged_profile),
-            "size_bytes": paths.merged_profile.stat().st_size,
+            **hash_and_size(paths.merged_profile, "merged profile"),
             "merged_raw_profiles": merged_raw_profiles,
             "summary": profile_summary,
         }
         if startup_scenarios:
             training_profile["startup_profiles"] = {
-                name: sha256_file(paths.startup_profiles / f"{name}.profdata")
+                name: read_sha256(paths.startup_profiles / f"{name}.profdata", "startup profile")
                 for name in startup_scenarios
             }
         recorder.stage(
@@ -505,8 +498,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         artifacts = {
             "control": {
                 "path": str(control),
-                "sha256": control_sha256,
-                "size_bytes": control.stat().st_size,
+                **control_record,
                 **control_identity,
             },
             "candidate": {
@@ -518,20 +510,16 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             },
             "warnings": 0,
             "linker": json.loads(
-                (paths.logs / "candidate-layout.json").read_text(encoding="utf-8")
+                read_text(paths.logs / "candidate-layout.json", "candidate layout")
             ),
         }
         supplement_evidence = profile_linked_benchmark_evidence(
             linked_benchmarks,
-            paths.profile_use_ir.read_text(
-                encoding="utf-8",
-                errors="replace",
-            ),
+            read_text(paths.profile_use_ir, "production profile-use IR", errors="replace"),
         )
         profile = {
             "path": str(paths.merged_profile),
-            "sha256": sha256_file(paths.merged_profile),
-            "size_bytes": paths.merged_profile.stat().st_size,
+            **hash_and_size(paths.merged_profile, "merged profile"),
             "merged_raw_profiles": merged_raw_profiles,
             "summary": _profile_summary(toolchain, paths),
             "supplements": supplement_evidence,
@@ -640,8 +628,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (PgsoError, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
-        # way: one escaped line, not a traceback.
-        show(sys.stderr, f"PGSO failed: {entry_text(str(error))}\n")
+        # way: one escaped entry, not a traceback.
+        show(sys.stderr, f"PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 

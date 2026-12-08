@@ -834,6 +834,23 @@ pub const RetentionRebase = struct {
         return self.retained.hard_line_starts.len;
     }
 
+    /// The retained visual row that shows what `old_offset` showed, or null
+    /// when retention removed or changed that row's line.
+    pub fn visualKept(self: RetentionRebase, old_offset: u32) ?u32 {
+        const offsets = self.before.transcript_visual_row_offsets;
+        const new_offsets = self.retained.transcript_visual_row_offsets;
+        if (offsets.len == 0 or new_offsets.len == 0) return null;
+        var old_line: usize = 0;
+        while (old_line + 1 < offsets.len and offsets[old_line + 1] <= old_offset) : (old_line += 1) {}
+        const new_line = self.line(old_line);
+        if (new_line >= new_offsets.len or old_line >= self.before.line_provenance.len or new_line >= self.retained.line_provenance.len or
+            new_line >= self.retained.transcript_line_visual_rows.len) return null;
+        if (!std.meta.eql(self.before.line_provenance[old_line], self.retained.line_provenance[new_line])) return null;
+        const partial = old_offset -| offsets[old_line];
+        if (partial >= self.retained.transcript_line_visual_rows[new_line]) return null;
+        return new_offsets[new_line] + partial;
+    }
+
     pub fn visual(self: RetentionRebase, old_offset: u32) u32 {
         const offsets = self.before.transcript_visual_row_offsets;
         if (offsets.len == 0) return 0;

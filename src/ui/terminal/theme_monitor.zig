@@ -85,6 +85,12 @@ pub const Monitor = struct {
     /// The candidate is a clipboard reply start that `poll` drops, not types,
     /// when it stalls.
     candidate_holds_clipboard: bool = false,
+    /// The terminal has the background fx gave it, so an OSC 11 query would
+    /// read fx's own color back (`noteOwnBackground`).
+    own_background: bool = false,
+    /// The terminal derives its color-scheme report from the background it
+    /// shows, fx's own included, as tmux does for its pane.
+    report_follows_background: bool = false,
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
@@ -104,9 +110,43 @@ pub const Monitor = struct {
     /// already reads the current theme.
     pub fn takeRearmRequest(self: *Monitor, now_ms: i64) bool {
         if (!self.enabled) return false;
+        if (self.reportIsOwnEcho()) return false;
         if (!self.rearm.due(now_ms)) return false;
         if (self.theme_dirty or self.query_state != .idle) return false;
         self.rearm.schedule(now_ms);
+        return true;
+    }
+
+    /// Records whether the terminal holds the background fx gave it, as the
+    /// committed shadow says. While it does, fx asks the terminal nothing and
+    /// takes a light or dark flip from the color-scheme report alone, or,
+    /// when the report follows the background, drops it. A query sent before
+    /// fx set its own reads the terminal's own background, since the
+    /// terminal answers in order, so its reply still counts. Once fx gives
+    /// the background back, it reads the terminal's own again
+    /// (`tests/tla/theme/TerminalColors.tla` NoOwnEcho, Follows).
+    pub fn noteOwnBackground(self: *Monitor, owned: bool) void {
+        if (self.own_background and !owned) self.theme_dirty = true;
+        self.own_background = owned;
+    }
+
+    fn reportIsOwnEcho(self: *const Monitor) bool {
+        return self.own_background and self.report_follows_background;
+    }
+
+    /// While the terminal has fx's background, settles a waiting report
+    /// without an OSC 11 query: from the report's mode, or, when the report
+    /// is fx's own echo, by dropping it. False when fx may ask.
+    fn settleWithoutAsking(self: *Monitor) bool {
+        if (!self.own_background) return false;
+        if (self.report_follows_background) {
+            debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
+            self.query_state = .idle;
+            self.theme_dirty = false;
+            self.notification_light = null;
+        } else {
+            self.settleNotificationFallback();
+        }
         return true;
     }
 
@@ -276,12 +316,14 @@ pub const Monitor = struct {
         switch (self.query_state) {
             .idle => {
                 if (!self.theme_dirty) return null;
+                if (self.settleWithoutAsking()) return null;
                 self.query_state = .{
                     .awaiting_response_fence = io_mod.addMillis(now_ms, background_response_timeout_ms),
                 };
                 return .response_fence;
             },
             .background_ready => {
+                if (self.settleWithoutAsking()) return null;
                 self.theme_dirty = false;
                 self.query_state = .{ .awaiting_background = .{
                     .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
@@ -461,6 +503,76 @@ test "theme monitor queues a fenced background sample for a theme notification" 
     for (response_fence) |byte| _ = monitor.feed(byte, 1);
     try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(2).?);
     try std.testing.expect(monitor.takeQueryRequest(2) == null);
+}
+
+test "while the terminal has fx's background, a flip settles from the color-scheme report and asks nothing" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    // A dark theme's background, and the terminal turns light.
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb == null);
+    // A rearm's answer settles the same way.
+    for (dark_response) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expect(monitor.takeQueryRequest(1) == null);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+}
+
+test "inside tmux, a report while the pane shows fx's background is fx's own echo, so it is dropped and fx does not rearm" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    monitor.report_follows_background = true;
+    // tmux derives the report from the pane, which fx's dark color now fills.
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expect(!monitor.takeRearmRequest(mode_rearm.interval_ms * 2));
+}
+
+test "when fx gives its background back it reads the terminal's own mode again" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    monitor.noteOwnBackground(false);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 4);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    // Holding it again, or never having held it, asks nothing.
+    monitor.noteOwnBackground(false);
+    try std.testing.expect(monitor.takeQueryRequest(6) == null);
+}
+
+test "a fence answered after fx set its own background sends no OSC 11 query" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+    monitor.noteOwnBackground(true);
+    for (response_fence) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expect(monitor.takeQueryRequest(2) == null);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+}
+
+test "the reply to an OSC 11 query sent before fx set its own background is the terminal's" {
+    var monitor = Monitor{};
+    monitor.start();
+    for (light_response) |byte| _ = monitor.feed(byte, 0);
+    try beginBackgroundSampleForTest(&monitor, 0);
+    // fx sets its own after the query went out; the terminal answered in order.
+    monitor.noteOwnBackground(true);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| _ = monitor.feed(byte, 3);
+    for (response_fence) |byte| _ = monitor.feed(byte, 4);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
 }
 
 test "theme monitor settles a strict OSC 11 response" {

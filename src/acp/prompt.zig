@@ -5346,7 +5346,8 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        .assistant_rendered => return,
+        // A notice already starts a new message for the reply after it.
+        .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
         .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
@@ -8550,12 +8551,6 @@ const AcpRoutedChildForTest = struct {
         return error.TestUnexpectedResult;
     }
 
-    fn storeDisabled(raw: ?*anyopaque) bool {
-        const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
-        return false;
-    }
-
     fn storePresence(raw: ?*anyopaque) host.SecretStorePresence {
         const self: *AcpRoutedChildForTest = @ptrCast(@alignCast(raw.?));
         self.store_calls += 1;
@@ -8638,7 +8633,6 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
     state.cfg.secret_store = .{
         .context = &observed,
         .backend_label = "counting store",
-        .is_disabled_fn = AcpRoutedChildForTest.storeDisabled,
         .presence_fn = AcpRoutedChildForTest.storePresence,
         .load_fn = AcpRoutedChildForTest.storeLoad,
         .store_fn = AcpRoutedChildForTest.storeWrite,
