@@ -42,17 +42,53 @@ const rankOf = (r: TraceRecord) => tieRank[r.event] ?? unranked;
 const writerOf = (r: TraceRecord) => (harnessSteps.has(r.event) ? "harness" : (r.data as { p?: string } | undefined)?.p);
 
 /**
- * Pure: `records` in trace order, as a new array. By time; at the same
- * millisecond, the records of one writer keep the order given, and those of
- * different writers go by `tieRank`. A process (`data.p`) writes its own
- * trace lines, which the drivers give in the order it wrote them; the harness
- * writes its steps, in the order it took them.
+ * Pure: `records` in trace order, as a new array. By time; within one
+ * millisecond, each writer's records form a queue in the order given, and
+ * the next record is always the queue head with the lowest `tieRank`, a rank
+ * tie going to the head given first. So a writer's records never change
+ * order, and between writers the rank decides. A process (`data.p`) writes
+ * its own trace lines, which the drivers give in the order it wrote them; the
+ * harness writes its steps, in the order it took them.
+ *
+ * A comparator cannot say this: inside one millisecond its two rules, given
+ * order within a writer and rank between writers, can form a cycle, and
+ * then a sort gives no order at all.
  */
 export function traceOrder(records: readonly TraceRecord[]): TraceRecord[] {
-  const given = new Map(records.map((r, k) => [r, k]));
-  return [...records].sort((a, b) =>
-    (a.at ?? 0) - (b.at ?? 0)
-    || (writerOf(a) === writerOf(b) ? given.get(a)! - given.get(b)! : rankOf(a) - rankOf(b)));
+  const byTime = new Map<number, TraceRecord[]>();
+  for (const r of records) {
+    const at = r.at ?? 0;
+    const group = byTime.get(at);
+    if (group) group.push(r);
+    else byTime.set(at, [r]);
+  }
+  const out: TraceRecord[] = [];
+  for (const at of [...byTime.keys()].sort((a, b) => a - b)) out.push(...mergeWriters(byTime.get(at)!));
+  return out;
+}
+
+/** Pure: one millisecond's records, as `traceOrder` puts them. */
+function mergeWriters(group: readonly TraceRecord[]): TraceRecord[] {
+  const queues = new Map<string | undefined, { records: TraceRecord[]; next: number }>();
+  for (const r of group) {
+    const queue = queues.get(writerOf(r));
+    if (queue) queue.records.push(r);
+    else queues.set(writerOf(r), { records: [r], next: 0 });
+  }
+  const given = new Map(group.map((r, k) => [r, k]));
+  const out: TraceRecord[] = [];
+  while (out.length < group.length) {
+    let pick: { records: TraceRecord[]; next: number } | null = null;
+    for (const queue of queues.values()) {
+      const head = queue.records[queue.next];
+      if (head === undefined) continue;
+      const best = pick?.records[pick.next];
+      if (best === undefined || rankOf(head) < rankOf(best) || (rankOf(head) === rankOf(best) && given.get(head)! < given.get(best)!)) pick = queue;
+    }
+    out.push(pick!.records[pick!.next]!);
+    pick!.next += 1;
+  }
+  return out;
 }
 
 /** Pure: the latest of `times`, the records' milliseconds, or null when there are none. */
