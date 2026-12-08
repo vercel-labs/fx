@@ -36,7 +36,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -635,8 +635,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (PgsoError, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
-        # way: one escaped line, not a traceback.
-        show(sys.stderr, f"PGSO failed: {entry_text(str(error))}\n")
+        # way: one escaped entry, not a traceback.
+        show(sys.stderr, f"PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 

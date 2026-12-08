@@ -1359,7 +1359,7 @@ class UnreadablePathTests(unittest.TestCase):
                     raise first
             self.assertIs(first, raised.exception)
             self.assertEqual(
-                [f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied"],
+                [f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied; the old binary is at {backup()}"],
                 raised.exception.__notes__,
             )
             self.assertEqual(b"old", backup().read_bytes())
@@ -1369,7 +1369,10 @@ class UnreadablePathTests(unittest.TestCase):
             with self.assertRaises(PgsoError) as raised:
                 with refused_restore(), corpus._installed_training_binary(loaded, binary):
                     pass
-            self.assertEqual(f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied", str(raised.exception))
+            self.assertEqual(
+                f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied; the old binary is at {backup()}",
+                str(raised.exception),
+            )
         with self.subTest(case="hash of the restored binary"):
             self.reset_canonical_folder(b"old")
             real_hash = corpus.sha256_file
@@ -1560,6 +1563,175 @@ class UnreadablePathTests(unittest.TestCase):
         self.assertGreater(stale.stat().st_mtime, before)
         self.assertEqual(0o755, stale.stat().st_mode & 0o777)
 
+    # The #4938 gate: the run failed, then zig-out/bin was 0555 at the
+    # restore. main() printed only the run's error, the new binary stayed as
+    # fx, and nothing said that the old one was in the backup.
+
+    def mode_555_holds(self) -> bool:
+        """Whether a folder at mode 555 refuses a new file for this user."""
+        folder = self.root / "probe-555"
+        folder.mkdir()
+        folder.chmod(0o555)
+        try:
+            return mode_holds(lambda: (folder / "probe").touch())
+        finally:
+            folder.chmod(0o755)
+
+    def test_a_failed_restore_after_a_failed_run_is_shown_with_the_backup(self) -> None:
+        import io
+        import types
+
+        canonical = self.reset_canonical_folder(b"old")
+        folder = canonical.parent
+        binary = self.root / "new"
+        binary.write_bytes(b"new")
+        loaded = types.SimpleNamespace(repo_root=self.root)
+
+        def run_command(_arguments):
+            with corpus._installed_training_binary(loaded, binary):
+                folder.chmod(0o555)
+                raise PgsoError("first error from the run")
+
+        # Where the mode does not hold, the restore's move is refused as the
+        # mode refuses it.
+        refused = contextlib.nullcontext() if self.mode_555_holds() else self.refused_replace(lambda moved: moved.name.startswith(".fx.pgso-backup-"))
+        stderr = io.StringIO()
+        with mock.patch.object(pgso_main, "run_command", side_effect=run_command), refused, contextlib.redirect_stderr(stderr):
+            try:
+                status = pgso_main.main(["build", "--llvm-bin", "x", "--output-dir", str(self.root / "out")])
+            finally:
+                folder.chmod(0o755)
+        (backup,) = folder.glob(".fx.pgso-backup-*")
+        self.assertEqual(1, status)
+        self.assertEqual(
+            [
+                "PGSO failed: first error from the run",
+                f"     | could not restore canonical training binary: {canonical}: {backup}: Permission denied; the old binary is at {backup}",
+            ],
+            stderr.getvalue().splitlines(),
+        )
+        self.assertEqual((b"new", b"old"), (canonical.read_bytes(), backup.read_bytes()))
+
+    @contextlib.contextmanager
+    def refused_unlink(self, refused) -> Iterator[None]:
+        """Path.unlink refuses a path for which `refused(path)` is true, as a
+        folder at mode 555 does."""
+        real = pathlib.Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if refused(path):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(pathlib.Path, "unlink", unlink):
+            yield
+
+    def test_a_temporary_copy_that_cannot_be_removed(self) -> None:
+        # The #4938 gate: the unlink of the temporary copy in a `finally`
+        # replaced the named copy error with a raw PermissionError.
+        import re
+
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        folder = canonical.parent
+        copy_error = f"could not copy training binary: {binary} to {canonical}: No space left on device"
+
+        def full_disk_copy(source, temporary):
+            raise OSError(28, "No space left on device", str(source), None, str(temporary))
+
+        with self.subTest(case="after a copy error"):
+            self.reset_canonical_folder(b"old")
+            with (
+                mock.patch.object(corpus.shutil, "copy2", side_effect=full_disk_copy),
+                self.refused_unlink(lambda path: path.suffix == ".tmp"),
+                self.assertRaises(PgsoError) as raised,
+            ):
+                self.install(loaded, binary)
+            (left,) = folder.glob(".fx.*.tmp")
+            self.assertEqual(copy_error, str(raised.exception))
+            self.assertEqual([f"the temporary copy {left} could not be removed"], raised.exception.__notes__)
+            self.assertEqual(b"old", canonical.read_bytes())
+        with self.subTest(case="after the move"):
+            self.reset_canonical_folder(b"old")
+            with self.refused_unlink(lambda path: path.suffix == ".tmp"), self.assertRaises(PgsoError) as raised:
+                self.install(loaded, binary)
+            self.assertRegex(str(raised.exception), rf"^{re.escape(f'could not install training binary: {canonical}: {folder}/.fx.')}[^/]+\.tmp: Permission denied$")
+            self.assertEqual([canonical], list(folder.iterdir()))
+            self.assertEqual(b"old", canonical.read_bytes())
+        if not self.mode_555_holds():
+            return
+        with self.subTest(case="a real mode 555 folder after a copy error"):
+            self.reset_canonical_folder(b"old")
+
+            def copy_then_lock(source, temporary):
+                folder.chmod(0o555)
+                full_disk_copy(source, temporary)
+
+            try:
+                with mock.patch.object(corpus.shutil, "copy2", side_effect=copy_then_lock), self.assertRaises(PgsoError) as raised:
+                    self.install(loaded, binary)
+            finally:
+                folder.chmod(0o755)
+            (left,) = folder.glob(".fx.*.tmp")
+            (backup,) = folder.glob(".fx.pgso-backup-*")
+            self.assertEqual(copy_error, str(raised.exception))
+            self.assertEqual(
+                [
+                    f"the temporary copy {left} could not be removed",
+                    f"could not restore canonical training binary: {canonical}: {backup}: Permission denied; the old binary is at {backup}",
+                ],
+                raised.exception.__notes__,
+            )
+            self.assertEqual(b"old", backup.read_bytes())
+
+    def test_a_startup_copy_folder_that_cannot_be_made(self) -> None:
+        # The #4938 gate: the mkdir in _fresh_copy raised raw.
+        from scripts.pgso import qualify
+
+        binary = self.root / "control" / "fx"
+        binary.parent.mkdir()
+        binary.write_bytes(b"binary")
+        directory = self.root / "binaries" / "control"
+        message = f"could not write startup copy: {directory / 'fx'}: {directory}: Permission denied"
+        with self.subTest(case="mkdir"):
+            with denied("mkdir", directory), self.assertRaises(PgsoError) as raised:
+                qualify._fresh_copy(binary, directory)
+            self.assertEqual(message, str(raised.exception))
+        directory.parent.mkdir()
+        directory.parent.chmod(0o555)
+        try:
+            if mode_holds(lambda: directory.mkdir()):
+                with self.subTest(case="a real mode 555 parent"):
+                    with self.assertRaises(PgsoError) as raised:
+                        qualify._fresh_copy(binary, directory)
+                    self.assertEqual(message, str(raised.exception))
+        finally:
+            directory.parent.chmod(0o755)
+
+    def test_a_keychain_link_that_cannot_be_made(self) -> None:
+        # The #4938 gate: the Keychain Library mkdir and link raised raw, for
+        # example on a second prepare of the same home. A run prepares each
+        # scenario's home once (a retry removes it first), so that is an
+        # error, now a named one.
+        keychains = self.root / "host" / "Library" / "Keychains"
+        keychains.mkdir(parents=True)
+        home = self.root / "runtime"
+        with mock.patch.object(corpus.sys, "platform", "darwin"), mock.patch.object(pathlib.Path, "home", return_value=self.root / "host"):
+            corpus._prepare_runtime_home(home, allow_keychain=True)
+            self.assertEqual(keychains, (home / "Library" / "Keychains").readlink())
+            with self.subTest(case="a second prepare"):
+                with self.assertRaises(PgsoError) as raised:
+                    corpus._prepare_runtime_home(home, allow_keychain=True)
+                self.assertEqual(f"could not prepare runtime home: {home}: {home / 'Library'}: File exists", str(raised.exception))
+            other = self.root / "other-runtime"
+            link = other / "Library" / "Keychains"
+            with self.subTest(case="a refused link"):
+                with denied("symlink_to", link), self.assertRaises(PgsoError) as raised:
+                    corpus._prepare_runtime_home(other, allow_keychain=True)
+                self.assertEqual(f"could not prepare runtime home: {other}: {link}: Permission denied", str(raised.exception))
+
 
 class CommandSafetyNetTests(unittest.TestCase):
     """An OSError that no step turned into a PgsoError ends each PGSO command
@@ -1597,6 +1769,43 @@ class CommandSafetyNetTests(unittest.TestCase):
         for label, patch, run in cases:
             with self.subTest(label=label):
                 self.assert_one_entry(label, self.run_command(label, patch, run))
+
+    @staticmethod
+    def noted_error() -> PgsoError:
+        error = PgsoError("first error from the run")
+        error.add_note("could not restore canonical training binary: ...; the old binary is at /b/.fx.pgso-backup-1")
+        error.add_note("forged\n::error::x ##[add-mask]y")
+        return error
+
+    def test_every_command_shows_the_notes_on_its_error(self) -> None:
+        # The #4938 gate: each command printed only str(error), so a note,
+        # such as where the old binary was left, never reached the person.
+        from scripts.pgso import addon
+
+        notes = [
+            "     | could not restore canonical training binary: ...; the old binary is at /b/.fx.pgso-backup-1",
+            "     | forged",
+            "     | ::error::x ##\\x5badd-mask]y",
+        ]
+        cases = (
+            ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=self.noted_error()), lambda: pgso_main.main([])),
+            ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=self.noted_error()), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=self.noted_error()), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("[pgso] error: ", lambda: mock.patch.object(addon, "_run_command", side_effect=self.noted_error()), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
+        )
+        for label, patch, run in cases:
+            with self.subTest(label=label):
+                shown = self.run_command(label, patch(), run)
+                self.assertEqual([f"{label}first error from the run", *notes], shown.splitlines())
+
+    def test_a_distributed_failure_record_keeps_the_notes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-") as tmp:
+            output = pathlib.Path(tmp) / "out"
+            arguments = ["train-shard", "--seed-dir", str(pathlib.Path(tmp) / "seed"), "--output-dir", str(output), "--shard-id", "1", "--scenarios", "a", "--llvm-bin", "/x"]
+            patch = mock.patch.object(distributed, "run_training_shard", side_effect=self.noted_error())
+            self.run_command("Distributed PGSO", patch, lambda: distributed.main(arguments))
+            record = json.loads((output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual("\n".join(["first error from the run", *self.noted_error().__notes__]), record["error"])
 
     def test_a_distributed_failure_record_that_cannot_be_written_still_prints_the_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-") as tmp:

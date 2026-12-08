@@ -19,7 +19,7 @@ from scripts import child_process
 from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, present, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
-from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
+from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -524,8 +524,18 @@ def _install_training_binary(binary: pathlib.Path, canonical: pathlib.Path) -> N
             os.replace(temporary, canonical)
         except OSError as error:
             raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
-    finally:
+    except BaseException as error:
+        # The first error stays the one raised; a copy left behind is noted on it.
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            error.add_note(f"the temporary copy {display(str(temporary))} could not be removed")
+        raise
+    try:
+        # The move took the temporary file; this checks that nothing is left.
         temporary.unlink(missing_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
     try:
         installed_hash = sha256_file(canonical)
     except OSError as error:
@@ -556,7 +566,10 @@ def _restore_canonical_binary(
     try:
         os.replace(backup, canonical)
     except OSError as error:
-        raise PgsoError(f"could not restore canonical training binary: {path_error(canonical, error)}") from error
+        raise PgsoError(
+            f"could not restore canonical training binary: {path_error(canonical, error)}; "
+            f"the old binary is at {display(str(backup))}"
+        ) from error
     try:
         restored_hash = sha256_file(canonical)
     except OSError as error:
@@ -675,10 +688,14 @@ def _prepare_runtime_home(
             raise PgsoError(f"could not read host Keychains directory: {path_error(source, error)}") from error
         if not found:
             raise PgsoError(f"host Keychains directory does not exist: {source}")
+        # Each run prepares a scenario's home once, and a retry removes it
+        # first, so a Library that is already there is an error too.
         library = runtime_home / "Library"
-        library.mkdir()
-        destination = library / "Keychains"
-        destination.symlink_to(source, target_is_directory=True)
+        try:
+            library.mkdir()
+            (library / "Keychains").symlink_to(source, target_is_directory=True)
+        except OSError as error:
+            raise unprepared(error) from error
 
 
 def _result(
@@ -1046,8 +1063,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (PgsoError, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
-        # way: one escaped line, not a traceback.
-        show(sys.stderr, f"PGSO corpus failed: {entry_text(str(error))}\n")
+        # way: one escaped entry, not a traceback.
+        show(sys.stderr, f"PGSO corpus failed: {entry_text(error_with_notes(error))}\n")
         return 1
     return 0
 

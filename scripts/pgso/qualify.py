@@ -1072,8 +1072,11 @@ def _fresh_copy(binary: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
     in between, so measuring them in place compares their page-cache state.
     Copying both just before measuring gives them the same state.
     """
-    directory.mkdir(parents=True, exist_ok=True)
     copy = directory / binary.name
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not write startup copy: {path_error(copy, error)}") from error
     # copy_file writes every byte now, also over a copy from an earlier run.
     copy_file(binary, copy, "startup binary", "startup copy")
     try:
