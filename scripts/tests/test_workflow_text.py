@@ -8,18 +8,43 @@ import unittest
 from scripts.tests.workflow_text import comment_out, has_line, workflow_files, workflow_jobs
 
 
+def named_script_tests(workflow: str) -> set[str]:
+    """The scripts.tests modules that `workflow` names outside a comment. A
+    comment starts at a "#" at the line's start or after whitespace, in YAML
+    and in the shell of a run step alike."""
+    named: set[str] = set()
+    for line in workflow.splitlines():
+        code = re.split(r"(?:^|\s)#", line, maxsplit=1)[0]
+        named.update(re.findall(r"\bscripts\.tests\.(test_\w+)", code))
+    return named
+
+
 class ScriptTestsInCiTests(unittest.TestCase):
     def test_every_scripts_test_module_runs_in_a_workflow(self) -> None:
         # The deep review of #5017: the workflows name each module, so a new
         # scripts/tests/test_*.py that no workflow names never runs in CI.
         named = set()
         for workflow in workflow_files():
-            for line in workflow.read_text(encoding="utf-8").splitlines():
-                if line.lstrip().startswith("#"):
-                    continue
-                named.update(re.findall(r"\bscripts\.tests\.(test_\w+)", line))
+            named |= named_script_tests(workflow.read_text(encoding="utf-8"))
         modules = {path.stem for path in (pathlib.Path(__file__).parent).glob("test_*.py")}
         self.assertEqual([], sorted(modules - named))
+
+    def test_a_module_named_only_in_a_comment_does_not_count(self) -> None:
+        # The ship gate of #5025: a trailing comment on a run line named a
+        # module that CI does not run.
+        workflow = (
+            "    steps:\n"
+            "      # - run: python3 -m unittest scripts.tests.test_whole_line\n"
+            "      - run: python3 -m unittest scripts.tests.test_a # scripts.tests.test_trailing\n"
+            "      - run: python3 -m unittest scripts.tests.test_b\t# scripts.tests.test_tab\n"
+            "      - name: A block\n"
+            "        run: |\n"
+            "          python3 -m unittest scripts.tests.test_merge_group_base \\\n"
+            "            scripts.tests.test_c\n"
+            "          # python3 -m unittest scripts.tests.test_shell_comment\n"
+            "      - run: python3 -m unittest scripts.tests.test_d#not_a_comment\n"
+        )
+        self.assertEqual({"test_a", "test_b", "test_merge_group_base", "test_c", "test_d"}, named_script_tests(workflow))
 
 
 class HasLineTests(unittest.TestCase):
