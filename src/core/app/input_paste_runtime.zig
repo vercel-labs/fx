@@ -915,7 +915,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             const input = app.input_runtime.edit_state.input.items;
             // The paste can end the `$` mention a menu follows, as `. $beta`
             // after `$alpha` does, so the menu follows the text first.
-            app.skills.syncMentionMenu(input);
+            app.skills.syncMentionMenu(input, app.input_runtime.edit_state.cursor);
             // A `$` mention can keep the menu open with nothing drawn; a
             // pasted `$name` takes its place, as a typed one does.
             if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return;

@@ -448,6 +448,10 @@ pub const SlowDiscovery = struct {
     timed_out: std.atomic.Value(bool) = .init(false),
     /// How many discoveries ran, so a test can tell how often a folder was read.
     holds: std.atomic.Value(u32) = .init(0),
+    /// Set before the first refresh starts: the directory answers once a
+    /// refresh task is asked to stop, so a test needs no thread of its own
+    /// that watches the task, which `Runtime.deinit` frees.
+    release_on_cancel: bool = false,
 
     /// Long enough that no discovery outwaits a test that releases it.
     pub const hold_limit_ms: i64 = 5_000;
@@ -1764,12 +1768,16 @@ pub const SkillMenu = struct {
 
     /// The search in `text`, the composer text: all of it for a menu that
     /// `/skills` opened, or the name after the `$` that a mention menu
-    /// follows. Borrows `text`.
+    /// follows, up to the end of the text a pick replaces when that end is
+    /// inside the name (`Runtime.syncMentionMenu`). Borrows `text`.
     pub fn query(self: *const SkillMenu, text: []const u8) []const u8 {
         if (!self.origin.isMention()) return text;
         const target = self.target orelse return "";
         if (target.start >= text.len or text[target.start] != '$') return "";
-        return text[target.start + 1 .. skillTokenEnd(text, target.start + 1)];
+        const name_start = target.start + 1;
+        const name_end = skillTokenEnd(text, name_start);
+        const end = if (target.end >= name_start and target.end < name_end) target.end else name_end;
+        return text[name_start..end];
     }
 
     pub fn move(self: *SkillMenu, items: []const Skill, text: []const u8, delta: i32) bool {
@@ -2257,7 +2265,8 @@ const RefreshDrop = enum {
     /// The newest folder is the one the running scan reads, so the folder
     /// queued behind that scan is not read.
     returned_to_active_folder,
-    /// The task stopped before it reached the queued folder.
+    /// The task was asked to stop: a queued folder it did not reach, or, as
+    /// the runtime closes, a result nobody took and a load still queued.
     cancelled,
 };
 
@@ -2407,10 +2416,13 @@ const CatalogRefreshTask = struct {
         self.chain_mutex.lockUncancelable(io);
         defer self.chain_mutex.unlock(io);
         // Read under the lock: `chain` may move `generation` on.
-        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s}", .{
-            self.generation,
-            if (self.failure != null) "failed" else "ok",
-        });
+        const outcome = if (self.cancel_requested.load(.acquire))
+            "cancelled"
+        else if (self.failure != null)
+            "failed"
+        else
+            "ok";
+        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s}", .{ self.generation, outcome });
         var next = self.chained orelse {
             self.done.store(true, .release);
             return false;
@@ -2502,9 +2514,19 @@ const CatalogRefreshTask = struct {
         }
     }
 
-    fn deinit(self: *CatalogRefreshTask) void {
+    /// Asks the worker to stop and waits for it to end. After this the task's
+    /// fields, such as `generation`, no longer move.
+    fn stop(self: *CatalogRefreshTask) void {
         self.cancel_requested.store(true, .release);
+        if (comptime @import("builtin").is_test) {
+            if (test_slow_discovery) |slow| if (slow.release_on_cancel) slow.release();
+        }
         if (self.thread) |thread| thread.join();
+        self.thread = null;
+    }
+
+    fn deinit(self: *CatalogRefreshTask) void {
+        self.stop();
         deinitModPins(self.alloc, &self.pins);
         if (self.chained) |*next| next.deinit(self.alloc);
         if (self.catalog) |*catalog| catalog.deinit(self.alloc);
@@ -2666,11 +2688,19 @@ pub const Runtime = struct {
     refresh_pending: ?PendingRefresh = null,
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
-        if (self.refresh_task) |task| task.deinit();
+        if (self.refresh_task) |task| {
+            task.stop();
+            // After the join, so the generation no longer moves.
+            traceRefreshDrop(.cancelled, task.generation, null);
+            task.deinit();
+        }
         self.refresh_task = null;
         if (self.pending_refresh_action) |*action| action.deinit(alloc);
         self.pending_refresh_action = null;
-        if (self.refresh_pending) |*pending| pending.deinit();
+        if (self.refresh_pending) |*pending| {
+            traceRefreshDrop(.cancelled, pending.generation, null);
+            pending.deinit();
+        }
         self.refresh_pending = null;
         self.freeLoaded(alloc);
         for (self.retired_catalogs.items) |catalog| catalog.release();
@@ -3160,14 +3190,22 @@ pub const Runtime = struct {
     /// composer after an edit: the menu searches with the name there now,
     /// or closes when no `$` starts the mention any more. A menu that
     /// `/skills` opened is left alone.
-    pub fn syncMentionMenu(self: *Runtime, text: []const u8) void {
+    ///
+    /// A `cursor` inside the name ends the query and the text a pick
+    /// replaces there, as the `@` query ends at the cursor, so a `$` typed
+    /// right before a word keeps that word. Elsewhere, as after a paste, the
+    /// whole name is the query (`SkillMenu.query`).
+    pub fn syncMentionMenu(self: *Runtime, text: []const u8, cursor: usize) void {
         if (!self.menu.active or !self.menu.origin.isMention()) return;
         const target = self.menu.target orelse return;
         if (target.start >= text.len or text[target.start] != '$') {
             self.closeMenu();
             return;
         }
-        self.menu.target = .{ .start = target.start, .end = skillTokenEnd(text, target.start + 1) };
+        const name_start = target.start + 1;
+        const name_end = skillTokenEnd(text, name_start);
+        const end = if (cursor >= name_start and cursor < name_end) cursor else name_end;
+        self.menu.target = .{ .start = target.start, .end = end };
         self.menuTextChanged(text);
     }
 
@@ -4767,7 +4805,9 @@ test "deinit while a folder waits behind a held scan stops the scan and frees bo
     defer alloc.free(other);
     const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
     defer alloc.free(managed);
-    var slow: SlowDiscovery = .{};
+    // The directory answers only once `deinit` has asked the scan to stop,
+    // so the other folder still waits behind it when `deinit` begins.
+    var slow: SlowDiscovery = .{ .release_on_cancel = true };
     slow.install();
     defer SlowDiscovery.uninstall();
     var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
@@ -4778,23 +4818,152 @@ test "deinit while a folder waits behind a held scan stops the scan and frees bo
     _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
     _ = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
     // The launch folder's scan is held in its discovery before `deinit`
-    // begins; a scan that has not started yet would end at once instead.
-    while (slow.holds.load(.acquire) == 0) std.atomic.spinLoopHint();
-    // The directory answers only once `deinit` has asked the scan to stop,
-    // so the other folder still waits behind it when `deinit` begins.
-    const Releaser = struct {
-        fn run(task: *CatalogRefreshTask, gate: *SlowDiscovery) void {
-            while (!task.cancel_requested.load(.acquire)) std.atomic.spinLoopHint();
-            gate.release();
-        }
-    };
-    var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, Releaser.run, .{ runtime.refresh_task.?, &slow }) catch return error.SkipZigTest;
+    // begins; a scan that has not started yet would end at once instead. A
+    // scan that ends without the hold ends the wait too, and fails below.
+    const task = runtime.refresh_task.?;
+    while (slow.holds.load(.acquire) == 0 and !task.done.load(.acquire)) std.atomic.spinLoopHint();
     runtime.deinit(alloc);
     freed = true;
-    releaser.await(io) catch {}; // The releaser returns no error; this only waits for it.
     try std.testing.expect(!slow.timed_out.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), slow.holds.load(.acquire));
+}
+
+/// Tests only: a home with a managed skills folder, three project folders,
+/// and the `skills` trace, all in one tmp dir, for the refresh drop tests.
+const RefreshTraceFixture = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    managed: []u8,
+    launch: []u8,
+    other: []u8,
+    third: []u8,
+
+    fn init(alloc: Allocator) !RefreshTraceFixture {
+        const io = io_mod.getIo();
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "home/.fx/skills");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        errdefer alloc.free(home);
+        const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+        errdefer alloc.free(managed);
+        const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+        errdefer alloc.free(launch);
+        const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+        errdefer alloc.free(other);
+        const third = try writeWorkspaceSkillForTest(alloc, &tmp, "third");
+        errdefer alloc.free(third);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "skills-trace.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "skills");
+        return .{ .tmp = tmp, .home = home, .managed = managed, .launch = launch, .other = other, .third = third };
+    }
+
+    fn deinit(self: *RefreshTraceFixture, alloc: Allocator) void {
+        debug_trace.resetForTest();
+        for ([_][]u8{ self.home, self.managed, self.launch, self.other, self.third }) |path| alloc.free(path);
+        self.tmp.cleanup();
+    }
+
+    /// Fails unless the trace has the line that `fmt` and `args` give.
+    fn expectLine(self: *RefreshTraceFixture, alloc: Allocator, comptime fmt: []const u8, args: anytype) !void {
+        const trace = try self.tmp.dir.readFileAlloc(io_mod.getIo(), "home/skills-trace.log", alloc, .limited(1 << 20));
+        defer alloc.free(trace);
+        const want = try alloc.print(fmt, args);
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.find(u8, trace, want) != null);
+    }
+};
+
+test "a newer folder queued behind a held scan traces the queued folder and the scan it replaces" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    defer runtime.deinit(alloc);
+    // Runs before `runtime.deinit`, which ends a scan the directory still holds.
+    defer slow.release();
+
+    const scanned = try runtime.requestWorkspaceRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    const queued = try runtime.requestWorkspaceRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    const newest = try runtime.requestWorkspaceRefresh(alloc, fixture.third, fixture.home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ queued, newest });
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ scanned, newest });
+}
+
+test "a rebound folder traces the finished scan and the queued load that it replaces" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    defer runtime.deinit(alloc);
+    defer slow.release();
+
+    const scanned = try runtime.requestRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    // A load asked for while a scan runs waits as `refresh_pending`.
+    const queued = try runtime.requestRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    const newest = try runtime.requestWorkspaceRefresh(alloc, fixture.third, fixture.home, test_root_policy);
+    runtime.joinRefreshForTest();
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ scanned, newest });
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ queued, newest });
+}
+
+test "deinit traces the scan it stops and the folder queued behind it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{ .release_on_cancel = true };
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    var freed = false;
+    defer if (!freed) runtime.deinit(alloc);
+    defer slow.release();
+
+    const scanned = try runtime.requestWorkspaceRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    const queued = try runtime.requestWorkspaceRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    const task = runtime.refresh_task.?;
+    while (slow.holds.load(.acquire) == 0 and !task.done.load(.acquire)) std.atomic.spinLoopHint();
+    runtime.deinit(alloc);
+    freed = true;
+    try fixture.expectLine(alloc, "refresh scan ended generation={d} outcome=cancelled", .{scanned});
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{queued});
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{scanned});
+}
+
+test "deinit traces a refresh that waits behind a running scan" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{ .release_on_cancel = true };
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    var freed = false;
+    defer if (!freed) runtime.deinit(alloc);
+    defer slow.release();
+
+    const scanned = try runtime.requestRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    const queued = try runtime.requestRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    runtime.deinit(alloc);
+    freed = true;
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{queued});
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{scanned});
 }
 
 test "a skill refresh takes over while turns still hold two older catalogs" {
@@ -5043,8 +5212,16 @@ test "a skills menu searches with the whole composer text, past 256 bytes" {
 
     // A `$` mention searches with the word after its `$` only.
     runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $sho rest");
+    runtime.syncMentionMenu("use $sho rest", "use $sho rest".len);
     try std.testing.expectEqualStrings("sho", runtime.menu.query("use $sho rest"));
     try std.testing.expectEqualStrings("short", runtime.selectedMenuSkill("use $sho rest").?.name);
+}
+
+/// Whether the mention menu shows once the composer reads `text` with the
+/// cursor at its end, as `syncMentionMenu` leaves it after an edit.
+fn mentionVisibleAtEnd(runtime: *Runtime, text: []const u8) bool {
+    runtime.syncMentionMenu(text, text.len);
+    return runtime.menuVisible(text);
 }
 
 test "skill menu visibility hides only zero-result mention queries" {
@@ -5061,14 +5238,35 @@ test "skill menu visibility hides only zero-result mention queries" {
 
     runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $");
     try std.testing.expect(runtime.menuVisible("use $"));
-    try std.testing.expect(!runtime.menuVisible("use $missing"));
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $missing"));
 
     runtime.menu.source_filter = .claude;
+    runtime.syncMentionMenu("use $managed", "use $managed".len);
     try std.testing.expect(runtime.selectedMenuSkill("use $managed") == null);
-    try std.testing.expect(runtime.menuVisible("use $managed"));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $managed"));
 
     runtime.closeMenu();
-    try std.testing.expect(!runtime.menuVisible("use $managed"));
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $managed"));
+}
+
+test "a mention menu's name ends at a cursor inside it, and is the whole name with the cursor at or past its end" {
+    const skills = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "use $mantail now";
+    const Case = struct { cursor: usize, query: []const u8 };
+    const cases = [_]Case{
+        .{ .cursor = "use $man".len, .query = "man" },
+        .{ .cursor = "use $".len, .query = "" },
+        .{ .cursor = "use $mantail".len, .query = "mantail" },
+        .{ .cursor = text.len, .query = "mantail" },
+        .{ .cursor = 0, .query = "mantail" },
+    };
+    for (cases) |case| {
+        runtime.openMenuAt(.paste, .{ .start = "use ".len, .end = "use $".len }, text);
+        runtime.syncMentionMenu(text, case.cursor);
+        try std.testing.expectEqualStrings(case.query, runtime.menu.query(text));
+        try std.testing.expectEqual("use $".len + case.query.len, runtime.menu.target.?.end);
+    }
 }
 
 test "a mention menu closes once its query holds a byte that ends the mention" {
@@ -5079,10 +5277,10 @@ test "a mention menu closes once its query holds a byte that ends the mention" {
     var runtime = Runtime{ .items = @constCast(&skills) };
     runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $");
 
-    try std.testing.expect(runtime.menuVisible("use $statsec"));
-    try std.testing.expect(runtime.menuVisible("use $status-second"));
-    try std.testing.expect(!runtime.menuVisible("use $status-second."));
-    try std.testing.expect(runtime.menuVisible("use $my.sk"));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $statsec"));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $status-second"));
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $status-second."));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $my.sk"));
 
     runtime.openMenuAt(.command, null, "status-second.");
     try std.testing.expect(runtime.menuVisible("status-second."));

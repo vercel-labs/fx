@@ -151,8 +151,13 @@ pub const ListPage = struct {
 };
 
 /// I1: one list reply, its sandboxes with their names and creation times, and the next cursor.
+/// The page is on `arena`.
 pub fn parseListPage(arena: Allocator, bytes: []const u8) reply.ParseError!ListPage {
-    const object = try reply.objectOf(try reply.parseRoot(arena, bytes));
+    return reply.parseWiped(ListPage, arena, bytes, listPageOf);
+}
+
+fn listPageOf(arena: Allocator, scratch: Allocator, bytes: []const u8) reply.ParseError!ListPage {
+    const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const array = switch (object.get("sandboxes") orelse return error.BadReply) {
         .array => |items| items,
         else => return error.BadReply,
@@ -459,4 +464,68 @@ test "the newest twenty runs are kept, and the older ones are returned for delet
     try testing.expectEqual(@as(i64, 0), old[1].mtime_ms);
     var few: [3]RunEntry = .{ .{ .name = "a", .mtime_ms = 1 }, .{ .name = "b", .mtime_ms = 2 }, .{ .name = "c", .mtime_ms = 3 } };
     try testing.expectEqual(@as(usize, 0), runsToDelete(&few).len);
+}
+
+// --- Wiped reply parses (R4.8) ------------------------------------------------
+// The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
+// decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
+// overwrite a block.
+
+const escaped_token = "\\u0066" ++ transport.test_token[1..];
+const quoted_escaped = "invalid token " ++ escaped_token;
+
+test "a list page that quotes the token leaves no decoded copy in the arena (I1, R4.8)" {
+    const testing_allocator = @import("../../shared/testing_allocator.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    const page = "{\"pagination\":{\"count\":1,\"next\":null,\"note\":\"" ++ quoted_escaped ++ "\"},\"sandboxes\":[" ++
+        "{\"name\":\"fx-a\",\"createdAt\":0,\"status\":\"running\",\"note\":\"" ++ quoted_escaped ++ "\"}]}";
+    var server: test_server.Server = .{ .replies = &.{.{ .body = page }} };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var buffer: [64]u8 = undefined;
+    const origin = try std.mem.print(&buffer, "http://127.0.0.1:{d}", .{server.port()});
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
+    var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
+    const arena = arena_state.allocator();
+    var ctx: sandbox.Context = .{
+        .alloc = arena,
+        .cancel = &cancel,
+        .base = transport.resolveBaseUrl(origin),
+        .token = .{ .value = "vca_iso_fake" },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-test",
+        .repo_root = "/w/repo",
+        .state_dir = &state_dir,
+    };
+    sweep(arena, &ctx, "fx-", 0);
+    arena_state.deinit();
+
+    server.close();
+    try testing.expectEqual(@as(usize, 1), server.servedCount());
+    try scan.expectWiped();
+}
+
+test "every field a list page gives stays readable after its parse is wiped (I1, R4.8)" {
+    // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
+    // still pointed there would read as wiped bytes.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const page = try parseListPage(arena, "{\"pagination\":{\"next\":\"c\\u0032\"},\"sandboxes\":[" ++
+        "{\"name\":\"fx-\\u0061\",\"createdAt\":7,\"status\":\"st\\u006fpped\"}]}");
+
+    try testing.expectEqual(@as(usize, 1), page.items.len);
+    try testing.expectEqualStrings("fx-a", page.items[0].name);
+    try testing.expectEqual(@as(i64, 7), page.items[0].created_ms);
+    try testing.expectEqualStrings("stopped", page.items[0].status orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("c2", page.next orelse return error.TestUnexpectedResult);
 }

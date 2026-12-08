@@ -41,6 +41,10 @@ pub const CancelNotice = struct {
         /// The question the turn waited on, as its resolution.
         question,
     },
+    /// What the main loop did with the turn's finish: saved its end in the
+    /// session's log, or did not, as after a failed write or a finish it
+    /// dropped. Only a saved end keeps the cancel without its mark.
+    end: enum { waiting, saved, not_saved } = .waiting,
 };
 
 pub const Agent = struct {

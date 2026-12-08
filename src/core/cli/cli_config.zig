@@ -104,7 +104,8 @@ pub fn parseArgs(
         return options;
     }
 
-    const key = words[1];
+    // An older name, such as `statusLine.context`, means its current one.
+    const key = settings_keys.currentPath(words[1]);
     if (key.len == 0) return wordsProblem(problem, "the key is empty");
     if (settings_keys.unknownPart(key)) |part| {
         unknown_key.* = part;
@@ -555,10 +556,10 @@ fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
 
 /// Parses one `--config key=value` for `fx ask`, with the keys, values, and
 /// checks of `fx config set`. On failure, `problem` says why. Slices borrow
-/// from `text`.
+/// from `text` or the settings list.
 pub fn parseOverride(text: []const u8, problem: *OverrideProblem) error{InvalidConfigOverride}!config_runtime.SettingOverride {
     const at = std.mem.findScalar(u8, text, '=') orelse return overrideProblem(problem, .malformed);
-    const key = text[0..at];
+    const key = settings_keys.currentPath(text[0..at]);
     const value = text[at + 1 ..];
     if (key.len == 0) return overrideProblem(problem, .malformed);
     if (settings_keys.unknownPart(key)) |part| return overrideProblem(problem, .{ .unknown = part });
@@ -1024,8 +1025,8 @@ test "config args default to list and take scope, origin, and json flags" {
     try std.testing.expect(listed.show_origin);
     try std.testing.expectEqual(output_contracts.OutputFormat.json, listed.format);
 
-    // Keys are the current names.
-    const got = try parseForTest(&.{ "get", "status_line.context", "--global" });
+    // An older name means its current one.
+    const got = try parseForTest(&.{ "get", "statusLine.context", "--global" });
     try std.testing.expectEqualStrings("status_line.context", got.key.?);
     try std.testing.expectEqual(settings_entries.Scope.global, got.scope);
 }
@@ -1193,6 +1194,8 @@ test "--config takes key=value with the keys and checks of config set" {
     try std.testing.expect(fast.value.bool);
     const status = try parseOverride("status_line.context=false", &problem);
     try std.testing.expectEqualStrings("status_line.context", status.key);
+    const older = try parseOverride("notifications.max=true", &problem);
+    try std.testing.expectEqualStrings("sound.max", older.key);
 
     const cases = [_]struct { text: []const u8, message: []const u8 }{
         .{ .text = "fast_mode", .message = "--config needs key=value, such as --config fast_mode=on" },
@@ -1215,7 +1218,7 @@ test "every key config set writes is a plain setting in the list" {
         try std.testing.expect(settings_keys.unknownPart(name) == null);
         const dot = comptime std.mem.findScalar(u8, name, '.');
         const key = settings_keys.find(name[0 .. dot orelse name.len]).?;
-        try std.testing.expect(!key.map and key.where != .retired);
+        try std.testing.expect(!key.map and key.where != .retired and key.renamedTo() == null);
     }
 }
 
@@ -1473,7 +1476,7 @@ test "every plain setting is resolved or deliberately shown from the files" {
             .retired => continue,
             else => {},
         }
-        if (key.kind == .refused) continue;
+        if (key.kind == .refused or key.renamedTo() != null) continue;
         if (key.kind == .switches) {
             for (key.children()) |child| {
                 var buf: [96]u8 = undefined;

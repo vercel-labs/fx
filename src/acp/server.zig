@@ -3124,6 +3124,19 @@ fn handleKernelSteer(
     try state.writer.writeResponse(alloc, msg.id, "null");
 }
 
+/// Records that the input a prompt carried never ran, for a prompt that ends
+/// before its turn starts.
+fn withdrawUnstartedInput(state: *ServerState, input_id: ?u64) void {
+    const id = input_id orelse return;
+    const active_session = if (state.active_session) |*session| session else return;
+    if (!active_session.sink.keeps(.inputs)) return;
+    active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer active_session.session_write_mutex.unlock(io_mod.getIo());
+    active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
+        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+    };
+}
+
 fn startPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     return startPromptWithInputId(state, alloc, msg, null);
 }
@@ -3135,22 +3148,27 @@ fn startPromptWithInputId(
     v2_input_id: ?u64,
 ) !void {
     var unused_v2_input_id = v2_input_id;
-    errdefer if (unused_v2_input_id) |id| {
-        if (state.active_session) |*active_session| {
-            if (active_session.sink.keeps(.inputs)) {
-                active_session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                defer active_session.session_write_mutex.unlock(io_mod.getIo());
-                active_session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-                };
-            }
-        }
-    };
+    errdefer withdrawUnstartedInput(state, unused_v2_input_id);
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     try awaitSkills(state);
     // The turn reads the server's catalog, which the setup reply did not
     // wait for. Once the turn runs, the reader leaves the catalog alone.
-    catalog_update.beforePrompt(state, alloc);
+    catalog_update.beforePrompt(state, alloc) catch |err| switch (err) {
+        // EOF, a `session/cancel` of the session or a `$/cancel_request` of
+        // the prompt ended the wait (`input_watch`). The turn never starts,
+        // so no model request goes out after the cancel, and EOF finds no
+        // turn running. The prompt ends cancelled, as a cancelled turn does.
+        error.Cancelled => {
+            debug_trace.logf("acp", "event=prompt_cancelled_before_turn reason=catalog_wait_ended", .{});
+            withdrawUnstartedInput(state, unused_v2_input_id);
+            // A failed write below must not withdraw it a second time.
+            unused_v2_input_id = null;
+            var response: std.Io.Writer.Allocating = .init(alloc);
+            defer response.deinit();
+            try acp_types.writePromptResponseWithUsage(&response.writer, .cancelled, .{}, .of(state.cfg.minimalKernel()));
+            return state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
+        },
+    };
     const session = if (state.active_session) |*active| active else unreachable;
     const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
@@ -5371,7 +5389,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
 /// yet, such as a `session/set_config_option` that checks its change against
 /// the catalog: EOF or a cancel of the request returns `error.Cancelled`, and
 /// the request is answered as cancelled.
-fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
+pub fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
     // Not the session's own cancel flag: restoring the same session can leave
@@ -5399,6 +5417,16 @@ fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!void
             return error.Cancelled;
         },
     };
+    // The load can end just after the watch saw EOF or a cancel of the
+    // request, and then the wait ends as if the load ended first. The catalog
+    // is kept, but the request is still cancelled. The watch stops before the
+    // check, so a cancel it reads up to then is not missed
+    // (`tests/tla/acp_eof/CatalogUpdate.tla` `NoTurnAfterWaitEnded`).
+    watch.stop();
+    if (watch.cancelled.load(.seq_cst)) {
+        debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s} after=load_ended", .{request.session_id});
+        return error.Cancelled;
+    }
 }
 
 /// The active session's catalog request: its provider's catalog and its

@@ -7568,6 +7568,13 @@ fn couldNotPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const
     return std.mem.concat(scratch, u8, &.{ "Couldn't ", if (std.mem.eql(u8, target, record.tool_name)) "run" else verb, " ", target });
 }
 
+/// Whether a toolbox call's arguments list one server's tools
+/// (`toolbox.listsServer`).
+fn toolboxListsServer(scratch: std.mem.Allocator, arguments_json: []const u8) bool {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, .{}) catch return false;
+    return parsed == .object and toolbox.listsServer(parsed.object);
+}
+
 /// What a failed call tried to do, as in "Couldn't edit". Null for a
 /// subagent, whose rows say it in their own words.
 fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
@@ -7587,9 +7594,13 @@ fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]co
     for (verbs) |entry| if (std.mem.eql(u8, record.tool_name, entry.tool)) return entry.verb;
     if (std.mem.eql(u8, record.tool_name, "subagent")) return null;
     if (toolbox.isCall(record.tool_name)) {
-        // An empty search still searched, so the key alone names the verb.
+        // An empty search still searched, so the key alone names the verb;
+        // one that lists a server's tools says so, as its row does.
         const json = record.arguments_json orelse return "use";
-        for ([_][]const u8{ "open", "run", "search" }) |action| if (jsonField(scratch, json, action) != null) return action;
+        for ([_][]const u8{ "open", "run", "search" }) |action| if (jsonField(scratch, json, action) != null) {
+            if (std.mem.eql(u8, action, "search") and toolboxListsServer(scratch, json)) return "list";
+            return action;
+        };
         return "use";
     }
     return "run";
@@ -11860,6 +11871,8 @@ test "a toolbox run of a built-in tool reads as a direct call of it, by the tool
         .{ .status = "● Couldn't use Fixture to echo\n", .tool_name = "toolbox", .activity_kind = .mcp, .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .outcome = .failed, .row = "● Couldn't use Fixture to echo" },
         // A search with no words failed, but it still searched.
         .{ .status = "● Failed skills and tools\n", .tool_name = "toolbox", .activity_kind = .read, .arguments_json = "{\"search\":\"\"}", .outcome = .failed, .row = "● Couldn't search skills and tools" },
+        // A search of one server with no words lists its tools, as its row says.
+        .{ .status = "● Failed fixture's tools\n", .tool_name = "toolbox", .activity_kind = .read, .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .outcome = .failed, .row = "● Couldn't list fixture's tools" },
     };
     for (cases) |case| {
         const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } };

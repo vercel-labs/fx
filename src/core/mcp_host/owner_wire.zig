@@ -82,7 +82,13 @@ pub const ClientMessage = union(enum) {
     answer: struct { key: share_key.Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 },
     /// The session is leaving; the owner cancels its calls.
     bye,
+    /// What the owner runs for these keys, asked by `fx mcp list`: the owner
+    /// answers each with `peeked` and registers, starts, and changes nothing.
+    peek: struct { id: u32, keys: []const share_key.Key },
 };
+
+/// The most keys one `peek` asks about: as many as one client may register.
+pub const max_peek_keys = 32;
 
 /// Why the owner refused one request, so the session falls back for that one
 /// server or call instead of losing the connection.
@@ -115,6 +121,9 @@ pub const OwnerMessage = union(enum) {
     /// falls back for that server, or ends that call as one that never went
     /// out, and every other key on the connection keeps working.
     refused: struct { reason: Refused, key: ?share_key.Key = null, call: ?u32 = null },
+    /// The answer to one key of a `peek`. `held`: the owner has a slot for the
+    /// key; without one the other fields say nothing.
+    peeked: struct { id: u32, key: share_key.Key, held: bool, phase: mcp.engine.Phase = .idle, tools: u32 = 0, tools_known: bool = false },
     status: struct { key: share_key.Key, phase: mcp.engine.Phase, version: ?[]const u8 = null, last_error: ?[]const u8 = null, stderr_tail: ?[]const u8 = null, instructions: ?[]const u8 = null, exit_code: ?u8 = null, exit_signal: ?u8 = null, stray_line: ?[]const u8 = null, list_refusal: ?[]const u8 = null, tools_pending: bool = false },
 };
 
@@ -227,6 +236,17 @@ fn writeClientFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(ClientMe
             if (m.content) |content| try raw(writer, "content", content);
         },
         .bye => {},
+        .peek => {
+            try uint(writer, "id", m.id);
+            try writer.writeAll(",\"keys\":[");
+            for (m.keys, 0..) |key, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.writeByte('"');
+                try writer.writeAll(&key);
+                try writer.writeByte('"');
+            }
+            try writer.writeByte(']');
+        },
     }
 }
 
@@ -295,6 +315,14 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             try uint(writer, "slot", m.slot);
         },
         .stopped_idle => try bytes(writer, "key", &m.key),
+        .peeked => {
+            try uint(writer, "id", m.id);
+            try bytes(writer, "key", &m.key);
+            try boolean(writer, "held", m.held);
+            try textField(writer, "phase", @tagName(m.phase));
+            try uint(writer, "tools", m.tools);
+            try boolean(writer, "tools_known", m.tools_known);
+        },
         .refused => {
             try textField(writer, "reason", @tagName(m.reason));
             if (m.key) |key| try bytes(writer, "key", &key);
@@ -371,6 +399,7 @@ fn clientMessage(arena: Allocator, object: std.json.ObjectMap, tag: std.meta.Tag
             .content = try optionalRaw(object, "content"),
         } },
         .bye => .bye,
+        .peek => .{ .peek = .{ .id = try u32Field(object, "id"), .keys = try keysField(arena, object, "keys") } },
     };
 }
 
@@ -433,6 +462,14 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .slot = try u8Field(object, "slot"),
         } },
         .stopped_idle => .{ .stopped_idle = .{ .key = try keyField(object, "key") } },
+        .peeked => .{ .peeked = .{
+            .id = try u32Field(object, "id"),
+            .key = try keyField(object, "key"),
+            .held = try boolField(object, "held"),
+            .phase = try enumField(mcp.engine.Phase, object, "phase"),
+            .tools = try u32Field(object, "tools"),
+            .tools_known = try boolField(object, "tools_known"),
+        } },
         .status => .{ .status = .{
             .key = try keyField(object, "key"),
             .phase = try enumField(mcp.engine.Phase, object, "phase"),
@@ -597,8 +634,23 @@ fn optionalKey(object: std.json.ObjectMap, key: []const u8) DecodeError!?share_k
     return try keyField(object, key);
 }
 
+/// A list of at most `max_peek_keys` share keys, owned by `arena`.
+fn keysField(arena: Allocator, object: std.json.ObjectMap, key: []const u8) DecodeError![]const share_key.Key {
+    const value = object.get(key) orelse return error.Malformed;
+    if (value != .array or value.array.items.len > max_peek_keys) return error.Malformed;
+    const keys = try arena.alloc(share_key.Key, value.array.items.len);
+    for (value.array.items, keys) |item, *out| {
+        if (item != .string) return error.Malformed;
+        out.* = try keyText(item.string);
+    }
+    return keys;
+}
+
 fn keyField(object: std.json.ObjectMap, key: []const u8) DecodeError!share_key.Key {
-    const value = try text(object, key);
+    return keyText(try text(object, key));
+}
+
+fn keyText(value: []const u8) DecodeError!share_key.Key {
     if (value.len != @sizeOf(share_key.Key)) return error.Malformed;
     for (value) |byte| if (!std.ascii.isHex(byte)) return error.Malformed;
     var out: share_key.Key = undefined;
@@ -669,6 +721,29 @@ test "a refused request round-trips with its key and its call" {
 fn expectOwner(arena: Allocator, message: OwnerMessage) !OwnerMessage {
     const frame = try encode(arena, message);
     return (try decode(arena, frame[header_bytes..])).owner;
+}
+
+test "a peek and its answers round-trip, and a peek of more keys than a client may hold is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: share_key.Key = "00112233445566778899aabbccddeeff".*;
+    const second: share_key.Key = "ffeeddccbbaa99887766554433221100".*;
+    const peek = try expectClient(a, .{ .peek = .{ .id = 4, .keys = &.{ first, second } } });
+    try testing.expectEqual(@as(u32, 4), peek.peek.id);
+    try testing.expectEqualSlices(share_key.Key, &.{ first, second }, peek.peek.keys);
+
+    const frame = try encode(a, @as(OwnerMessage, .{ .peeked = .{ .id = 4, .key = second, .held = true, .phase = .ready, .tools = 3, .tools_known = true } }));
+    const peeked = (try decode(a, frame[header_bytes..])).owner.peeked;
+    try testing.expectEqual(@as(u32, 4), peeked.id);
+    try testing.expectEqual(second, peeked.key);
+    try testing.expect(peeked.held and peeked.tools_known);
+    try testing.expectEqual(mcp.engine.Phase.ready, peeked.phase);
+    try testing.expectEqual(@as(u32, 3), peeked.tools);
+
+    const too_many: [max_peek_keys + 1]share_key.Key = @splat(first);
+    const long_frame = try encode(a, @as(ClientMessage, .{ .peek = .{ .id = 5, .keys = &too_many } }));
+    try testing.expectError(error.Malformed, decode(a, long_frame[header_bytes..]));
 }
 
 test "every client message round-trips" {

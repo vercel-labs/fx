@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -7360,6 +7361,8 @@ describe.skipIf(SKIP)("tui: /model columns follow the composer text", () => {
       await open.sendLiteralText("fast");
       await open.waitForPane((pane) => composerContains(pane, typedFast) && hasRow(pane, "ultrafast") && !hasRow(pane, "normal"), 5_000);
       await waitForHighlight(open, ["ultrafast"], "ultrafast");
+      // The status line previews the highlighted speed: the model offers no Fast, so the badge is Ultrafast.
+      await open.waitForPane((pane) => statusRow(pane).includes("ultra-only") && statusRow(pane).includes("⚡"), 5_000);
 
       await open.sendKeys("Tab");
       await open.waitForPane((pane) => composerContains(pane, "/model openai/ultra-only default ultrafast"), 5_000);
@@ -7463,6 +7466,91 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
       await open.sendKeys("BSpace");
       await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a $ typed before text opens the skill list, Esc hides it until the next edit, and Enter replaces only its word",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText(" fix this");
+      await open.waitForPane((pane) => composerContains(pane, " fix this"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$z");
+      await open.waitForPane((pane) => composerContains(pane, "$z fix this") && listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Escape");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendLiteralText("i");
+      await open.waitForPane((pane) => composerContains(pane, "$zi fix this") && listRow(pane, "zig-best-practices"), 5_000);
+      // The bound skill draws as its name, without the `$`.
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (pane) =>
+          composerContains(pane, "zig-best-practices fix this") &&
+          !composerContains(pane, "$zi") &&
+          !listRow(pane, "zig-best-practices"),
+        5_000,
+      );
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a $ typed right before a word reads the list's query to the cursor, and Enter keeps that word, as @ does",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("s tail");
+      await open.waitForPane((pane) => composerContains(pane, "s tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => composerContains(pane, "$zigs tail") && listRow(pane, "zig-best-practices"), 5_000);
+      // The bound skill draws as its name, without the `$`.
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (pane) => composerContains(pane, "zig-best-practices s tail") && !listRow(pane, "zig-best-practices"),
+        5_000,
+      );
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the $ skill list comes back when Down brings its draft back after Up",
+    async () => {
+      const fixture = createSkillRankingFixture();
+      // Prompt history reads only a private profile folder and file.
+      chmodSync(join(fixture.home, ".fx"), 0o700);
+      writeFileSync(
+        join(fixture.home, ".fx", "history.jsonl"),
+        `${JSON.stringify({ schema_version: 1, timestamp_ms: 1, workspace_root: fixture.workspace, text: "ESC_HISTORY_ENTRY" })}\n`,
+        { mode: 0o600 },
+      );
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: { HOME: fixture.home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0" },
+        width: 120,
+        height: 32,
+        stderrPath: fixture.stderrPath,
+      });
+      const open = session;
+      await open.waitForComposer(10_000);
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Escape");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendKeys("Up");
+      await open.waitForPane((pane) => composerContains(pane, "ESC_HISTORY_ENTRY"), 5_000);
+      await open.sendKeys("Down");
+      await open.waitForPane((pane) => composerContains(pane, "$zig") && listRow(pane, "zig-best-practices"), 5_000);
       await quit(open, fixture);
     },
     TEST_TIMEOUT,

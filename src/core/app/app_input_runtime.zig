@@ -482,6 +482,7 @@ pub fn Runtime(comptime App: type) type {
                                 else => unreachable,
                             };
                             const delta: i32 = if (direction == .up) -1 else 1;
+                            const revision = app.input_runtime.edit_state.text_revision;
                             try completion_rt.routeComposerVertical(
                                 app,
                                 agent,
@@ -490,6 +491,10 @@ pub fn Runtime(comptime App: type) type {
                                 intent.extend_selection,
                                 intent.kind == .page_up or intent.kind == .page_down,
                             );
+                            // History browsing and a steer pulled back to the
+                            // composer change the text, so the menus that read
+                            // it follow, as after any other edit.
+                            if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
                         },
                     }
                     app.shell.render_requests.request(.footer);
@@ -2053,7 +2058,7 @@ pub fn Runtime(comptime App: type) type {
                         const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.copy_completion_moved);
                         if (names_target and completion_rt.copyPickerStale(app, agent)) {
                             debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
-                            picker.revealStaleCopyPicker();
+                            picker.revealStaleCopyPicker(&app.input_runtime.edit_state);
                             app.shell.render_requests.request(.footer);
                             return;
                         }
@@ -3676,11 +3681,11 @@ pub fn Runtime(comptime App: type) type {
                 app.skills.menuTextChanged(app.input_runtime.edit_state.input.items);
                 return;
             }
-            app.skills.syncMentionMenu(app.input_runtime.edit_state.input.items);
+            app.skills.syncMentionMenu(app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor);
         }
 
-        /// A `$` word at the end of the text shows the skill list, as an `@`
-        /// path shows the file list: after any edit that leaves one there,
+        /// The `$` word at the cursor shows the skill list, as an `@` path
+        /// shows the file list: after any edit that leaves one there,
         /// and not while Esc hid it or a menu searches with the composer. An
         /// open list moves to a new `$` word. Returns whether it opened one.
         fn openSkillMentionFromText(app: *App) bool {
@@ -3694,7 +3699,7 @@ pub fn Runtime(comptime App: type) type {
             if (app.input_runtime.picker.inlinePickerTriggerKind(editor) != .skill) return false;
             if (paste_rt.composerBorrowedAsQuery(app)) return false;
             app.skills.openMenuAt(.dollar, .{ .start = query.dollar_offset, .end = query.token_start }, editor.input.items);
-            app.skills.syncMentionMenu(editor.input.items);
+            app.skills.syncMentionMenu(editor.input.items, editor.cursor);
             return true;
         }
 
@@ -6947,6 +6952,119 @@ test "app_input_runtime typed dollar opens an anchored skills menu at every comp
     }
 }
 
+test "app_input_runtime a $ typed before text opens the skills menu, Esc hides it until the next edit, and Enter replaces only its word" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "scale",
+        .description = "",
+        .path = "/tmp/scale/SKILL.md",
+        .source = .global_fx,
+    }};
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, " fix this");
+    _ = app.input_runtime.edit_state.setCursor(0);
+
+    try feedRoutingBytes(&app, "$s");
+    try std.testing.expectEqualStrings("$s fix this", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expectEqual(skill_runtime.SkillMenuOrigin.dollar, app.skills.menu.origin);
+    try std.testing.expectEqualStrings("s", app.skills.menu.query(app.input_runtime.edit_state.input.items));
+    try std.testing.expectEqual(@as(usize, 0), app.skills.menu.target.?.start);
+    try std.testing.expectEqual(@as(usize, "$s".len), app.skills.menu.target.?.end);
+
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 102);
+    try std.testing.expect(!app.skills.menu.active);
+    try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
+
+    try feedRoutingBytes(&app, "c");
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expectEqualStrings("sc", app.skills.menu.query(app.input_runtime.edit_state.input.items));
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 103);
+    try std.testing.expect(!app.skills.menu.active);
+    try std.testing.expectEqualStrings("$scale fix this", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items[0].raw_start);
+    try std.testing.expectEqual(@as(usize, "$scale".len), app.input_runtime.entities.skill_tokens.items[0].raw_end);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+}
+
+test "app_input_runtime a $ typed right before a word reads its query to the cursor, and Enter keeps the word after it, as @ does" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "scale",
+        .description = "",
+        .path = "/tmp/scale/SKILL.md",
+        .source = .global_fx,
+    }};
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "x tail");
+    _ = app.input_runtime.edit_state.setCursor(0);
+
+    try feedRoutingBytes(&app, "$sc");
+    try std.testing.expectEqualStrings("$scx tail", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expectEqualStrings("sc", app.skills.menu.query(app.input_runtime.edit_state.input.items));
+    try std.testing.expectEqual(@as(usize, 0), app.skills.menu.target.?.start);
+    try std.testing.expectEqual(@as(usize, "$sc".len), app.skills.menu.target.?.end);
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 103);
+    try std.testing.expect(!app.skills.menu.active);
+    try std.testing.expectEqualStrings("$scale x tail", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, "$scale".len), app.input_runtime.entities.skill_tokens.items[0].raw_end);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+}
+
+test "app_input_runtime an inline skill suffix shows only at the end of the text, not over the text after a $ word" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "managed-menu",
+        .description = "",
+        .path = "/tmp/managed-menu/SKILL.md",
+        .source = .global_fx,
+    }};
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "explain $man later");
+    _ = app.input_runtime.edit_state.setCursor("explain $man".len);
+    try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).visibleInlineSkillCompletion(&app, (&app).agent()) == null);
+}
+
+test "app_input_runtime a $ draft that Down brings back after Up shows its skills menu again" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "scale",
+        .description = "",
+        .path = "/tmp/scale/SKILL.md",
+        .source = .global_fx,
+    }};
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"older prompt"});
+
+    try feedRoutingBytes(&app, "$sc");
+    try std.testing.expect(app.skills.menu.active);
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 101);
+    try std.testing.expect(!app.skills.menu.active);
+    _ = app.input_runtime.edit_state.setCursor(0);
+
+    try feedRoutingBytes(&app, "\x1b[A");
+    try std.testing.expectEqualStrings("older prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.skills.menu.active);
+
+    try feedRoutingBytes(&app, "\x1b[B");
+    try std.testing.expectEqualStrings("$sc", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.skills.menu.active);
+    try std.testing.expectEqualStrings("sc", app.skills.menu.query(app.input_runtime.edit_state.input.items));
+}
+
 test "app_input_runtime Tab and Right Arrow accept visible inline skill completions" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{.{
@@ -9209,6 +9327,43 @@ test "app_input_runtime typed fast on an ultrafast-only model takes the ultrafas
         try std.testing.expectEqualStrings(model, app.selected_model.items);
         try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
         try std.testing.expectEqualStrings("Switched to " ++ model ++ " (effort: default, speed: ultrafast)", app.notice_body.items);
+    }
+}
+
+test "app_input_runtime typed fast takes fast on a model with both speeds, and typed ultrafast lists nothing on a fast-only model" {
+    const alloc = std.testing.allocator;
+    {
+        // Both speeds: typed fast is the exact row, and Down moves to ultrafast.
+        const model = "openai/both";
+        for ([_]usize{ 0, 1 }) |down| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.setGatewayControls(model, &.{}, true);
+            app.gateway_metadata.supports_ultrafast_mode = true;
+            app.model_completion_values = &.{model};
+            try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " default fast");
+            try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+            if (down == 1) try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+
+            try feedRoutingBytes(&app, "\t");
+            const expected = if (down == 1) "/model " ++ model ++ " default ultrafast" else "/model " ++ model ++ " default fast";
+            try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+        }
+    }
+    {
+        // Fast only: typed ultrafast names no row, so Enter applies nothing.
+        const model = "provider/fast-only";
+        const text = "/model " ++ model ++ " default ultrafast";
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, true);
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqualStrings(text, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     }
 }
 

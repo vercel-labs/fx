@@ -1237,6 +1237,8 @@ const TestApp = struct {
         if (self.terminal_released) return;
         self.terminal_released = true;
         appendTestEvent("terminal-release");
+        // A test that traces the shutdown reads where in the trace the release ran (`expectReleaseNamedFirst`).
+        debug_trace.logf("shutdown", "{s}", .{test_terminal_released_marker});
     }
 
     fn startResumedSessionWarmup(_: *TestApp) void {
@@ -1842,6 +1844,16 @@ test "app entry releases terminal before reporting worker start errors" {
 }
 
 const terminal_release_line = "[shutdown] stage_begin name=terminal_release";
+const test_terminal_released_marker = "test_terminal_released";
+
+/// Checks that `text`, a shutdown trace, names the terminal release once, and before the release ran.
+fn expectReleaseNamedFirst(text: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, test_terminal_released_marker));
+    const begin = std.mem.find(u8, text, terminal_release_line).?;
+    const released = std.mem.find(u8, text, test_terminal_released_marker).?;
+    try std.testing.expect(begin < released);
+}
 
 test "a worker start failure names the terminal release before it gives the terminal back" {
     const alloc = std.testing.allocator;
@@ -1855,7 +1867,7 @@ test "a worker start failure names the terminal release before it gives the term
 
     const text = try trace.read(alloc);
     defer alloc.free(text);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+    try expectReleaseNamedFirst(text);
 }
 
 test "a run error and a hang-up name the terminal release before they give the terminal back" {
@@ -1867,13 +1879,16 @@ test "a run error and a hang-up name the terminal release before they give the t
         defer capture.deinit();
         capture.run_error = run_error;
 
-        _ = runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()) catch |err| {
-            try std.testing.expectEqual(error.TestRunFailed, err);
-        };
+        if (run_error == error.TestRunFailed) {
+            try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        } else {
+            // A hang-up ends the run as a normal return.
+            try std.testing.expectEqual(RunOutcome.returned, try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        }
 
         const text = try trace.read(alloc);
         defer alloc.free(text);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+        try expectReleaseNamedFirst(text);
     }
 }
 

@@ -3552,6 +3552,8 @@ pub fn Runtime(comptime App: type) type {
         ) !?anyerror {
             var committed: ?types.HistoryTurn = null;
             defer acknowledgeFinishCommitted(agent, committed, finished.snapshot_file_ownership);
+            var end_saved = false;
+            defer app_worker_runtime.Runtime(App).noteTurnEnd(agent, finished.turn_id, end_saved);
             var turn = finished.turn;
             if (finished.summary) |summary| {
                 types.setHistoryTurnSummary(&turn, summary);
@@ -3565,6 +3567,9 @@ pub fn Runtime(comptime App: type) type {
                 finished.capture_turn,
                 defer_save_notice,
             );
+            // No failure is a saved end, or one a close held back, whose
+            // close writes the cancel's mark itself (`Session.markClosing`).
+            end_saved = save_failure == null;
             committed = turn;
             if (comptime agents.hasAgentField(App, "child_run")) {
                 @import("app_agents_runtime.zig").Runtime(App).commitChildTurn(app, agent, finished);
@@ -17680,6 +17685,30 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     // transcript has no line to change (`tests/tla/recovery/Resume.tla`
     // ShownCancelKept).
     try std.testing.expect(app.agent().cancel_notice == null);
+}
+
+test "a cancelled turn's end that the session saves keeps its cancel, and another turn's end does not (D108)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    // An earlier turn's finish saves nothing about turn 41's cancel.
+    try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 40 });
+    try std.testing.expect(app.agent().cancel_notice.?.end == .waiting);
+    try Runtime(SwitchSaveNoticeApp).appendFinishedPrompt(&app, app.agent(), .{ .turn = .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, .turn_id = 41 });
+    try std.testing.expect(app.agent().cancel_notice.?.end == .saved);
 }
 
 test "an unpainted save-failure notice shows again after Ctrl+L, once" {

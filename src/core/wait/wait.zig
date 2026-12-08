@@ -19,6 +19,9 @@ pub const Name = enum {
     refreshing_sign_in,
     /// A provider switch the person started, preparing its sign-in.
     switching_provider,
+    /// A team switch the person started, checking the team's sign-in and
+    /// model list.
+    switching_team,
     /// The Token Pass check for the request's sign-in.
     checking_token_pass,
     /// The skill refresh a prompt waits for before its first request.
@@ -33,6 +36,7 @@ pub const Name = enum {
             .reading_keychain => "Reading saved sign-in",
             .refreshing_sign_in => "Refreshing sign-in",
             .switching_provider => "Switching provider",
+            .switching_team => "Switching team",
             .checking_token_pass => "Checking Token Pass",
             .loading_skills => "Loading skills",
             .loading_models => "Loading models",
@@ -155,7 +159,7 @@ pub const TurnWait = struct {
 
 /// The whole seconds the wait has lasted at `now_ms`.
 pub fn seconds(wait: Wait, now_ms: i64) i64 {
-    return @divFloor(@max(0, now_ms - wait.started_ms), 1000);
+    return @divFloor(@max(0, now_ms - wait.started_ms), std.time.ms_per_s);
 }
 
 test "the activity row shows no wait until the oldest has lasted the grace" {
@@ -207,6 +211,7 @@ test "every wait has fixed words in sentence case" {
     try std.testing.expectEqualStrings("Loading models", Name.loading_models.words());
     try std.testing.expectEqualStrings("Starting", Name.starting_turn.words());
     try std.testing.expectEqualStrings("Switching provider", Name.switching_provider.words());
+    try std.testing.expectEqualStrings("Switching team", Name.switching_team.words());
 }
 
 test "a turn waits to start from its begin until its first request, and not after it ends" {
