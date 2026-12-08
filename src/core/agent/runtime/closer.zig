@@ -15,6 +15,17 @@
 //!
 //! One decision ends fx: the first close signal, or the host's own exit
 //! (`claimExit`), whichever comes first. The other never ends it.
+//!
+//! The interactive app's own exit (a key exit, `/quit`, an error, a hang-up
+//! with no turn running, an update's restart) begins with `beginExit`: it
+//! sets the one deadline every wait of the exit shares, and this thread
+//! watches it. The app saves what it can before `exitHandoverMs`, then ends
+//! the exit itself (`finishExit`). When the deadline comes first, or a close
+//! signal comes during the exit, such as a third Ctrl+C, this thread cuts
+//! the exit: it saves and stops as for a signal and ends fx, so the turn the
+//! exit did not finish stays open and the next launch resumes it
+//! (`tests/tla/tui_close/TuiClose.tla` KeyExit, ExitWithinBudget,
+//! SessionResumable).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -38,11 +49,44 @@ pub const signal_exit_base = 128;
 /// it directly.
 pub const Finish = std.posix.Sigaction.handler_fn;
 
+/// How long an exit may take, from its start until fx ends, in
+/// milliseconds. The app's own exit and every close share it: its SessionEnd
+/// hooks, its sign-out revocations, and this thread's save and stop
+/// (R2.5, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
+pub const exit_budget_ms: i64 = 2_000;
+
+/// The end of the budget that a cut's save and stop keep (`saveAndStop`):
+/// the closer cuts an exit still running this long before the deadline.
+pub const save_and_stop_reserve_ms: i64 = 250;
+
+/// The end of the budget that the host's exit keeps for its last steps after
+/// its waits: its waits end this long before the deadline (`exitHandoverMs`),
+/// and the steps after them, its own save and stop included, have until the
+/// cut.
+pub const exit_steps_reserve_ms: i64 = 500;
+
 /// Who ends fx: `open` until one claims it, then the close signal the
-/// handler took, or `exit_claimed` once the host's own exit came first.
+/// handler took, `exit_running` while the host's own exit runs,
+/// `exit_finishing` while it runs its own save and stop, `exit_claimed` once
+/// the host's exit claimed its end, or `deadline_cut` once an exit was cut at
+/// its deadline.
 var end_claim: std.atomic.Value(i32) = .init(open);
 const open: i32 = 0;
 const exit_claimed: i32 = -1;
+const exit_running: i32 = -2;
+/// The host's exit took its end and runs its own save and stop
+/// (`finishExit`); a close signal meanwhile changes nothing, so the stop is
+/// not cut before every child stopped (`tests/tla/tui_close/TuiClose.tla`
+/// ChildrenStopped).
+const exit_finishing: i32 = -3;
+/// Above every signal number, so it counts as a close, and below
+/// `input_closed`.
+const deadline_cut: i32 = std.math.maxInt(i32) - 1;
+
+/// How the host ends fx after its exit was cut at the deadline: with the
+/// status a finished exit gives. Set by `beginExit`.
+pub const ExitFinish = *const fn () void;
+var exit_finish: std.atomic.Value(?ExitFinish) = .init(null);
 /// The claim of a close that ends fx with status 0, as `fx acp`'s end of
 /// input does. Above every signal number, so it counts as a close.
 const input_closed: i32 = std.math.maxInt(i32);
@@ -59,22 +103,40 @@ var started = false;
 
 const hold_poll_ms: u64 = 50;
 var held_claims_for_test: std.atomic.Value(u32) = .init(0);
+var exit_watches_left_for_test: std.atomic.Value(u32) = .init(0);
 
 /// The handler to install for each close signal, once `start` returned
 /// true. Must remain async-signal-safe: atomic loads and exchanges, one
 /// `write(2)`, and the host's `Finish`.
 pub fn handler(sig: std.posix.SIG) callconv(.c) void {
-    const claimed = end_claim.cmpxchgStrong(open, @intCast(@backingInt(sig)), .seq_cst, .seq_cst) orelse {
-        const byte = [1]u8{1};
-        _ = std.c.write(wake_write.load(.acquire), &byte, 1);
+    const number: i32 = @intCast(@backingInt(sig));
+    var expected: i32 = open;
+    while (true) {
+        const claimed = end_claim.cmpxchgStrong(expected, number, .seq_cst, .seq_cst) orelse {
+            wakeCloser();
+            return;
+        };
+        // The host's exit runs: the signal cuts it, and the closer saves
+        // and ends fx by the signal.
+        if (claimed == exit_running and expected == open) {
+            expected = exit_running;
+            continue;
+        }
+        // The host's exit claimed its end, and it gives the signals back
+        // next. The signal ends fx now, as it would once they are back.
+        if (claimed == exit_claimed) {
+            if (host_finish.load(.acquire)) |finish| finish(sig);
+        }
+        // Otherwise a close already runs, or the host's exit stops its
+        // children before it ends fx, and either ends fx.
         return;
-    };
-    // The host's exit came first, and it gives the signals back next. The
-    // signal ends fx now, as it would once they are back.
-    if (claimed == exit_claimed) {
-        if (host_finish.load(.acquire)) |finish| finish(sig);
     }
-    // Otherwise a close already runs, and its signal ends fx.
+}
+
+/// Wakes the closer thread. Async-signal-safe: one `write(2)`.
+fn wakeCloser() void {
+    const byte = [1]u8{1};
+    _ = std.c.write(wake_write.load(.acquire), &byte, 1);
 }
 
 /// Whether a close claimed the end of fx: a close signal the handler took,
@@ -87,11 +149,92 @@ pub fn closeTaken() bool {
 
 /// A host calls this when its run ended, before it gives the close signals
 /// back, and ends fx itself only once it returns. It claims the end of fx
-/// for the host's exit. When a close signal came first, even one whose save
-/// has not begun yet, it never returns: the closer ends fx by that signal
-/// (`tests/tla/recovery/HeadlessClose.tla` OneEnd).
+/// for the host's exit, also one that `beginExit` began. When a close signal
+/// came first, even one whose save has not begun yet, or the exit was cut at
+/// its deadline, it never returns: the closer ends fx
+/// (`tests/tla/recovery/HeadlessClose.tla` OneEnd,
+/// `tests/tla/tui_close/TuiClose.tla` OneCloser).
 pub fn claimExit() void {
     claimOrHold(exit_claimed);
+}
+
+/// Begins the host's own exit: sets the one deadline its waits and the
+/// close's save share, `exit_budget_ms` from now, and has the closer thread
+/// watch it. The host then saves what it can before `exitHandoverMs` and
+/// ends the exit with `finishExit`. Past the deadline, or on a close signal
+/// during the exit, the closer cuts it: it saves and stops, then ends fx by
+/// `finish` for a deadline, or by the signal. Calling it again changes
+/// nothing. When a close signal came first, it never returns, as
+/// `claimExit`.
+pub fn beginExit(finish: ExitFinish) void {
+    exit_finish.store(finish, .release);
+    _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() + exit_budget_ms);
+    const claimed = end_claim.cmpxchgStrong(open, exit_running, .seq_cst, .seq_cst) orelse {
+        debug_trace.logf("app", "event=exit_begun budget_ms={d}", .{exit_budget_ms});
+        wakeCloser();
+        return;
+    };
+    if (claimed == exit_running or claimed == exit_claimed or claimed == exit_finishing) return;
+    holdForCloser(exit_running, claimed);
+}
+
+/// Ends the host's own exit that `beginExit` began, on the host's thread: it
+/// takes the end of fx from the closer, then saves and stops as a close
+/// does, within what is left of the deadline, so whatever the exit left
+/// running stops (`tests/tla/tui_close/TuiClose.tla` OneCloser,
+/// ChildrenStopped). A close signal meanwhile changes nothing. Then it claims
+/// the exit, and a close signal after that ends fx at once. When the exit was
+/// cut first, it never returns, as `claimExit`. Returns how many records the
+/// save wrote.
+pub fn finishExit() usize {
+    const claimed = end_claim.cmpxchgStrong(exit_running, exit_finishing, .seq_cst, .seq_cst) orelse {
+        const saved = saveAndStop();
+        end_claim.store(exit_claimed, .seq_cst);
+        return saved;
+    };
+    // No exit began, as for a host with no closer: its claim alone.
+    if (claimed == open) {
+        claimExit();
+        return saveAndStop();
+    }
+    if (claimed != exit_claimed) holdForCloser(exit_finishing, claimed);
+    return 0;
+}
+
+/// Cuts the host's own exit now, as its deadline would, for a host whose
+/// wait ran out at `exitHandoverMs`: the closer saves and stops, then ends
+/// fx by the exit's finish. Without a closer thread, it does both itself.
+/// It never returns outside tests.
+pub fn cutExit() void {
+    const claimed = end_claim.cmpxchgStrong(exit_running, deadline_cut, .seq_cst, .seq_cst) orelse {
+        debug_trace.logf("app", "event=exit_cut reason=wait_ended", .{});
+        if (started) {
+            wakeCloser();
+            holdForCloser(exit_running, deadline_cut);
+            return;
+        }
+        _ = saveAndStop();
+        if (exit_finish.load(.acquire)) |exit| exit();
+        if (!builtin.is_test) std.c._exit(0);
+        return;
+    };
+    // No exit began, or the host already took its end: nothing to cut.
+    if (claimed == open or claimed == exit_claimed or claimed == exit_finishing) return;
+    holdForCloser(exit_running, claimed);
+}
+
+/// The awake-clock time by which the host's exit hands over to the save and
+/// stop, or null when no exit or close set a deadline. Every wait of the
+/// exit ends by then: for a thread, a hook, a revocation, or a save.
+pub fn exitHandoverMs() ?i64 {
+    const deadline = close_latch.endDeadline() orelse return null;
+    return deadline - exit_steps_reserve_ms;
+}
+
+/// When the closer cuts the host's exit that still runs, on the awake clock.
+fn exitCutMs() ?i64 {
+    const deadline = close_latch.endDeadline() orelse return null;
+    return deadline - save_and_stop_reserve_ms;
 }
 
 /// Claims the end of fx for a close that fx starts on the calling thread,
@@ -104,8 +247,22 @@ pub fn claimClose(sig: ?std.posix.SIG) void {
 }
 
 fn claimOrHold(claim: i32) void {
-    const claimed = end_claim.cmpxchgStrong(open, claim, .seq_cst, .seq_cst) orelse return;
-    if (claimed == exit_claimed) return;
+    var expected: i32 = open;
+    while (true) {
+        const claimed = end_claim.cmpxchgStrong(expected, claim, .seq_cst, .seq_cst) orelse return;
+        if (claimed == exit_claimed) return;
+        // The host's own exit runs, and this claim ends it: the closer no
+        // longer cuts it.
+        if (claimed == exit_running and expected == open) {
+            expected = exit_running;
+            continue;
+        }
+        holdForCloser(claim, claimed);
+        return;
+    }
+}
+
+fn holdForCloser(claim: i32, claimed: i32) void {
     if (builtin.is_test) _ = held_claims_for_test.fetchAdd(1, .seq_cst);
     debug_trace.logf("app", "event=close_claim_held claim={d} taken={d}", .{ claim, claimed });
     // The caller must not end fx, so it waits for the closer to end the
@@ -122,6 +279,9 @@ fn claimOrHold(claim: i32) void {
 pub fn saveAndStop() usize {
     // This thread ends fx after the save, so it must never hold for it.
     close_latch.enterClose();
+    // A close signal's save and stop keeps the exit's budget; an exit that
+    // began first keeps its own deadline.
+    _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() + exit_budget_ms);
     // From here on no child starts: the process door holds on the latch
     // that `closeActive` sets.
     const saved = request_recovery.RequestRecovery.closeActive();
@@ -147,7 +307,7 @@ pub fn saveAndStop() usize {
 /// to find, and runs on.
 fn stopEveryProcess() void {
     close_latch.stopProcesses();
-    const left = process_group.stopEvery(process_group.stop_every_wait_ms);
+    const left = process_group.stopEvery(@intCast(close_latch.waitWithin(process_group.stop_every_wait_ms)));
     // Each command's supervisor stops it once fx is gone.
     if (left != 0) debug_trace.logf("app", "event=close_children_left count={d} reason=stop_wait_ended", .{left});
 }
@@ -216,24 +376,78 @@ pub fn installAll(finish: Finish) Installed {
 /// Owns the read end of the wake pipe.
 fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     defer _ = std.c.close(wake_read);
-    var byte: [1]u8 = undefined;
-    while (true) {
-        const read = std.c.read(wake_read, &byte, 1);
-        if (read == 1) break;
-        if (read < 0 and std.posix.errno(read) == .INTR) continue;
-        // Only a test's reset closes the write end.
+    if (!waitForWake(wake_read, null)) return;
+    var claim = end_claim.load(.seq_cst);
+    if (claim == exit_running) claim = watchExit(wake_read) orelse exit_claimed;
+    // Another ends fx: the host's exit took its end, also before this thread
+    // read `beginExit`'s wake, or a hang-up closes on its own thread.
+    if (claim == exit_claimed or claim == exit_finishing) {
+        if (builtin.is_test) _ = exit_watches_left_for_test.fetchAdd(1, .seq_cst);
         return;
     }
-    const sig_number = end_claim.load(.seq_cst);
-    const sig: std.posix.SIG = @fromBackingInt(@intCast(sig_number));
     const saved = saveAndStop();
-    debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ sig_number, saved });
+    if (claim == deadline_cut) {
+        debug_trace.logf("app", "event=exit_cut reason=deadline records_saved={d}", .{saved});
+        holdBeforeFinish();
+        if (exit_finish.load(.acquire)) |exit| exit();
+        if (!builtin.is_test) std.c._exit(0);
+        return;
+    }
+    const sig: std.posix.SIG = @fromBackingInt(@intCast(claim));
+    debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ claim, saved });
     holdBeforeFinish();
     finish(sig);
     // `finish` does not return outside tests. If it ever did, fx would still
     // run with every turn held, so it ends here with the status the signal
     // gives.
-    if (!builtin.is_test) std.c._exit(signal_exit_base + sig_number);
+    if (!builtin.is_test) std.c._exit(signal_exit_base + claim);
+}
+
+/// Watches the host's exit until it ends: returns `deadline_cut` once the
+/// exit was cut at `exitCutMs` or by `cutExit`, or the signal that cut it,
+/// or null when another ends fx: the host took its end, or a hang-up closes
+/// on the host's thread (`claimClose`), or a test's reset ended this thread.
+fn watchExit(wake_read: std.posix.fd_t) ?i32 {
+    while (true) {
+        const cut_at = exitCutMs() orelse return null;
+        const left = cut_at - io_mod.awakeMilliTimestamp();
+        if (left <= 0) {
+            const claimed = end_claim.cmpxchgStrong(exit_running, deadline_cut, .seq_cst, .seq_cst) orelse return deadline_cut;
+            // A signal's claim comes before its wake: the next wake says
+            // whether a signal cut the exit. A claim that wakes no one ends
+            // fx on its own thread.
+            if (claimed == exit_claimed or claimed == exit_finishing) return null;
+            if (claimed == deadline_cut) return deadline_cut;
+            if (!waitForWake(wake_read, null)) return null;
+        } else if (!waitForWake(wake_read, left)) return null;
+        const claim = end_claim.load(.seq_cst);
+        if (claim == exit_running) continue;
+        if (claim == exit_claimed or claim == exit_finishing) return null;
+        // A wake after the exit began comes from a close signal or `cutExit`.
+        return claim;
+    }
+}
+
+/// Waits for the wake pipe's byte, for at most `timeout_ms` when it is set.
+/// Returns false only when a test's reset closed the write end. A timeout
+/// returns true, and the caller looks at the claim again.
+fn waitForWake(wake_read: std.posix.fd_t, timeout_ms: ?i64) bool {
+    var byte: [1]u8 = undefined;
+    while (true) {
+        if (timeout_ms) |ms| {
+            var fds = [1]std.posix.pollfd{.{ .fd = wake_read, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.c.poll(&fds, 1, @intCast(@min(ms, std.math.maxInt(i32))));
+            if (ready == 0) return true;
+            // Any other failure falls back to the blocking read, so the
+            // wait never spins.
+            if (ready < 0 and std.posix.errno(ready) == .INTR) continue;
+        }
+        const read = std.c.read(wake_read, &byte, 1);
+        if (read == 1) return true;
+        if (read < 0 and std.posix.errno(read) == .INTR) continue;
+        // Only a test's reset closes the write end.
+        return false;
+    }
 }
 
 /// Test-only, from the environment: with `FX_TEST_CLOSER_FINISH_HELD` and
@@ -259,9 +473,11 @@ pub fn resetForTest() void {
     const write_end = wake_write.swap(-1, .seq_cst);
     if (write_end >= 0) _ = std.c.close(write_end);
     host_finish.store(null, .seq_cst);
+    exit_finish.store(null, .seq_cst);
     started = false;
     end_claim.store(open, .seq_cst);
     held_claims_for_test.store(0, .seq_cst);
+    exit_watches_left_for_test.store(0, .seq_cst);
 }
 
 /// Test-only: how many claims began to wait for the closer since the last
@@ -291,8 +507,30 @@ const TestFinish = struct {
     }
 };
 
+/// An `ExitFinish` that counts its calls and returns.
+const TestExitFinish = struct {
+    var calls: std.atomic.Value(u32) = .init(0);
+
+    fn finish() void {
+        _ = calls.fetchAdd(1, .seq_cst);
+    }
+};
+
+/// Waits until `value` reaches `target`.
+fn waitForCount(value: *std.atomic.Value(u32), target: u32) void {
+    // A failed yield only makes this wait look again sooner.
+    while (value.load(.seq_cst) < target) std.Thread.yield() catch {};
+}
+
+/// Sets an end deadline that leaves the exit `cut_in_ms` before the closer
+/// cuts it, before `beginExit`, whose own deadline then stands aside.
+fn setShortExitBudget(cut_in_ms: i64) void {
+    _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() + save_and_stop_reserve_ms + cut_in_ms);
+}
+
 fn resetAll() void {
     resetForTest();
+    TestExitFinish.calls.store(0, .seq_cst);
     request_recovery.RequestRecovery.resetClosingForTest();
     process_group.resetStopForTest();
     TestFinish.signal.store(0, .seq_cst);
@@ -322,7 +560,7 @@ test "a close signal on a thread that never synchronized with the start reaches 
 
 /// Runs one claim on its own thread and reports when it returned.
 const Claimer = struct {
-    const Claim = enum { exit, hang_up, end_of_input };
+    const Claim = enum { exit, hang_up, end_of_input, begin_exit };
 
     claim: Claim,
     returned: std.atomic.Value(bool) = .init(false),
@@ -332,6 +570,7 @@ const Claimer = struct {
             .exit => claimExit(),
             .hang_up => claimClose(.HUP),
             .end_of_input => claimClose(null),
+            .begin_exit => beginExit(TestExitFinish.finish),
         }
         self.returned.store(true, .seq_cst);
     }
@@ -348,7 +587,7 @@ const Claimer = struct {
 };
 
 test "claimExit and claimClose hold once a close signal was taken, before the closer's save began" {
-    for ([_]Claimer.Claim{ .exit, .hang_up, .end_of_input }) |claim| {
+    for ([_]Claimer.Claim{ .exit, .hang_up, .end_of_input, .begin_exit }) |claim| {
         resetAll();
         defer resetAll();
         // No closer thread runs, so the save never begins: only the signal
@@ -423,4 +662,102 @@ test "a close signal after a close that fx started itself changes nothing" {
         try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
         try std.testing.expectEqual(@as(u32, 0), heldClaimsForTest());
     }
+}
+
+test "a close signal during the host's exit cuts it: the closer saves and ends fx by the signal" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    beginExit(TestExitFinish.finish);
+    // A third Ctrl+C, once the exit gave the terminal back.
+    handler(.INT);
+    try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.INT)), TestFinish.waitForSignal());
+    try std.testing.expectEqual(@as(u32, 0), TestExitFinish.calls.load(.seq_cst));
+    try std.testing.expect(close_latch.isClosing());
+    // The exit's own end then waits for the closer.
+    var claimer = Claimer{ .claim = .exit };
+    const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
+    const held = claimer.holds();
+    resetForTest();
+    thread.join();
+    try std.testing.expect(held);
+}
+
+test "the closer cuts a host's exit at its deadline: it saves, then ends fx as a finished exit does" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    setShortExitBudget(20);
+    beginExit(TestExitFinish.finish);
+    waitForCount(&TestExitFinish.calls, 1);
+    try std.testing.expect(close_latch.isClosing());
+    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
+    var claimer = Claimer{ .claim = .exit };
+    const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
+    const held = claimer.holds();
+    resetForTest();
+    thread.join();
+    try std.testing.expect(held);
+}
+
+test "a host's exit whose wait ran out is cut at once, and the closer ends fx as a finished exit does" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    beginExit(TestExitFinish.finish);
+    var cutter = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            cutExit();
+            self.returned.store(true, .seq_cst);
+        }
+    }{};
+    const thread = try std.Thread.spawn(.{}, @TypeOf(cutter).run, .{&cutter});
+    waitForCount(&TestExitFinish.calls, 1);
+    const returned_before_reset = cutter.returned.load(.seq_cst);
+    resetForTest();
+    thread.join();
+    try std.testing.expect(!returned_before_reset);
+    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
+}
+
+test "a host's exit that finishes in time saves and stops itself and is never cut, then a close signal ends fx at once" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    setShortExitBudget(20);
+    beginExit(TestExitFinish.finish);
+    _ = finishExit();
+    try std.testing.expect(close_latch.isClosing());
+    try std.testing.expectEqual(@as(u32, 0), heldClaimsForTest());
+    // The claim the close handlers' removal then makes returns.
+    claimExit();
+    waitForCount(&exit_watches_left_for_test, 1);
+    try std.testing.expectEqual(@as(u32, 0), TestExitFinish.calls.load(.seq_cst));
+    handler(.INT);
+    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
+}
+
+test "a close signal while the host's exit runs its own save and stop changes nothing" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    beginExit(TestExitFinish.finish);
+    // As `finishExit` holds it during its save.
+    try std.testing.expectEqual(@as(?i32, null), end_claim.cmpxchgStrong(exit_running, exit_finishing, .seq_cst, .seq_cst));
+    handler(.TERM);
+    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
+    try std.testing.expectEqual(exit_finishing, end_claim.load(.seq_cst));
+}
+
+test "every wait of an exit ends by its handover, before the cut, within the budget" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expectEqual(@as(?i64, null), exitHandoverMs());
+    const before = io_mod.awakeMilliTimestamp();
+    beginExit(TestExitFinish.finish);
+    const handover = exitHandoverMs().?;
+    try std.testing.expect(handover >= before + exit_budget_ms - exit_steps_reserve_ms);
+    try std.testing.expect(handover < exitCutMs().?);
+    try std.testing.expect(close_latch.waitWithin(process_group.stop_every_wait_ms) <= exit_budget_ms);
 }

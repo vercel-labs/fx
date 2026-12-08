@@ -3807,7 +3807,40 @@ pub fn Runtime(comptime App: type) type {
         /// waiting on a subagent call, which waits for its run to end. Each
         /// worker is joined before its run ends, so no worker still uses the
         /// run's turn context once the slot thread frees it.
-        pub fn stopChildren(app: *App, comptime mode: enum { cooperative, force }) void {
+        /// How each child's commands stop: as a cooperative host ends, or at
+        /// the process's exit.
+        pub const ChildStop = enum { cooperative, force };
+
+        pub fn stopChildren(app: *App, comptime mode: ChildStop) void {
+            requestChildrenStop(app, mode);
+            for (app.child_agents.items) |child| {
+                if (child.agent.worker_thread) |thread| thread.join();
+                child.agent.worker_thread = null;
+                if (child.agent.child_run) |*run| finishRun(run, .cancelled);
+            }
+        }
+
+        /// `stopChildren(.force)` for the process's exit, with no join that
+        /// can wait past the exit's handover (`closer.exitHandoverMs`, the
+        /// awake clock's `deadline_ms`): each child's worker gets until then
+        /// to end. Returns false when one still runs; its run stays in flight,
+        /// and the close's save marks its turn (`tests/tla/tui_close/TuiClose.tla`
+        /// ExitWithinBudget, SessionResumable).
+        pub fn stopChildrenForExit(app: *App, deadline_ms: i64) bool {
+            requestChildrenStop(app, .force);
+            var ended = true;
+            for (app.child_agents.items) |child| {
+                if (!child.agent.waitWorkerEnded(io_mod.getIo(), deadline_ms)) {
+                    debug_trace.logf("host", "child_worker_still_running child={s} reason=exit_deadline", .{child.id});
+                    ended = false;
+                    continue;
+                }
+                if (child.agent.child_run) |*run| finishRun(run, .cancelled);
+            }
+            return ended;
+        }
+
+        fn requestChildrenStop(app: *App, comptime mode: ChildStop) void {
             noteQuitting(app);
             releaseScreenForShutdown(app);
             // Main's own shutdown writes to its transcript, so it goes back on
@@ -3823,11 +3856,6 @@ pub fn Runtime(comptime App: type) type {
                     .cooperative => child.agent.managed_executions.shutdown(),
                     .force => child.agent.managed_executions.terminateForProcessExit(),
                 }
-            }
-            for (app.child_agents.items) |child| {
-                if (child.agent.worker_thread) |thread| thread.join();
-                child.agent.worker_thread = null;
-                if (child.agent.child_run) |*run| finishRun(run, .cancelled);
             }
         }
 

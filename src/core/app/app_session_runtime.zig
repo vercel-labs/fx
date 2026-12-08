@@ -4787,6 +4787,19 @@ pub fn Runtime(comptime App: type) type {
             return closeWritableSessionWithResumeHandoff(app, agent);
         }
 
+        /// The session a resume line names when the process's exit is cut
+        /// before its own close: the one that close would name for `agent`,
+        /// or null when it would name none.
+        pub fn exitResumeSessionId(agent: *AppAgent) ?[]const u8 {
+            const v2 = agent.session_persistence.v2 orelse return null;
+            if (!shouldCreateResumeHandoff(.{
+                .intent = agent.session_persistence.resume_handoff_intent,
+                .has_writable_session = true,
+                .is_pristine = !v2.saved(),
+            })) return null;
+            return v2.id();
+        }
+
         pub fn requestResumeHandoff(agent: *AppAgent) void {
             agent.session_persistence.resume_handoff_intent = .requested;
         }

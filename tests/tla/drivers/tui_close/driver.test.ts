@@ -1,22 +1,45 @@
-// Drives the built fx through the close paths of design-a in tests/tla/tui_close.
+// Drives the built fx through the closes and exits of design-c in
+// tests/tla/tui_close.
 //
-// TLC writes the state graph of TuiClose.tla under design-a.cfg. Every close
-// chain in the graph is a signal (INT, TERM, HUP) in a phase the real fx can be
-// put into: idle, a turn in flight, the alternate screen open, or both. Each
-// such phase runs once per signal in tmux, with the fake gateway holding the
-// turn. The run is checked against the model's end state: the tty mode, the
-// alternate screen, the clean record when a request was in flight, and how the
-// process ended.
+// TLC writes the state graph of TuiClose.tla under design-c.cfg. The driver
+// runs fx in tmux in each case it can put the real fx into, and checks that
+// where fx ends is one of the ends the model reaches from there:
 //
-// Every reachable model state must be reached by a run or listed with the reason
-// the driver cannot reach it. A state that is neither fails the test.
+// - a close signal (INT, TERM, HUP) while the event loop runs: idle, a turn in
+//   flight, the alternate screen open, or both (CloseStart, then CloseFinish);
+// - the exit held at its first step, inside the terminal's release
+//   (`FX_TEST_SHUTDOWN_RELEASE_*`, the model's stage "c_release"), after /exit
+//   with no turn or with a turn in flight. There a close signal cuts the exit
+//   (SignalCut); a hold kept past the cut time lets the closer cut it at its
+//   deadline (Watchdog); and the hold given back lets main end the exit
+//   (MainRelease, then main's own steps);
+// - a close signal at the same hold in the teardown of a start that failed
+//   (a broken recordings folder). That teardown comes before the event loop
+//   and begins no exit, so the signal closes fx as from an idle loop: its
+//   ends are those of the idle close runs.
 //
-//   bun test ./tests/tla/drivers/tui_close/
+// No run makes the event loop itself fail, so the model's run errors
+// (KeyExit "error") are listed.
 //
+// Each run checks the tty mode, the alternate screen, the clean record of a
+// request in flight, the session's turn (committed, marked closed, or none),
+// and the exit status: 128 + the signal for a signal, 0 for main's end and a
+// deadline cut. It also checks two rules no end state shows: the time from the
+// exit's start (the trace's `event=exit_begun`, or the signal for a close) to
+// fx's end is within the budget (ExitWithinBudget), and the MCP server fx runs
+// as a child is gone once fx ended (ChildrenStopped).
+//
+// Every reachable model state must be a run's start, a run's end, a state
+// between them, or listed with the reason the driver cannot reach it. A state
+// that is none of these fails the test.
+//
+//   bun test ./tests/tla/drivers/tui_close/driver.test.ts
+//
+// FX_TLA_TUI_CLOSE_RUNS="TERM shut_turn,EXIT shut_idle" runs only those runs.
 // Needs tmux, Java with tla2tools.jar, and a built fx (FX_TLA_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -28,30 +51,64 @@ const CLOSE_RECORDED_MARK = "fx-close-recorded";
 const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
 const SIGNALS = ["INT", "TERM", "HUP"] as const;
 const SIGNUM: Record<string, number> = { INT: 2, TERM: 15, HUP: 1 };
-const PHASES = ["idle", "turn", "alt", "turnalt", "shut_idle", "shut_turn", "err_shut"] as const;
-const PHASE_PROMPT = (sig: string, phase: string) => `Close ${sig} during ${phase}.`;
+// closer.zig exit_budget_ms, and the time the wrapper and the scheduler may
+// add before the status file shows fx's end.
+const BUDGET_MS = 2000;
+const MARGIN_MS = 500;
+// A shared MCP owner stops the servers of a connection that ended once it
+// reads the end, so the server may outlive fx by a moment.
+const CHILD_GRACE_MS = 2000;
+const CLOSE_PHASES = ["idle", "turn", "alt", "turnalt"] as const;
+const EXIT_PHASES = ["shut_idle", "shut_turn"] as const;
+// The failed start's teardown, which begins no exit.
+const START_ERROR = "err_shut";
+const HOWS = ["INT", "TERM", "HUP", "DEADLINE", "EXIT"] as const;
+const PHASE_PROMPT = (how: string, phase: string) => `Close ${how} during ${phase}.`;
+const MCP_FIXTURE = join(import.meta.dirname, "..", "..", "..", "e2e", "fixtures", "mcp-modern-stdio.mjs");
 
 type Model = Record<string, any>;
 type Edge = { from: string; to: string; label: string };
-type Phase = (typeof PHASES)[number];
-type Observed = { tty: "cooked" | "raw"; screen: "normal" | "alt"; rec: "clean" | "none"; endCause: "signal" | "other"; status: number | null };
+type ClosePhase = (typeof CLOSE_PHASES)[number];
+type ExitPhase = (typeof EXIT_PHASES)[number];
+type Phase = ClosePhase | ExitPhase | typeof START_ERROR;
+type How = (typeof HOWS)[number];
+type Turn = "none" | "open" | "committed" | "marked" | "cancelled";
+type Observed = { tty: "cooked" | "raw"; screen: "normal" | "alt"; rec: "clean" | "none"; turn: Turn; status: number };
+type Graph = Awaited<ReturnType<typeof loadGraph>>;
 
-// The model states that a real run can be put into: either the steady event
-// loop (run + ready) or the shutdown window held before disableRawMode
-// (shut/errshut + release_modes), with the closer thread running and idle.
-function runPhase(s: Model): Phase | null {
-  if (s.closing || s.closeRuns !== 0 || !s.closerUp) return null;
-  if (s.phase === "run") {
-    if (s.loopBlocked || s.setup !== "ready") return null;
-    const turn = s.req === "running";
-    const alt = s.screen === "alt";
-    if (turn) return alt ? "turnalt" : "turn";
-    return alt ? "alt" : "idle";
-  }
-  if (s.stage !== "release_modes") return null;
-  if (s.phase === "shut") return s.req === "running" ? "shut_turn" : "shut_idle";
-  if (s.phase === "errshut" && s.req === "none") return "err_shut";
+// The labels of a close signal: none of them may run in a run that sends no
+// signal, nor after the one signal a run sends.
+const SIGNAL_LABELS = new Set(["SigKill", "CloseNow", "CloseStart", "CloseFinish", "SignalCut", "SignalAfterClaim", "LateSignalEnds"]);
+
+// The close-first runs start in the steady event loop, with the closer thread
+// running and idle.
+function closePhase(s: Model): ClosePhase | null {
+  if (s.phase !== "run" || s.setup !== "ready" || s.closing || s.closeRuns !== 0 || !s.closerUp || s.loopBlocked) return null;
+  const turn = s.req === "running";
+  const alt = s.screen === "alt";
+  if (turn) return alt ? "turnalt" : "turn";
+  return alt ? "alt" : "idle";
+}
+
+// The exit runs start at the hold: main inside the terminal's release, the
+// exit running, nothing cut, the request held at the gateway.
+function exitPhase(s: Model): ExitPhase | null {
+  if (s.phase !== "exit" || s.stage !== "c_release" || s.claim !== "running" || s.cstage !== "none" || s.blocked) return null;
+  if (s.screen !== "normal" || !s.closerUp) return null;
+  if (s.endCause !== "user" || s.kids !== "running") return null;
+  if (s.worker === "running" && s.req === "running") return "shut_turn";
+  if (s.worker === "none" && s.req === "none") return "shut_idle";
   return null;
+}
+
+// What a real run sees of a model end. A close before any exit does not
+// track the session turn in the model; its save marks the turn it found in
+// flight closed (tests/tla/recovery/HeadlessClose.tla CloseResumes).
+function endOf(s: Model): Observed {
+  const status =
+    s.endCause === "signal" || (s.endCause === "cut" && s.closeSig !== "none") ? 128 + SIGNUM[s.closeSig]! : 0;
+  const turn: Turn = s.exitOn ? s.turn : s.rec === "clean" ? "marked" : "none";
+  return { tty: s.tty === "cooked" ? "cooked" : "raw", screen: s.screen === "alt" ? "alt" : "normal", rec: s.rec === "clean" ? "clean" : "none", turn, status };
 }
 
 async function loadGraph(dir: string) {
@@ -85,56 +142,81 @@ async function loadGraph(dir: string) {
   return { states, next, prev, inits };
 }
 
-// One close chain of the model: a close edge from a run or shutdown-window
-// state, its closing state when the closer has two steps, and the ended state it
-// reaches; plus the graceful completion path when SIGINT is ignored during /exit.
-type Chain = { run: string; closing: string | null; ended: string; sig: string; phase: Phase | null };
-
-function shutdownCompletionEnds(graph: Awaited<ReturnType<typeof loadGraph>>, start: string): string[] {
-  const ends: string[] = [];
-  const seen = new Set<string>([start]);
-  const queue = [start];
+// The states a run can pass through and where it can end: from `starts`, the
+// first edge must pass `first`, and every later edge `later`.
+type RunPaths = { starts: Set<string>; between: Set<string>; ends: Set<string> };
+function runPaths(graph: Graph, starts: string[], first: (edge: Edge) => boolean, later: (edge: Edge) => boolean): RunPaths {
+  const between = new Set<string>();
+  const ends = new Set<string>();
+  const queue: string[] = [];
+  const visit = (id: string) => {
+    if (graph.states.get(id)!.phase === "ended") ends.add(id);
+    else if (!between.has(id)) {
+      between.add(id);
+      queue.push(id);
+    }
+  };
+  for (const start of starts) for (const edge of graph.next.get(start) ?? []) if (first(edge)) visit(edge.to);
   while (queue.length > 0) {
     const id = queue.shift()!;
-    const s = graph.states.get(id)!;
-    if (s.phase === "ended" && s.endCause === "user") {
-      ends.push(id);
-      continue;
-    }
-    for (const edge of graph.next.get(id) ?? []) {
-      if (!["DisableRaw", "Persist", "UninstallAfterPersist", "Finish"].includes(edge.label)) continue;
-      if (!seen.has(edge.to)) {
-        seen.add(edge.to);
-        queue.push(edge.to);
-      }
-    }
+    for (const edge of graph.next.get(id) ?? []) if (later(edge)) visit(edge.to);
   }
-  return ends;
+  return { starts: new Set(starts), between, ends };
 }
 
-function closeChains(graph: Awaited<ReturnType<typeof loadGraph>>): Chain[] {
-  const chains: Chain[] = [];
+// Each run's start states and paths, keyed "<how> <phase>".
+function modelRuns(graph: Graph): Map<string, RunPaths> {
   const state = (id: string) => graph.states.get(id)!;
-  for (const [from, edges] of graph.next) {
-    const phase = runPhase(state(from));
-    for (const edge of edges) {
-      if (edge.label === "CloseNow") {
-        chains.push({ run: from, closing: null, ended: edge.to, sig: state(edge.to).closeSig, phase });
-      }
-      if (edge.label === "CloseStart") {
-        for (const finish of graph.next.get(edge.to) ?? []) {
-          if (finish.label !== "CloseFinish") continue;
-          chains.push({ run: from, closing: edge.to, ended: finish.to, sig: state(edge.to).closeSig, phase });
-        }
-      }
-    }
-    if ((phase === "shut_idle" || phase === "shut_turn") && state(from).intDisp === "ign") {
-      for (const ended of shutdownCompletionEnds(graph, from)) {
-        chains.push({ run: from, closing: null, ended, sig: "INT", phase });
-      }
+  const runs = new Map<string, RunPaths>();
+  const startsOf = new Map<string, string[]>();
+  for (const id of graph.states.keys()) {
+    const phase = closePhase(state(id)) ?? exitPhase(state(id));
+    if (!phase) continue;
+    if (!startsOf.has(phase)) startsOf.set(phase, []);
+    startsOf.get(phase)!.push(id);
+  }
+  // The MCP server never ends on its own, and the held request keeps the
+  // turn's worker running while main is held.
+  const held = (edge: Edge) => ["Tick", "Watchdog", "CutSave", "CutEnd"].includes(edge.label);
+  for (const phase of CLOSE_PHASES) {
+    const starts = startsOf.get(phase) ?? [];
+    for (const sig of SIGNALS) {
+      runs.set(
+        `${sig} ${phase}`,
+        runPaths(graph, starts, (edge) => edge.label === "CloseStart" && state(edge.to).closeSig === sig, (edge) => edge.label === "CloseFinish"),
+      );
     }
   }
-  return chains;
+  for (const phase of EXIT_PHASES) {
+    const starts = startsOf.get(phase) ?? [];
+    for (const sig of SIGNALS) {
+      runs.set(`${sig} ${phase}`, runPaths(graph, starts, (edge) => edge.label === "SignalCut" && state(edge.to).closeSig === sig, held));
+    }
+    runs.set(`DEADLINE ${phase}`, runPaths(graph, starts, held, held));
+    runs.set(
+      `EXIT ${phase}`,
+      runPaths(graph, starts, (edge) => edge.label === "MainRelease", (edge) => !SIGNAL_LABELS.has(edge.label) && edge.label !== "KidEnd"),
+    );
+  }
+  for (const sig of SIGNALS) runs.set(`${sig} ${START_ERROR}`, runs.get(`${sig} idle`)!);
+  return runs;
+}
+
+// Why the driver runs no case that starts in, passes, or ends in this state,
+// judged from the state alone; null when the state itself gives no reason.
+function ownReason(s: Model): string | null {
+  if (s.phase === "setup" || s.setup !== "ready") return "startup before the first frame: the handlers and raw mode are not both in place, and no signal can be timed there";
+  if (!s.closerUp) return "the closer thread did not start; design c needs it, and only a failed thread creation leaves it out";
+  if (s.loopBlocked) return "the event loop is blocked; the flag is not visible from outside, and design c's exit never waits on the loop";
+  if (s.kids === "ended") return "the MCP server ended on its own; the runs' server never does";
+  if (s.exitOn && s.endCause === "error") return "a run error in the event loop; no run makes the loop fail without a test-only hook, and a failed start begins no exit";
+  if (s.exitOn && s.endCause === "user" && s.kids === "none") return "an exit with no child running; the driver's runs keep an MCP server running";
+  if (s.phase === "exit" && s.stage === "c_release" && s.screen === "alt") return "an exit from the full-transcript screen; the driver types /exit at the composer";
+  if (s.exitOn && s.stage === "c_release" && s.worker === "ended") return "the turn's worker ended while main was held; the gateway holds the request, so it cannot end before main stops it";
+  if (s.exitOn && s.closeSig !== "none" && s.stage !== "c_release") return `a close signal after main passed the hold, at its step "${s.stage}", where no test hold pauses it`;
+  if (s.exitOn && s.claim === "claimed" && s.endCause === "signal") return "a close signal after exit_claimed; no test hold pauses main between its claim and its end";
+  if (s.closing) return "the closer has taken its first step and has not finished; the end is the only state the driver sees";
+  return null;
 }
 
 function enabledTtyFlags(sttyOutput: string): string[] {
@@ -178,6 +260,37 @@ function waitForFile(path: string): Promise<void> {
   });
 }
 
+// Whether a process still runs. A zombie has ended: its parent has not read
+// its status yet, which a parent that adopts orphans may never do.
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (existsSync("/proc")) {
+    try {
+      return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+    } catch {
+      return false;
+    }
+  }
+  try {
+    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
+  } catch {
+    return false;
+  }
+}
+
+async function gone(pid: number, ms: number): Promise<boolean> {
+  const until = Date.now() + ms;
+  while (alive(pid)) {
+    if (Date.now() > until) return false;
+    await Bun.sleep(20);
+  }
+  return true;
+}
+
 // The last clean-close flag saved in any session of `home`. A record that a
 // later record cleared counts as not clean.
 function lastRecordClean(home: string, saved: any): boolean {
@@ -194,16 +307,50 @@ function lastRecordClean(home: string, saved: any): boolean {
   return last;
 }
 
+// The newest turn in the sessions of `home`, as the next launch reads it:
+// "committed" once its end is written (`turn_committed`, or
+// `turn_interrupted` for any reason, the cancel of an exit included),
+// "marked" for the close's mark with no end, "cancelled" for a cancel's mark
+// with no end, else "open", or "none".
+function lastTurn(home: string, saved: any): Turn {
+  let turn: Turn = "none";
+  if (!existsSync(saved.storeRoot(home))) return turn;
+  for (const id of saved.savedSessionIds(home)) {
+    const text = readFileSync(join(saved.sessionDir(home, id), "log.jsonl"), "utf8");
+    for (const entry of saved.parseEndedJsonlLines(text)) {
+      if (entry.kind === "turn_started") turn = "open";
+      else if (entry.kind === "item" && entry.type === "turn_closing" && turn === "open") turn = "marked";
+      else if (entry.kind === "turn_cancelling") turn = "cancelled";
+      else if (entry.kind === "turn_committed" || entry.kind === "turn_interrupted") turn = "committed";
+    }
+  }
+  return turn;
+}
+
+// The time of the trace's `event=exit_begun` line, or null.
+function exitBegun(trace: string): number | null {
+  if (!existsSync(trace)) return null;
+  const match = /^(\d+) \[app\] event=exit_begun/m.exec(readFileSync(trace, "utf8"));
+  return match ? Number(match[1]) : null;
+}
+
+type Real = Observed & { elapsedMs: number | null; child: "none" | "stopped" | "left"; ttyText: string };
+
 // One real run: fx under a wrapper that records the tty mode and the exit status
 // once fx has ended. The pane stays open so the screen can be read afterwards.
-async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Promise<Observed & { ttyText: string }> {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-close-${sig.toLowerCase()}-${phase}-`)));
+async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promise<Real> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-close-${how.toLowerCase()}-${phase}-`)));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace);
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
-  const prompt = PHASE_PROMPT(sig, phase);
+  const mcpPid = join(root, "mcp.pid");
+  writeFileSync(
+    join(home, ".fx", "mcp.json"),
+    JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, MCP_FIXTURE], enabled: true, environment: { FX_MCP_PID_PATH: mcpPid } } } }),
+  );
+  const prompt = PHASE_PROMPT(how, phase);
   let heldNow = () => {};
   const held = new Promise<void>((resolve) => (heldNow = resolve));
   const gateway = helpers.startDynamicFakeGateway(async (body: string) => {
@@ -218,9 +365,11 @@ async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Pro
   const statusPath = join(root, "status.txt");
   const heldPath = join(root, "shutdown.held");
   const releasePath = join(root, "shutdown.release");
+  const trace = join(root, "trace.log");
   const wrapper = join(root, "wrapper.sh");
-  const isShutPhase = phase === "shut_idle" || phase === "shut_turn" || phase === "err_shut";
-  if (phase === "err_shut") {
+  const isExit = (EXIT_PHASES as readonly string[]).includes(phase);
+  const atHold = isExit || phase === START_ERROR;
+  if (phase === START_ERROR) {
     writeFileSync(join(home, ".fx", "recordings"), "not-a-directory");
   }
   writeFileSync(stderrPath, "");
@@ -250,14 +399,14 @@ async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Pro
       FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
       FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
       NO_COLOR: "1",
-      ...(isShutPhase
-        ? {
-            FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath,
-            FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath,
-          }
-        : {}),
-      ...(phase === "err_shut" ? { FX_DEBUG_RECORD: "1" } : {}),
+      FX_TRACE_LOG: trace,
+      // A ThreadSanitizer build sleeps atexit_sleep_ms (1000 by default) in
+      // its _exit, which is not fx's exit; other builds ignore the name.
+      TSAN_OPTIONS: `${process.env.TSAN_OPTIONS ?? ""} atexit_sleep_ms=0`.trim(),
+      ...(atHold ? { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath } : {}),
+      ...(phase === START_ERROR ? { FX_DEBUG_RECORD: "1" } : {}),
     },
     stderrPath,
     width: 100,
@@ -265,8 +414,9 @@ async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Pro
     remainOnExit: true,
   });
   try {
-    if (phase !== "err_shut") {
+    if (phase !== START_ERROR) {
       await session.waitForComposer(TIMEOUT);
+      await waitForFile(mcpPid);
     }
     if (phase === "turn" || phase === "turnalt" || phase === "shut_turn") {
       await session.sendText(prompt);
@@ -279,151 +429,125 @@ async function realRun(helpers: any, saved: any, sig: string, phase: Phase): Pro
     if (phase === "shut_idle" || phase === "shut_turn") {
       await session.sendText("/exit");
     }
-    if (isShutPhase) {
+    if (atHold) {
       await waitForFile(heldPath);
     }
     const wrapperPid = session.processPid();
     const children = execFileSync("pgrep", ["-P", String(wrapperPid)], { encoding: "utf8" }).trim().split("\n");
     if (children.length !== 1) throw new Error(`expected one child of wrapper ${wrapperPid}, saw ${children.length}`);
-    process.kill(Number(children[0]), `SIG${sig}` as NodeJS.Signals);
-    if ((phase === "shut_idle" || phase === "shut_turn") && sig === "INT") {
-      writeFileSync(releasePath, "go");
-    }
+    const sentAt = Date.now();
+    if ((SIGNALS as readonly string[]).includes(how)) process.kill(Number(children[0]), `SIG${how}` as NodeJS.Signals);
+    if (how === "EXIT") writeFileSync(releasePath, "go");
     await Promise.race([
       waitForFile(statusPath),
       session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT).then(() => waitForFile(statusPath)),
     ]);
+    const endedAt = statSync(statusPath).mtimeMs;
+    const begun = isExit ? exitBegun(trace) : sentAt;
+    let child: Real["child"] = "none";
+    if (existsSync(mcpPid)) child = (await gone(Number(readFileSync(mcpPid, "utf8").trim()), CHILD_GRACE_MS)) ? "stopped" : "left";
     const ttyText = readFileSync(ttyAfter, "utf8");
-    const tty = enabledTtyFlags(ttyText).length === 3 ? "cooked" : "raw";
-    const screen = alternateScreenOn(session) ? "alt" : "normal";
-    const rec = lastRecordClean(home, saved) ? "clean" : "none";
-    const status = Number(readFileSync(statusPath, "utf8").trim());
-    return { tty, screen, rec, endCause: status === 128 + SIGNUM[sig]! ? "signal" : "other", status, ttyText };
+    return {
+      tty: enabledTtyFlags(ttyText).length === 3 ? "cooked" : "raw",
+      screen: alternateScreenOn(session) ? "alt" : "normal",
+      rec: lastRecordClean(home, saved) ? "clean" : "none",
+      turn: lastTurn(home, saved),
+      status: Number(readFileSync(statusPath, "utf8").trim()),
+      elapsedMs: begun === null ? null : Math.round(endedAt - begun),
+      child,
+      ttyText,
+    };
   } finally {
     await session.kill();
     gateway.stop();
-    rmSync(root, { recursive: true, force: true });
+    if (process.env.FX_TLA_KEEP) console.log(`kept ${root}`);
+    else rmSync(root, { recursive: true, force: true });
   }
 }
 
-test.skipIf(!isTmux())("every reachable close of design-a is run or listed, and each run matches the model", async () => {
+test.skipIf(!isTmux())("every reachable close and exit of design-c is run or listed, and each run ends as the model allows", async () => {
   const helpers = await targetHelpers();
   const saved = await targetModule("saved-sessions.ts");
   const dir = join(artifacts, "tlc");
-  const run = await runTlc(dir, "TuiClose", "design-a.cfg", ["TuiClose.tla", "design-a.cfg"], join(TLA_ROOT, "tui_close"), ["-dump", "dot,actionlabels", "graph"]);
+  const run = await runTlc(dir, "TuiClose", "design-c.cfg", ["TuiClose.tla", "design-c.cfg"], join(TLA_ROOT, "tui_close"), ["-dump", "dot,actionlabels", "graph"]);
   expect(run.exitCode).toBe(0);
   expect(run.violated).toBeNull();
   const graph = await loadGraph(dir);
   const state = (id: string) => graph.states.get(id)!;
-  const chains = closeChains(graph);
+  const runs = modelRuns(graph);
 
-  // Each reachable model state gets one verdict: "run" with its key, or the
-  // reason the driver cannot reach it.
-  type Verdict = { kind: "run"; key: string } | { kind: "listed"; reason: string };
-  const reasonOfRun = (s: Model): string | null => {
-    if (!s.closerUp) return "the closer thread did not start, so the in-handler fallback runs; that needs thread creation to fail, which a signal cannot cause";
-    if (s.loopBlocked) return "the event loop is blocked; design a never waits on the loop, and the flag is not visible from outside";
-    if (s.exitWanted) return "a design-b graceful exit request; design a never sets it";
-    return null;
-  };
+  // Each reachable state gets one verdict: a run's start, a run's end, a state
+  // a run passes, or the reason the driver cannot reach it.
+  type Verdict = { kind: "start" | "end" | "between"; key: string } | { kind: "listed"; reason: string };
   const verdicts = new Map<string, Verdict>();
-  const endedChains = new Map<string, Chain[]>();
-  for (const chain of chains) {
-    if (!endedChains.has(chain.ended)) endedChains.set(chain.ended, []);
-    endedChains.get(chain.ended)!.push(chain);
+  for (const [key, paths] of runs) {
+    for (const id of paths.starts) verdicts.set(id, { kind: "start", key });
   }
-  const shutStageReason = (s: Model): string => {
-    if (!s.closerUp) return "the closer thread did not start, so the in-handler fallback runs; that needs thread creation to fail, which a signal cannot cause";
-    if (s.stage === "release") return "leaveAlternateScreens runs before the FX_TEST_SHUTDOWN_RELEASE_* hold; no external signal can pause inside it";
-    if (s.stage === "persist") return "persistence finalization after disableRawMode runs too fast to time a signal without a separate hold";
-    if (s.stage === "release_uninst" || s.stage === "done") return "the tail of shutdown after persistence has no hold hook";
-    return "unclassified shutdown state";
-  };
-  const classify = (id: string): Verdict => {
-    const s = state(id);
-    if (s.phase === "ended") {
-      const runs = (endedChains.get(id) ?? []).filter((chain) => chain.phase && SIGNALS.includes(chain.sig as any));
-      if (runs.length > 0) return { kind: "run", key: `${runs[0]!.sig} ${runs[0]!.phase}` };
-      if (s.endCause === "error") return { kind: "listed", reason: "error shutdown completed without a signal; this driver sends a signal at the hold" };
-      const from = endedChains.get(id)?.[0]?.run;
-      if (from) {
-        const source = classify(from);
-        if (source.kind === "listed") return source;
-      }
-      if (s.endCause === "user") return { kind: "listed", reason: "normal /exit without closerUp or from an unheld stage" };
-      return { kind: "listed", reason: "a signal after handlers were removed at the end of shutdown: tty is already cooked and request settled" };
-    }
-    if (s.closing) return { kind: "listed", reason: "the closer has taken its first step and has not finished; the end is the only state the driver sees" };
-    if (s.phase === "setup") return { kind: "listed", reason: "startup before the first frame: the handlers and raw mode are not both in place, and no signal can be timed there" };
-    if (s.phase === "shut" || s.phase === "errshut") {
-      const shutKey = runPhase(s);
-      if (shutKey) return { kind: "run", key: shutKey };
-      return { kind: "listed", reason: shutStageReason(s) };
-    }
-    const key = runPhase(s);
-    if (key) return { kind: "run", key: `${key}` };
-    const reason = reasonOfRun(s);
-    if (reason) return { kind: "listed", reason };
-    return { kind: "listed", reason: "unclassified run state" };
-  };
-  for (const id of graph.states.keys()) verdicts.set(id, classify(id));
-  const unclassified = [...verdicts].filter(([, verdict]) => verdict.kind === "listed" && (verdict.reason === "unclassified run state" || verdict.reason === "unclassified shutdown state"));
-  expect(unclassified.map(([id]) => id)).toEqual([]);
-
-  // Each key a run covers must have model ends, and all model ends for one key
-  // must expect the same end state.
-  const expected = new Map<string, Observed & { states: string[] }>();
-  for (const chain of chains) {
-    if (!chain.phase || !SIGNALS.includes(chain.sig as any)) continue;
-    const s = state(chain.ended);
-    const key = `${chain.sig} ${chain.phase}`;
-    const observed: Observed = {
-      tty: s.tty === "cooked" ? "cooked" : "raw",
-      screen: s.screen === "alt" ? "alt" : "normal",
-      rec: s.rec === "clean" ? "clean" : "none",
-      endCause: s.endCause === "signal" ? "signal" : "other",
-      status: null,
-    };
-    const prior = expected.get(key);
-    if (!prior) expected.set(key, { ...observed, states: [chain.ended] });
-    else {
-      const same = prior.tty === observed.tty && prior.screen === observed.screen && prior.rec === observed.rec && prior.endCause === observed.endCause;
-      if (!same) throw new Error(`the model's ends for ${key} disagree: ${JSON.stringify(prior)} vs ${JSON.stringify(observed)}`);
-      prior.states.push(chain.ended);
+  for (const [key, paths] of runs) {
+    for (const id of paths.ends) if (!verdicts.has(id)) verdicts.set(id, { kind: "end", key });
+  }
+  for (const [key, paths] of runs) {
+    for (const id of paths.between) if (!verdicts.has(id)) verdicts.set(id, { kind: "between", key });
+  }
+  for (const id of graph.states.keys()) {
+    if (verdicts.has(id)) continue;
+    const reason = ownReason(state(id));
+    if (reason) verdicts.set(id, { kind: "listed", reason });
+  }
+  // A state with no reason of its own follows a listed state: it takes that
+  // state's reason.
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const id of graph.states.keys()) {
+      if (verdicts.has(id)) continue;
+      const from = (graph.prev.get(id) ?? []).map((edge) => verdicts.get(edge.from)).find((verdict) => verdict?.kind === "listed");
+      if (!from) continue;
+      verdicts.set(id, { kind: "listed", reason: (from as { reason: string }).reason });
+      changed = true;
     }
   }
+  const unclassified = [...graph.states.keys()].filter((id) => !verdicts.has(id));
+  expect(unclassified.slice(0, 5).map((id) => ({ id, vars: state(id) }))).toEqual([]);
 
+  const only = process.env.FX_TLA_TUI_CLOSE_RUNS?.split(",").map((key) => key.trim());
   const failures: string[] = [];
-  const runs: Record<string, unknown> = {};
-  for (const sig of SIGNALS) {
-    for (const phase of PHASES) {
-      const key = `${sig} ${phase}`;
-      const model = expected.get(key);
-      if (!model) {
-        failures.push(`${key}: the driver runs it, but the model has no close for it`);
-        continue;
-      }
-      const real = await realRun(helpers, saved, sig, phase);
-      const wantStatus = model.endCause === "signal" ? 128 + SIGNUM[sig]! : 0;
-      const want = { tty: model.tty, screen: model.screen, rec: model.rec, endCause: model.endCause, status: wantStatus };
-      const got = { tty: real.tty, screen: real.screen, rec: real.rec, endCause: real.endCause, status: real.status };
-      runs[key] = { model: want, real: got, modelStates: model.states, tty: real.ttyText };
-      if (JSON.stringify(want) !== JSON.stringify(got)) failures.push(`${key}: model ${JSON.stringify(want)}, fx ${JSON.stringify(got)}`);
+  const results: Record<string, unknown> = {};
+  for (const [key, paths] of runs) {
+    if (only && !only.includes(key)) continue;
+    const allowed = new Map<string, Observed>();
+    for (const id of paths.ends) allowed.set(JSON.stringify(endOf(state(id))), endOf(state(id)));
+    if (paths.starts.size === 0 || allowed.size === 0) {
+      failures.push(`${key}: the driver runs it, but the model has no ${paths.starts.size === 0 ? "start" : "end"} for it`);
+      continue;
     }
+    const [how, phase] = key.split(" ") as [How, Phase];
+    const real = await realRun(helpers, saved, how, phase);
+    const got: Observed = { tty: real.tty, screen: real.screen, rec: real.rec, turn: real.turn, status: real.status };
+    results[key] = { real: got, elapsedMs: real.elapsedMs, child: real.child, allowed: [...allowed.values()], tty: real.ttyText };
+    console.log(`${key}: ${JSON.stringify(got)} in ${real.elapsedMs} ms, child ${real.child}`);
+    if (!allowed.has(JSON.stringify(got))) failures.push(`${key}: fx ${JSON.stringify(got)}, model allows ${JSON.stringify([...allowed.values()])}`);
+    // ExitWithinBudget: from the exit's start, or the signal of a close, which
+    // sets its own deadline, fx ends by the deadline.
+    if (real.elapsedMs === null) failures.push(`${key}: the trace has no exit_begun line`);
+    else if (real.elapsedMs > BUDGET_MS + MARGIN_MS) failures.push(`${key}: fx ended ${real.elapsedMs} ms after the exit began (ExitWithinBudget, ${BUDGET_MS} ms)`);
+    // ChildrenStopped.
+    // A failed start starts no server.
+    const wantChild = phase === START_ERROR ? "none" : "stopped";
+    if (real.child !== wantChild) failures.push(`${key}: the MCP server is ${real.child}, want ${wantChild} (ChildrenStopped)`);
   }
 
   const listed = [...verdicts].filter(([, verdict]) => verdict.kind === "listed").map(([id, verdict]) => ({ id, reason: (verdict as any).reason, vars: state(id) }));
-  const covered = [...verdicts].filter(([, verdict]) => verdict.kind === "run").length;
+  const count = (kind: string) => [...verdicts.values()].filter((verdict) => verdict.kind === kind).length;
   const byReason = new Map<string, number>();
   for (const item of listed) byReason.set(item.reason, (byReason.get(item.reason) ?? 0) + 1);
-  const report = { states: graph.states.size, initial: graph.inits.length, covered, listed: listed.length, byReason: Object.fromEntries(byReason), runs, failures };
+  const report = { states: graph.states.size, starts: count("start"), ends: count("end"), between: count("between"), listed: listed.length, byReason: Object.fromEntries(byReason), runs: results, failures };
   writeJson(join(artifacts, "report.json"), report);
   writeFileSync(
     join(artifacts, "unreached.md"),
     [`# States the driver does not reach (${listed.length} of ${graph.states.size})`, "", ...listed.map((item) => `- ${item.id}: ${item.reason}. ${JSON.stringify(item.vars)}`), ""].join("\n"),
   );
-  console.log(`model: ${graph.states.size} states, ${covered} reached by runs, ${listed.length} listed; report in ${artifacts}`);
-  for (const [reason, count] of byReason) console.log(`  ${count} listed: ${reason}`);
+  console.log(`model: ${graph.states.size} states: ${report.starts} run starts, ${report.ends} run ends, ${report.between} between them, ${listed.length} listed; report in ${artifacts}`);
+  for (const [reason, n] of byReason) console.log(`  ${n} listed: ${reason}`);
   expect(failures).toEqual([]);
 }, 20 * 60_000);
 

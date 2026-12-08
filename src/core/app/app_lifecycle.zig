@@ -9,6 +9,7 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
+const close_latch = @import("../shared/close_latch.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
@@ -55,6 +56,20 @@ const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 var old_sigterm_action: ?std.posix.Sigaction = null;
 var old_sighup_action: ?std.posix.Sigaction = null;
 
+/// The restore the close handlers chose, for the closer's cut of an exit that
+/// had not given the terminal back yet. Written with the handlers.
+var cut_restore: []const u8 = abnormal_exit_restore;
+
+/// Set once the exit gave the terminal back, so neither a cut nor a close
+/// signal during the exit restores it a second time.
+var terminal_given_back: std.atomic.Value(bool) = .init(false);
+
+/// The resume line the exit's cut writes, kept when the exit begins, and the
+/// prompts the exit dropped before they started.
+var cut_resume_line: [512]u8 = undefined;
+var cut_resume_line_len: std.atomic.Value(usize) = .init(0);
+var cut_unsent_prompts: std.atomic.Value(usize) = .init(0);
+
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
 var found_termios: ?std.posix.termios = null;
@@ -80,13 +95,17 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     // signal never reached it (`tests/tla/process_group/ProcessGroup.tla`
     // `NoGroupAfterEnd`). The closer has already stopped them in its pass.
     process_group.killLive();
-    restoreFoundTty(std.posix.STDIN_FILENO);
-    // Signal context cannot recover from a failed async-signal-safe write.
-    _ = std.c.write(
-        std.posix.STDOUT_FILENO,
-        restore.ptr,
-        restore.len,
-    );
+    // The exit already gave the terminal back, as a third Ctrl+C during the
+    // exit finds it: the restore again would move the shell's cursor.
+    if (!terminal_given_back.load(.acquire)) {
+        restoreFoundTty(std.posix.STDIN_FILENO);
+        // Signal context cannot recover from a failed async-signal-safe write.
+        _ = std.c.write(
+            std.posix.STDOUT_FILENO,
+            restore.ptr,
+            restore.len,
+        );
+    }
 
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -121,6 +140,8 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
 /// Returns only when no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
+        // The exit that follows keeps this deadline (`closer.beginExit`).
+        _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() + closer.exit_budget_ms);
         // The terminal's hang-up never reached a sign-in helper, git, or a
         // hook in a group of its own, nor a terminal's job-control command,
         // and releasing the terminal next puts SIGHUP's default back. So the
@@ -128,7 +149,7 @@ pub fn closeOnHangup(turn_running: bool) void {
         // one stops by how it stops, terminals included
         // (`tests/tla/process_group/ProcessGroup.tla` HangupStop,
         // `tests/tla/recovery/HeadlessClose.tla` StopsByKind).
-        _ = process_group.stopEvery(process_group.stop_every_wait_ms);
+        _ = process_group.stopEvery(@intCast(close_latch.waitWithin(process_group.stop_every_wait_ms)));
         return;
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
@@ -174,6 +195,12 @@ fn installAbnormalExitHandlersWithProgress(
         progressAbnormalExitHandler
     else
         abnormalExitHandler;
+    cut_restore = if (tmux != null)
+        tmux_abnormal_exit_restore
+    else if (progress_enabled)
+        progress_abnormal_exit_restore
+    else
+        abnormal_exit_restore;
     const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
@@ -192,10 +219,59 @@ fn installAbnormalExitHandlersWithProgress(
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
 }
 
-/// SIGINT keeps its close handler. The shutdown guard holds SIGINT ignored
-/// while the normal shutdown runs and restores this handler when it ends, so
-/// restoring SIGINT's old action here would cut that shutdown
-/// (`tests/tla/tui_close/TuiClose.tla` `ShutdownNotCut`).
+/// Begins the app's own exit (`closer.beginExit`): from here one deadline
+/// bounds it, and past it, or on a close signal such as a third Ctrl+C, the
+/// closer cuts it, saves and stops, and ends fx. Keeps `resume_line`, which
+/// the cut writes as the exit would have.
+pub fn beginExit(resume_line: ?[]const u8) void {
+    if (resume_line) |line| {
+        const len = @min(line.len, cut_resume_line.len);
+        @memcpy(cut_resume_line[0..len], line[0..len]);
+        cut_resume_line_len.store(len, .release);
+    }
+    closer.beginExit(exitCutFinish);
+}
+
+/// The exit gave the terminal back.
+pub fn noteTerminalGivenBack() void {
+    terminal_given_back.store(true, .release);
+}
+
+/// How many prompts the exit dropped before they started, for the cut's
+/// notice.
+pub fn noteExitUnsentPrompts(count: usize) void {
+    cut_unsent_prompts.store(count, .release);
+}
+
+/// The line that says how many prompts the exit dropped before they started,
+/// or null for none (R3.8).
+pub fn unsentPromptsLine(buffer: []u8, count: usize) ?[]const u8 {
+    if (count == 0) return null;
+    if (count == 1) return "1 prompt had not started, so it was not sent.\n";
+    return std.mem.print(buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch null;
+}
+
+/// Ends the closer's cut of the exit, on the closer thread after its save:
+/// gives the terminal back when the exit had not, then says what the exit
+/// would have said. The closer then ends fx with status 0.
+fn exitCutFinish() void {
+    if (!terminal_given_back.load(.acquire)) {
+        restoreFoundTty(std.posix.STDIN_FILENO);
+        // Nothing is left to tell when this write fails.
+        _ = std.c.write(std.posix.STDOUT_FILENO, cut_restore.ptr, cut_restore.len);
+    }
+    var buffer: [96]u8 = undefined;
+    if (unsentPromptsLine(&buffer, cut_unsent_prompts.load(.acquire))) |line| {
+        _ = std.c.write(std.posix.STDOUT_FILENO, line.ptr, line.len);
+    }
+    const len = cut_resume_line_len.load(.acquire);
+    if (len > 0) _ = std.c.write(std.posix.STDOUT_FILENO, &cut_resume_line, len);
+    debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
+}
+
+/// Gives SIGTERM and SIGHUP back once the exit took its end. SIGINT keeps its
+/// close handler: a Ctrl+C from here ends fx at once by the signal
+/// (`closer.handler`, `tests/tla/tui_close/TuiClose.tla` KeyExit).
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
     if (old_sigterm_action == null and old_sighup_action == null) return;
@@ -531,6 +607,8 @@ pub const ShutdownStageTrace = struct {
 
     started_ms: i64,
     last_ms: i64,
+    /// The step that began last and has not ended, or null.
+    open_step: ?[]const u8 = null,
     stages: [max_recorded_stages]Stage = undefined,
     stages_len: usize = 0,
 
@@ -539,28 +617,39 @@ pub const ShutdownStageTrace = struct {
         return .{ .started_ms = now_ms, .last_ms = now_ms };
     }
 
-    /// Logs that a step that can wait starts, so a stuck exit names its step
-    /// while it waits, not only after it ends.
-    pub fn begin(self: *const ShutdownStageTrace, step: []const u8) void {
+    /// Logs that a step starts, before it can wait, so a stuck exit names its
+    /// step while it waits, and ends the step before it: its line and its
+    /// stage in the report say how long it took. A step has no mark of its
+    /// own at its end.
+    pub fn begin(self: *ShutdownStageTrace, step: []const u8) void {
+        self.endOpenStep();
         debug_trace.logf(
             "shutdown",
             "stage_begin name={s} total_ms={d}",
             .{ step, io_mod.milliTimestamp() - self.started_ms },
         );
+        self.open_step = step;
     }
 
-    pub fn mark(self: *ShutdownStageTrace, stage: []const u8) void {
+    /// Ends the last step: the exit's own steps are over.
+    pub fn finish(self: *ShutdownStageTrace) void {
+        self.endOpenStep();
+    }
+
+    fn endOpenStep(self: *ShutdownStageTrace) void {
+        const step = self.open_step orelse return;
+        self.open_step = null;
         const now_ms = io_mod.milliTimestamp();
         const step_ms = now_ms - self.last_ms;
         const total_ms = now_ms - self.started_ms;
         debug_trace.logf(
             "shutdown",
             "stage name={s} step_ms={d} total_ms={d}",
-            .{ stage, step_ms, total_ms },
+            .{ step, step_ms, total_ms },
         );
         self.last_ms = now_ms;
         if (self.stages_len < max_recorded_stages) {
-            self.stages[self.stages_len] = .{ .name = stage, .step_ms = step_ms, .total_ms = total_ms };
+            self.stages[self.stages_len] = .{ .name = step, .step_ms = step_ms, .total_ms = total_ms };
             self.stages_len += 1;
         }
     }
@@ -575,15 +664,27 @@ pub const ShutdownStageTrace = struct {
 };
 
 /// Persists the shutdown breakdown for the next session's /trace report.
-/// Best-effort: a diagnostics write failure must never fail exit. The write's
-/// own stage is marked after the report is saved, so the report never holds it.
+/// Best-effort: a diagnostics write failure must never fail exit. It ends the
+/// last step first, and its own write is traced after the report is saved, so
+/// the report never holds it. A diagnostic, so it is replaced whole but never
+/// synced to disk: a crash right after an exit may lose it.
 pub fn writeLastShutdownReport(alloc: Allocator, trace: *ShutdownStageTrace) void {
-    trace.begin("shutdown_report_write");
+    trace.finish();
+    debug_trace.logf("shutdown", "stage_begin name=shutdown_report_write total_ms={d}", .{io_mod.milliTimestamp() - trace.started_ms});
+    const write_started_ms = io_mod.milliTimestamp();
     writeLastShutdownReportInner(alloc, trace) catch |err| {
         debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
     };
-    trace.mark("shutdown_report_written");
+    const now_ms = io_mod.milliTimestamp();
+    debug_trace.logf("shutdown", "stage name=shutdown_report_write step_ms={d} total_ms={d}", .{ now_ms - write_started_ms, now_ms - trace.started_ms });
 }
+
+fn skipSyncFile(_: ?*anyopaque, _: std.Io.File) anyerror!void {}
+
+fn skipSyncDir(_: ?*anyopaque, _: std.Io.Dir) anyerror!void {}
+
+/// The report's replace: whole, private, and never synced.
+const report_write_ops: io_mod.DurableOps = .{ .sync_file = skipSyncFile, .sync_dir = skipSyncDir };
 
 fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTrace) !void {
     const home = io_mod.homeDir() orelse return;
@@ -612,11 +713,12 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     defer fx_dir.close();
     var diagnostics = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.diagnostics_dir_name);
     defer diagnostics.close();
-    try io_mod.durableReplaceVerified(
+    try io_mod.durableReplaceVerifiedWithOps(
         alloc,
         &diagnostics,
         profile_paths.last_shutdown_report_file_name,
         out.writer.buffered(),
+        report_write_ops,
     );
 }
 
@@ -662,14 +764,17 @@ test "last shutdown report read refuses a FIFO at once and reads a regular file"
     }
 }
 
-test "shutdown stage trace advances monotonically and records stages" {
+test "shutdown stage trace advances monotonically and records each step when the next begins" {
     var trace = ShutdownStageTrace.init();
-    trace.mark("first");
+    trace.begin("first");
+    trace.begin("second");
     try std.testing.expect(trace.last_ms >= trace.started_ms);
-    trace.mark("second");
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+    trace.finish();
     try std.testing.expect(trace.last_ms >= trace.started_ms);
     try std.testing.expectEqual(@as(usize, 2), trace.recordedStages().len);
     try std.testing.expectEqualStrings("first", trace.recordedStages()[0].name);
+    try std.testing.expectEqualStrings("second", trace.recordedStages()[1].name);
 }
 
 test "shutdown stage trace names a step when it begins and records only finished stages" {
@@ -695,8 +800,9 @@ test "shutdown stage trace names a step when it begins and records only finished
     }
     try std.testing.expectEqual(@as(usize, 0), trace.recordedStages().len);
 
-    trace.mark("worker_thread_joined");
+    trace.finish();
     try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
+    try std.testing.expectEqualStrings("worker_join", trace.recordedStages()[0].name);
 }
 
 test "the last shutdown report write is traced when it starts and ends, and saves only the finished stages" {
@@ -717,7 +823,7 @@ test "the last shutdown report write is traced when it starts and ends, and save
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
 
     var trace = ShutdownStageTrace.init();
-    trace.mark("complete");
+    trace.begin("session_close");
     writeLastShutdownReport(alloc, &trace);
 
     const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
@@ -727,7 +833,7 @@ test "the last shutdown report write is traced when it starts and ends, and save
     defer alloc.free(trace_text);
     const write_begin = std.mem.find(u8, trace_text, "[shutdown] stage_begin name=shutdown_report_write ") orelse
         return error.TestExpectedReportWriteBegin;
-    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_written ") orelse
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_write ") orelse
         return error.TestExpectedReportWritten;
     try std.testing.expect(write_begin < written);
 
@@ -740,7 +846,7 @@ test "the last shutdown report write is traced when it starts and ends, and save
     defer alloc.free(report);
     try std.testing.expect(std.mem.startsWith(u8, report, "{\"version\":1,\"recorded_at_ms\":"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report, "\"name\":"));
-    try std.testing.expect(std.mem.find(u8, report, "\"name\":\"complete\"") != null);
+    try std.testing.expect(std.mem.find(u8, report, "\"name\":\"session_close\"") != null);
 }
 
 test "the last shutdown report write traces its start, its failure, and its end when the diagnostics folder cannot be made" {
@@ -764,7 +870,7 @@ test "the last shutdown report write traces its start, its failure, and its end 
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
 
     var trace = ShutdownStageTrace.init();
-    trace.mark("complete");
+    trace.begin("session_close");
     // Best effort: a write that fails never fails exit (R7.1).
     writeLastShutdownReport(alloc, &trace);
 
@@ -777,15 +883,17 @@ test "the last shutdown report write traces its start, its failure, and its end 
         return error.TestExpectedReportWriteBegin;
     const failed = std.mem.find(u8, trace_text, "[shutdown] last shutdown report write failed err=DurablePathUnsafe") orelse
         return error.TestExpectedReportWriteFailure;
-    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_written ") orelse
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_write ") orelse
         return error.TestExpectedReportWritten;
     try std.testing.expect(write_begin < failed and failed < written);
-    try std.testing.expectEqual(@as(usize, 2), trace.recordedStages().len);
+    // The write itself is traced, not recorded.
+    try std.testing.expectEqual(@as(usize, 1), trace.recordedStages().len);
 }
 
 test "shutdown stage trace bounds recorded stages" {
     var trace = ShutdownStageTrace.init();
-    for (0..ShutdownStageTrace.max_recorded_stages + 4) |_| trace.mark("stage");
+    for (0..ShutdownStageTrace.max_recorded_stages + 4) |_| trace.begin("stage");
+    trace.finish();
     try std.testing.expectEqual(ShutdownStageTrace.max_recorded_stages, trace.recordedStages().len);
 }
 

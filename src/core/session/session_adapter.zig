@@ -2205,7 +2205,8 @@ pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8
 /// links itself through `open_node`, so registering never allocates. A
 /// session takes this lock after its own; the closer takes it first and waits
 /// on each session's mutex and on the blob write lock only `io_mod.close_wait_ms`,
-/// so the two cannot deadlock. Below the write lock, the append still takes the
+/// or what is left of the end's deadline (`close_latch.waitWithin`), so the two
+/// cannot deadlock. Below the write lock, the append still takes the
 /// session manager's own lock and the blob host's mutex, which this module does
 /// not bound.
 var open_registry_mutex: std.Io.Mutex = .init;
@@ -2233,7 +2234,7 @@ fn unregisterOpenTurn(session: *Session) void {
 /// Marks every open v2 turn in this process as closed by fx's close, for the
 /// closer in `src/core/agent/runtime/closer.zig`. A turn the person cancelled
 /// gets its cancel mark first, every such turn within one shared wait of at
-/// most `io_mod.close_wait_ms`, and no close mark (D108,
+/// most `io_mod.close_wait_ms` or what is left of the end's deadline, and no close mark (D108,
 /// `tests/tla/recovery/HeadlessClose.tla` CloseKeepsCancel). Every other turn
 /// gets one `turn_closing` item and stays open, so a worker that still writes
 /// after the mark continues it. A session the closer cannot lock in time is
@@ -2242,11 +2243,11 @@ pub fn closeOpenTurns() usize {
     const io = io_mod.getIo();
     closing_marks.store(true, .seq_cst);
     // Before the registry lock, which the marker's scan takes.
-    const deadline = io_mod.awakeMilliTimestamp() + @as(i64, @intCast(io_mod.close_wait_ms));
+    const deadline = io_mod.awakeMilliTimestamp() + @as(i64, @intCast(close_latch.waitWithin(io_mod.close_wait_ms)));
     if (!cancel_marker.waitMarked(markCancelledTurns, deadline)) {
         debug_trace.logf("session", "event=sessions_v2_cancel_marks_missing reason=deadline", .{});
     }
-    if (!io_mod.lockWithin(&open_registry_mutex, io_mod.close_wait_ms)) {
+    if (!io_mod.lockWithin(&open_registry_mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
         debug_trace.logf("session", "event=sessions_v2_closing_skipped reason=registry_busy", .{});
         return 0;
     }
@@ -2278,11 +2279,12 @@ pub fn wakeCancelMarker() void {
 /// would wait for, because a session takes the registry lock while it holds
 /// its own: one it cannot lock now counts as missing, and the marker tries
 /// again. A close without a marker runs it on its own thread, so even the
-/// registry lock is waited for only `io_mod.close_wait_ms`. Returns how many
+/// registry lock is waited for only `io_mod.close_wait_ms`, or what is left of
+/// the end's deadline. Returns how many
 /// still lack their mark, or 1 when the registry stayed busy.
 fn markCancelledTurns() usize {
     const io = io_mod.getIo();
-    if (!io_mod.lockWithin(&open_registry_mutex, io_mod.close_wait_ms)) return 1;
+    if (!io_mod.lockWithin(&open_registry_mutex, close_latch.waitWithin(io_mod.close_wait_ms))) return 1;
     defer open_registry_mutex.unlock(io);
     var missing: usize = 0;
     var node = open_registry.first;
@@ -3727,12 +3729,12 @@ pub const Session = struct {
     /// whether it wrote the close mark.
     fn markClosing(self: *Session) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.logf("session", "event=sessions_v2_closing_skipped session={s} reason=session_busy", .{self.id()});
             return false;
         }
         defer self.mutex.unlock(io);
-        if (!io_mod.lockWithin(&self.host.write_lock, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.host.write_lock, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.logf("session", "event=sessions_v2_closing_skipped session={s} reason=write_busy", .{self.id()});
             return false;
         }

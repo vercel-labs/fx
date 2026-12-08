@@ -55,6 +55,10 @@ pub const Agent = struct {
     session: session_runtime.SessionRuntime = session_runtime.SessionRuntime.init(max_history_turns),
     session_persistence: session_persistence.Persistence = .{},
     worker_thread: ?std.Thread = null,
+    /// Set when the worker thread's loop returned, so the process's exit
+    /// waits for it with a deadline (`waitWorkerEnded`), never by a join
+    /// that can wait longer.
+    worker_ended: std.Io.Event = .unset,
     worker: worker_runtime.WorkerRuntime = .{},
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
@@ -130,4 +134,43 @@ pub const Agent = struct {
     profile: profiles.Held = .{},
     /// fx's tools narrowed to `profile`, in its arena, or null for all of them.
     profile_tools: ?tool_set.ToolSet = null,
+
+    /// Waits until this agent's worker thread ended, or until the awake-clock
+    /// time `deadline_ms` passed. Returns whether it ended, and then joins it,
+    /// which returns at once. An agent with no worker thread has ended.
+    pub fn waitWorkerEnded(self: *Agent, io: std.Io, deadline_ms: i64) bool {
+        const thread = self.worker_thread orelse return true;
+        while (!self.worker_ended.isSet()) {
+            const left_ms = deadline_ms - std.Io.Clock.awake.now(io).toMilliseconds();
+            if (left_ms <= 0) return false;
+            const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(left_ms), .clock = .awake });
+            // A spurious wakeup also reports a timeout, so the event decides.
+            self.worker_ended.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return false,
+            };
+        }
+        thread.join();
+        self.worker_thread = null;
+        return true;
+    }
 };
+
+test "an agent's worker that ended is joined at once, and one that runs past the deadline is left running" {
+    const io = std.testing.io;
+    const Worker = struct {
+        fn run(agent: *Agent, go: *std.Io.Event) void {
+            go.waitUncancelable(std.testing.io);
+            agent.worker_ended.set(std.testing.io);
+        }
+    };
+    var agent: Agent = .{};
+    var go: std.Io.Event = .unset;
+    agent.worker_thread = try std.Thread.spawn(.{}, Worker.run, .{ &agent, &go });
+    const now = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expect(!agent.waitWorkerEnded(io, now + 10));
+    try std.testing.expect(agent.worker_thread != null);
+    go.set(io);
+    try std.testing.expect(agent.waitWorkerEnded(io, now + 60_000));
+    try std.testing.expectEqual(@as(?std.Thread, null), agent.worker_thread);
+}

@@ -855,7 +855,7 @@ while :; do sleep 1; done
 
       expect(session.paneStatus().status).toBe(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      expect(readTrace(tracePath)).toContain("stage name=complete");
+      expect(readTrace(tracePath)).toContain("stage name=save_and_stop");
       await waitForCondition(() => !processExists(commandPid), "held command termination");
     },
     TIMEOUT * 2,

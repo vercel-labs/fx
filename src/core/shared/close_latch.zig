@@ -23,6 +23,12 @@ var marking: std.atomic.Value(bool) = .init(false);
 /// The close began to stop every process fx started, after its save.
 var processes_stopped: std.atomic.Value(bool) = .init(false);
 
+/// The awake-clock time, in milliseconds, by which fx must end, or 0 while
+/// no exit or close set one. Every wait of the close takes at most what is
+/// left of it, so the whole exit keeps one budget
+/// (`tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
+var end_deadline_ms: std.atomic.Value(i64) = .init(0);
+
 /// Set on the thread that runs the close: the closer thread, or the thread
 /// that closes on a hang-up or the end of input.
 threadlocal var runs_close = false;
@@ -95,10 +101,33 @@ pub fn holdWhileClosing(what: []const u8) void {
     while (closing.load(.seq_cst)) io_mod.sleep(hold_poll_ms * std.time.ns_per_ms);
 }
 
+/// Sets the awake-clock time by which fx must end. The first deadline
+/// stands: a close signal during an exit keeps the exit's. Returns the
+/// deadline that stands.
+pub fn setEndDeadline(deadline_ms: i64) i64 {
+    return end_deadline_ms.cmpxchgStrong(0, deadline_ms, .seq_cst, .seq_cst) orelse deadline_ms;
+}
+
+/// The deadline that `setEndDeadline` set, or null before one was set.
+pub fn endDeadline() ?i64 {
+    const deadline = end_deadline_ms.load(.seq_cst);
+    return if (deadline == 0) null else deadline;
+}
+
+/// How long a wait of the close may last: its own `bound_ms`, or what is
+/// left of the end's deadline when that is less, and 0 once it passed.
+pub fn waitWithin(bound_ms: u64) u64 {
+    const deadline = endDeadline() orelse return bound_ms;
+    const left = deadline - io_mod.awakeMilliTimestamp();
+    if (left <= 0) return 0;
+    return @min(bound_ms, @as(u64, @intCast(left)));
+}
+
 /// Test-only: ends every hold, after a test that closed.
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     runs_close = false;
+    end_deadline_ms.store(0, .seq_cst);
     closing.store(false, .seq_cst);
     marking.store(false, .seq_cst);
     processes_stopped.store(false, .seq_cst);
@@ -142,4 +171,20 @@ test "a hold waits only while the latch is set" {
     thread.join();
     try std.testing.expect(!returned_while_closing);
     try std.testing.expect(holder.returned.load(.seq_cst));
+}
+
+test "a close's wait takes its own bound until the end's deadline leaves less" {
+    resetForTest();
+    defer resetForTest();
+    try std.testing.expectEqual(@as(u64, 1_000), waitWithin(1_000));
+    const now = io_mod.awakeMilliTimestamp();
+    try std.testing.expectEqual(now + 60_000, setEndDeadline(now + 60_000));
+    // The first deadline stands.
+    try std.testing.expectEqual(now + 60_000, setEndDeadline(now + 1));
+    try std.testing.expectEqual(@as(u64, 1_000), waitWithin(1_000));
+    try std.testing.expect(waitWithin(120_000) <= 60_000);
+    try std.testing.expect(waitWithin(120_000) > 50_000);
+    resetForTest();
+    _ = setEndDeadline(now - 1);
+    try std.testing.expectEqual(@as(u64, 0), waitWithin(1_000));
 }

@@ -154,6 +154,13 @@ pub const Runtime = struct {
         return proposed;
     }
 
+    /// Sets the awake-clock time by which the SessionEnd hooks of the process's exit must finish: the time the
+    /// exit hands over to its save (`closer.exitHandoverMs`), so the hooks share the exit's one budget instead of a
+    /// budget of their own (R2.5). An exit deadline set first stands.
+    pub fn setExitDeadline(self: *Runtime, deadline_ms: i64) void {
+        _ = self.exit_deadline_ms.cmpxchgStrong(0, deadline_ms, .acq_rel, .acquire);
+    }
+
     pub fn deinit(self: *Runtime) void {
         // Exit stays fast (R2.5): background runs stop at once, and the SessionEnd hooks run under a budget.
         // `exiting` is set under `mutex`, the lock `dispatchDetached` holds while it starts a run, so no run starts after this.

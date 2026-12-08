@@ -1372,9 +1372,23 @@ const App = struct {
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
+        // One deadline bounds the whole exit. Each wait below ends by its
+        // handover, and past it the closer cuts the exit: it saves and stops,
+        // and the turn this exit did not finish stays open for the next
+        // launch (`closer.beginExit`, `tests/tla/tui_close/TuiClose.tla`
+        // KeyExit, ExitWithinBudget, SessionResumable). Nothing below joins a
+        // thread that can wait past it, and nothing is freed: the process
+        // ends next.
+        self.beginProcessExit(main_agent);
+        const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
+        if (comptime !host_target.is_wasm) {
+            if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
+        }
         // Hand the terminal back first; nothing below renders. Keep close
-        // handlers installed until persistence finishes (`TuiClose.tla` CloseSavesRequest).
+        // handlers installed until the exit's own save and stop
+        // (`TuiClose.tla` CloseSavesRequest).
         self.releaseTerminalTraced(&shutdown_trace);
+        app_lifecycle.noteTerminalGivenBack();
         defer app_lifecycle.uninstallAbnormalExitHandlers();
 
         shutdown_trace.begin("background_stops");
@@ -1398,21 +1412,20 @@ const App = struct {
         main_agent.managed_executions.terminateForProcessExit();
         // Kills an osascript still exporting the clipboard and joins its worker.
         self.clipboard_read.deinit(self.alloc);
-        shutdown_trace.mark("background_stops_requested");
         shutdown_trace.begin("terminals_end");
         // Terminals belong to this process and end with it, with no prompt.
         // Subagents share this client, so theirs end here too. Ending them
         // also releases a worker waiting on one.
         self.terminal_client.closeOwnedTerminals();
-        shutdown_trace.mark("terminals_ended");
         shutdown_trace.begin("children_stop");
-        // Main's worker can be waiting on a subagent call.
-        AgentsAppRuntime.stopChildren(self, .force);
+        // Main's worker can be waiting on a subagent call. A child or main's
+        // worker that does not end by the handover leaves its turn to the
+        // closer's save: nothing below may write the sessions they still use.
+        if (!AgentsAppRuntime.stopChildrenForExit(self, handover_ms)) return self.cutProcessExit(&shutdown_trace);
 
         shutdown_trace.begin("worker_join");
         // The worker mutates session state, so it stops before persistence.
-        if (main_agent.worker_thread) |thread| thread.join();
-        shutdown_trace.mark("worker_thread_joined");
+        if (!main_agent.waitWorkerEnded(io_mod.getIo(), handover_ms)) return self.cutProcessExit(&shutdown_trace);
         shutdown_trace.begin("finished_prompts_settle");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
             SessionAppRuntime.recordShutdownFailure(main_agent, err);
@@ -1425,6 +1438,7 @@ const App = struct {
         self.token_pass_check.deinit();
         const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
             AgentsAppRuntime.discardChildSubmissions(self);
+        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -1447,41 +1461,28 @@ const App = struct {
         // Full-detail loads read saved results through the session store,
         // so their threads end before it closes.
         self.shell.stopBackgroundLoads();
-        shutdown_trace.mark("transcript_loads_stopped");
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistenceForProcessExit(self, main_agent);
         main_agent.question_prompt.deinit(self.alloc);
-        shutdown_trace.mark("persistence_finalized");
 
         shutdown_trace.begin("credentials_save");
-        // Waits for an in-flight API key or credential save to land.
-        self.auth.deinit(self.alloc);
-        shutdown_trace.mark("credentials_saved");
-        shutdown_trace.begin("mcp_children_terminate");
-        self.mcp.deinitForProcessExit();
-        if (comptime !build_options.libfx) {
-            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
-            // stop. Mod MCP servers stop in the MCP step above.
-            shutdown_trace.begin("mods_stop");
-            self.mods.deinit();
-            self.theme_source.deinit(self.alloc);
-        }
-        RenderAppRuntime.releaseAppliedThemes(self);
-        shutdown_trace.mark("mcp_children_terminated");
+        // An API key save and the sign-out revocations in flight get until
+        // the handover.
+        self.auth.waitForExit(self.alloc, handover_ms);
         shutdown_trace.begin("hook_job_join");
         self.hook_gate.deinit();
         if (comptime !host_target.is_wasm) {
-            // The check above holds the hook runtime, so the runtime ends after it. Its deinit stops the
-            // hook processes still running, such as a SessionEnd hook from /new (R3.9).
+            // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
+            // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
+            // running, such as a SessionEnd hook from /new (R3.9).
             if (self.user_hooks) |*rt| rt.deinit();
             self.user_hooks = null;
         }
         self.hook_job.deinit();
-        shutdown_trace.mark("hook_job_joined");
-        shutdown_trace.begin("trust_and_command_auth_stop");
-        self.folder_trust.deinit();
-        if (comptime !build_options.libfx) command_auth.shutdown();
-        shutdown_trace.mark("complete");
+        // The MCP servers, the `/mods` jobs' commands, and every other child
+        // stop here by how each stops (`process_group.stopEvery`).
+        shutdown_trace.begin("save_and_stop");
+        _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
         return .{ .handoff = resume_handoff, .failure = shutdown_failure, .unsent_prompts = unsent_prompts };
     }
@@ -1508,7 +1509,6 @@ const App = struct {
         // Client.deinit releases the herdr pane (clear agent + label) when enabled.
         self.herdr.deinit();
         self.stopStream(main_agent);
-        shutdown_trace.mark("stop_stream");
 
         shutdown_trace.begin("background_stops");
         main_agent.worker.requestShutdown();
@@ -1522,7 +1522,6 @@ const App = struct {
         self.rex_rename.deinit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
-        shutdown_trace.mark("background_stops_requested");
 
         if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminal();
@@ -1531,7 +1530,6 @@ const App = struct {
         AgentsAppRuntime.stopChildren(self, .cooperative);
         shutdown_trace.begin("worker_join");
         if (main_agent.worker_thread) |thread| thread.join();
-        shutdown_trace.mark("worker_thread_joined");
         shutdown_trace.begin("cache_warmer_close");
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
@@ -1560,7 +1558,6 @@ const App = struct {
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.begin("session_close");
         SessionAppRuntime.finalizePersistence(self, main_agent);
-        shutdown_trace.mark("persistence_finalized");
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
@@ -1596,7 +1593,6 @@ const App = struct {
         main_agent.diff_entries.deinit(std.heap.c_allocator);
         shutdown_trace.begin("hook_job_join");
         self.hook_job.deinit();
-        shutdown_trace.mark("hook_job_joined");
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
@@ -1609,7 +1605,6 @@ const App = struct {
             self.theme_source.deinit(self.alloc);
         }
         RenderAppRuntime.releaseAppliedThemes(self);
-        shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
         self.theme_catalog.deinit(self.alloc);
         self.skills.deinit(std.heap.c_allocator);
@@ -1632,7 +1627,6 @@ const App = struct {
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
-        shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
 
@@ -1658,12 +1652,30 @@ const App = struct {
         );
     }
 
+    /// Begins the process's exit (`app_lifecycle.beginExit`) with the resume
+    /// line a cut of it writes: main's saved session's, as its own close
+    /// would name.
+    fn beginProcessExit(self: *App, agent: *agents.Agent) void {
+        _ = self;
+        var buffer: [512]u8 = undefined;
+        const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return app_lifecycle.beginExit(null);
+        app_lifecycle.beginExit(App.formatResumeHandoff(&buffer, id) catch null);
+    }
+
+    /// A wait of the exit ran out at its handover: the closer cuts the exit
+    /// now, as at its deadline, and ends fx (`closer.cutExit`).
+    fn cutProcessExit(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) app_session_runtime.ShutdownOutcome {
+        _ = self;
+        shutdown_trace.begin("exit_cut");
+        closer.cutExit();
+        return .{};
+    }
+
     /// Process exit's first step: hands the terminal back, and names the step in the trace before it can wait.
     /// A terminal an error path already gave back leaves nothing to wait for, so no second begin is written.
     fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) void {
         if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminalForProcessExit();
-        shutdown_trace.mark("terminal_released");
     }
 
     pub fn releaseTerminalForProcessExit(self: *App) void {
@@ -5883,15 +5895,16 @@ fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
     };
 }
 
-/// Fails unless each stage's `stage_begin` line comes after the stage marked before it and before its own mark.
-fn expectEachStageBegins(trace: []const u8, stages: []const [2][]const u8) !void {
-    var previous_mark_at: usize = 0;
+/// Fails unless each step's `stage_begin` line comes after the step before it ended, and its own end, the `stage`
+/// line the next begin writes, comes after it.
+fn expectEachStageBegins(trace: []const u8, steps: []const []const u8) !void {
+    var previous_end_at: usize = 0;
     var line_buffer: [128]u8 = undefined;
-    for (stages) |stage| {
-        const begin_line = try std.mem.print(&line_buffer, "[shutdown] stage_begin name={s} ", .{stage[0]});
-        const begin_at = std.mem.findPos(u8, trace, previous_mark_at, begin_line) orelse return error.TestExpectedStageBegin;
-        const mark_line = try std.mem.print(&line_buffer, "[shutdown] stage name={s} ", .{stage[1]});
-        previous_mark_at = std.mem.findPos(u8, trace, begin_at, mark_line) orelse return error.TestExpectedStageMark;
+    for (steps) |step| {
+        const begin_line = try std.mem.print(&line_buffer, "[shutdown] stage_begin name={s} ", .{step});
+        const begin_at = std.mem.findPos(u8, trace, previous_end_at, begin_line) orelse return error.TestExpectedStageBegin;
+        const end_line = try std.mem.print(&line_buffer, "[shutdown] stage name={s} ", .{step});
+        previous_end_at = std.mem.findPos(u8, trace, begin_at, end_line) orelse return error.TestExpectedStageEnd;
     }
 }
 
@@ -5901,13 +5914,8 @@ test "app teardown names each step that can wait when it starts" {
     defer alloc.free(trace);
 
     try expectEachStageBegins(trace, &.{
-        .{ "stream_stop", "stop_stream" },
-        .{ "background_stops", "background_stops_requested" },
-        .{ "worker_join", "worker_thread_joined" },
-        .{ "session_close", "persistence_finalized" },
-        .{ "hook_job_join", "hook_job_joined" },
-        .{ "mcp_children_terminate", "mcp_deinit" },
-        .{ "credentials_save", "complete" },
+        "stream_stop",   "background_stops",       "worker_join",      "session_close",
+        "hook_job_join", "mcp_children_terminate", "credentials_save",
     });
     // Every begin, in the order the teardown runs its steps. A test app holds no terminal, so its release has
     // nothing to wait for and writes no begin; it holds no interactive session, so it writes no report.
@@ -5949,7 +5957,8 @@ test "process exit's terminal release writes no second begin once the terminal w
     defer alloc.free(trace);
 
     try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage_begin name=terminal_release") == null);
-    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage name=terminal_released ") != null);
+    // A step that never began never ends either: no step has a mark of its own.
+    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage name=terminal_release") == null);
 }
 
 test "fresh session resize preflight keeps a pending draft until geometry settles" {
