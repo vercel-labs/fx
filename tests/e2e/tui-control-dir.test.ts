@@ -408,6 +408,92 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   );
 
   test(
+    "after a clean quit with a two-question ask open, an answer by call_id with the old wait_id that waits before the resume answers the ask",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-c-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const controlRoot = join(root, "control");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      const callId = "ctrl_ask_clean_1";
+
+      gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("CLEAN_BLUE_7731") && body.includes("CLEAN_TWO_7731")) {
+          return fakeGatewayFinalText("CONTROL_CLEAN_RESUME_OK");
+        }
+        if (body.includes("Ask two before the quit")) {
+          return fakeGatewayToolCall(callId, "ask_user_question", {
+            questions: [
+              { question: "Which color?", options: [{ label: "Red" }, { label: "CLEAN_BLUE_7731" }] },
+              { question: "How many?", options: [{ label: "One" }, { label: "CLEAN_TWO_7731" }] },
+            ],
+          });
+        }
+        return fakeGatewayFinalText("UNEXPECTED");
+      });
+
+      const launch = async (args: string, name: string) => {
+        const stderrPath = join(root!, `${name}.stderr.log`);
+        writeFileSync(stderrPath, "");
+        active = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ${args} --control-dir ${shellQuote(controlRoot)}`,
+          cwd: workspace,
+          env: gatewayEnv(home, gateway!),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        return stderrPath;
+      };
+
+      await launch("", "first");
+      await active!.waitForComposer(TIMEOUT);
+      const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+      dropCommand(dir, "cmd-ask", { op: "send_prompt", text: "Ask two before the quit" });
+      expect((await waitForAck(dir, "cmd-ask")).status).toBe("applied");
+      const oldWait = await waitForWaitJson(dir);
+      expect(oldWait.questions?.length).toBe(2);
+      dropCommand(dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(dir, "cmd-quit")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+
+      // The answer is in inbox/ before the resumed fx starts, and still names
+      // the wait id of the process that quit.
+      dropCommand(dir, "cmd-clean-answer", {
+        op: "answer_question",
+        call_id: callId,
+        wait_id: oldWait.wait_id,
+        answers: ["CLEAN_BLUE_7731", "CLEAN_TWO_7731"],
+      });
+
+      const secondStderr = await launch(`--resume ${shellQuote(sessionId)}`, "second");
+      const ack = await waitForAck(dir, "cmd-clean-answer");
+      expect(ack).toEqual({ id: "cmd-clean-answer", op: "answer_question", status: "applied", reason: null });
+      await active!.waitForReplyAndTurnEnd("CONTROL_CLEAN_RESUME_OK", TIMEOUT);
+      expect(existsSync(join(dir, "rejected", "cmd-clean-answer.json"))).toBe(false);
+      expect(existsSync(join(dir, "inbox", "cmd-clean-answer.json"))).toBe(false);
+
+      dropCommand(dir, "cmd-quit-2", { op: "quit", mode: "when_rest_or_waiting" });
+      expect((await waitForAck(dir, "cmd-quit-2")).status).toBe("applied");
+      expect(await active!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active!.kill();
+      active = null;
+      expect(readFileSync(secondStderr, "utf8")).toBe("");
+      const results = savedToolResults((await savedSession(home, sessionId)).history).filter(
+        (result) => result.tool_call_id === callId,
+      );
+      expect(results).toHaveLength(1);
+      expect(results[0].status).toBe("success");
+      expect(results[0].output).toContain("CLEAN_BLUE_7731");
+      expect(results[0].output).toContain("CLEAN_TWO_7731");
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
     "an answer that waits in inbox/ while fx is down answers the open ask_user_question call on resume and stays in the session",
     async () => {
       root = mkdtempSync(join(tmpdir(), "fx-control-dir-r-"));

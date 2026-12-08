@@ -14,7 +14,9 @@
 //! this process's wait.json, or by `call_id`, the `ask_user_question` call a
 //! stopped turn left open: a resume applies a waiting answer for that call
 //! before the turn goes on (`takeResumedAnswer`). A live prompt does not know
-//! its call id, so a live answer uses `wait_id`. An approval that allows a
+//! its call id, so a live answer uses `wait_id`. A `quit` while a turn waits
+//! or runs closes as a closed window does, so the next launch resumes that
+//! turn and a waiting answer can reach it. An approval that allows a
 //! tool names its `request_id`, so it can only allow the request it saw.
 
 const std = @import("std");
@@ -287,6 +289,18 @@ fn askMismatch(want_wait_id: ?[]const u8, want_call_id: ?[]const u8, open: OpenA
         if (!std.mem.eql(u8, want, have)) return .wrong_wait_id;
     }
     return null;
+}
+
+/// Whether `cmd` answers the call a stopped turn left open, by its call id.
+/// A wait id names a prompt of the process that wrote it, so after a restart
+/// it is stale and only the call id counts.
+fn answersResumedCall(cmd: Command, open_call_id: []const u8) bool {
+    const q = switch (cmd.op) {
+        .answer_question => |value| value,
+        else => return false,
+    };
+    const want = q.call_id orelse return false;
+    return std.mem.eql(u8, want, open_call_id);
 }
 
 /// The `ask_user_question` call a stopped turn left open. Replay answers
@@ -741,6 +755,11 @@ pub fn Runtime(comptime App: type) type {
             }
             if (outcome.exit_now) {
                 app.control.clearWaitFile(app.alloc);
+                // A turn that waits or runs stays open for the next launch, as
+                // a closed window leaves it; a graceful exit would cancel it,
+                // and its waiting answer could never reach it. Returns only
+                // when no turn runs (`app_lifecycle.closeOnHangup`).
+                if (comptime @hasDecl(App, "closeOnHangup")) app.closeOnHangup();
                 app.should_exit = true;
             } else if (app.control.session_id) |sid| {
                 syncWaitFile(app, sid);
@@ -799,8 +818,7 @@ pub fn Runtime(comptime App: type) type {
                     .answer_question => |value| value,
                     else => continue,
                 };
-                if (q.call_id == null) continue;
-                if (askMismatch(q.wait_id, q.call_id, .{ .call_id = open.result.tool_call_id }) != null) continue;
+                if (!answersResumedCall(cmd, open.result.tool_call_id)) continue;
 
                 var waiting: WaitingAnswers = .{ .answers = if (q.cancel) null else q.answers };
                 const output = ask_user_question.executeWithRequester(app.alloc, arena, open.arguments_json, .{
@@ -1056,11 +1074,19 @@ test "an answer matches a live ask by wait_id and a resumed open call by call_id
     try std.testing.expectEqual(@as(?AskMismatch, .wrong_wait_id), askMismatch("w_2", null, .{}));
     // A live prompt has no call id, so an answer for a call waits for a resume.
     try std.testing.expectEqual(@as(?AskMismatch, .wrong_call_id), askMismatch(null, "call_1", .{ .wait_id = "w_3" }));
+}
 
-    try std.testing.expectEqual(@as(?AskMismatch, null), askMismatch(null, "call_1", .{ .call_id = "call_1" }));
-    try std.testing.expectEqual(@as(?AskMismatch, .wrong_call_id), askMismatch(null, "call_2", .{ .call_id = "call_1" }));
-    // A wait id belongs to the process that wrote it, never to a resumed one.
-    try std.testing.expectEqual(@as(?AskMismatch, .wrong_wait_id), askMismatch("w_1", "call_1", .{ .call_id = "call_1" }));
+test "after a restart an answer matches the open call by call_id and a stale wait_id does not matter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stale_wait = try decodeCommand(arena, "{\"id\":\"c1\",\"op\":\"answer_question\",\"call_id\":\"call_1\",\"wait_id\":\"w_9\",\"answers\":[\"Blue\",\"Two\"]}");
+    try std.testing.expect(answersResumedCall(stale_wait, "call_1"));
+    try std.testing.expect(!answersResumedCall(stale_wait, "call_2"));
+    const by_wait = try decodeCommand(arena, "{\"id\":\"c2\",\"op\":\"answer_question\",\"wait_id\":\"w_9\",\"answers\":[\"Blue\"]}");
+    try std.testing.expect(!answersResumedCall(by_wait, "call_1"));
+    const prompt = try decodeCommand(arena, "{\"id\":\"c3\",\"op\":\"send_prompt\",\"text\":\"call_1\"}");
+    try std.testing.expect(!answersResumedCall(prompt, "call_1"));
 }
 
 fn unfinishedResult(call_id: []const u8, tool_name: []const u8) types.PersistedToolResult {
