@@ -35,6 +35,7 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const update_target = @import("../upgrade/update_target.zig");
+const app_control_runtime = @import("app_control_runtime.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -130,10 +131,13 @@ const GetenvFn = *const fn (?*anyopaque, []const u8) ?[]const u8;
 const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
 const FormatUnexpectedErrorFn = *const fn ([]u8, anyerror) anyerror![]const u8;
 const StartWorkerThreadFn = *const fn (?*anyopaque, *anyopaque) anyerror!void;
+/// The last argument is the one fd the new program inherits, if any: the read
+/// end of the control dir's key pipe.
 const ReplaceProcessFn = *const fn (
     ?*anyopaque,
     std.Io,
     std.process.ReplaceOptions,
+    ?i32,
 ) std.process.ReplaceError;
 const RunDeps = struct {
     cli_ctx: ?*anyopaque = null,
@@ -346,6 +350,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     // NO_COLOR keeps the session and removes its colors. Set before
     // the session starts any other thread.
     if (terminal_env.noColor()) vt_emulator.colors_enabled = false;
+    if (comptime @hasDecl(App, "readControlKeyInput")) {
+        App.readControlKeyInput(alloc, &launch.modifiers) catch |err| return initFailure(deps, launch, alloc, err);
+    }
     app.* = App.init(alloc, launch, auth_mode) catch |first_err| fresh: {
         // An update relaunched a session that had no turn, which v2 never
         // saved (D2): the new build opens a fresh session instead (D81).
@@ -434,12 +441,28 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         reportCrashReport(deps, report);
         return err;
     };
-    const relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
+    var relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeUpgradeRelaunchRequest"))
         app.takeUpgradeRelaunchRequest()
     else
         null;
+    // The control dir crosses the relaunch with the same key, before the
+    // shutdown below closes it. When it cannot, fx quits instead of starting
+    // a new fx that no controller could reach.
+    var control_handoff: ?app_control_runtime.Handoff = null;
+    defer if (control_handoff) |*handoff| handoff.deinit(alloc);
+    if (comptime !cooperative and @hasDecl(App, "takeControlHandoff")) {
+        if (relaunch_request != null) switch (app.takeControlHandoff()) {
+            .off => {},
+            .ready => |handoff| control_handoff = handoff,
+            .failed => |err| {
+                debug_trace.logf("upgrade", "event=relaunch_skipped reason=control_handoff_failed err={s}", .{@errorName(err)});
+                writeStderr(deps, "fx: update installed, but fx could not hand its control dir to the new version, so it quit instead of restarting.\n");
+                relaunch_request = null;
+            },
+        };
+    }
     var folder_relaunch: ?app_session_runtime.FolderRelaunch = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeSessionFolderRelaunch"))
@@ -485,10 +508,18 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (handoff_value) |value| {
             var handoff = value;
             defer handoff.deinit(alloc);
-            var argv: [5][]const u8 = undefined;
+            var argv: [9][]const u8 = undefined;
             var argc: usize = 0;
             argv[argc] = request.executablePath();
             argc += 1;
+            var key_fd_buf: [16]u8 = undefined;
+            if (control_handoff) |control| {
+                const key_fd_text = std.mem.print(&key_fd_buf, "{d}", .{control.read_fd}) catch unreachable;
+                for ([_][]const u8{ "--control-dir", control.root_dir, "--control-key-fd", key_fd_text }) |arg| {
+                    argv[argc] = arg;
+                    argc += 1;
+                }
+            }
             for ([_][]const u8{ "resume", handoff.session_id, cli_surface.upgrade_relaunch_arg }) |arg| {
                 argv[argc] = arg;
                 argc += 1;
@@ -510,6 +541,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
                     .argv = argv_slice,
                     .environ_map = if (relaunch_environ) |*environ| environ else null,
                 },
+                if (control_handoff) |control| control.read_fd else null,
             );
             writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
         } else {
@@ -604,9 +636,29 @@ fn replaceProcessDefault(
     _: ?*anyopaque,
     zio: std.Io,
     options: std.process.ReplaceOptions,
+    keep_fd: ?i32,
 ) std.process.ReplaceError {
     markFdsCloseOnExec();
+    if (keep_fd) |fd| try keepAcrossExec(fd);
     return std.process.replace(zio, options);
+}
+
+/// Lets `fd` alone cross the exec: every other fd is close-on-exec by then.
+fn keepAcrossExec(fd: i32) error{SystemResources}!void {
+    if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, 0)) != 0) return error.SystemResources;
+}
+
+test "a relaunch keeps only the key pipe's read end across the exec" {
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    for (fds) |fd| _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    markFdsCloseOnExec();
+    try keepAcrossExec(fds[0]);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(fds[0], std.c.F.GETFD, @as(c_int, 0)) & std.c.FD_CLOEXEC);
+    try std.testing.expect(std.c.fcntl(fds[1], std.c.F.GETFD, @as(c_int, 0)) & std.c.FD_CLOEXEC != 0);
 }
 
 /// Starts fx again as `fx <launch flags> --resume <id>` in the session's
@@ -632,7 +684,7 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     const err = deps.replace_process(deps.replace_ctx, zio, .{
         .argv = argv,
         .environ_map = if (relaunch_environ) |*environ| environ else null,
-    });
+    }, null);
     writeFolderRelaunchFailure(deps, err, relaunch);
 }
 
@@ -1102,8 +1154,13 @@ const TestCapture = struct {
     replace_error: std.process.ReplaceError = error.InvalidExe,
     replace_calls: usize = 0,
     replace_arg_count: usize = 0,
-    replace_arg_bufs: [5][128]u8 = undefined,
-    replace_arg_lens: [5]usize = .{ 0, 0, 0, 0, 0 },
+    replace_arg_bufs: [9][128]u8 = undefined,
+    replace_arg_lens: [9]usize = @splat(0),
+    replace_keep_fd: ?i32 = null,
+    /// The control root `TestApp` hands to the relaunch, or null for no
+    /// control dir.
+    control_handoff_root: ?[]const u8 = null,
+    control_handoff_fails: bool = false,
     replace_has_environ: bool = false,
     replace_token_buf: [128]u8 = undefined,
     /// Null when the replace options carried no OSC7577_TOKEN.
@@ -1191,9 +1248,11 @@ fn replaceProcessForTest(
     ctx: ?*anyopaque,
     _: std.Io,
     options: std.process.ReplaceOptions,
+    keep_fd: ?i32,
 ) std.process.ReplaceError {
     const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
     capture.replace_calls += 1;
+    capture.replace_keep_fd = keep_fd;
     capture.replace_arg_count = options.argv.len;
     const count = @min(options.argv.len, capture.replace_arg_bufs.len);
     for (options.argv[0..count], 0..) |arg, index| {
@@ -1283,6 +1342,19 @@ const TestApp = struct {
 
     pub fn hasProgramResumeToken() bool {
         return active_capture.?.resume_token_kept;
+    }
+
+    pub fn takeControlHandoff(_: *TestApp) app_control_runtime.HandoffResult {
+        if (active_capture.?.control_handoff_fails) return .{ .failed = error.HandoffTooLarge };
+        const root = active_capture.?.control_handoff_root orelse return .off;
+        var fds: [2]std.c.fd_t = undefined;
+        if (std.c.pipe(&fds) != 0) return .{ .failed = error.HandoffPipeFailed };
+        _ = std.c.close(fds[1]);
+        const root_copy = std.testing.allocator.dupe(u8, root) catch |err| {
+            _ = std.c.close(fds[0]);
+            return .{ .failed = err };
+        };
+        return .{ .ready = .{ .read_fd = fds[0], .root_dir = root_copy } };
     }
 
     pub fn putProgramResumeToken(environ: *std.process.Environ.Map) !bool {
@@ -1530,6 +1602,45 @@ test "app entry bounds graceful-exit SIGINT suppression to handoff lifetime" {
     try std.testing.expectEqual(@as(usize, 1), test_sigint_count.load(.seq_cst));
 }
 
+test "an upgrade relaunch with a control dir passes the root and the key pipe's fd, and keeps only that fd" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    capture.control_handoff_root = "/tmp/example-control";
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+    try std.testing.expectEqual(@as(usize, 8), capture.replace_arg_count);
+    try std.testing.expectEqualStrings("/tmp/fx-upgraded", capture.replaceArg(0));
+    try std.testing.expectEqualStrings("--control-dir", capture.replaceArg(1));
+    try std.testing.expectEqualStrings("/tmp/example-control", capture.replaceArg(2));
+    try std.testing.expectEqualStrings("--control-key-fd", capture.replaceArg(3));
+    const keep_fd = capture.replace_keep_fd orelse return error.TestExpectedKeptFd;
+    var fd_text: [16]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.mem.print(&fd_text, "{d}", .{keep_fd}), capture.replaceArg(4));
+    try std.testing.expectEqualStrings("resume", capture.replaceArg(5));
+    try std.testing.expectEqualStrings("session-123", capture.replaceArg(6));
+    try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(7));
+}
+
+test "an upgrade relaunch whose control dir cannot be handed over quits instead of restarting" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    capture.control_handoff_fails = true;
+
+    _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "could not hand its control dir to the new version") != null);
+}
+
 test "app entry relaunches only after teardown with the validated handoff" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1553,6 +1664,8 @@ test "app entry relaunches only after teardown with the validated handoff" {
     try std.testing.expectEqualStrings("resume", capture.replaceArg(1));
     try std.testing.expectEqualStrings("session-123", capture.replaceArg(2));
     try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(3));
+    // With no control dir, no fd crosses the exec.
+    try std.testing.expectEqual(@as(?i32, null), capture.replace_keep_fd);
     try std.testing.expect(std.mem.find(
         u8,
         capture.stderr.written(),

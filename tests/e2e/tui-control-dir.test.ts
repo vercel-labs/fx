@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHmac, randomBytes } from "node:crypto";
 import {
+  chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -23,6 +25,7 @@ import {
   fakeGatewayToolCall,
   shellQuote,
   startDynamicFakeGateway,
+  startUpgradeServer,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -779,4 +782,217 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
     },
     TIMEOUT * 4,
   );
+
+  describe("upgrade relaunch", () => {
+    const UPDATE_READY_TEXT = "update ready: ctrl+g to reload";
+    const UPGRADE_TIMEOUT = TIMEOUT * 2;
+    const UPGRADE_TEST_TIMEOUT = 180_000;
+    let release: ReturnType<typeof startUpgradeServer> | null = null;
+
+    afterEach(() => {
+      release?.stop();
+      release = null;
+    });
+
+    /// An installed copy of fx that the fake update channel replaces with a
+    /// wrapper, which logs its argv and runs the real fx.
+    function installFx(dir: string): { installedFx: string; argvLogPath: string } {
+      const installDir = join(dir, "install");
+      mkdirSync(installDir, { recursive: true });
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      return { installedFx, argvLogPath: join(dir, "upgrade-argv.log") };
+    }
+
+    function relaunchArgv(argvLogPath: string): string[] | null {
+      if (!existsSync(argvLogPath)) return null;
+      const line = readFileSync(argvLogPath, "utf8").trim().split("\n").find((entry) => entry.includes("\t--upgrade-relaunch"));
+      return line ? line.split("\t") : null;
+    }
+
+    test(
+      "Ctrl+G's upgrade relaunch keeps the control dir with the same key: a signed command applies after it, while an unsigned one and a replay stay refused",
+      async () => {
+        root = mkdtempSync(join(tmpdir(), "fx-control-dir-u-"));
+        const home = join(root, "home");
+        const workspace = join(root, "ws");
+        const controlRoot = join(root, "control");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(home, { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(stderrPath, "");
+        const ctrl = new Controller(root, "upgrade");
+        const { installedFx, argvLogPath } = installFx(root);
+        release = startUpgradeServer(root, argvLogPath);
+
+        gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes("AFTER_RELAUNCH_PROMPT")) return fakeGatewayFinalText("AFTER_RELAUNCH_REPLY");
+          if (body.includes("BEFORE_RELAUNCH_PROMPT")) return fakeGatewayFinalText("BEFORE_RELAUNCH_REPLY");
+          return fakeGatewayFinalText("UNEXPECTED");
+        });
+
+        active = await TmuxSession.create({
+          cmd: `${shellQuote(installedFx)} ${ctrl.launchArgs(controlRoot)}`,
+          cwd: workspace,
+          env: {
+            ...gatewayEnv(home, gateway),
+            FX_AUTO_UPGRADE: "1",
+            FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+            FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
+          },
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        const { sessionId, dir } = await waitForSessionControlDir(controlRoot);
+
+        const before = ctrl.seal("command", sessionId, JSON.stringify({ id: "cmd-before", op: "send_prompt", text: "BEFORE_RELAUNCH_PROMPT" }));
+        writeFileSync(join(dir, "inbox", ".cmd-before.tmp"), before);
+        renameSync(join(dir, "inbox", ".cmd-before.tmp"), join(dir, "inbox", "cmd-before.json"));
+        expect((await waitForAck(ctrl, sessionId, dir, "cmd-before")).status).toBe("applied");
+        await active.waitForReplyAndTurnEnd("BEFORE_RELAUNCH_REPLY", TIMEOUT);
+
+        await active.waitForText(UPDATE_READY_TEXT, UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        const argv = await waitFor("the relaunch", () => relaunchArgv(argvLogPath), UPGRADE_TIMEOUT);
+        await active.waitForComposer(TIMEOUT);
+
+        // The new fx gets the root, absolute, and a key fd; the key itself is
+        // in no argument.
+        expect(argv.slice(1, 4)).toEqual(["--control-dir", controlRoot, "--control-key-fd"]);
+        expect(Number(argv[4])).toBeGreaterThanOrEqual(3);
+        expect(argv.slice(5, 8)).toEqual(["resume", sessionId, "--upgrade-relaunch"]);
+        expect(readFileSync(argvLogPath, "utf8")).not.toContain(ctrl.key.toString("hex"));
+
+        // A command signed with the same key applies in the new fx.
+        dropCommand(ctrl, sessionId, dir, "cmd-after", { op: "send_prompt", text: "AFTER_RELAUNCH_PROMPT" });
+        expect((await waitForAck(ctrl, sessionId, dir, "cmd-after")).status).toBe("applied");
+        await active.waitForReplyAndTurnEnd("AFTER_RELAUNCH_REPLY", TIMEOUT);
+
+        // The command taken before the relaunch is still a replay after it.
+        const beforeSends = () => gateway!.requests.filter((request) => request.body.includes("BEFORE_RELAUNCH_PROMPT")).length;
+        const sentBefore = beforeSends();
+        writeFileSync(join(dir, "inbox", ".cmd-before.tmp"), before);
+        renameSync(join(dir, "inbox", ".cmd-before.tmp"), join(dir, "inbox", "cmd-before.json"));
+        await waitFor("replay kept in rejected/", () => (existsSync(join(dir, "rejected", "cmd-before.json")) ? true : null));
+        expect((await waitForAck(ctrl, sessionId, dir, "cmd-before")).status).toBe("applied");
+        expect(beforeSends()).toBe(sentBefore);
+
+        // An unsigned command is still refused.
+        writeFileSync(join(dir, "inbox", ".cmd-unsigned.tmp"), JSON.stringify({ id: "cmd-unsigned", op: "quit", mode: "now" }));
+        renameSync(join(dir, "inbox", ".cmd-unsigned.tmp"), join(dir, "inbox", "cmd-unsigned.json"));
+        const unsignedAck = await waitForAck(ctrl, sessionId, dir, "cmd-unsigned");
+        expect(unsignedAck.status).toBe("rejected");
+        expect(unsignedAck.reason).toBe("bad_signature");
+
+        dropCommand(ctrl, sessionId, dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
+        expect((await waitForAck(ctrl, sessionId, dir, "cmd-quit")).status).toBe("applied");
+        expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
+        expect(readFileSync(stderrPath, "utf8")).not.toContain("control dir");
+      },
+      UPGRADE_TEST_TIMEOUT,
+    );
+
+    test(
+      "the automatic upgrade relaunch at start, before any turn, keeps the control dir, and a signed command applies in the new session",
+      async () => {
+        root = mkdtempSync(join(tmpdir(), "fx-control-dir-s-"));
+        const home = join(root, "home");
+        const workspace = join(root, "ws");
+        const controlRoot = join(root, "control");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(home, { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(stderrPath, "");
+        const ctrl = new Controller(root, "start");
+        const { installedFx, argvLogPath } = installFx(root);
+        release = startUpgradeServer(root, argvLogPath);
+        gateway = startDynamicFakeGateway(async (body) =>
+          fakeGatewayFinalText(body.includes("AFTER_START_RELAUNCH") ? "AFTER_START_RELAUNCH_REPLY" : "UNEXPECTED"),
+        );
+
+        active = await TmuxSession.create({
+          cmd: `${shellQuote(installedFx)} ${ctrl.launchArgs(controlRoot)}`,
+          cwd: workspace,
+          env: {
+            ...gatewayEnv(home, gateway),
+            FX_AUTO_UPGRADE: "1",
+            FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+            FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200",
+            FX_TEST_UPGRADE_IDLE_QUIET_MS: "100",
+          },
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        const argv = await waitFor("the relaunch", () => relaunchArgv(argvLogPath), UPGRADE_TIMEOUT);
+        expect(argv.slice(1, 4)).toEqual(["--control-dir", controlRoot, "--control-key-fd"]);
+        await active.waitForComposer(TIMEOUT);
+
+        // A session with no turn is not saved, so the new fx opens a fresh
+        // one, with its own control folder.
+        const fresh = await waitFor("the new session's control folder", () => {
+          const sessions = readdirSync(controlRoot).filter((name) => name !== argv[6] && existsSync(join(controlRoot, name, "inbox")));
+          return sessions.length === 1 ? sessions[0]! : null;
+        }, TIMEOUT);
+        const dir = join(controlRoot, fresh);
+        dropCommand(ctrl, fresh, dir, "cmd-after-start", { op: "send_prompt", text: "AFTER_START_RELAUNCH" });
+        expect((await waitForAck(ctrl, fresh, dir, "cmd-after-start")).status).toBe("applied");
+        await active.waitForReplyAndTurnEnd("AFTER_START_RELAUNCH_REPLY", TIMEOUT);
+        expect(readFileSync(stderrPath, "utf8")).not.toContain("--control-key-fd must give");
+      },
+      UPGRADE_TEST_TIMEOUT,
+    );
+
+    test(
+      "with no control dir the upgrade relaunch is unchanged",
+      async () => {
+        root = mkdtempSync(join(tmpdir(), "fx-control-dir-n-"));
+        const home = join(root, "home");
+        const workspace = join(root, "ws");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(home, { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(stderrPath, "");
+        const { installedFx, argvLogPath } = installFx(root);
+        release = startUpgradeServer(root, argvLogPath);
+        gateway = startDynamicFakeGateway(async (body) =>
+          fakeGatewayFinalText(body.includes("PLAIN_BEFORE") ? "PLAIN_BEFORE_REPLY" : "UNEXPECTED"),
+        );
+
+        active = await TmuxSession.create({
+          cmd: shellQuote(installedFx),
+          cwd: workspace,
+          env: {
+            ...gatewayEnv(home, gateway),
+            FX_AUTO_UPGRADE: "1",
+            FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+            FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
+          },
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("PLAIN_BEFORE");
+        await active.waitForReplyAndTurnEnd("PLAIN_BEFORE_REPLY", TIMEOUT);
+        await active.waitForText(UPDATE_READY_TEXT, UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        const argv = await waitFor("the relaunch", () => relaunchArgv(argvLogPath), UPGRADE_TIMEOUT);
+        await active.waitForComposer(TIMEOUT);
+        expect(argv[0]).toBe(installedFx);
+        expect(argv[1]).toBe("resume");
+        expect(argv[3]).toBe("--upgrade-relaunch");
+        expect(argv).not.toContain("--control-dir");
+        expect(argv).not.toContain("--control-key-fd");
+        await active.sendText("/quit");
+        expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).not.toContain("relaunch failed");
+      },
+      UPGRADE_TEST_TIMEOUT,
+    );
+  });
 });
