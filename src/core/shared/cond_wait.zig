@@ -86,6 +86,7 @@ pub const TestWaker = if (builtin.is_test) struct {
     /// `finish` before `self` goes away.
     pub fn start(self: *TestWaker) !void {
         self.watch();
+        errdefer self.unwatch();
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
