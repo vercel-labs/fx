@@ -7774,7 +7774,7 @@ describe("cli: setup", () => {
         const disabled = await runFx(args, { env: { ...NO_GATEWAY_AUTH, FX_DISABLE_KEYCHAIN: "1" } });
         expect(disabled.code).toBe(1);
         expect(disabled.stdout).toBe("");
-        expect(disabled.stderr).toBe("fx login: stored API keys are disabled by FX_DISABLE_KEYCHAIN\n");
+        expect(disabled.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
       }
 
       const noTerminal = await runFx(["login", "--api-key"], { env: { ...NO_GATEWAY_AUTH } });
@@ -7874,6 +7874,67 @@ describe("cli: stored key file backend", () => {
         expect(absentJson.auth_help).toBe(MISSING_AUTH_MESSAGE);
       } finally {
         rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FX_DISABLE_KEYCHAIN=1 uses ~/.fx/api-key for fx status --json and fx ask",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-disable-keychain-file-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const fxDir = join(home, ".fx");
+      mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+      chmodSync(fxDir, 0o700);
+      mkdirSync(workspace, { recursive: true });
+      const sentinel = "fxsentinel-k1-cli-file-key";
+      const keyPath = join(fxDir, "api-key");
+      writeFileSync(keyPath, sentinel, { mode: 0o600 });
+      chmodSync(keyPath, 0o600);
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("FILE_KEY_OK_1"),
+        fakeGatewayFinalText("FILE_KEY_OK_TRUE"),
+      ]);
+
+      try {
+        for (const [switchValue, reply] of [["1", "FILE_KEY_OK_1"], ["true", "FILE_KEY_OK_TRUE"]] as const) {
+          const env = {
+            ...NO_GATEWAY_AUTH,
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: switchValue,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+          };
+          const status = await runFx(["status", "--json"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(status.code).toBe(0);
+          expect(status.stderr).toBe("");
+          const statusJson = JSON.parse(status.stdout);
+          expect(statusJson.auth).toBe("stored API key (profile file)");
+          expect(statusJson.auth_help).toBeUndefined();
+          expect(status.stdout).not.toContain(sentinel);
+
+          const ask = await runFx(["ask", "--json", "--auto", "--no-save", "Say ok"], {
+            cwd: workspace,
+            env,
+            timeoutMs: TIMEOUT,
+          });
+          expect(ask.code).toBe(0);
+          expect(ask.stderr).toBe("");
+          expect(ask.stdout).toContain(reply);
+          expect(ask.stdout).not.toContain(sentinel);
+        }
+        expect(gateway.requests.length).toBe(2);
+        expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${sentinel}`);
+        expect(gateway.requests[1].headers.get("authorization")).toBe(`Bearer ${sentinel}`);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
