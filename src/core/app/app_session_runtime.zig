@@ -6560,6 +6560,15 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        /// The `@` picker lists the files a resumed session edited as recent.
+        fn recordResumedEdit(agent: *AppAgent, path: []const u8) void {
+            if (comptime !agents.hasAgentField(App, "change_tracker")) return;
+            agent.change_tracker.recordResumedEdit(std.heap.c_allocator, path) catch |err| {
+                // Without it the picker lists this file in its usual place.
+                debug_trace.logf("session", "resumed edit not listed as recent err={s}", .{@errorName(err)});
+            };
+        }
+
         fn writeCommittedFilePresentation(
             app: *App,
             agent: *AppAgent,
@@ -6568,8 +6577,9 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) !bool {
             const presentation = result.committed_file_presentation orelse return false;
-            if (!showsCommittedFilePresentation(call, result) or
-                !@hasDecl(App, "preparePersistedFileDiff") or
+            if (!showsCommittedFilePresentation(call, result)) return false;
+            recordResumedEdit(agent, presentation.path);
+            if (!@hasDecl(App, "preparePersistedFileDiff") or
                 !@hasDecl(App, "registerAndEmitDiffBlock")) return false;
 
             // Spilled snapshots stay on disk: the transcript renders the inline

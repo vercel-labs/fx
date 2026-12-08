@@ -30,15 +30,23 @@ pub const UndoResult = union(enum) {
 
 pub const ChangeTracker = struct {
     stack: collections.List(FileOperation) = .empty,
+    /// The paths of the edits a resumed session made before this run, oldest
+    /// first. `/undo` cannot reverse them, but the `@` picker lists them.
+    resumed_paths: collections.List([]u8) = .empty,
     /// The worker thread pushes while the main thread reads the paths for the
-    /// `@` picker, so every change to `stack` and that read hold it.
+    /// `@` picker, so every change to `stack` or `resumed_paths` and that read
+    /// hold it.
     mutex: std.Io.Mutex = .init,
 
     pub const max_stack_size: usize = 100;
+    /// How many paths `lockPaths` can list: the resumed ones, then the stack.
+    pub const max_listed_paths: usize = 2 * max_stack_size;
 
     pub fn deinit(self: *ChangeTracker, alloc: Allocator) void {
         for (self.stack.items) |op| freeOperation(alloc, op);
         self.stack.deinit(alloc);
+        for (self.resumed_paths.items) |path| alloc.free(path);
+        self.resumed_paths.deinit(alloc);
     }
 
     pub fn clear(self: *ChangeTracker, alloc: Allocator) void {
@@ -46,6 +54,19 @@ pub const ChangeTracker = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.stack.items) |op| freeOperation(alloc, op);
         self.stack.clearRetainingCapacity();
+        for (self.resumed_paths.items) |path| alloc.free(path);
+        self.resumed_paths.clearRetainingCapacity();
+    }
+
+    /// Keeps a copy of `path`, an edit the resumed session made before this
+    /// run. Only the newest `max_stack_size` are kept.
+    pub fn recordResumedEdit(self: *ChangeTracker, alloc: Allocator, path: []const u8) Allocator.Error!void {
+        const owned = try alloc.dupe(u8, path);
+        errdefer alloc.free(owned);
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.resumed_paths.items.len == max_stack_size) alloc.free(self.resumed_paths.orderedRemove(0));
+        try self.resumed_paths.append(alloc, owned);
     }
 
     pub fn pushOperation(self: *ChangeTracker, alloc: Allocator, op: FileOperation) !void {
@@ -58,12 +79,15 @@ pub const ChangeTracker = struct {
         try self.stack.append(alloc, op);
     }
 
-    /// Writes the absolute paths of the tracked edits to `out`, oldest first,
-    /// and keeps the tracker locked so they stay valid until `unlockPaths`.
-    pub fn lockPaths(self: *ChangeTracker, out: *[max_stack_size][]const u8) []const []const u8 {
+    /// Writes the paths of the resumed edits, then the absolute paths of the
+    /// tracked ones, oldest first, to `out`, and keeps the tracker locked so
+    /// they stay valid until `unlockPaths`.
+    pub fn lockPaths(self: *ChangeTracker, out: *[max_listed_paths][]const u8) []const []const u8 {
         self.mutex.lockUncancelable(io_mod.getIo());
-        for (self.stack.items, out[0..self.stack.items.len]) |op, *path| path.* = op.path;
-        return out[0..self.stack.items.len];
+        const resumed_count = self.resumed_paths.items.len;
+        for (self.resumed_paths.items, out[0..resumed_count]) |resumed, *path| path.* = resumed;
+        for (self.stack.items, out[resumed_count..][0..self.stack.items.len]) |op, *path| path.* = op.path;
+        return out[0 .. resumed_count + self.stack.items.len];
     }
 
     pub fn unlockPaths(self: *ChangeTracker) void {
@@ -243,12 +267,36 @@ test "lockPaths lists the tracked paths oldest first" {
         try tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, path), .previous_content = null, .timestamp_ms = 1 });
     }
 
-    var storage: [ChangeTracker.max_stack_size][]const u8 = undefined;
+    var storage: [ChangeTracker.max_listed_paths][]const u8 = undefined;
     const paths = tracker.lockPaths(&storage);
     defer tracker.unlockPaths();
     try std.testing.expectEqual(@as(usize, 2), paths.len);
     try std.testing.expectEqualStrings("/w/a.zig", paths[0]);
     try std.testing.expectEqualStrings("/w/b.zig", paths[1]);
+}
+
+test "lockPaths lists resumed edits before tracked ones, and clear drops both" {
+    const alloc = std.testing.allocator;
+    var tracker: ChangeTracker = .{};
+    defer tracker.deinit(alloc);
+    for (0..ChangeTracker.max_stack_size + 2) |number| {
+        var buffer: [32]u8 = undefined;
+        try tracker.recordResumedEdit(alloc, try std.mem.print(&buffer, "old-{d}.zig", .{number}));
+    }
+    try tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/new.zig"), .previous_content = null, .timestamp_ms = 1 });
+
+    var storage: [ChangeTracker.max_listed_paths][]const u8 = undefined;
+    {
+        const paths = tracker.lockPaths(&storage);
+        defer tracker.unlockPaths();
+        try std.testing.expectEqual(ChangeTracker.max_stack_size + 1, paths.len);
+        try std.testing.expectEqualStrings("old-2.zig", paths[0]);
+        try std.testing.expectEqualStrings("old-101.zig", paths[paths.len - 2]);
+        try std.testing.expectEqualStrings("/w/new.zig", paths[paths.len - 1]);
+    }
+    tracker.clear(alloc);
+    try std.testing.expectEqual(@as(usize, 0), tracker.lockPaths(&storage).len);
+    tracker.unlockPaths();
 }
 
 test "lockPaths reads whole paths while another thread pushes past the cap" {
@@ -269,7 +317,7 @@ test "lockPaths reads whole paths while another thread pushes past the cap" {
     const pusher = try std.Thread.spawn(.{}, Pusher.run, .{&tracker});
     errdefer pusher.join();
 
-    var storage: [ChangeTracker.max_stack_size][]const u8 = undefined;
+    var storage: [ChangeTracker.max_listed_paths][]const u8 = undefined;
     var reads: usize = 0;
     while (reads < push_count) : (reads += 1) {
         const paths = tracker.lockPaths(&storage);

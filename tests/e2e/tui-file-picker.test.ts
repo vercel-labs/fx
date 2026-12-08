@@ -591,7 +591,7 @@ describe("@ file picker", () => {
   );
 
   tmuxTest(
-    "lists mentioned and edited files first, then root agent files, and keeps mentions across launches",
+    "lists mentioned and edited files first, then root agent files, and keeps them across launches and resumes",
     async () => {
       const current = createFixture("fx-file-picker-recent-");
       mkdirSync(join(current.workspace, "docs"), { recursive: true });
@@ -643,6 +643,31 @@ describe("@ file picker", () => {
       expectCleanRuntime(current, next);
       await next.sendText("/quit");
       expect(await next.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      gateway?.stop();
+
+      // Resuming the chat that made the edit lists it again.
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: current.workspace,
+        env: mockFxEnvironment(current, gateway),
+        width: 112,
+        height: 32,
+        stderrPath: current.stderrPath,
+      });
+      const resumed = session;
+      await resumed.waitForComposer(TIMEOUT);
+      await resumed.waitForText("RECENT_TURN_DONE", TIMEOUT);
+      await resumed.sendLiteral("@");
+      await resumed.waitForPane(
+        (pane) => pickerChoices(pane).slice(0, 3).join("|") === "docs/guide.md|src/helper.zig|AGENTS.md",
+        TIMEOUT,
+      );
+      await clearComposer(resumed);
+      expectCleanRuntime(current, resumed);
+      await resumed.sendText("/quit");
+      expect(await resumed.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
     },
     TIMEOUT,

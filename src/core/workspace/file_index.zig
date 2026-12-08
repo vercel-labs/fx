@@ -128,10 +128,17 @@ const Generation = struct {
     /// every parallel-buffer entry is complete. Search pairs this with an
     /// acquire load before reading that prefix.
     ready_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    /// How many leading paths are in strict bytewise order, published before
-    /// the `ready_count` that covers them. One workspace root lists all of its
-    /// paths in order, so a search finds a path by binary search.
-    sorted_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Where each run of paths in strict bytewise order ends, for the first
+    /// `max_sorted_runs - 1` runs. A workspace root lists its paths in order,
+    /// so each root is one run and a search finds a path by binary search.
+    /// Each end is stored before `closed_runs` counts it, and both before the
+    /// `ready_count` that covers it. The paths after the last end form one
+    /// more run, up to `unsorted_from`.
+    sorted_run_ends: [max_sorted_runs - 1]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0)),
+    closed_runs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// The first path past the last run this generation can record; the
+    /// paths from here on are in no known order.
+    unsorted_from: std.atomic.Value(u32) = std.atomic.Value(u32).init(std.math.maxInt(u32)),
     /// A release store publishes the terminal outcome after all generation
     /// writes. The main thread performs an acquire load before deciding
     /// whether joining and adoption are permitted.
@@ -197,7 +204,8 @@ const Generation = struct {
         var iterator = source.iterator();
         var candidate_index: u32 = 0;
         var buffer_position: u32 = 0;
-        var sorted_count: u32 = 0;
+        var closed_runs: u32 = 0;
+        var tracks_runs = true;
         while (iterator.next()) |candidate| {
             if (isStopRequested(stop_requested)) return error.Canceled;
             if (candidate_index >= totals.n) break;
@@ -230,9 +238,15 @@ const Generation = struct {
             buffer_position += len;
             self.offsets[candidate_index + 1] = buffer_position;
 
-            if (sorted_count == candidate_index and (candidate_index == 0 or std.mem.order(u8, self.pathAt(candidate_index - 1), path) == .lt)) {
-                sorted_count += 1;
-                self.sorted_count.store(sorted_count, .release);
+            if (tracks_runs and candidate_index > 0 and std.mem.order(u8, self.pathAt(candidate_index - 1), path) != .lt) {
+                if (closed_runs < self.sorted_run_ends.len) {
+                    self.sorted_run_ends[closed_runs].store(candidate_index, .release);
+                    closed_runs += 1;
+                    self.closed_runs.store(closed_runs, .release);
+                } else {
+                    self.unsorted_from.store(candidate_index, .release);
+                    tracks_runs = false;
+                }
             }
             self.ready_count.store(candidate_index + 1, .release);
             candidate_index += 1;
@@ -595,7 +609,8 @@ pub const FileIndex = struct {
     /// Main-thread-only search of the captured prefix. Results retain the same
     /// borrowing contract as searchTyped; this revision is not a generation lease.
     /// `recent` holds index paths, newest first; only the first
-    /// `max_recent_paths` count. An empty query lists them first, then
+    /// `max_recent_paths` that the index holds count, among the first
+    /// `max_recent_candidates`. An empty query lists them first, then
     /// `agent_file_paths`, then the index in order. A typed query ranks a recent
     /// path whose name matches above every other match but an exact one.
     pub fn searchAtRevision(
@@ -612,7 +627,7 @@ pub const FileIndex = struct {
             revision.count > generation.kinds.len) return error.InvalidIndexData;
         const total = revision.count;
         if (query.len > max_path_len) return 0;
-        const counted_recent = recent[0..@min(recent.len, max_recent_paths)];
+        const counted_recent = recent[0..@min(recent.len, max_recent_candidates)];
 
         if (query.len == 0) return listUnranked(generation, total, counted_recent, out, match_spans);
 
@@ -1183,8 +1198,14 @@ fn alphaMask(bytes: []const u8) u32 {
 
 const non_ascii_mask: u32 = @as(u32, 1) << 31;
 pub const max_search_results: usize = 64;
+/// How many sorted runs of paths a generation records: the primary root and
+/// up to this many minus one added roots in order. More roots cost a scan.
+const max_sorted_runs: usize = 8;
 /// How many recent paths a search takes into account.
 pub const max_recent_paths: usize = 8;
+/// How many recent paths a search looks up, so a path the index no longer
+/// holds, such as a deleted file, gives its place to the next one.
+pub const max_recent_candidates: usize = 2 * max_recent_paths;
 /// Files at the workspace root that tell an agent how to work there. An empty
 /// query lists them right after the recent paths.
 const agent_file_paths = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
@@ -1439,8 +1460,9 @@ fn withRecentNameMatches(
     align_scratch: *AlignScratch,
 ) usize {
     if (recent.len == 0) return ranked.count;
-    var found: [max_recent_paths]?u32 = undefined;
+    var found: [max_recent_candidates]?u32 = undefined;
     findPaths(generation, total, recent, found[0..recent.len]);
+    keepFirstFound(found[0..recent.len]);
     var promoted: [max_recent_paths]RankedCandidate = undefined;
     var promoted_count: usize = 0;
     var scalar_scratch: FoldedPathScratch = undefined;
@@ -1505,12 +1527,13 @@ fn listUnranked(
     out: []SearchResult,
     match_spans: []MatchSpan,
 ) usize {
-    var wanted: [max_recent_paths + agent_file_paths.len][]const u8 = undefined;
+    var wanted: [max_recent_candidates + agent_file_paths.len][]const u8 = undefined;
     @memcpy(wanted[0..recent.len], recent);
     @memcpy(wanted[recent.len..][0..agent_file_paths.len], &agent_file_paths);
     const wanted_count = recent.len + agent_file_paths.len;
     var found: [wanted.len]?u32 = undefined;
     findPaths(generation, total, wanted[0..wanted_count], found[0..wanted_count]);
+    keepFirstFound(found[0..recent.len]);
 
     var listed: usize = 0;
     for (found[0..wanted_count], 0..) |slot, slot_index| {
@@ -1529,6 +1552,15 @@ fn listUnranked(
     return listed;
 }
 
+/// Clears every found recent path after the first `max_recent_paths`.
+fn keepFirstFound(found: []?u32) void {
+    var kept: usize = 0;
+    for (found) |*slot| {
+        if (slot.* == null) continue;
+        if (kept == max_recent_paths) slot.* = null else kept += 1;
+    }
+}
+
 fn unrankedResult(generation: *const Generation, index: u32, match_spans: []MatchSpan) SearchResult {
     return .{
         .path = generation.pathAt(index),
@@ -1538,16 +1570,22 @@ fn unrankedResult(generation: *const Generation, index: u32, match_spans: []Matc
 }
 
 /// Sets `found[i]` to the index of `paths[i]` among the first `total` paths,
-/// or null when the index does not hold it: by binary search in the sorted
-/// prefix, then by a scan of the paths after it.
+/// or null when the index does not hold it: by binary search in each sorted
+/// run, then by a scan of the paths in no known order.
 fn findPaths(generation: *const Generation, total: usize, paths: []const []const u8, found: []?u32) void {
-    const sorted_count = @min(total, generation.sorted_count.load(.acquire));
-    var missing: usize = 0;
-    for (paths, found) |path, *slot| {
-        slot.* = findSortedPath(generation, sorted_count, path);
-        if (slot.* == null) missing += 1;
+    @memset(found, null);
+    var missing = paths.len;
+    var run_start: usize = 0;
+    const closed_runs = generation.closed_runs.load(.acquire);
+    for (generation.sorted_run_ends[0..closed_runs]) |*run_end| {
+        const end = @min(total, run_end.load(.acquire));
+        missing -= findInSortedRun(generation, run_start, end, paths, found);
+        run_start = end;
     }
-    var index: u32 = @intCast(sorted_count);
+    const unsorted_from = @max(run_start, @min(total, generation.unsorted_from.load(.acquire)));
+    missing -= findInSortedRun(generation, run_start, unsorted_from, paths, found);
+
+    var index: u32 = @intCast(unsorted_from);
     while (index < total and missing > 0) : (index += 1) {
         const candidate = generation.pathAt(index);
         for (paths, found) |path, *slot| {
@@ -1558,9 +1596,21 @@ fn findPaths(generation: *const Generation, total: usize, paths: []const []const
     }
 }
 
-fn findSortedPath(generation: *const Generation, sorted_count: usize, path: []const u8) ?u32 {
-    var low: usize = 0;
-    var high = sorted_count;
+/// Fills each empty slot whose path lies in the sorted run `[start, end)` and
+/// returns how many it filled.
+fn findInSortedRun(generation: *const Generation, start: usize, end: usize, paths: []const []const u8, found: []?u32) usize {
+    var filled: usize = 0;
+    for (paths, found) |path, *slot| {
+        if (slot.* != null) continue;
+        slot.* = findSortedPath(generation, start, end, path) orelse continue;
+        filled += 1;
+    }
+    return filled;
+}
+
+fn findSortedPath(generation: *const Generation, start: usize, end: usize, path: []const u8) ?u32 {
+    var low = start;
+    var high = end;
     while (low < high) {
         const middle = low + (high - low) / 2;
         switch (std.mem.order(u8, generation.pathAt(middle), path)) {
@@ -3366,12 +3416,46 @@ test "recent paths are found in the sorted prefix and after it" {
     var index = FileIndex{};
     defer index.deinit(alloc);
     try index.buildFromRaw(alloc, "a\nb\nc\n/abs/x\nd\nb2\n");
-    try std.testing.expectEqual(@as(u32, 3), index.active_generation.?.sorted_count.load(.acquire));
+    const generation = index.active_generation.?;
+    try std.testing.expectEqual(@as(u32, 2), generation.closed_runs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3), generation.sorted_run_ends[0].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), generation.sorted_run_ends[1].load(.acquire));
 
     var search: TestSearchBuffer(8) = .{};
     try expectSearchPaths(
         &.{ "d", "b", "/abs/x", "a", "c", "b2" },
         try search.runRecent(&index, "", &.{ "d", "b", "/abs/x", "nope" }),
+    );
+}
+
+test "recent paths are found past the runs a generation records" {
+    const alloc = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    var number: usize = 20;
+    while (number > 0) : (number -= 1) try raw.print(alloc, "f{d:0>2}\n", .{number});
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, raw.items);
+    const generation = index.active_generation.?;
+    try std.testing.expectEqual(@as(u32, max_sorted_runs - 1), generation.closed_runs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, max_sorted_runs), generation.unsorted_from.load(.acquire));
+
+    var search: TestSearchBuffer(3) = .{};
+    try expectSearchPaths(&.{ "f01", "f20", "f13" }, try search.runRecent(&index, "", &.{ "f01", "f20", "f13" }));
+}
+
+test "a recent path the index no longer holds gives its place to the next one" {
+    const alloc = std.testing.allocator;
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
+
+    var search: TestSearchBuffer(10) = .{};
+    const recent = [_][]const u8{ "gone1", "j", "i", "gone2", "h", "g", "f", "e", "d", "c", "b" };
+    try expectSearchPaths(
+        &.{ "j", "i", "h", "g", "f", "e", "d", "c", "a", "b" },
+        try search.runRecent(&index, "", &recent),
     );
 }
 

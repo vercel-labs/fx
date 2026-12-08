@@ -1154,7 +1154,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             var prompt_storage: [recent_files.max_recent_prompts][]const u8 = undefined;
             const prompts = recentPrompts(app, &prompt_storage);
             if (comptime !agents.hasAgentField(App, "change_tracker")) return recent_files.collect(app.workspace_root, prompts, &.{});
-            var edit_storage: [change_tracker.ChangeTracker.max_stack_size][]const u8 = undefined;
+            var edit_storage: [change_tracker.ChangeTracker.max_listed_paths][]const u8 = undefined;
             const edits = agent.change_tracker.lockPaths(&edit_storage);
             defer agent.change_tracker.unlockPaths();
             return recent_files.collect(app.workspace_root, prompts, edits);

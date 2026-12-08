@@ -7,7 +7,7 @@ const file_picker_path = @import("file_picker_path.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const file_index = @import("../workspace/file_index.zig");
 
-pub const max_recent_files: usize = file_index.max_recent_paths;
+pub const max_recent_files: usize = file_index.max_recent_candidates;
 /// How many of the newest prompts are read for mentions.
 pub const max_recent_prompts: usize = 100;
 const max_total_path_bytes: usize = 4096;
@@ -185,9 +185,12 @@ test "edits alone fill the list when no prompt mentions a file" {
 }
 
 test "the list stops at its cap" {
-    const prompts = [_][]const u8{"@a @b @c @d @e @f @g @h @i @j"};
+    const prompts = [_][]const u8{"@a @b @c @d @e @f @g @h @i @j @k @l @m @n @o @p @q @r"};
     const edits = [_][]const u8{ "/w/x", "/w/y" };
-    try expectRecent(&.{ "a", "y", "b", "x", "c", "d", "e", "f" }, collect("/w", &prompts, &edits));
+    try expectRecent(
+        &.{ "a", "y", "b", "x", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n" },
+        collect("/w", &prompts, &edits),
+    );
 }
 
 test "a path too long for the remaining storage is left out" {

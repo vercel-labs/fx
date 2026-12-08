@@ -20,3 +20,4 @@ pub const SearchResult = file_index.SearchResult;
 pub const max_indexed_files = file_index.max_indexed_files;
 pub const max_path_len = file_index.max_path_len;
 pub const max_recent_paths = file_index.max_recent_paths;
+pub const max_recent_candidates = file_index.max_recent_candidates;
