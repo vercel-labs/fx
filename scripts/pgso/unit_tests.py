@@ -35,7 +35,7 @@ from scripts.pgso.pipeline import (
     emit_bitcode,
     rewrite_sparse_constants,
 )
-from scripts.pgso.runner import display_line, run_checked, show
+from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
 
 SELECTOR = "unit_tests"
@@ -322,14 +322,14 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
         return {**_run_once(binary, repo_root, log_path), "retried": False}
     except PgsoError as error:
         first_error = error
-        first = {"error": str(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
+        first = {"error": error_with_notes(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
     retry_log = log_path.with_name(f"{log_path.stem}-retry{log_path.suffix}")
     try:
         summary = _run_once(binary, repo_root, retry_log)
     except PgsoError as error:
         # Both runs' notes go with the error, which is made from their text.
         failed_twice = PgsoError(
-            f"unit tests failed twice: {first['error']}, failed {first['failed_tests']}; "
+            f"unit tests failed twice: {first_error}, failed {first['failed_tests']}; "
             f"retry: {error}, failed {failed_tests(_logged_stderr(retry_log))}; "
             f"logs: {log_path} and {retry_log}"
         )

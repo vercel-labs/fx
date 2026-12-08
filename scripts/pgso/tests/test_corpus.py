@@ -1013,11 +1013,18 @@ class PgsoCorpusTests(unittest.TestCase):
         # test run's own stderr.
         self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails: persistent tmux failure\n", stderr.getvalue())
 
-    def retried_tmux_scenario(self, name: str, outcomes: list[BaseException | None], cleanups: list[BaseException | None]):
+    def retried_tmux_scenario(
+        self,
+        name: str,
+        outcomes: list[BaseException | None],
+        cleanups: list[BaseException | None],
+        reset_error: BaseException | None = None,
+    ):
         """run_behavior_corpus on one tmux E2E scenario whose attempts end as
         `outcomes` say (an error to raise, or None for a pass) and whose tmux
-        cleanups after them as `cleanups` say. Returns the result or the
-        error, the stderr, and the number of attempts run."""
+        cleanups after them as `cleanups` say. A `reset_error` makes the
+        reset before the retry raise it. Returns the result or the error, the
+        stderr, and the number of attempts run."""
         scenario = dataclasses_replace_test_file(self.make_scenario(name, requires_tmux=True), f"{name}.test.ts")
         binary = self.root / f"{name}-candidate-fx"
         binary.write_bytes(b"candidate")
@@ -1040,7 +1047,11 @@ class PgsoCorpusTests(unittest.TestCase):
                 raise error
 
         stderr = io.StringIO()
-        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), contextlib.redirect_stderr(stderr):
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux))
+            if reset_error is not None:
+                patches.enter_context(mock.patch("scripts.pgso.corpus._reset_failed_tmux_e2e_attempt", side_effect=reset_error))
+            patches.enter_context(contextlib.redirect_stderr(stderr))
             try:
                 outcome = run_behavior_corpus(self.make_corpus(scenario), binary, self.root / f"{name}-output", command_runner=command_runner)
             except BaseException as error:
@@ -1125,6 +1136,24 @@ class PgsoCorpusTests(unittest.TestCase):
             self.assertEqual(retry_line, stderr)
             self.assertEqual(1, outcome.passed)
             self.assertEqual(0, outcome.failed)
+        with self.subTest(case="a reset that fails"):
+            # The deep review of #5012: the reset runs no retry, so no retry
+            # line is printed, and its error keeps attempt 0's error and notes.
+            reset = PgsoError("could not remove scenario trace: /tmp/t/first.log: Permission denied")
+            outcome, stderr, ran = self.retried_tmux_scenario(
+                "tui-reset", [PgsoError("first \x1b[2J failure"), None], [cleanup, None], reset_error=reset
+            )
+            self.assertEqual(1, ran)
+            self.assertEqual("", stderr)
+            self.assertIsInstance(outcome, CorpusRunError)
+            self.assertEqual("behavior corpus scenario failed: tui-reset: could not remove scenario trace: /tmp/t/first.log: Permission denied", str(outcome))
+            notes = [
+                "the first attempt also failed: first \x1b[2J failure",
+                "the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied",
+                "the tmux directory /tmp/fxp-tmux-a could not be removed",
+            ]
+            self.assertEqual(notes, outcome.__notes__)
+            self.assertEqual("\n".join([str(reset), *notes]), outcome.result.results[-1].error)
         for interrupt in (KeyboardInterrupt(), SystemExit(3)):
             with self.subTest(case=type(interrupt).__name__):
                 outcome, stderr, ran = self.retried_tmux_scenario("tui-stop", [interrupt, None], [None, None])
@@ -2046,12 +2075,22 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
     def test_a_process_reaped_after_the_signal_check_is_not_alive(self) -> None:
         # The ship gate of #5000: the process can be reaped between
         # os.kill(pid, 0) and the state read. Then the state cannot be read,
-        # and the process is gone, not running.
+        # the second signal check finds no process (the #5017 gate), and
+        # the process is gone, not running.
         child = subprocess.Popen(["true"])
         child.wait()
-        with mock.patch.object(os, "kill"):
-            self.assertIsNone(self.process_state(child.pid))
+        real_kill = os.kill
+        checks: list[int] = []
+
+        def first_check_passes(pid: int, signum: int) -> None:
+            checks.append(pid)
+            if len(checks) > 1:
+                real_kill(pid, signum)
+
+        self.assertIsNone(self.process_state(child.pid))
+        with mock.patch.object(os, "kill", first_check_passes):
             self.assertFalse(self.alive(child.pid))
+        self.assertEqual([child.pid, child.pid], checks)
         self.assertNotIn(self.process_state(os.getpid()), (None, "Z"))
         self.assertTrue(self.alive(os.getpid()))
 

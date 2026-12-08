@@ -281,8 +281,32 @@ class TransformedUnitTestsTests(unittest.TestCase):
 
         with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PgsoError) as raised:
             unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
-        self.assertIn("unit tests failed twice: first run ended", str(raised.exception))
+        self.assertIn("unit tests failed twice: first run ended, failed", str(raised.exception))
+        # The notes go with the error once, not also in its message.
+        self.assertNotIn("first note", str(raised.exception))
         self.assertEqual(["first note", "retry note"], raised.exception.__notes__)
+
+    def test_a_run_that_passes_on_retry_keeps_the_first_errors_notes(self) -> None:
+        # The deep review of #5012: the summary and the warning kept only
+        # str(error), so the first run's notes were dropped.
+        from unittest import mock
+
+        first = PgsoError("first run ended")
+        first.add_note("the first run's log /tmp/u.json could not be removed")
+        runs = [first, {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(unit_tests, "_run_once", run_once), contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual("first run ended\nthe first run's log /tmp/u.json could not be removed", summary["first_attempt"]["error"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::first run ended\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
 
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"

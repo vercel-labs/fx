@@ -676,6 +676,23 @@ def exited_unreaped_child() -> subprocess.Popen:
     return child
 
 
+def first_signal_check_passes():
+    """os.kill passes on its first call, as for a process reaped just after
+    that check; later calls are the real os.kill."""
+    from unittest import mock
+
+    real_kill = os.kill
+    calls = 0
+
+    def kill(pid: int, signum: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            real_kill(pid, signum)
+
+    return mock.patch.object(os, "kill", kill)
+
+
 class PollProcessGoneTests(unittest.TestCase):
     # The deep review of #5000: os.kill(pid, 0) alone took a zombie for a
     # running process, so under a subreaper that reaps late the poll waited
@@ -693,7 +710,7 @@ class PollProcessGoneTests(unittest.TestCase):
 
         child = subprocess.Popen(["true"])
         child.wait()
-        with mock.patch.object(os, "kill"):
+        with first_signal_check_passes():
             self.assertTrue(poll_process_gone(child.pid, deadline_s=0.5))
 
     def test_this_process_is_not_gone(self) -> None:

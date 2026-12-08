@@ -15,8 +15,8 @@ PS_TIMEOUT_SECONDS = 10
 def process_state(pid: int) -> str | None:
     """The state letter of `pid`, such as "S", "R" or "Z", from
     /proc/<pid>/stat where /proc exists, else from `ps -o stat= -p`, or None
-    when the process is gone. It can be reaped between a check and this
-    read, so a state that cannot be read means gone, never running."""
+    when it cannot be read: the process is gone, or its state is hidden.
+    running() tells those two apart."""
     if pathlib.Path("/proc/self/stat").exists():
         try:
             record = pathlib.Path(f"/proc/{pid}/stat").read_text()
@@ -39,9 +39,19 @@ def running(pid: int) -> bool:
     child stays a zombie until whoever reaps orphans waits for it. Under a
     subreaper that reaps late, such as a container's init or a tool that
     runs the tests, a stopped process can stay one until the test command
-    ends. A zombie and a process whose state cannot be read are stopped."""
+    ends. A zombie is stopped. A process whose state cannot be read, such
+    as a pid that /proc hides or one that `ps` prints nothing for, is asked
+    once more: only one that is gone by then, reaped since the first check,
+    is stopped."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    return process_state(pid) not in (None, "Z")
+    state = process_state(pid)
+    if state is None:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+    return state != "Z"

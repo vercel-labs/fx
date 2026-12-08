@@ -11,7 +11,17 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, checked_is_file, copy_executable, path_error, sha256_file
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_file,
+    copy_executable,
+    make_folder,
+    path_error,
+    read_sha256,
+    read_text,
+    sha256_file,
+    write_text_replacing,
+)
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
@@ -300,15 +310,7 @@ class EvidenceRecorder:
         return time.monotonic() - self._active_stage[1]
 
     def _write(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(
-            f".{self.path.name}.{uuid.uuid4().hex}.tmp"
-        )
-        temporary.write_text(
-            json.dumps(self.payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, self.path)
+        write_text_replacing(self.path, json.dumps(self.payload, indent=2, sort_keys=True) + "\n", "evidence manifest")
 
     def stage(
         self,
@@ -726,7 +728,7 @@ def build_external_o2_control(
     paths: PipelinePaths,
 ) -> pathlib.Path:
     output = paths.root / "external-control"
-    output.mkdir(parents=True, exist_ok=False)
+    make_folder(output, "external control folder", exist_ok=False)
     bitcode = output / paths.bitcode.name
     object_path = output / f"{paths.binary_name}.o"
     binary = output / paths.binary_name
@@ -857,7 +859,7 @@ def build_profile_linked_benchmarks(
     production_paths: PipelinePaths,
 ) -> dict[str, ProfileLinkedBenchmark]:
     supplement_dir = production_paths.profiles / "supplements"
-    supplement_dir.mkdir()
+    make_folder(supplement_dir, "supplement folder", parents=False, exist_ok=False)
     linked: dict[str, ProfileLinkedBenchmark] = {}
     for plan in BENCHMARK_PLANS:
         pair = build_benchmark_pair(
@@ -1005,10 +1007,7 @@ def profile_linked_benchmark_evidence(
             for name in linked.supplement.function_names
         )
         benchmark_modes = verify_supplement_functions(
-            pair.profile_use_ir.read_text(
-                encoding="utf-8",
-                errors="replace",
-            ),
+            read_text(pair.profile_use_ir, "benchmark profile-use IR", errors="replace"),
             benchmark_profile_names,
             production_module=plan.profile_module,
         )
@@ -1016,20 +1015,16 @@ def profile_linked_benchmark_evidence(
             "profile_module": plan.profile_module,
             "bitcode_sha256": pair.bitcode_sha256,
             "merged_raw_profiles": pair.merged_raw_profiles,
-            "benchmark_profile_sha256": sha256_file(pair.merged_profile),
-            "candidate_profile_sha256": sha256_file(
-                pair.candidate_profile
-            ),
-            "mapped_profile_sha256": sha256_file(
-                linked.mapped_profile_text
-            ),
+            "benchmark_profile_sha256": read_sha256(pair.merged_profile, "benchmark profile"),
+            "candidate_profile_sha256": read_sha256(pair.candidate_profile, "candidate profile"),
+            "mapped_profile_sha256": read_sha256(linked.mapped_profile_text, "mapped profile text"),
             "mapped_compatible_functions": len(
                 linked.mapped_profile.compatible_function_names
             ),
             "mapped_counter_total": linked.mapped_profile.total_counter_value,
-            "control_sha256": sha256_file(pair.control_binary),
-            "candidate_sha256": sha256_file(pair.candidate_binary),
-            "supplement_sha256": sha256_file(linked.supplement_path),
+            "control_sha256": read_sha256(pair.control_binary, "benchmark control binary"),
+            "candidate_sha256": read_sha256(pair.candidate_binary, "benchmark candidate binary"),
+            "supplement_sha256": read_sha256(linked.supplement_path, "profile supplement"),
             "normalized_counter_total": (
                 linked.supplement.total_counter_value
             ),
@@ -1067,8 +1062,8 @@ def measure_startup(
 ) -> tuple[MeasurementResult, ...]:
     home = output_dir / "home"
     logs = output_dir / "logs"
-    home.mkdir(parents=True, exist_ok=True)
-    logs.mkdir(parents=True, exist_ok=True)
+    make_folder(home, "measurement home")
+    make_folder(logs, "measurement logs folder")
     control_binary = _fresh_copy(control_binary, output_dir / "binaries" / "control")
     candidate_binary = _fresh_copy(candidate_binary, output_dir / "binaries" / "candidate")
     hyperfine_version_ms = _measure_runner_probe(
@@ -1099,7 +1094,7 @@ def measure_startup(
                 raise PgsoError(f"startup command produced empty stdout: {command_name}")
 
         def measure_command(attempt_logs: pathlib.Path) -> MeasurementResult:
-            attempt_logs.mkdir(parents=True, exist_ok=True)
+            make_folder(attempt_logs, "measurement attempt logs folder")
             samples_by_label: dict[str, list[float]] = {
                 "control": [],
                 "candidate": [],
@@ -1263,8 +1258,8 @@ def _measure_microbenchmark(
 ) -> MeasurementResult:
     home = output_dir / "home"
     logs = output_dir / "logs"
-    home.mkdir(parents=True, exist_ok=True)
-    logs.mkdir(parents=True, exist_ok=True)
+    make_folder(home, "measurement home")
+    make_folder(logs, "measurement logs folder")
     for label, binary in (("control", control_binary), ("candidate", candidate_binary)):
         result = run_checked(
             (str(binary),),
@@ -1353,11 +1348,11 @@ def measure_heavy_workloads(
     prebuilt_pairs: Mapping[str, BenchmarkPair] | None = None,
     hyperfine_binary: pathlib.Path | None = None,
 ) -> tuple[MeasurementResult, ...]:
-    output_dir.mkdir(parents=True, exist_ok=False)
+    make_folder(output_dir, "heavy workload output folder", exist_ok=False)
     home = output_dir / "home"
     logs = output_dir / "logs"
-    home.mkdir()
-    logs.mkdir()
+    make_folder(home, "measurement home", parents=False, exist_ok=False)
+    make_folder(logs, "measurement logs folder", parents=False, exist_ok=False)
     results: list[MeasurementResult] = []
 
     for plan in select_benchmark_plans(workload_names):

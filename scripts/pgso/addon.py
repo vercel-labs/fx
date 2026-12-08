@@ -41,7 +41,9 @@ from scripts.pgso.model import (
     present,
     raw_profiles,
     raw_profiles_under,
+    read_bytes,
     read_sha256,
+    remove_file,
     resolved,
     sha256_file,
     write_text,
@@ -325,7 +327,7 @@ def candidate_problems(control: Mapping[str, object], candidate: Mapping[str, ob
 
 
 def describe_addon(tools: Tools, path: pathlib.Path, logs: pathlib.Path, label: str) -> dict[str, object]:
-    data = path.read_bytes()
+    data = read_bytes(path, f"{label} addon")
     objdump = run_checked(
         (tools.llvm("llvm-objdump"), "--section-headers", path),
         cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=120,
@@ -339,7 +341,7 @@ def describe_addon(tools: Tools, path: pathlib.Path, logs: pathlib.Path, label: 
         log_path=logs / f"{label}-exports.json", require_empty_stderr=True,
     )
     return {
-        "sha256": sha256_file(path),
+        "sha256": read_sha256(path, f"{label} addon"),
         "file_bytes": len(data),
         "gzip9_bytes": len(gzip.compress(data, 9)),
         "text_bytes": text_section_size(sections),
@@ -374,7 +376,7 @@ def build_control(tools: Tools, paths: AddonPaths, target_flags: Sequence[str], 
     if result.stdout_truncated or result.stderr_truncated:
         raise PgsoError("zig build output was truncated before the addon compile")
     compile_argv = addon_compile_argv(result.stdout + "\n" + result.stderr)
-    paths.control.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(paths.control.parent, "control addon folder")
     copy_file(paths.root / "control-prefix" / "lib" / "libfx.node", paths.control, "control addon", "control addon copy")
     return compile_argv
 
@@ -393,7 +395,7 @@ def emit_bitcode(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], o
         return
     # The same helpers the fx candidate keeps out of line (ir_size.py outline-helpers).
     _ir_size(tools, paths, "outline-helpers", unoptimized, paths.bitcode)
-    unoptimized.unlink()
+    remove_file(unoptimized, "unoptimized addon bitcode")
 
 
 def _ir_size(tools: Tools, paths: AddonPaths, command: str, source: pathlib.Path, output: pathlib.Path) -> str:
@@ -452,7 +454,7 @@ def link_instrumented_darwin(tools: Tools, paths: AddonPaths, compile_argv: Sequ
     candidate's macOS build does, with its profile sections on 16 KiB
     boundaries, which are page boundaries on Apple silicon and Intel Macs."""
     probe_output = paths.root / "zig-link-probe" / "libfx.node"
-    probe_output.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(probe_output.parent, "zig link probe folder")
     probe = run_checked(
         link_argv(compile_argv, obj, probe_output, flags=("--verbose-link",)),
         cwd=REPO_ROOT, env=os.environ.copy(), timeout_s=LLVM_STEP_TIMEOUT_S, log_path=paths.logs / "zig-link-probe.json",
@@ -478,7 +480,7 @@ def build_instrumented(tools: Tools, paths: AddonPaths, compile_argv: Sequence[s
     default_profile = paths.raw_profiles / f"default-{RAW_PROFILE_NAME}"
     _run(tools, (tools.llvm("opt"), *GENERATION_FLAGS, f"-profile-file={default_profile}", paths.bitcode, "-o", instrumented_bitcode), paths, "instrument")
     compile_object(tools, paths, instrumented_bitcode, instrumented_object, (), "instrumented-object")
-    paths.instrumented.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(paths.instrumented.parent, "instrumented addon folder")
     runtime = profile_runtime(tools)
     if sys.platform == "darwin":
         link_instrumented_darwin(tools, paths, compile_argv, instrumented_object, runtime)
@@ -559,11 +561,11 @@ def apply_profile(tools: Tools, paths: AddonPaths, profile: pathlib.Path) -> tup
     for step in SIZE_PASSES:
         output = paths.root / f"{step}.bc"
         emit_progress(f"{step}: {_ir_size(tools, paths, step, current, output).strip()}")
-        current.unlink()
+        remove_file(current, "intermediate addon bitcode")
         current = output
     final = paths.root / "candidate.bc"
     _run(tools, (tools.llvm("opt"), "-passes=globaldce,verify", current, "-o", final), paths, "size-cleanup")
-    current.unlink()
+    remove_file(current, "intermediate addon bitcode")
     return final, mismatched
 
 
@@ -571,7 +573,7 @@ def require_release_safe(tools: Tools, paths: AddonPaths, bitcode: pathlib.Path)
     text = paths.root / "candidate.ll"
     _run(tools, (tools.llvm("llvm-dis"), bitcode, "-o", text), paths, "candidate-ir")
     verify_release_safe_ir(text)
-    text.unlink()
+    remove_file(text, "candidate addon IR text")
 
 
 def build_candidate(tools: Tools, paths: AddonPaths, compile_argv: Sequence[str], profile: pathlib.Path) -> dict[str, object]:
@@ -792,7 +794,7 @@ def build(arguments: argparse.Namespace, paths: AddonPaths) -> dict[str, object]
     check_llvm_version(tools)
     target_flags = parse_target_flags(arguments.target_flags)
     compile_argv = build_control(tools, paths, target_flags, arguments.update_channel)
-    outline_helpers = outlines_helpers(paths.control.read_bytes())
+    outline_helpers = outlines_helpers(read_bytes(paths.control, "control addon"))
     emit_bitcode(tools, paths, compile_argv, outline_helpers)
     build_instrumented(tools, paths, compile_argv)
     training = train(tools, paths)

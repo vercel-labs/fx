@@ -39,6 +39,7 @@ from scripts.pgso.model import (
     resolved,
     sha256_file,
     verify_identity,
+    write_text_replacing,
 )
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
@@ -406,13 +407,7 @@ def aggregate_measurement_shards(
 
 
 def _write_json(path: pathlib.Path, payload: Mapping[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    write_text_replacing(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", path.name)
 
 
 def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
@@ -582,7 +577,7 @@ def collect_startup_profiles(
     missing = sorted(set(expected_names) - set(found))
     if missing:
         raise PgsoError("missing startup profile: " + ", ".join(missing))
-    destination.mkdir(parents=True, exist_ok=True)
+    make_folder(destination, "startup profile folder")
     for name, (profile, _digest) in found.items():
         copy_file(profile, destination / f"{name}.profdata", f"{name} startup profile", f"{name} startup profile copy")
     return {name: found[name][1] for name in expected_names}
@@ -1356,7 +1351,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     if not isinstance(training, dict):
         raise PgsoError("candidate manifest is missing aggregated training evidence")
     destination = output / "candidate" / "fx"
-    destination.parent.mkdir(parents=True)
+    make_folder(destination.parent, "aggregated candidate folder", exist_ok=False)
     copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
     if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
@@ -1484,7 +1479,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         output = getattr(arguments, "output_dir", None)
         if isinstance(output, pathlib.Path):
             try:
-                output.mkdir(parents=True, exist_ok=True)
+                make_folder(output, "output directory")
                 failure = output / "failure.json"
                 _write_json(
                     failure,
@@ -1496,9 +1491,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "error": error_with_notes(error),
                     },
                 )
-            except OSError as write_error:
+            except (OSError, PgsoError) as write_error:
                 # The error still prints when its record cannot be written.
-                show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
+                show(sys.stderr, f"Distributed PGSO could not record the failure: {entry_text(error_with_notes(write_error))}\n")
         show(sys.stderr, f"Distributed PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
