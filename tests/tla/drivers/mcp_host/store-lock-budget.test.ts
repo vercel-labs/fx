@@ -319,6 +319,24 @@ function seen(s: Scene, p: Proc): Seen {
   return out;
 }
 
+/**
+ * Waits until the trace's clock is past every record that `procs`, which
+ * have ended, wrote. Records carry whole milliseconds, and `finish` orders a
+ * tie by kind, not by what caused what, so a step the harness takes once
+ * they ended, such as a thaw or a foreign holder's release, waits here: it
+ * then gets a later millisecond than all of them, as it came after them. A
+ * thaw at a waiter's give-up millisecond once sorted the holder's release
+ * before that give-up: "VIOLATES broken=NoGiveUpOnLiveHolder".
+ */
+async function afterRecordsOf(s: Scene, procs: Proc[]) {
+  const at = procs.flatMap((p) => {
+    const v = seen(s, p);
+    return [...v.takes.map((t) => t.at), ...v.stamps, ...v.releases, ...v.giveups.map((g) => g.at)];
+  });
+  const last = Math.max(0, ...at);
+  while (awakeMs() - s.t0 <= last) await Bun.sleep(1);
+}
+
 /** Waits for every process, folds their lines into the trace, and has TLC check it. */
 async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; results: Awaited<Proc["done"]>[] }> {
   const results = await Promise.all(s.procs.map((p) => p.done));
@@ -335,8 +353,10 @@ async function finish(s: Scene): Promise<{ verdict: Verdict; seen: Seen[]; resul
     for (const at of v.releases) s.records.push({ event: "release", data: { p: p.label, at }, at });
     for (const g of v.giveups) s.records.push({ event: "giveup", data: { p: p.label, at: g.at, started: g.started }, at: g.at });
   }
-  // Time order; at the same millisecond a release comes before a take.
-  const rank: Record<string, number> = { kill: 0, release: 0, foreign_release: 0, thaw: 1, scribble: 1, freeze: 2, giveup: 3, take: 4, foreign: 4, stamp: 5 };
+  // Time order; at the same millisecond a release comes before a take, and a
+  // thaw before the release it lets the thawed holder make. A harness step
+  // after processes ended never ties with their records (`afterRecordsOf`).
+  const rank: Record<string, number> = { thaw: -1, kill: 0, release: 0, foreign_release: 0, scribble: 1, freeze: 2, giveup: 3, take: 4, foreign: 4, stamp: 5 };
   s.records.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || (rank[a.event] ?? 5) - (rank[b.event] ?? 5));
   const verdict = await checkTrace({
     module: "StoreLockBudget", records: s.records, dir: join(s.f.base, "trace"),
@@ -473,8 +493,10 @@ test.skipIf(!darwin)("a frozen holder: waiters give up 12 s after they start wai
     for (const k of [1, 2]) start(s, `waiter${k}`);
     const waiters = s.procs.slice(1);
     await Promise.all(waiters.map((w) => w.done));
-    process.kill(holder.child.pid, "SIGCONT");
+    // Noted before the holder runs again, so its release never comes first.
+    await afterRecordsOf(s, waiters);
     note(s, "thaw", { p: "holder" });
+    process.kill(holder.child.pid, "SIGCONT");
     const { verdict, seen: all } = await finish(s);
     expect(totals(all).giveups).toBe(2);
     expect(verdict.verdict).toBe("ACCEPTED");
@@ -520,6 +542,7 @@ test.skipIf(!darwin)("an older fx holds the lock with no stamp: waiters give up 
     note(s, "foreign", { p: "older" });
     for (const k of [1, 2]) start(s, `waiter${k}`);
     await Promise.all(s.procs.slice(1).map((p) => p.done));
+    await afterRecordsOf(s, s.procs.slice(1));
     holder.kill();
     note(s, "foreign_release", { p: "older" });
     const { verdict, seen: all } = await finish(s);
@@ -539,6 +562,7 @@ test.skipIf(!darwin)("garbage in the lock file counts as no stamp", async () => 
     note(s, "foreign", { p: "older" });
     start(s, "waiter");
     await s.procs[0]!.done;
+    await afterRecordsOf(s, [s.procs[0]!]);
     holder.kill();
     note(s, "foreign_release", { p: "older" });
     const { verdict, seen: all } = await finish(s);
