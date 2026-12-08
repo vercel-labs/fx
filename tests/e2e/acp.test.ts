@@ -11080,6 +11080,54 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  test(
+    "ACP names a toolbox run of an alias fx never had as an MCP tool, live and on session/load, and keeps a direct call's name as typed",
+    async () => {
+      // A toolbox run runs an MCP tool, so its card never shows the alias,
+      // even one no catalog or record knows and that spells no server. A
+      // direct call no host named is only the name the model sent.
+      const root = createIsolatedRoot("fx-acp-unknown-run-");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("run_unicode", "toolbox", { run: "mcp___n___echo", arguments: {} }),
+        fakeGatewayToolCall("run_unknown", "toolbox", { run: "mcp__x__y", arguments: {} }),
+        fakeGatewayToolCall("direct_unknown", "mcp__x__y", {}),
+        finalText("ACP_UNKNOWN_RUN_DONE"),
+      ]);
+      const titles = (messages: any[]) => Object.fromEntries(messages
+        .map((message) => message.params?.update)
+        .filter((update) => update?.sessionUpdate === "tool_call")
+        .map((update) => [update.toolCallId, update.title]));
+      const expected = { run_unicode: "an MCP tool", run_unknown: "an MCP tool", direct_unknown: "mcp__x__y" };
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        const prompt = await runPrompt(client, "Run the tools.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        expect(titles(prompt.messages)).toEqual(expected);
+        await client.close();
+
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const loaded = await readUntilResponses(client, [2]);
+        expect(loaded.responses.get(2)!.error).toBeUndefined();
+        expect(titles(loaded.messages)).toEqual(expected);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
   // A toolbox run of a tool that went away after its open: no catalog has
   // it, so its card names it by the session's record, as its text does
   // ("fx can't find ..."), live and on session/load. my_srv's echo could be

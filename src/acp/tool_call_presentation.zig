@@ -59,22 +59,29 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
-    // A name the session's catalog does not know is only what the model
-    // sent: it reads in words when its alias does, and as typed otherwise,
-    // since it may be no tool fx has.
-    if (types.isMcpToolName(call.name)) if (try mcp_tool_words.guess(arena, call.name, "")) |words| return words;
+    // A toolbox run (`shownCall` keeps the call it came from in
+    // `carried_by`) runs an MCP tool, so its alias never shows, even one no
+    // catalog or record knows. A direct call's name the session's catalog
+    // does not know is only what the model sent: it reads in words when its
+    // alias does, and as typed otherwise, since it may be no tool fx has.
+    if (types.isMcpToolName(call.name)) {
+        if (call.carried_by != null) return mcp_tool_words.words(arena, call.name, call.mcp_tool, "");
+        if (try mcp_tool_words.guess(arena, call.name, "")) |words| return words;
+    }
     return arena.print("{s}", .{call.name});
 }
 
 /// The call an editor is shown for `call`: for a toolbox run, the tool it
-/// runs with that tool's arguments, under the toolbox call's id; any other
-/// call as it is. Opening and searching stay toolbox calls, which fx marks
-/// internal, and their titles say what they open or search.
+/// runs with that tool's arguments, under the toolbox call's id, with
+/// `carried_by` naming the tool the model called, as core's carried call
+/// does; any other call as it is. Opening and searching stay toolbox calls,
+/// which fx marks internal, and their titles say what they open or search.
 pub fn shownCall(arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
     const run = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return call;
     var shown = call;
     shown.name = run.name;
     shown.arguments_json = run.arguments_json;
+    shown.carried_by = call.name;
     return shown;
 }
 
@@ -206,6 +213,23 @@ pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
         return output;
     }
     return text_utils.utf8PrefixByBytes(output, 200);
+}
+
+test "a toolbox run of an alias no catalog knows reads as an MCP tool, and a direct call keeps its name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = builtin_tools.registry;
+    for ([_][]const u8{ "mcp___n___echo", "mcp__x__y" }) |alias| {
+        errdefer std.debug.print("alias: {s}\n", .{alias});
+        const arguments = try arena.print("{{\"run\":\"{s}\",\"arguments\":{{}}}}", .{alias});
+        const shown = try shownCall(arena, .{ .id = "run", .name = "toolbox", .arguments_json = arguments });
+        try std.testing.expectEqualStrings(alias, shown.name);
+        try std.testing.expectEqualStrings("toolbox", shown.carried_by.?);
+        try std.testing.expectEqualStrings(mcp_tool_words.unnamed, (try describeToolCall(registry, arena, shown, null)).title);
+    }
+    // A direct call no host named is only the name the model sent.
+    try std.testing.expectEqualStrings("mcp__x__y", (try describeToolCall(registry, arena, .{ .id = "direct", .name = "mcp__x__y", .arguments_json = "{}" }, null)).title);
 }
 
 test "describeToolCall flags internal discovery and names MCP identity" {
