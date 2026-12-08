@@ -614,10 +614,9 @@ pub const Runtime = struct {
     /// Set once the owner gave the servers their saved credentials and
     /// published that, so `statuses` never reports a premature signed_in.
     credentials_restored: std.Io.Event = .unset,
-    /// Owner thread only: why the store of saved logins couldn't be read,
-    /// from a read that gave servers no login (at the start, or for one a
-    /// reload added) until one works. Those servers start without a login,
-    /// and one asked for a login reads the store again first.
+    /// Owner thread only: why the last read of the store of saved logins that
+    /// gave a server no login failed. Which servers haven't read their login
+    /// since is each one's `Flags.unread`; this is only the words for them.
     store_unread: ?anyerror = null,
 
     /// Owner thread only.
@@ -867,6 +866,11 @@ pub const Runtime = struct {
         /// sign-in event names it already (`sayDropReason`). A refusal that names no reason of
         /// its own then adds no event, so `/trace` names the drop once.
         reason_recorded: bool = false,
+        /// This server's own read of its saved login failed (at the start, or when a reload
+        /// added it), and no read of it has worked since: a login it hasn't seen may be saved.
+        /// Until one works, a refusal reads the store again before it asks for a login, and the
+        /// status says the store can't be read. Another server's read says nothing of this one's.
+        unread: bool = false,
         /// When a new login of this server was refused, so the saved login the host takes back
         /// next is the one it had before, not a sign-in. Only the moments after the refusal count:
         /// see `refusalRecent`.
@@ -2160,17 +2164,19 @@ pub const Runtime = struct {
                     // The server wants more scopes than the new login has: it knew the token.
                     if (required.step_up) try r.concludeSignIn(i, .accepted) else return r.concludeSignIn(i, .{ .refused = reasonOf(required, io_mod.milliTimestamp()) });
                 }
-                // The store this fx couldn't read at the start may hold the
-                // login: it's read again first. While it still can't be read,
+                // The store this server couldn't read its login from may hold
+                // it: it's read again first. While it still can't be read,
                 // a sign-in couldn't be saved either, so the server is down
-                // for that reason, not waiting for a sign-in.
-                if (!required.step_up and r.store_unread != null) {
+                // for that reason, not waiting for a sign-in. A server that
+                // read its login is refused for its own reasons, below.
+                if (!required.step_up and r.flags[i].unread) {
                     if (try r.pickUpLogin(i)) {
                         debug_trace.logf("mcp", "MCP saved login read again server={s} reason=the store wasn't read at the start", .{name});
                         r.flags[i].relisting = true;
                         return r.needToolsOf(name);
                     }
-                    if (r.store_unread) |err| {
+                    if (r.flags[i].unread) {
+                        const err = r.store_unread orelse error.CredentialStoreUnreadable;
                         r.flags[i].needs_login = true;
                         r.flags[i].signed_in = false;
                         // Why the server refused is kept for when the store reads: the status
@@ -2806,16 +2812,19 @@ pub const Runtime = struct {
 
     /// A server a reload added signs in with the login saved for it, as
     /// `restoreCredentials` does at the start, and a store that can't be
-    /// read is noted in `store_unread` the same way. With no login saved, the
+    /// read is noted the same way (`Flags.unread`). With no login saved, the
     /// record of a drop says why it needs one, and its server isn't asked.
     fn adoptSaved(r: *Runtime, i: usize) void {
         const s = r.resolved.servers[i];
         if (s.url == null) return;
         const found = r.ensureCredentialStore().lookup(r.gpa, s.credentialKey()) catch |err| {
-            if (err != error.OutOfMemory) r.store_unread = err;
+            if (err != error.OutOfMemory) {
+                r.store_unread = err;
+                r.flags[i].unread = true;
+            }
             return debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
         };
-        r.store_unread = null;
+        r.flags[i].unread = false;
         const saved = found orelse {
             const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey()) orelse return;
             r.sayDropReason(i, record.reason());
@@ -3250,8 +3259,8 @@ pub const Runtime = struct {
     /// store of saved logins couldn't be read; null otherwise. Such a server
     /// isn't asked to sign in: it's down until the store reads.
     fn unreadText(r: *const Runtime, alloc: Allocator, i: usize) Allocator.Error!?[]u8 {
+        if (!r.flags[i].unread or !r.flags[i].needs_login) return null;
         const err = r.store_unread orelse return null;
-        if (!r.flags[i].needs_login) return null;
         const store = switch (r.options.credentials) {
             .store => |s| s,
             .detect => return null,
@@ -3512,11 +3521,11 @@ pub const Runtime = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
-                if (r.store_unread != null) r.store_unread = err;
+                if (r.flags[i].unread) r.store_unread = err;
                 return .unread;
             },
         };
-        r.store_unread = null;
+        r.flags[i].unread = false;
         const c = saved orelse return .none_saved;
         defer secret.zeroAndFree(r.gpa, c);
         return if (try r.take(i, c)) .taken else .kept_out;
@@ -3572,7 +3581,8 @@ pub const Runtime = struct {
     /// under its key, so no server starts without it. Stdio-only configs
     /// skip detection and snapshotting completely until an HTTP server is
     /// added via reload (`ensureCredentialStore`). A store that can't be
-    /// read leaves every server signed out, and `store_unread` says why.
+    /// read leaves every server signed out with its login unread
+    /// (`Flags.unread`), and `store_unread` says why.
     fn restoreCredentials(r: *Runtime) void {
         defer r.credentials_restored.set(r.io);
         if (!r.hasHttpServer()) return;
@@ -3580,6 +3590,9 @@ pub const Runtime = struct {
         var saved = store.snapshot(r.gpa) catch |err| {
             debug_trace.logf("mcp", "MCP credentials not loaded err={s}", .{@errorName(err)});
             r.store_unread = err;
+            for (r.resolved.engine_server) |i| {
+                if (r.resolved.servers[i].url != null) r.flags[i].unread = true;
+            }
             return;
         };
         defer saved.deinit(r.gpa);
@@ -3779,6 +3792,53 @@ test "a login the host ended at its browser deadline has that one end, whatever 
     try testing.expectEqual(sign_in_events.Kind.sign_in_failed, snap.events[0].kind);
     try testing.expectEqualStrings("browser_timeout", snap.latestWhy("fake").?.reason.name());
     try testing.expectEqual(@as(usize, 1), counts.failed);
+}
+
+test "a server's own refused refresh is its own drop, said once, while another server's saved login went unread" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    const key: credentials.Key = .{ .name = "a", .url = "https://a.example.invalid/mcp" };
+    const credential = "{\"access\":\"a1\"}";
+    const Drops = struct {
+        count: usize = 0,
+        fn notice(context: *anyopaque, n: Notice) void {
+            const drops: *@This() = @ptrCast(@alignCast(context));
+            if (n == .login_dropped) drops.count += 1;
+        }
+    };
+    var drops: Drops = .{};
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" },
+        .{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" },
+    };
+    var options = f.options();
+    options.notify = .{ .context = &drops, .notice = Drops.notice };
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, options, false);
+    defer r.deinit();
+    // `a` read its login and works; `b` couldn't read its own.
+    r.flags[0] = .{ .signed_in = true, .tried = credentials.digest(credential) };
+    r.flags[1].unread = true;
+    r.store_unread = error.CredentialStoreUnreadable;
+    // The store reads again. `a`'s refresh is refused: its save removes its own login and records why.
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_045_200_000 };
+    try store.put(testing.allocator, key, credential);
+    try testing.expect(try store.removeIfSame(testing.allocator, key, credentials.digest(credential), refused));
+    try r.onServer(0, "a", .{ .auth_required = .{ .step_up = false, .refused = .{ .status = 400, .code = "invalid_grant" } } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const snap = try sign_in_events.snapshot(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), snap.events.len);
+    try testing.expectEqualStrings("refresh_refused", snap.latestWhy("a").?.reason.name());
+    try testing.expectEqual(@as(usize, 1), drops.count);
+    // `a` needs a login for its own reason, not for the store; `b` still has its login to read.
+    try testing.expect(r.flags[0].needs_login);
+    try testing.expect(try r.unreadText(arena.allocator(), 0) == null);
+    try testing.expect(r.flags[1].unread);
 }
 
 test "a drop's reason read from a record is the server's newest sign-in event once, and a refusal that names no reason adds none" {
