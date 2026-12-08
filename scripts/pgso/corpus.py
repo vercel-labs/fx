@@ -16,8 +16,9 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, present, sha256_file
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
+from scripts.zig_imports import display
 from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, hermetic_environment, run_checked, show, show_result
 
 
@@ -430,6 +431,19 @@ def load_corpus(
     )
 
 
+def _training_copy_error(binary: pathlib.Path, canonical: pathlib.Path, error: OSError) -> str:
+    """Why the copy of the training binary failed. Opening the binary fails
+    with the binary's name. A failure while the data is copied names both
+    files (shutil's fast copy sets filename and filename2), and it cannot say
+    which side failed, so the message names both. Any other failure is on
+    the side of the copy in zig-out."""
+    if error.filename2 is not None:
+        return f"could not copy training binary: {display(str(binary))} to {display(str(canonical))}: {error.strerror or error}"
+    if error.filename is not None and pathlib.Path(os.fsdecode(error.filename)) == binary:
+        return f"could not read training binary: {path_error(binary, error)}"
+    return f"could not install training binary: {path_error(canonical, error)}"
+
+
 @contextlib.contextmanager
 def _installed_training_binary(
     corpus: Corpus,
@@ -443,7 +457,11 @@ def _installed_training_binary(
         raise PgsoError(f"training binary is missing or empty: {binary}")
     canonical = corpus.repo_root / "zig-out" / "bin" / "fx"
     canonical.parent.mkdir(parents=True, exist_ok=True)
-    if canonical.is_symlink():
+    try:
+        linked = canonical.is_symlink()
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if linked:
         raise PgsoError(f"canonical training binary cannot be a symlink: {canonical}")
     if binary.resolve() == canonical.resolve():
         yield canonical
@@ -451,9 +469,13 @@ def _installed_training_binary(
 
     backup: pathlib.Path | None = None
     original_hash: str | None = None
-    if canonical.exists():
-        if not canonical.is_file():
+    try:
+        installed = present(canonical)
+        if installed and not checked_is_file(canonical):
             raise PgsoError(f"canonical training binary is not a file: {canonical}")
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if installed:
         original_hash = sha256_file(canonical)
         backup = canonical.with_name(
             f".{canonical.name}.pgso-backup-{uuid.uuid4().hex}"
@@ -469,11 +491,19 @@ def _installed_training_binary(
         ) as temporary_file:
             temporary = pathlib.Path(temporary_file.name)
         try:
-            shutil.copy2(binary, temporary)
+            try:
+                shutil.copy2(binary, temporary)
+            except OSError as error:
+                raise PgsoError(_training_copy_error(binary, canonical, error)) from error
             os.replace(temporary, canonical)
         finally:
             temporary.unlink(missing_ok=True)
-        if sha256_file(canonical) != sha256_file(binary):
+        installed_hash = sha256_file(canonical)
+        try:
+            binary_hash = sha256_file(binary)
+        except OSError as error:
+            raise PgsoError(f"could not read training binary: {path_error(binary, error)}") from error
+        if installed_hash != binary_hash:
             raise PgsoError("canonical training binary hash mismatch after installation")
         yield canonical
     finally:
@@ -579,7 +609,11 @@ def _prepare_runtime_home(
     # Only macOS has a Keychain; on Linux fx keeps keys in its profile file.
     if allow_keychain and sys.platform == "darwin":
         source = pathlib.Path.home() / "Library" / "Keychains"
-        if not source.is_dir():
+        try:
+            found = checked_is_dir(source)
+        except OSError as error:
+            raise PgsoError(f"could not read host Keychains directory: {path_error(source, error)}") from error
+        if not found:
             raise PgsoError(f"host Keychains directory does not exist: {source}")
         library = runtime_home / "Library"
         library.mkdir()
