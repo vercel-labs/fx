@@ -6682,6 +6682,76 @@ test "recovery projection paints wrapped partial blank tail from acknowledged en
     );
 }
 
+/// A recovery that owes one semantic row and whose screen top is on its
+/// progress, as "recovery projection paints wrapped partial blank tail
+/// from acknowledged endpoint" sets it up, then its next frame's source.
+fn enterOneRowRecoveryForTest(runtime: *TranscriptRuntime, alloc: Allocator) !TranscriptPreparationSource {
+    const flow = "abcdefghijklmno\nalpha\n\n";
+    _ = try enterRendererDerivedSemanticRecovery(runtime, alloc, flow, 3, 1, null);
+    runtime.layout = transcriptTestLayout(5, 10, 6);
+    const receipt = &runtime.transcript_commit_state.recovering;
+    try std.testing.expect(receipt.accepted_visual_offset > 0);
+    try std.testing.expectEqual(@as(?u32, receipt.accepted_visual_offset), runtime.transcriptCommitDiagnostic().screen_top);
+    return testSource(alloc, flow, runtime.layout.cols);
+}
+
+test "a recovery whose screen top is on its progress scrolls no row while rows are owed behind it" {
+    // A scroll writes the screen's rows to scrollback after its history, so
+    // with rows owed between the history and the progress, the top row on
+    // the progress is not the row scrollback is owed next.
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(5, 10, 6),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var source = try enterOneRowRecoveryForTest(&runtime, alloc);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const receipt = &runtime.transcript_commit_state.recovering;
+    receipt.accepted_history_visual_offset = receipt.accepted_visual_offset - 1;
+
+    // A gap that owes nothing, as footer displacement leaves, still lets
+    // the row scroll from the progress.
+    receipt.history_catchup_pending = false;
+    const gap = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 1), gap.semantic_rows);
+    try std.testing.expectEqual(receipt.accepted_visual_offset, gap.source_visual_offset);
+
+    // Rows owed behind the progress: none scrolls, and the frame owes them
+    // behind the live view.
+    receipt.history_catchup_pending = true;
+    const owed = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 0), owed.semantic_rows);
+    try std.testing.expect(owed.history_behind_live_view);
+}
+
+test "a recovery from rows owed behind the live view keeps its view at the frame's target" {
+    // No scroll writes rows owed behind the live view, so the progress need
+    // not fit the area: the view stays at the frame's target, which does.
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(5, 10, 6),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var source = try enterOneRowRecoveryForTest(&runtime, alloc);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const receipt = &runtime.transcript_commit_state.recovering;
+
+    const progress = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(receipt.accepted_visual_offset, progress.source_visual_offset);
+    try std.testing.expect(progress.source_visual_offset != progress.target_visual_offset);
+
+    receipt.history_behind_live_view = true;
+    const behind = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(@as(u32, 0), behind.semantic_rows);
+    try std.testing.expectEqual(behind.target_visual_offset, behind.source_visual_offset);
+}
+
 test "recovery projection moves cursor for zero-row trailing newline growth" {
     const alloc = std.testing.allocator;
     const attempt_flow = "a\nb\nc";

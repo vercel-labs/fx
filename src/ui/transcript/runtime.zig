@@ -16146,6 +16146,116 @@ test "transition commit snapshot derives accepted rows and stable state from fra
     try std.testing.expect(!deferred.stable);
 }
 
+/// The screen top `screenTopAfter` names after a recovery frame cut in the
+/// scroll after its document append, whose top row holds the row the
+/// scroll moved there. The recovery's top was `top_before` and its
+/// progress `accepted_before`; the frame scrolled `scrolled_rows`, the
+/// terminal took `committed_rows` of the planned scroll as `accepted`, and
+/// the progress is now `accepted_visual_offset`.
+fn screenTopAfterScrollCutForTest(
+    top_before: ScreenTop,
+    accepted_before: u32,
+    accepted_visual_offset: u32,
+    scrolled_rows: u16,
+    committed_rows: u16,
+    accepted: AcceptedTranscriptRows,
+) ScreenTop {
+    const transition = TranscriptTransition{
+        .history_settle_pending = false,
+        .recovery_projection_deferred = false,
+        .recovery_tracks_semantic_progress = true,
+        .history_behind_live_view = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+        .scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 3),
+        .document_append = .{},
+        .materialized_without_append = .{},
+        .resize_reflow_rows = 0,
+        .semantic_rows = 3,
+        .semantic_progress_rows = 3,
+        .target_flow = &.{},
+        .target_cache = .empty,
+        .folded_summary_indices = &.{},
+        .target_layout = .{
+            .terminal_rows = 8,
+            .terminal_cols = 40,
+            .transcript_area = .{ .top = 1, .bottom = 4 },
+        },
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 4,
+            .start_line = 0,
+            .partial_skip_rows = 0,
+            .line_count = 1,
+        },
+        .visual_offset = accepted_before + 3,
+        .history_visual_offset = accepted_before + 3,
+        .total_visual_rows = accepted_before + 7,
+        .cursor_row = 4,
+        .cursor_col = 1,
+        .replaceable_last_line = false,
+        .replaceable_start = 0,
+        .replaceable_row = 4,
+        .trace_transcript_frame = false,
+        .trace_visible_rows = 4,
+    };
+    var result = testFrameCommitResult(committed_rows, .terminal_partial_write);
+    result.cut = .{
+        .cursor_row = 4,
+        .phase = .after_document_append,
+        .first_row_off_frame = 1,
+        .band_kept_by_paint = true,
+        .scrolled_rows = scrolled_rows,
+        .top_kept_by_frame = true,
+    };
+    const previous_state: TranscriptCommitState = .{ .recovering = .{
+        .accepted_visual_offset = accepted_before,
+        .accepted_history_visual_offset = accepted_before,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 3,
+        .remaining_semantic_progress_rows = 3,
+        .dropped_semantic_rows = 0,
+        .remaining_unplanned_scroll_rows = 0,
+        .projection_rebase_pending = false,
+        .tracks_semantic_progress = true,
+        .flow_owned = false,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
+        .screen_top = top_before,
+    } };
+    const commit: TranscriptTransitionCommit = .{
+        .accepted = accepted,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 3 - accepted.semantic_rows,
+        .remaining_semantic_progress_rows = 3 - accepted.semantic_progress_rows,
+        .remaining_unplanned_scroll_rows = 0,
+        .complete = false,
+        .stable = false,
+        .committed_measured_history_origin = null,
+    };
+    return screenTopAfter(previous_state, &transition, result, commit, accepted_visual_offset, 4);
+}
+
+test "a cut that scrolled a row its plan did not count leaves no row known at the area's top" {
+    const one_row: AcceptedTranscriptRows = .{ .resize_reflow_rows = 0, .semantic_rows = 1, .semantic_progress_rows = 1 };
+    // The terminal scrolled the one row the plan counted, so the top moved
+    // with the progress.
+    try std.testing.expectEqual(ScreenTop{ .at = 5 }, screenTopAfterScrollCutForTest(.{ .at = 4 }, 4, 5, 1, 1, one_row));
+    // A second row the plan did not count moved the screen past the
+    // progress: the top row is not the row the progress names.
+    try std.testing.expectEqual(ScreenTop.unknown, screenTopAfterScrollCutForTest(.{ .at = 4 }, 4, 5, 2, 1, one_row));
+}
+
+test "a rebase moves a screen top with the progress only when the top was on it" {
+    const no_rows: AcceptedTranscriptRows = .{ .resize_reflow_rows = 0, .semantic_rows = 0, .semantic_progress_rows = 0 };
+    // A rebase moved the progress from 4 to 6 with no scroll: a top on the
+    // progress names the same row in the rebased rows.
+    try std.testing.expectEqual(ScreenTop{ .at = 6 }, screenTopAfterScrollCutForTest(.{ .at = 4 }, 4, 6, 0, 0, no_rows));
+    // A top off the progress has no known place in the rebased rows.
+    try std.testing.expectEqual(ScreenTop.unknown, screenTopAfterScrollCutForTest(.{ .at = 3 }, 4, 6, 0, 0, no_rows));
+}
+
 test "resume recovery selects a safe materialized endpoint for every outcome" {
     var target_flow = [_]u8{ 'f', 'i', 'r', 's', 't', '\n', 's', 'e', 'c', 'o', 'n', 'd' };
     const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, 1);
