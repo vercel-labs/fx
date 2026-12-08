@@ -397,6 +397,31 @@ describe("fx doctor areas", () => {
     expect(skills.stdout).toContain("  ✓ skills     every skill file loads\n");
   }, TIMEOUT);
 
+  test("each named area shows a line, with no HOME and with every MCP server turned off or rejected", async () => {
+    // No HOME and no FX_HOME: fx has no profile folder to read.
+    const bare = makeRoot();
+    const noHome = env(bare, { HOME: undefined });
+    for (const area of AREAS) {
+      const json = JSON.parse((await doctor(bare, noHome, [area, "--json"])).stdout);
+      expect([area, json.checks.some((check: any) => check.area === area)]).toEqual([area, true]);
+    }
+    const themes = await doctor(bare, noHome, ["themes"]);
+    expect(themes.stdout).toContain("\nThemes\n  ! themes     not checked: HOME is not set to an absolute path\n");
+
+    // One server turned off in ~/.fx/mcp.json, and one project server the person rejected.
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { off1: { command: ["/bin/true"], enabled: false } } }));
+    writeFileSync(join(r.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
+    expect(spawnFxSync(["mcp", "reject", "proj1"], { env: environment, cwd: r.workspace }).status).toBe(0);
+    const text = await doctor(r, environment, ["mcp"]);
+    expect(text.stdout).toMatch(/^  ✓ mcp +off1 is turned off, so fx does not start it$/m);
+    expect(text.stdout).toMatch(/^  ✓ mcp +proj1 was rejected, so fx does not start it$/m);
+    expect(text.code).toBe(0);
+    const json = JSON.parse((await doctor(r, environment, ["mcp", "--json"])).stdout);
+    for (const check of json.checks.filter((entry: any) => entry.name === "mcp")) expect(check.fix).toBeUndefined();
+  }, TIMEOUT);
+
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {
     const r = makeRoot();
     const environment = env(r, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" });
