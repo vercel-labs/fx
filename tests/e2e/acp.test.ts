@@ -1486,6 +1486,37 @@ test("configured provider ACP takes a session's model from the settings of the w
   } finally { fixture.close(); }
 }, 60000);
 
+test("configured provider ACP under --provider starts a session that saves that connection", async () => {
+  const fixture = createConfiguredProviderFixture();
+  try {
+    const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: fixture.env });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+      const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+      if (created.error) throw new Error(JSON.stringify(created));
+      const sent = fixture.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+      if (prompted.error) throw new Error(JSON.stringify(prompted));
+      expect(fixture.requests.slice(sent).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`)).toEqual(["remote-model Bearer own-provider-token"]);
+      client.endStdin();
+      expect(await client.waitForExit()).toBe(0);
+    } finally { await client.close(); }
+    const [sessionId] = savedSessionIds(fixture.home);
+    const prefs = endedLogLines(fixture.home, sessionId!).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    expect({ provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model }).toEqual({ provider: "remote", model: "remote-model" });
+
+    // A --provider no connection or built-in provider answers to is refused at initialize.
+    const unknown = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "missing"], env: fixture.env });
+    try {
+      const initialized = await unknown.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      expect(initialized.error?.code).toBe(-32602);
+      expect(initialized.error?.message).toContain("missing");
+      unknown.endStdin();
+      await unknown.waitForExit();
+    } finally { await unknown.close(); }
+  } finally { fixture.close(); }
+}, 60000);
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
