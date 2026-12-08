@@ -6938,10 +6938,11 @@ const StoryRowText = struct {
     /// The phrase with fewer of its command's steps named, each one narrower
     /// than the one before, which a failed row tries so its reason fits.
     fewer_steps: []const []const u8 = &.{},
-    /// Whether the phrase clips before the reason does: a failed change's
-    /// reason is a few plain words that say why nothing changed, and its
-    /// file's name can still end in the ellipsis.
-    keeps_reason: bool = false,
+    /// The fewest cells of the phrase a failed change's row keeps before its
+    /// reason: its verb and the first cells of its file's name, which can
+    /// end in the ellipsis. A reason is a few plain words that say why
+    /// nothing changed, but not which file. 0 for any other row.
+    reason_after_cols: usize = 0,
 };
 
 /// One row's phrase: the recorded status of its latest call, then how many
@@ -7084,7 +7085,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         .suffix = tail,
         .reason = reason,
         .fewer_steps = fewer_steps,
-        .keeps_reason = failed_change,
+        .reason_after_cols = if (failed_change) changeRowLeastCols(display, named_phrase) else 0,
         // A web search's body is its phrase, since a search row neither
         // fails nor names folders.
         .word_cut = if (search_text) |search| search.words_start else null,
@@ -7609,6 +7610,16 @@ fn commandMessage(line: []const u8) []const u8 {
     return rest;
 }
 
+/// The cells of a failed change's row phrase, "Couldn't edit main.zig",
+/// that its reason never takes: the verb and the name's first cells. Core's
+/// phrase, `named`, is "Failed " and the name.
+fn changeRowLeastCols(display: []const u8, named: []const u8) usize {
+    const whole = display_width.visibleWidthIgnoringAnsi(display);
+    if (!std.mem.startsWith(u8, named, "Failed ")) return whole;
+    const name = display_width.visibleWidthIgnoringAnsi(named[("Failed ").len..]);
+    return whole -| name + @min(name, story_reason_min_cols);
+}
+
 /// Why a change failed: in the edit tool's plain words when it has them
 /// (`file_mutation.plainEditFailure`), otherwise as any failed call says it.
 fn changeFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord, split: ?SplitFailure) ![]const u8 {
@@ -8024,7 +8035,7 @@ fn clipStoryRow(scratch: std.mem.Allocator, lead: []const u8, row: *const StoryR
     const separator_width = display_width.visibleWidthIgnoringAnsi(separator);
     const reason_width = display_width.visibleWidthIgnoringAnsi(text.reason);
     const reason_room = @as(usize, cols) -| (mark_width + separator_width + reason_width);
-    if (text.keeps_reason and reason_room >= story_reason_min_cols) {
+    if (text.reason_after_cols > 0 and reason_room >= display_width.visibleWidthIgnoringAnsi(lead) + text.reason_after_cols) {
         const phrase = try clipStoryPhrase(scratch, lead, row, text, "", @intCast(reason_room), style);
         return std.mem.concat(scratch, u8, &.{ phrase, style.text_style, separator, try inFailureStyle(scratch, text.reason, style), mark });
     }
@@ -11233,6 +11244,20 @@ test "a failed change keeps its reason when its file's name is too long for the 
     try std.testing.expect(std.mem.find(u8, row, "… · ") != null);
     try std.testing.expect(std.mem.endsWith(u8, row, " · text not found"));
     try std.testing.expect(try widthWithoutTestMarkersForTest(alloc, row) <= cols);
+
+    // A row too narrow for the verb, some of the name, and the reason keeps
+    // the verb and the name, since a reason without its file says nothing;
+    // one just wide enough keeps the first cells of the name.
+    for ([_]struct { cols: u16, reason: bool }{ .{ .cols = 26, .reason = false }, .{ .cols = 34, .reason = false }, .{ .cols = 44, .reason = true } }) |case| {
+        var narrow = try build(alloc, &entries, &details, case.cols);
+        defer narrow.deinit(alloc);
+        const narrow_bytes = narrow.entry_actions.items[0].override.bytes;
+        errdefer std.debug.print("{d} cols:\n{s}\n", .{ case.cols, narrow_bytes });
+        const narrow_row = narrow_bytes[std.mem.findScalarLast(u8, narrow_bytes, '\n').? + 1 ..];
+        try std.testing.expect(std.mem.startsWith(u8, narrow_row, "└ Couldn't edit release"));
+        try std.testing.expectEqual(case.reason, std.mem.endsWith(u8, narrow_row, " · text not found"));
+        try std.testing.expect(try widthWithoutTestMarkersForTest(alloc, narrow_row) <= case.cols);
+    }
 }
 
 test "a failed change folds into its file's row once a later change of the file completes" {
