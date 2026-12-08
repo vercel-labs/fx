@@ -1172,7 +1172,13 @@ def merge_profile_batch(
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
     inputs: list[pathlib.Path] = []
-    if merged_profile.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check, which
+        # would merge without the profiles merged so far.
+        accumulated = present(merged_profile)
+    except OSError as error:
+        raise PgsoError(f"could not read merged profile accumulator: {path_error(merged_profile, error)}") from error
+    if accumulated:
         _require_nonempty_file(merged_profile, "merged profile accumulator")
         inputs.append(merged_profile)
     inputs.extend(raw_profiles)
