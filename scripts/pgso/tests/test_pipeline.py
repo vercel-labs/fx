@@ -87,6 +87,17 @@ class PgsoPipelineTests(unittest.TestCase):
         ordered, _ = map_temporal_symbols("# Ordered 1 functions\nname with spaces\n", "l_name with spaces t 0 0\n")
         self.assertEqual(("l_name with spaces",), ordered)
 
+    def test_temporal_order_leaves_out_names_the_linker_cannot_match(self) -> None:
+        # The v0.0.19 release run ordered a cold_blob symbol whose name holds
+        # raw blob bytes; Apple ld placed it last and the order check failed.
+        blob = 'LazyPack("browser_callback","\u008dV[o\u00db6")'
+        ordered, evidence = map_temporal_symbols(
+            f"# Ordered 3 functions\nalpha\n{blob}\nbeta\n",
+            f"_alpha T 0 0\nl_{blob} t 8 0\nl_beta t 10 0\n",
+        )
+        self.assertEqual(("_alpha", "l_beta"), ordered)
+        self.assertEqual([f"l_{blob}"], evidence["unorderable_symbols"])
+
     def test_outlined_helpers_follow_profile_rank_in_one_dense_cluster(self) -> None:
         ir = self.root / "outlined.ll"
         ir.write_text(
