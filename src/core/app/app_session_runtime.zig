@@ -2467,7 +2467,7 @@ pub fn Runtime(comptime App: type) type {
                 const held = replay.?;
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
                 try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
-                setResumedArchiveBoundary(app, agent, task.holds_previous_cycle);
+                setResumedArchiveBoundary(agent, task.holds_previous_cycle);
                 debug_trace.logf("session", "event=picker_open_installed session={s} turns={d} read_us={d} replay_us={d} longest_slice_us={d} finalize_us={d} total_us={d}", .{
                     v2.id(),
                     task.cycle.items.len,
@@ -3290,7 +3290,7 @@ pub fn Runtime(comptime App: type) type {
                 try projection.finalize();
                 const finalization_finished_ns = io_mod.nanoTimestamp();
                 try app.installResumeProjection(agent, &projection, holds_previous);
-                setResumedArchiveBoundary(app, agent, holds_previous);
+                setResumedArchiveBoundary(agent, holds_previous);
                 const install_finished_ns = io_mod.nanoTimestamp();
                 debug_trace.logf(
                     "session",
@@ -5662,7 +5662,7 @@ pub fn Runtime(comptime App: type) type {
                 const next_back: u32 = @intCast(cache.starts.items.len + 1);
                 const end = (if (next_back == 1) cache.held_start else cache.starts.items[next_back - 2]) orelse
                     return if (cache.damages(next_back)) error.TranscriptArchiveDamaged else error.TranscriptArchiveUnavailable;
-                try cache.starts.append(app.alloc, cache.startOf(next_back, try v2.previousCompactionCursor(app.alloc, end)));
+                try cache.starts.append(app.alloc, cache.startOf(next_back, try v2.previousCompactionCursor(end)));
             }
             const start = cache.starts.items[back - 1];
             const reader = try v2.cycleReader(std.heap.c_allocator);
@@ -5778,7 +5778,7 @@ pub fn Runtime(comptime App: type) type {
                 // this ends.
                 const v2 = agent.session_persistence.v2 orelse return error.SessionPersistenceUnavailable;
                 if (cache.starts.items.len < back) return error.TranscriptArchiveUnavailable;
-                cache.starts.items[back - 1] = cache.startOf(back, try v2.previousCompactionCursor(app.alloc, empty_start));
+                cache.starts.items[back - 1] = cache.startOf(back, try v2.previousCompactionCursor(empty_start));
                 cache.starts.shrinkRetainingCapacity(back);
                 debug_trace.logf("full_transcript_cache", "archive_empty_cycle_skipped back={d}", .{back});
                 return .empty_cycle_skipped;
@@ -5806,15 +5806,15 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn setResumedArchiveBoundary(app: *App, agent: *AppAgent, holds_previous: bool) void {
+        fn setResumedArchiveBoundary(agent: *AppAgent, holds_previous: bool) void {
             agent.session_persistence.resumed_archive_boundary = null;
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
             const v2 = agent.session_persistence.v2 orelse return;
-            const newest = v2.previousCompactionCursor(app.alloc, null) catch return;
+            const newest = v2.previousCompactionCursor(null) catch return;
             const boundary = if (!holds_previous)
                 newest.cursor
             else if (newest.cursor) |cursor|
-                (v2.previousCompactionCursor(app.alloc, cursor) catch return).cursor
+                (v2.previousCompactionCursor(cursor) catch return).cursor
             else
                 null;
             agent.session_persistence.resumed_archive_boundary = boundary;
@@ -5865,7 +5865,7 @@ pub fn Runtime(comptime App: type) type {
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
-            setResumedArchiveBoundary(app, agent, holds_previous);
+            setResumedArchiveBoundary(agent, holds_previous);
             syncTranscriptArchiveAvailable(app, agent);
         }
 
