@@ -1570,7 +1570,7 @@ fn derivePostimage(
         },
         .edit => |edit| blk: {
             if (std.mem.eql(u8, edit.old_string, edit.new_string)) {
-                break :blk .{ .semantic_failure = "edit_file failed: old_string and new_string are identical" };
+                break :blk .{ .semantic_failure = edit_failed_label ++ identical_words };
             }
             const before = switch (preimage) {
                 .absent => break :blk .{ .semantic_failure = identity_changed_message },
@@ -1644,7 +1644,65 @@ fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
     return count;
 }
 
-const not_found_message = "edit_file failed: old_string not found in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit.";
+const edit_failed_label = "edit_file failed: ";
+const not_found_words = "old_string not found";
+const not_unique_words = "old_string is not unique (found ";
+const identical_words = "old_string and new_string are identical";
+const not_found_message = edit_failed_label ++ not_found_words ++ " in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit.";
+
+/// A failed edit in the few words a person reads, such as "text not found"
+/// for "edit_file failed: old_string not found in file; ...": the messages
+/// here are for the model, which knows what its `old_string` is. `failure`
+/// may lack its label, as a status names it. Null for a failure with no
+/// short words. The words are static or allocated in `alloc`.
+pub fn plainEditFailure(alloc: Allocator, failure: []const u8) error{OutOfMemory}!?[]const u8 {
+    const words = withoutFailureLabel(failure);
+    if (std.mem.startsWith(u8, words, not_found_words)) return "text not found";
+    if (std.mem.startsWith(u8, words, identical_words)) return "no change";
+    if (std.mem.startsWith(u8, words, not_unique_words)) {
+        const count = words[not_unique_words.len..];
+        const digits = for (count, 0..) |byte, index| {
+            if (!std.ascii.isDigit(byte)) break index;
+        } else count.len;
+        if (digits == 0) return null;
+        return try fmt_rt.allocPrint(alloc, "text found {s} times", .{count[0..digits]});
+    }
+    for ([_][]const u8{ file_too_large_message, edited_file_too_large_message, total_content_too_large_message }) |message| {
+        if (std.mem.eql(u8, words, withoutFailureLabel(message))) return "file too large";
+    }
+    return null;
+}
+
+fn withoutFailureLabel(failure: []const u8) []const u8 {
+    for ([_][]const u8{ edit_failed_label, "file mutation preparation failed: " }) |label| {
+        if (std.mem.startsWith(u8, failure, label)) return failure[label.len..];
+    }
+    return failure;
+}
+
+test "a failed edit reads in a few plain words" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cases = [_]struct { failure: []const u8, words: ?[]const u8 }{
+        .{ .failure = not_found_message, .words = "text not found" },
+        .{ .failure = "edit_file failed: old_string not found in file; the closest match is line 2.\nIt currently reads:\nb", .words = "text not found" },
+        // A status names the failure without its label.
+        .{ .failure = "old_string not found in file", .words = "text not found" },
+        .{ .failure = "edit_file failed: old_string is not unique (found 3 occurrences, on lines 1, 2, 3), provide more context", .words = "text found 3 times" },
+        .{ .failure = "edit_file failed: old_string is not unique (found 12 occurrences), provide more context", .words = "text found 12 times" },
+        .{ .failure = "edit_file failed: " ++ identical_words, .words = "no change" },
+        .{ .failure = edited_file_too_large_message, .words = "file too large" },
+        .{ .failure = file_too_large_message, .words = "file too large" },
+        .{ .failure = identity_changed_message, .words = null },
+        .{ .failure = "edit_file failed: old_string is not unique (found many)", .words = null },
+    };
+    for (cases) |case| {
+        const words = try plainEditFailure(arena_state.allocator(), case.failure);
+        errdefer std.debug.print("failure: {s}\n", .{case.failure});
+        if (case.words) |expected| try std.testing.expectEqualStrings(expected, words.?) else try std.testing.expectEqual(@as(?[]const u8, null), words);
+    }
+}
+
 /// The closest match is shown only while it stays short enough to copy.
 const max_hint_lines = 40;
 const max_hint_bytes = 4096;
@@ -1687,7 +1745,7 @@ fn matchFailureMessage(
     return switch (detail) {
         .plain => try fmt_rt.allocPrint(
             alloc,
-            "edit_file failed: old_string is not unique (found {d} occurrences), provide more context",
+            edit_failed_label ++ not_unique_words ++ "{d} occurrences), provide more context",
             .{occurrence_count},
         ),
         .file_lines => try notUniqueMessage(alloc, content, old_string, occurrence_count),
@@ -1703,9 +1761,9 @@ fn notFoundMessage(alloc: Allocator, content: []const u8, old_string: []const u8
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     if (span.first == span.last) {
-        try out.print(alloc, "edit_file failed: old_string not found in file; the closest match is line {d}.\nIt currently reads:\n", .{span.first + 1});
+        try out.print(alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is line {d}.\nIt currently reads:\n", .{span.first + 1});
     } else {
-        try out.print(alloc, "edit_file failed: old_string not found in file; the closest match is lines {d}-{d}.\nThey currently read:\n", .{ span.first + 1, span.last + 1 });
+        try out.print(alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is lines {d}-{d}.\nThey currently read:\n", .{ span.first + 1, span.last + 1 });
     }
     try out.appendSlice(alloc, content[span.start..span.end]);
     try out.appendSlice(alloc, "\nIf the change is already applied, do not retry this edit.");
@@ -1719,7 +1777,7 @@ fn notUniqueMessage(alloc: Allocator, content: []const u8, old_string: []const u
     const found = occurrenceLines(content, old_string);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.print(alloc, "edit_file failed: old_string is not unique (found {d} occurrences, on line{s} ", .{ occurrence_count, if (found.count == 1) "" else "s" });
+    try out.print(alloc, edit_failed_label ++ not_unique_words ++ "{d} occurrences, on line{s} ", .{ occurrence_count, if (found.count == 1) "" else "s" });
     for (found.numbers[0..found.count], 0..) |number, i| {
         try out.print(alloc, "{s}{d}", .{ if (i == 0) "" else ", ", number });
     }
