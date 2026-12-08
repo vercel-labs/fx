@@ -143,8 +143,6 @@ const Writable = enum {
     provider_strict,
     rex_resume_rule,
     rex_session_rename,
-    sandbox_project,
-    sandbox_team,
     session_titles,
     slash_menu_categories,
     @"sound.attention_required",
@@ -207,16 +205,6 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             patch.update_channel = update_target.Channel.parse(raw) orelse return invalid(problem, "stable or dev");
             return .{ .patch = patch, .value = .{ .string = patch.update_channel.?.label() } };
         },
-        .sandbox_team => {
-            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
-            patch.sandbox_team = raw;
-            return .{ .patch = patch, .value = .{ .string = raw } };
-        },
-        .sandbox_project => {
-            if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
-            patch.sandbox_project = raw;
-            return .{ .patch = patch, .value = .{ .string = raw } };
-        },
         .theme => {
             const value = themes.parseValue(raw) orelse return invalid(problem, profile_paths.displayText(theme_values));
             if (value == .named and !themes.validThemeName(value.named)) return invalid(problem, profile_paths.displayText(theme_values));
@@ -271,13 +259,12 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
         .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
-        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .sandbox_team, .sandbox_project => unreachable,
+        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent => unreachable,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }
 
 const theme_values = settings_keys.find("theme").?.description;
-const resource_name_values = "1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed";
 
 const secret_prefix = "experimental.";
 
@@ -537,19 +524,10 @@ pub const OverrideProblem = union(enum) {
     write: struct { key: []const u8, value: []const u8, problem: WriteProblem },
 };
 
-const one_run_sandbox_keys = [_][]const u8{
-    settings_keys.sandbox_team_key,
-    settings_keys.sandbox_project_key,
-};
-const one_run_sandbox_reason = "the sandbox destination is saved with fx config set, never for one run";
-
 fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
     if (shortcutKeyOf(key) != null) return "shortcuts are saved with fx config set, never for one run";
     // fx reads these once from the profile file, so a one-run value would do nothing.
     if (secretExperiment(key) != null) return "this setting is saved with fx config set, never for one run";
-    for (one_run_sandbox_keys) |name| {
-        if (std.mem.eql(u8, key, name)) return one_run_sandbox_reason;
-    }
     return null;
 }
 
@@ -690,18 +668,18 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",           "cache_warming",
-    "collapse_tool_calls",            "context",                "effort",
-    "experimental.hooks",             "experimental.monitor",   "experimental.sandbox_execution",
-    "experimental.workspace_capture", "fast_mode",              "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",  "message_background",
-    "permission_mode",                "prompt_history.enabled", "provider",
-    "provider_order",                 "provider_strict",        "review_model",
-    "rex_resume_rule",                "rex_session_rename",     "sandbox_project",
-    "sandbox_team",                   "session_titles",         "slash_menu_categories",
-    "sound.attention_required",       "sound.max",              "sound.turn_end",
-    "status_line.context",            "status_line.session",    "status_line.workspace",
-    "theme",                          "ultrafast_mode",         "update_channel",
+    "auto_compact_percent",           "auto_upgrade",             "cache_warming",
+    "collapse_tool_calls",            "context",                  "effort",
+    "experimental.hooks",             "experimental.monitor",     "experimental.sandbox_execution",
+    "experimental.workspace_capture", "fast_mode",                "first_call_tool_choice",
+    "max_agent_steps",                "max_tool_result_bytes",    "message_background",
+    "permission_mode",                "prompt_history.enabled",   "provider",
+    "provider_order",                 "provider_strict",          "review_model",
+    "rex_resume_rule",                "rex_session_rename",       "session_titles",
+    "slash_menu_categories",          "sound.attention_required", "sound.max",
+    "sound.turn_end",                 "status_line.context",      "status_line.session",
+    "status_line.workspace",          "theme",                    "ultrafast_mode",
+    "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -751,8 +729,6 @@ pub fn effectiveValue(
     if (eql(u8, key, "provider_strict")) return boolean(state.provider_strict);
     if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
     if (eql(u8, key, "rex_resume_rule")) return boolean(state.rex_resume_rule);
-    if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);
-    if (eql(u8, key, settings_keys.sandbox_team_key)) return if (state.sandbox_team.len == 0) .none else string(state.sandbox_team);
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
     if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
@@ -1352,40 +1328,6 @@ test "fx config set writes each key with the type the settings list gives it" {
     }
 }
 
-test "sandbox names set, unset, and read as plain strings" {
-    var problem: WriteProblem = .none;
-    const team = try changeForTest(&.{ "set", "sandbox_team", "acme" }, &problem);
-    try std.testing.expectEqualStrings("acme", team.patch.sandbox_team.?);
-    try std.testing.expectEqualStrings("acme", team.value.?.string);
-    const project = try changeForTest(&.{ "set", "sandbox_project", "fx.sandbox-2_b" }, &problem);
-    try std.testing.expectEqualStrings("fx.sandbox-2_b", project.patch.sandbox_project.?);
-    const removed = try changeForTest(&.{ "unset", "sandbox_team" }, &problem);
-    try std.testing.expectEqualStrings("sandbox_team", removed.patch.remove.?);
-    try std.testing.expect(removed.value == null);
-}
-
-test "a sandbox name that is not a Vercel name is refused with the rule" {
-    const alloc = std.testing.allocator;
-    const too_long = text_utils.repeat("a", 101);
-    for ([_][]const u8{ "", "acme corp", "acme/corp", "acme;rm", too_long }) |value| {
-        var problem: WriteProblem = .none;
-        try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_project", .value = value }, &problem));
-    }
-    var problem: WriteProblem = .none;
-    try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_team", .value = "acme corp" }, &problem));
-    const message = try formatWriteProblem(alloc, "sandbox_team", "acme corp", problem, "fx config");
-    defer alloc.free(message);
-    try std.testing.expectEqualStrings("invalid value for sandbox_team: acme corp (use 1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed)", message);
-
-    for ([_][]const u8{ ".", ".." }) |dots| {
-        var dots_problem: WriteProblem = .none;
-        try std.testing.expectError(error.InvalidConfigValue, change(.{ .action = .set, .key = "sandbox_project", .value = dots }, &dots_problem));
-        const dots_message = try formatWriteProblem(alloc, "sandbox_project", dots, dots_problem, "fx config");
-        defer alloc.free(dots_message);
-        try std.testing.expect(std.mem.find(u8, dots_message, "the names . and .. are not allowed") != null);
-    }
-}
-
 fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) !void {
     var outcome = try store.applyUserPatch(alloc, planned.patch);
     defer outcome.deinit(alloc);
@@ -1395,41 +1337,6 @@ fn saveForTest(alloc: Allocator, store: *settings_store.Store, planned: Change) 
 fn loadGlobalForTest(alloc: Allocator, paths: config_runtime.Paths) !Loaded {
     var failed: ?[]const u8 = null;
     return load(alloc, paths, "/w", .global, &failed);
-}
-
-test "sandbox names round trip through settings.json: set, list, get, unset" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    try tmp.dir.createDirPath(io, "home/.fx");
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{}\n" });
-    const io_mod = @import("../shared/io.zig");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const settings_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/settings.json");
-    defer alloc.free(settings_path);
-    var paths: config_runtime.Paths = .{
-        .user_settings = try alloc.dupe(u8, settings_path),
-        .workspace_settings = try alloc.dupe(u8, "/nonexistent/.fx.json"),
-        .workspace_root = try alloc.dupe(u8, "/w"),
-    };
-    defer paths.deinit(alloc);
-    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
-    defer store.deinit(alloc);
-    var problem: WriteProblem = .none;
-
-    try saveForTest(alloc, &store, try change(.{ .action = .set, .key = "sandbox_team", .value = "acme" }, &problem));
-    var saved = try loadGlobalForTest(alloc, paths);
-    defer saved.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), saved.entries.items.len);
-    try std.testing.expectEqualStrings("sandbox_team", saved.entries.items[0].key);
-    try std.testing.expectEqualStrings("acme", saved.entries.items[0].value.string);
-
-    try saveForTest(alloc, &store, try change(.{ .action = .unset, .key = "sandbox_team" }, &problem));
-    var removed = try loadGlobalForTest(alloc, paths);
-    defer removed.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), removed.entries.items.len);
 }
 
 test "fx config schema takes only --project" {
@@ -1525,48 +1432,6 @@ test "effective entries show the value in use and the layer that set it" {
     try std.testing.expectEqual(settings_entries.Origin.default, fast_mode.?.origin);
 }
 
-test "effectiveValue and effectiveEntries drop rejected sandbox_team and sandbox_project values" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const state = startup_state.StartupState{ .agent_step_limit = 25 };
-    try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_team_key)) == .none);
-    try std.testing.expect((try effectiveValue(arena, &state, .gateway, settings_keys.sandbox_project_key)) == .none);
-
-    const rejected_set = [_]settings_entries.Entry{
-        .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "bad team" }, .origin = .global },
-        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "bad/proj" }, .origin = .global },
-    };
-    const entries = try effectiveEntries(arena, &state, .gateway, &rejected_set);
-    for (entries) |entry| {
-        try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_team_key));
-        try std.testing.expect(!std.mem.eql(u8, entry.key, settings_keys.sandbox_project_key));
-    }
-
-    var resolved = startup_state.StartupState{
-        .agent_step_limit = 25,
-        .sandbox_team = @constCast("acme"),
-        .sandbox_project = @constCast("fx-sandbox"),
-    };
-    const team_val = try effectiveValue(arena, &resolved, .gateway, settings_keys.sandbox_team_key);
-    try std.testing.expectEqualStrings("acme", team_val.value.string);
-    const proj_val = try effectiveValue(arena, &resolved, .gateway, settings_keys.sandbox_project_key);
-    try std.testing.expectEqualStrings("fx-sandbox", proj_val.value.string);
-
-    const valid_set = [_]settings_entries.Entry{
-        .{ .key = settings_keys.sandbox_team_key, .value = .{ .string = "acme" }, .origin = .global },
-        .{ .key = settings_keys.sandbox_project_key, .value = .{ .string = "fx-sandbox" }, .origin = .workspace },
-    };
-    const valid_entries = try effectiveEntries(arena, &resolved, .gateway, &valid_set);
-    try std.testing.expectEqualStrings(settings_keys.sandbox_team_key, valid_entries[0].key);
-    try std.testing.expectEqualStrings("acme", valid_entries[0].value.string);
-    try std.testing.expectEqual(settings_entries.Origin.global, valid_entries[0].origin);
-    try std.testing.expectEqualStrings(settings_keys.sandbox_project_key, valid_entries[1].key);
-    try std.testing.expectEqualStrings("fx-sandbox", valid_entries[1].value.string);
-    try std.testing.expectEqual(settings_entries.Origin.workspace, valid_entries[1].origin);
-}
-
 test "a step count past a JSON integer is shown, not cast" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1644,25 +1509,6 @@ test "a run's --config never saves a shortcut" {
     var problem: OverrideProblem = .none;
     try std.testing.expectError(error.InvalidConfigOverride, parseOverride("shortcuts.ctrl+2=/model", &problem));
     try std.testing.expect(problem == .write);
-}
-
-test "a run's --config refuses sandbox_team and sandbox_project while keeping experimental.sandbox_execution" {
-    const alloc = std.testing.allocator;
-    var problem: OverrideProblem = .none;
-    const enabled = try parseOverride("experimental.sandbox_execution=true", &problem);
-    try std.testing.expectEqualStrings("experimental.sandbox_execution", enabled.key);
-    try std.testing.expect(enabled.value.bool);
-
-    for ([_][]const u8{
-        settings_keys.sandbox_team_key ++ "=acme",
-        settings_keys.sandbox_project_key ++ "=web",
-    }) |arg| {
-        problem = .none;
-        try std.testing.expectError(error.InvalidConfigOverride, parseOverride(arg, &problem));
-        const message = try formatOverrideProblem(alloc, problem);
-        defer alloc.free(message);
-        try std.testing.expect(std.mem.find(u8, message, "the sandbox destination is saved with fx config set, never for one run") != null);
-    }
 }
 
 test "config set and unset change the secret experiments without naming them anywhere" {

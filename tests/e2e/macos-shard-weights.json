@@ -6,8 +6,6 @@
   { "file": "mcp-shared.test.ts", "weight": 16 },
   { "file": "mods.test.ts", "weight": 181 },
   { "file": "oauth-keychain-migration.test.ts", "weight": 2 },
-  { "file": "runner.test.ts", "weight": 186 },
-  { "file": "sandbox-provider.test.ts", "weight": 4 },
   { "file": "sessions.test.ts", "weight": 447 },
   { "file": "tui-auth-source-selection.test.ts", "weight": 712 },
   { "file": "tui-command-permissions.test.ts", "weight": 132 },

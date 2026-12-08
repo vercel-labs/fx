@@ -900,7 +900,6 @@ fn callRun(
         .cwd = cwd,
         .environment = environment,
         .authority = authority,
-        .sandbox = placed_ctx.sandbox,
         .identity = ctx.program_identity,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
@@ -1780,13 +1779,12 @@ const ParsedTerminalExecution = struct {
 fn placementFailure(
     ctx: tool_dispatch.DispatchContext,
     err: tool_admission.PlaceError,
-    refusal: sandbox_runner.Refusal,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (comptime host_target.is_wasm) return unavailable(ctx);
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
+    const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err);
     tool_admission.traceRefusal("placement", texts.model);
     if (texts.display) |plain| {
         tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
@@ -1801,9 +1799,9 @@ const RunStart = union(enum) {
     refused: tool_dispatch.ToolResult,
 };
 
-/// Decides where a shell run starts. A built-in remote run first sets up remote
-/// (R4 to R5, U1 to U11). Then the placement that admission approved is checked
-/// against the policy now. A remote run with no launch never starts (spec R1).
+/// Decides where a shell run starts. The placement that admission approved is
+/// checked against the policy now. A remote run is refused by the policy, so it
+/// never starts.
 fn placeRunStart(
     ctx: tool_dispatch.DispatchContext,
     arena: std.mem.Allocator,
@@ -1811,10 +1809,6 @@ fn placeRunStart(
     command_ctx: command_admission.CommandContext,
     runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!RunStart {
-    if (try remoteSetupRefusal(ctx, arena, command_ctx.command, runner)) |text| {
-        return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, text) } };
-    }
-    var refusal: sandbox_runner.Refusal = .{};
     const approved = tool_admission.placementAsApprovedWithReason(
         ctx.sandbox_policy,
         arena,
@@ -1823,93 +1817,12 @@ fn placeRunStart(
         command_ctx,
         true,
         runner,
-        &refusal,
-    ) catch |err| return .{ .refused = try placementFailure(ctx, err, refusal) };
+    ) catch |err| return .{ .refused = try placementFailure(ctx, err) };
     const placed = approved orelse {
         tool_admission.traceRefusal("placement_changed", tool_admission.placement_changed_refusal);
         return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, tool_admission.placement_changed_refusal) } };
     };
-    if (tool_admission.launchlessRemote(placed.ctx)) {
-        return .{ .refused = try placementFailure(ctx, error.SandboxRunnerNotPrepared, refusal) };
-    }
     return .{ .placed = placed };
-}
-
-const SetupIntentLoad = union(enum) {
-    ok: sandbox_runner.SetupIntent,
-    refused: model_context_encoding.ModelAndDisplay,
-};
-
-fn loadSetupIntent(
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    fx_home: []const u8,
-    workspace_root: []const u8,
-) std.mem.Allocator.Error!SetupIntentLoad {
-    const canonical_root = io_mod.realpathAlloc(arena, workspace_root) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => workspace_root,
-    };
-    const settings_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "settings.json" });
-    var settings = config_runtime.loadProfileSettingsFromFxHome(gpa, fx_home, canonical_root) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .refused = try sandbox_runner.settingsErrorText(arena, settings_path, err) },
-    };
-    defer settings.deinit(gpa);
-    return .{ .ok = .{
-        .team = if (settings.sandbox_team) |team| try arena.dupe(u8, team) else null,
-        .project = if (settings.sandbox_project) |project| try arena.dupe(u8, project) else null,
-    } };
-}
-
-/// Runs remote setup for a built-in remote run (R4 to R5, U1 to U11). Returns
-/// the refusal text, or null when the run may go on. A canceled setup gives
-/// error.Cancelled. The session, turn and responder come from the tool context,
-/// and a sub-agent call has no session key and no setup (U2).
-fn remoteSetupRefusal(
-    ctx: tool_dispatch.DispatchContext,
-    arena: std.mem.Allocator,
-    command: []const u8,
-    runner: ?sandbox_runner.Request,
-) tool_dispatch.DispatchError!?[]const u8 {
-    if (comptime host_target.is_wasm) return null;
-    const policy = ctx.sandbox_policy orelse return null;
-    if (!policy.needsVercelDestination(ctx.workspace_root, command, runner)) return null;
-    const intent = switch (try loadSetupIntent(ctx.allocator, arena, policy.fx_home, ctx.workspace_root)) {
-        .ok => |found| found,
-        .refused => |texts| return try recordSetupRefusal(ctx, texts),
-    };
-    var no_cancel = std.atomic.Value(bool).init(false);
-    const setup_call = sandbox_runner.remoteCall(
-        arena,
-        ctx.workspace_root,
-        intent,
-        ctx.remote_setup.allowed,
-        ctx.remote_setup.session_key,
-        ctx.remote_setup.turn_id,
-        ctx.mcp_input_responder,
-        ctx.cancel_flag orelse &no_cancel,
-    );
-    const refusal = switch (try policy.ensureRemote(setup_call)) {
-        .ready => return null,
-        .canceled => return error.Cancelled,
-        .hung_up => return error.TerminalHungUp,
-        .refused => |texts| texts,
-    };
-    return try recordSetupRefusal(ctx, refusal);
-}
-
-/// Traces a remote setup refusal and records its display text for the person.
-/// Returns the model text, which the run's failure carries.
-fn recordSetupRefusal(
-    ctx: tool_dispatch.DispatchContext,
-    texts: model_context_encoding.ModelAndDisplay,
-) tool_dispatch.DispatchError![]const u8 {
-    tool_admission.traceRefusal("remote_setup", texts.model);
-    if (texts.display) |plain| {
-        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
-    }
-    return texts.model;
 }
 
 /// Refuses a tty run that the sandbox rules place in a sandbox, and every run
@@ -1958,7 +1871,6 @@ fn callTtyRun(
     defer mem_utils.deinit_arena(shell_arena_state);
     // Admission refused every non-local tty run before this point, so the
     // placement that gives the reason is local.
-    var refusal: sandbox_runner.Refusal = .{};
     const placed = tool_admission.placeShellCommand(
         ctx.sandbox_policy,
         shell_arena_state.allocator(),
@@ -1966,8 +1878,7 @@ fn callTtyRun(
         command,
         true,
         runner,
-        &refusal,
-    ) catch |err| return placementFailure(ctx, err, refusal);
+    ) catch |err| return placementFailure(ctx, err);
     const reason_line = try sandbox_runner.reasonLine(shell_arena_state.allocator(), placed.reason, @tagName(placed.placement));
     var login_shell_buffer: [4096]u8 = undefined;
     const configured = shell_resolver.configuredLoginShellInto(&login_shell_buffer);
@@ -3464,486 +3375,6 @@ const form_responder: tool_mcp_runtime.InputResponder = .{
     .capabilities = .{ .form = true },
     .callback = unexpectedRemotePrompt,
 };
-
-/// A sandbox policy whose fx home holds `config` when it is not null. The PATH
-/// is fixed, and the login token is a test value, so the result does not
-/// depend on the developer's machine. The caller calls `policy.destroy()`.
-fn loadRemoteSetupPolicy(alloc: std.mem.Allocator, dir: std.Io.Dir, config: ?[]const u8) !*sandbox_runner.Policy {
-    try dir.createDirPath(io_mod.getIo(), "fxhome/sandbox");
-    if (config) |text| try dir.writeFile(io_mod.getIo(), .{ .sub_path = "fxhome/sandbox/config.json", .data = text });
-    const fx_home = try io_mod.dirRealpathAlloc(alloc, dir, "fxhome");
-    defer alloc.free(fx_home);
-    const policy = try sandbox_runner.load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
-    policy.remote_host.env = .{ .vercel_token = remote_test_token, .home = "/Users/example" };
-    return policy;
-}
-
-/// Caches `usr_1` and default team `team_1` for the test token, so the login needs no request.
-fn primeRemoteLoginUser(policy: *sandbox_runner.Policy) !void {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(remote_test_token, &digest, .{});
-    try policy.remote_host.user_check.storeWithTeam(policy.gpa, digest, "usr_1", "team_1");
-}
-
-test "a default DispatchContext gives E10 for a remote run that needs setup" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-    };
-    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_e10_text, text);
-}
-
-test "a sub-agent call gets E10 even with a session key, and its mark is left alone" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    try policy.remote.recordMark("session-a", 5, .declined);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = false, .session_key = "session-a", .turn_id = 5 },
-    };
-    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_e10_text, text);
-    try std.testing.expect(policy.remote.markFor("session-a", 5) == .declined);
-}
-
-test "a run with no prompt channel gets E7 and asks nothing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_e7_text, text);
-}
-
-test "a declined mark refuses E8 in its turn, and asks nothing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    try policy.remote.recordMark("session-a", 5, .declined);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_e8_text, text);
-}
-
-test "a missing login gives E5 with no request" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    policy.remote_host.env = .{ .home = "/Users/example/no-login" };
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_e5_text, text);
-}
-
-test "an expired login gives E6 with no request" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const alloc = std.testing.allocator;
-    const policy = try loadRemoteSetupPolicy(alloc, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    try tmp.dir.createDirPath(io_mod.getIo(), ".local/share/com.vercel.cli");
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = ".local/share/com.vercel.cli/auth.json",
-        .data = "{\"token\":\"fx-expired-token\",\"expiresAt\":1700000000}",
-    });
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    policy.remote_host.env = .{ .home = home };
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = alloc,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_e6_text, text);
-}
-
-test "a canceled remote setup starts nothing and ends the run canceled" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var cancel = std.atomic.Value(bool).init(true);
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-        .cancel_flag = &cancel,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    try std.testing.expectError(error.Cancelled, remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote));
-}
-
-test "a ready remote setup lets the run go on, and the run is placed with its launch" {
-    try self_exe.requireInstalledForTest();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // The workspace must exist: a built-in run keys its state folder by the canonical path (spec L5).
-    try tmp.dir.createDirPath(io_mod.getIo(), "work");
-    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
-    const key = try sandbox_runner.repoKey(arena, "usr_1", workspace);
-    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = workspace,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
-    var refusal: sandbox_runner.Refusal = .{};
-    const placed = try tool_admission.placeShellCommand(policy, arena, workspace, "zig build test", true, .remote, &refusal);
-    try std.testing.expectEqual(command_environment.Placement.remote, placed.placement);
-    try std.testing.expect(placed.launch != null);
-}
-
-test "a built-in remote run with no config is admitted, and a refused setup starts nothing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const alloc = std.testing.allocator;
-    const policy = try loadRemoteSetupPolicy(alloc, tmp.dir, null);
-    defer policy.destroy();
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // Admission checks the cwd inside the workspace, so the workspace must exist.
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-
-    // Admission admits the run as a remote run, so it reaches the setup.
-    try std.testing.expect(
-        (try tool_admission.shellRunRefusalTexts(arena, policy, root, "zig build test", .{ .runner = .remote }, true)) == null,
-    );
-    const command_ctx: command_admission.CommandContext = .{
-        .command = "zig build test",
-        .resolved_cwd = root,
-        .target_os = builtin.target.os.tag,
-        .placement = .remote,
-    };
-    // The default context is a sub-agent's: its setup is refused, and nothing starts.
-    const ctx: tool_dispatch.DispatchContext = .{ .allocator = arena, .sandbox_policy = policy, .workspace_root = root };
-    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
-    switch (start) {
-        .placed => return error.TestUnexpectedPlacement,
-        .refused => |result| try std.testing.expectEqualStrings(remote_e10_text, result.failure),
-    }
-}
-
-test "FXC-2113: a shell placement refusal gives the plain provider reason as display text" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    policy.provider.state = .unavailable;
-    policy.provider.reason = "fx-test \"reason";
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io_mod.getIo(), "work");
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
-    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
-    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
-    const command_ctx: command_admission.CommandContext = .{
-        .command = "zig build test",
-        .resolved_cwd = root,
-        .target_os = builtin.target.os.tag,
-        .placement = .remote,
-    };
-    var display: ?[]u8 = null;
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = arena,
-        .sandbox_policy = policy,
-        .workspace_root = root,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-        .display_output_sink = &display,
-    };
-    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
-    switch (start) {
-        .placed => return error.TestUnexpectedPlacement,
-        .refused => |result| try std.testing.expect(std.mem.find(u8, result.failure, "the sandbox provider cannot be used: fx-test &quot;reason") != null),
-    }
-    const plain = display orelse return error.TestExpectedDisplay;
-    try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
-}
-
-test "FXC-2621: a settings read refusal fills the display sink with the plain settings path" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home_name = "bad\x1b[31m\x07\n\"home";
-    try tmp.dir.createDirPath(io_mod.getIo(), home_name ++ "/sandbox");
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/sandbox/config.json", .data = remote_rule_config });
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = home_name ++ "/settings.json", .data = "not json" });
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, home_name);
-    const policy = try sandbox_runner.load(std.testing.allocator, fx_home, "/Users/example", "/usr/bin:/bin");
-    defer policy.destroy();
-    policy.remote_host.env = .{ .vercel_token = remote_test_token, .home = "/Users/example" };
-    try primeRemoteLoginUser(policy);
-    var display: ?[]u8 = null;
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = arena,
-        .sandbox_policy = policy,
-        .workspace_root = "/Users/example/work",
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-        .display_output_sink = &display,
-    };
-    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, text, "could not read settings ") != null);
-    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;home/settings.json") != null);
-    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
-    const plain = display orelse return error.TestExpectedDisplay;
-    try std.testing.expect(std.mem.find(u8, plain, "could not read settings ") != null);
-    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"home/settings.json") != null);
-    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
-    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
-    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
-}
-
-test "FXC-2621: an ensureRemote refusal fills the display sink with the plain workspace folder" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io_mod.getIo(), "work");
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
-    const missing_root = try arena.print("{s}/bad\x1b[31m\x07\n\"ws", .{root});
-    var display: ?[]u8 = null;
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = arena,
-        .sandbox_policy = policy,
-        .workspace_root = missing_root,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-        .display_output_sink = &display,
-    };
-    const text = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, text, "the workspace folder ") != null);
-    try std.testing.expect(std.mem.find(u8, text, "bad\\x1b[31m\\x07\\x0a&quot;ws could not be resolved") != null);
-    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
-    const plain = display orelse return error.TestExpectedDisplay;
-    try std.testing.expect(std.mem.find(u8, plain, "bad\\x1b[31m\\x07\\x0a\"ws could not be resolved") != null);
-    try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
-    try std.testing.expect(std.mem.findScalar(u8, plain, 0x07) == null);
-    try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
-}
-
-test "a run whose provider failed to prepare is refused, and starts nothing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    policy.provider.state = .unavailable;
-    policy.provider.reason = "fx-test-reason";
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io_mod.getIo(), "work");
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
-    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
-    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
-    const command_ctx: command_admission.CommandContext = .{
-        .command = "zig build test",
-        .resolved_cwd = root,
-        .target_os = builtin.target.os.tag,
-        .placement = .remote,
-    };
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = arena,
-        .sandbox_policy = policy,
-        .workspace_root = root,
-        .mcp_input_responder = form_responder,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
-    switch (start) {
-        .placed => return error.TestUnexpectedPlacement,
-        .refused => |result| {
-            try std.testing.expect(std.mem.startsWith(u8, result.failure, tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: "));
-            try std.testing.expect(std.mem.find(u8, result.failure, "fx-test-reason") != null);
-        },
-    }
-}
-
-test "placeRunStart refuses an unconsented repo without channel and allows isolated once consented" {
-    try self_exe.requireInstalledForTest();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const isolated_ready_config = "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"isolated\"}],\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, isolated_ready_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io_mod.getIo(), "work");
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
-    const command_ctx: command_admission.CommandContext = .{
-        .command = "zig build test",
-        .resolved_cwd = root,
-        .target_os = builtin.target.os.tag,
-        .placement = .isolated,
-    };
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = arena,
-        .sandbox_policy = policy,
-        .workspace_root = root,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-    const unconsented = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, null);
-    switch (unconsented) {
-        .placed => return error.TestUnexpectedPlacement,
-        .refused => |result| try std.testing.expectEqualStrings(remote_e7_text, result.failure),
-    }
-
-    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
-    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
-    const consented = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, null);
-    switch (consented) {
-        .refused => return error.TestUnexpectedPlacement,
-        .placed => |approved| {
-            try std.testing.expectEqual(command_environment.Placement.isolated, approved.ctx.placement);
-            try std.testing.expect(approved.ctx.sandbox != null);
-        },
-    }
-}
-
-test "remoteSetupRefusal reads live sandbox_team and sandbox_project settings and refuses unreadable settings" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io_mod.getIo(), "work");
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
-    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
-    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = root,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "fxhome/settings.json",
-        .data = "{\"sandbox_team\":\"acme\",\"sandbox_project\":\"fx-sandbox\"}",
-    });
-    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
-
-    // Updating settings.json without reloading Policy takes effect on the next call.
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "fxhome/settings.json",
-        .data = "{\"sandbox_team\":\"other-team\",\"sandbox_project\":\"fx-sandbox\"}",
-    });
-    const changed = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_e7_text, changed);
-
-    // A malformed settings file refuses with a clear settings error.
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "fxhome/settings.json",
-        .data = "{not valid json",
-    });
-    const broken = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, broken, "could not read settings") != null);
-}
-
-test "remoteSetupRefusal ignores malformed workspace .fx.json" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
-    defer policy.destroy();
-    try primeRemoteLoginUser(policy);
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try tmp.dir.createDirPath(io_mod.getIo(), "work");
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "work/.fx.json",
-        .data = "{not valid json}",
-    });
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "fxhome/settings.json",
-        .data = "{\"sandbox_team\":\"acme\",\"sandbox_project\":\"fx-sandbox\"}",
-    });
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
-    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
-    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .sandbox_policy = policy,
-        .workspace_root = root,
-        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
-    };
-
-    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
-}
 
 test "runner with the runner field off gets the unknown field result that foo gets" {
     const alloc = std.testing.allocator;

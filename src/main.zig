@@ -4843,9 +4843,6 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     if (c_argc > 0) ui_program_resume.rememberProgramName(c_argv[0]);
     const raw_args = rawArgs(c_argc, c_argv);
     const raw_env: RawEnviron = @ptrCast(c_envp);
-    // The built-in remote runner comes first (spec L4): no settings, update check, sessions, MCP or terminal setup.
-    if (isBuiltinRunnerInvocation(raw_args)) runBuiltinRunner(raw_args, raw_env);
-    // Before any mode runs, since terminal helpers write under fx's folder too.
     try useFxHomeFromEnv(raw_env);
 
     if (mcp_owner.isModeRaw(raw_args)) {
@@ -4995,24 +4992,6 @@ fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
         style,
     );
     try writeStdoutFast(text);
-}
-
-fn isBuiltinRunnerInvocation(raw_args: []const [*:0]const u8) bool {
-    return raw_args.len >= 2 and std.mem.eql(u8, std.mem.span(raw_args[1]), sandbox_policy.subcommand);
-}
-
-fn runBuiltinRunner(raw_args: []const [*:0]const u8, raw_env: RawEnviron) noreturn {
-    io_mod.setRawEnviron(raw_env);
-    const alloc = processAllocator();
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    const words = arena.allocator().alloc([]const u8, raw_args.len) catch exitFast(sandbox_policy.exit_did_not_run);
-    for (raw_args, words) |raw, *word| word.* = std.mem.span(raw);
-    var threaded = std.Io.Threaded.init(alloc, processIoOptions(argsFromRaw(raw_args), environBlockFromRaw(raw_env)));
-    io_mod.setIo(threaded.io());
-    const code = sandbox_policy.runBuiltin(arena.allocator(), words);
-    threaded.deinit();
-    arena.deinit();
-    exitFast(code);
 }
 
 fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_args: []const [:0]const u8) !void {

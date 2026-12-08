@@ -1,26 +1,26 @@
 --------------------------- MODULE SandboxProvider ---------------------------
 (***************************************************************************)
 (* One shell call that fx may place in a sandbox, run through a provider   *)
-(* program that does all sandbox work: the built-in runner, or a          *)
-(* third-party provider that follows spec L2 (tests/tla/drivers/sandbox/). *)
-(* This models code that has not landed yet; the drivers in                *)
-(* tests/tla/drivers/sandbox/ that need it run only with --next.           *)
+(* program that does all sandbox work: the built-in one (`fx sandbox run`) *)
+(* or any program that follows the launch contract (spec L2).             *)
+(* This build has no remote run, so no driver walks this model yet. PR 3     *)
+(* adds one under tests/tla/drivers/sandbox/. Until then check.sh checks it. *)
 (*                                                                         *)
-(* fx decides. With the experiment on, the private rules give the call a   *)
-(* placement: local, workspace, or isolated. A placed call is refused when *)
-(* the provider cannot be used or the call asks for a tty, and it is never *)
-(* run on this machine instead. Admission needs a grant for the call AND   *)
-(* its placement. fx then runs the provider as a normal local process.     *)
+(* fx decides. With the experiment on, the config's rules give the call a  *)
+(* placement: local or workspace. A placed call is refused when the        *)
+(* provider cannot be used or the call asks for a tty, and it is never run *)
+(* on this machine instead. Admission needs a grant for the call AND its   *)
+(* placement. fx then runs the provider as a normal local process.         *)
 (*                                                                         *)
 (* The provider makes or resumes the sandbox, sends the files, starts the  *)
-(* command with a remote timeout, waits for it, brings back what it        *)
-(* changed (workspace) or removes the sandbox (isolated), and reports how  *)
-(* it ended: its last "fx: " lines and its exit status (125 when the       *)
-(* command did not run, 143 when it was stopped). On SIGTERM it asks the   *)
-(* sandbox to kill the command. fx sends SIGKILL when its grace ends       *)
-(* (grace_ms in the config, 5 s by default, against 700 ms for a local     *)
-(* command). `report` is what the provider last said; with nothing said,   *)
-(* fx shows only how the process ended and never claims it did not run.    *)
+(* command with a remote timeout, waits for it, and brings back what it    *)
+(* changed, then reports how it ended: its last "fx: " lines and its exit  *)
+(* status (125 when the command did not run, 143 when it was stopped). On  *)
+(* SIGTERM it asks the sandbox to kill the command. fx sends SIGKILL when  *)
+(* its grace ends (grace_ms in the config, 5 s by default, against 700 ms  *)
+(* for a local command). `report` is what the provider last said; with     *)
+(* nothing said, fx shows only how the process ended and never claims it   *)
+(* did not run.                                                            *)
 (*                                                                         *)
 (* Time moves in ticks, about 250 ms each: the remote kill takes KillTicks *)
 (* (one `sandbox commands kill` call, about 740 ms), fx's grace is Grace,  *)
@@ -35,13 +35,13 @@ CONSTANTS
     Timeout,    \* ticks a remote command may run (exec --timeout)
     MaxEdits    \* local edits to the file during one call
 
-Placements == {"local", "workspace", "isolated"}
+Placements == {"local", "workspace"}
 Codes == {0, 1}
 ProvLive == {"setup", "created", "pushed", "started", "pulled"}
 ProvGone == {"exited", "killed"}
 Events == {"none", "decide", "local", "provider", "create", "createfail", "push",
            "start", "exit", "timeout", "edit", "copy", "keep", "nochange", "final",
-           "rm", "stop", "termexit", "killsent", "killed", "sigkill", "crash", "hostcrash", "cleanup",
+           "stop", "termexit", "killsent", "killed", "sigkill", "crash", "hostcrash",
            "result", "tick"}
 
 VARIABLES
@@ -69,7 +69,6 @@ VARIABLES
     lost,           \* a local edit was overwritten
     conflict,       \* the provider kept a local edit and did not bring the file back
     sandbox,        \* none, up, removed
-    leftover,       \* an isolated sandbox a crashed earlier run left is still up
     ev              \* what the last step did, for trace validation
 
 inputs == <<placement, tty, ready, configured, grants>>
@@ -77,7 +76,7 @@ fxv == <<runAt, phase, result, ranLocal>>
 provv == <<prov, term, killWait, crashed, report>>
 remv == <<remote, code, age, remoteChanged>>
 filev == <<env, localVer, pushedVer, lost, conflict>>
-vars == <<inputs, fxv, provv, remv, filev, sandbox, leftover, ev>>
+vars == <<inputs, fxv, provv, remv, filev, sandbox, ev>>
 
 TypeOK ==
     /\ placement \in Placements
@@ -104,7 +103,6 @@ TypeOK ==
     /\ lost \in BOOLEAN
     /\ conflict \in BOOLEAN
     /\ sandbox \in {"none", "up", "removed"}
-    /\ leftover \in BOOLEAN
     /\ ev \in Events
 
 Init ==
@@ -132,7 +130,6 @@ Init ==
     /\ lost = FALSE
     /\ conflict = FALSE
     /\ sandbox = "none"
-    /\ leftover \in BOOLEAN
     /\ ev = "none"
 
 \* Admission: a grant for this command at this placement.
@@ -162,7 +159,7 @@ Decide ==
                       /\ result' = "refused"
                       /\ UNCHANGED runAt
     /\ ev' = "decide"
-    /\ UNCHANGED <<inputs, ranLocal, provv, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, ranLocal, provv, remv, filev, sandbox>>
 
 RunLocal ==
     /\ phase = "admitted"
@@ -171,7 +168,7 @@ RunLocal ==
     /\ phase' = "done"
     /\ result' = "local"
     /\ ev' = "local"
-    /\ UNCHANGED <<inputs, runAt, provv, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, runAt, provv, remv, filev, sandbox>>
 
 \* fx starts the provider; only a workspace run gets the configured env.
 StartProvider ==
@@ -179,10 +176,10 @@ StartProvider ==
     /\ runAt # "local"
     /\ phase' = "running"
     /\ prov' = "setup"
-    /\ env' = IF configured /\ (placement = "workspace" \/ Bug = "isolated_keys") THEN {"KEY"} ELSE {}
+    /\ env' = IF configured /\ placement = "workspace" THEN {"KEY"} ELSE {}
     /\ ev' = "provider"
     /\ UNCHANGED <<inputs, runAt, result, ranLocal, term, killWait, crashed, report,
-                   remv, localVer, pushedVer, lost, conflict, sandbox, leftover>>
+                   remv, localVer, pushedVer, lost, conflict, sandbox>>
 
 \* fx reads the report once the provider is gone.
 Collect ==
@@ -194,7 +191,7 @@ Collect ==
                    [] report = "notstarted" -> "didnotrun"
                    [] OTHER -> IF Bug = "trust_missing" THEN "didnotrun" ELSE "mayhaveran"
     /\ ev' = "result"
-    /\ UNCHANGED <<inputs, runAt, ranLocal, provv, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, runAt, ranLocal, provv, remv, filev, sandbox>>
 
 \* The user or the model stops the call: fx sends SIGTERM.
 Stop ==
@@ -203,7 +200,7 @@ Stop ==
     /\ term = -1
     /\ term' = 0
     /\ ev' = "stop"
-    /\ UNCHANGED <<inputs, fxv, prov, killWait, crashed, report, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, prov, killWait, crashed, report, remv, filev, sandbox>>
 
 \* The grace ended: fx sends SIGKILL to the provider.
 GraceOver ==
@@ -211,7 +208,7 @@ GraceOver ==
     /\ prov \in ProvLive
     /\ prov' = "killed"
     /\ ev' = "sigkill"
-    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, report, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, report, remv, filev, sandbox>>
 
 -----------------------------------------------------------------------------
 (* The provider *)
@@ -220,11 +217,10 @@ GraceOver ==
 Create ==
     /\ prov = "setup"
     /\ term = -1
-    /\ (placement # "isolated" \/ ~leftover \/ Bug = "skip_cleanup")
     /\ prov' = "created"
     /\ sandbox' = "up"
     /\ ev' = "create"
-    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, report, remv, filev, leftover>>
+    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, report, remv, filev>>
 
 CreateFail ==
     /\ prov = "setup"
@@ -232,7 +228,7 @@ CreateFail ==
     /\ prov' = "exited"
     /\ report' = "notstarted"
     /\ ev' = "createfail"
-    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, remv, filev, sandbox>>
 
 Push ==
     /\ prov = "created"
@@ -241,7 +237,7 @@ Push ==
     /\ pushedVer' = localVer
     /\ ev' = "push"
     /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, report, remv,
-                   env, localVer, lost, conflict, sandbox, leftover>>
+                   env, localVer, lost, conflict, sandbox>>
 
 \* sandbox exec --detach --timeout; the report now says it started.
 Start ==
@@ -252,7 +248,7 @@ Start ==
     /\ remote' = "running"
     /\ age' = 0
     /\ ev' = "start"
-    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, code, remoteChanged, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, code, remoteChanged, filev, sandbox>>
 
 \* Bring back a changed file, unless it changed here since it was sent.
 Pull ==
@@ -270,20 +266,15 @@ Pull ==
        ELSE /\ UNCHANGED <<lost, conflict>>
             /\ ev' = "nochange"
     /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, report, remv,
-                   env, localVer, pushedVer, sandbox, leftover>>
+                   env, localVer, pushedVer, sandbox>>
 
-\* Write the final report; an isolated sandbox is removed.
+\* Write the final report.
 Finish ==
     /\ prov = "pulled"
     /\ prov' = "exited"
     /\ report' = IF report = "stopped" THEN "stopped" ELSE "final"
-    /\ IF placement = "isolated" /\ sandbox = "up"
-       THEN /\ sandbox' = "removed"
-            /\ ev' = "rm"
-            /\ UNCHANGED leftover
-       ELSE /\ UNCHANGED <<sandbox, leftover>>
-            /\ ev' = "final"
-    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, remv, filev>>
+    /\ ev' = "final"
+    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, remv, filev, sandbox>>
 
 \* The SIGTERM handler: before the start it exits at once; while the
 \* command runs it asks the sandbox to kill it.
@@ -294,18 +285,13 @@ OnTerm ==
     /\ \/ /\ prov \in {"setup", "created", "pushed"}
           /\ prov' = "exited"
           /\ report' = "notstarted"
-          /\ IF placement = "isolated" /\ sandbox = "up"
-             THEN /\ sandbox' = "removed"
-                  /\ ev' = "rm"
-                  /\ UNCHANGED leftover
-             ELSE /\ UNCHANGED <<sandbox, leftover>>
-                  /\ ev' = "termexit"
-          /\ UNCHANGED killWait
+          /\ ev' = "termexit"
+          /\ UNCHANGED <<killWait, sandbox>>
        \/ /\ prov = "started"
           /\ remote = "running"
           /\ killWait' = 0
           /\ ev' = "killsent"
-          /\ UNCHANGED <<prov, report, sandbox, leftover>>
+          /\ UNCHANGED <<prov, report, sandbox>>
     /\ UNCHANGED <<inputs, fxv, term, crashed, remv, filev>>
 
 \* The remote kill landed; Finish writes the report and cleans up.
@@ -316,7 +302,7 @@ KillLands ==
     /\ report' = IF remote = "running" THEN "stopped" ELSE report
     /\ prov' = "pulled"
     /\ ev' = "killed"
-    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, code, age, remoteChanged, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, term, killWait, crashed, code, age, remoteChanged, filev, sandbox>>
 
 Crash ==
     /\ prov \in ProvLive
@@ -324,19 +310,7 @@ Crash ==
     /\ prov' = "killed"
     /\ crashed' = TRUE
     /\ ev' = "crash"
-    /\ UNCHANGED <<inputs, fxv, term, killWait, report, remv, filev, sandbox, leftover>>
-
-\* The provider removes what a crashed earlier isolated run left, before it
-\* creates a sandbox (spec L2: a third-party runner cleans up its own leftovers).
-CleanUp ==
-    /\ prov = "setup"
-    /\ term = -1
-    /\ placement = "isolated"
-    /\ leftover
-    /\ Bug # "skip_cleanup"
-    /\ leftover' = FALSE
-    /\ ev' = "cleanup"
-    /\ UNCHANGED <<inputs, fxv, provv, remv, filev, sandbox>>
+    /\ UNCHANGED <<inputs, fxv, term, killWait, report, remv, filev, sandbox>>
 
 \* fx itself dies. Its provider goes with it, the sandbox it made stays up, as
 \* after Crash, and the call reports nothing more.
@@ -348,7 +322,7 @@ HostCrash ==
     /\ prov' = "killed"
     /\ crashed' = TRUE
     /\ ev' = "hostcrash"
-    /\ UNCHANGED <<inputs, runAt, result, ranLocal, term, killWait, report, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, runAt, result, ranLocal, term, killWait, report, remv, filev, sandbox>>
 
 -----------------------------------------------------------------------------
 (* The sandbox and this machine *)
@@ -360,7 +334,7 @@ RemoteEnds ==
           /\ remoteChanged' = ch
     /\ remote' = "exited"
     /\ ev' = "exit"
-    /\ UNCHANGED <<inputs, fxv, provv, age, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, provv, age, filev, sandbox>>
 
 TimeOut ==
     /\ remote = "running"
@@ -370,7 +344,7 @@ TimeOut ==
     /\ remote' = "timedout"
     /\ code' = 137
     /\ ev' = "timeout"
-    /\ UNCHANGED <<inputs, fxv, provv, age, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, provv, age, filev, sandbox>>
 
 \* Someone edits the file here while the call runs.
 LocalEdit ==
@@ -379,7 +353,7 @@ LocalEdit ==
     /\ localVer < MaxEdits
     /\ localVer' = localVer + 1
     /\ ev' = "edit"
-    /\ UNCHANGED <<inputs, fxv, provv, remv, env, pushedVer, lost, conflict, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, provv, remv, env, pushedVer, lost, conflict, sandbox>>
 
 \* Time passes. The provider handles a signal at once, and a timer that is
 \* due fires before more time passes.
@@ -396,25 +370,25 @@ Tick ==
     /\ killWait' = IF killWait >= 0 /\ killWait < KillTicks /\ prov \in ProvLive
                    THEN killWait + 1 ELSE killWait
     /\ ev' = "tick"
-    /\ UNCHANGED <<inputs, fxv, prov, crashed, report, remote, code, remoteChanged, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, prov, crashed, report, remote, code, remoteChanged, filev, sandbox>>
 
-\* The call is over; time and cleanup may still move.
+\* The call is over; time may still move.
 Done ==
     /\ phase = "done"
     /\ ev' = "none"
-    /\ UNCHANGED <<inputs, fxv, provv, remv, filev, sandbox, leftover>>
+    /\ UNCHANGED <<inputs, fxv, provv, remv, filev, sandbox>>
 
 Next ==
     \/ Decide \/ RunLocal \/ StartProvider \/ Collect \/ Stop \/ GraceOver
     \/ Create \/ CreateFail \/ Push \/ Start \/ Pull \/ Finish \/ OnTerm \/ KillLands \/ Crash
-    \/ CleanUp \/ HostCrash
+    \/ HostCrash
     \/ RemoteEnds \/ TimeOut \/ LocalEdit \/ Tick \/ Done
 
 Fairness ==
     /\ WF_vars(Decide) /\ WF_vars(RunLocal) /\ WF_vars(StartProvider) /\ WF_vars(Collect)
     /\ WF_vars(GraceOver) /\ WF_vars(Create) /\ WF_vars(Push)
     /\ WF_vars(Start) /\ WF_vars(Pull) /\ WF_vars(Finish) /\ WF_vars(OnTerm)
-    /\ WF_vars(KillLands) /\ WF_vars(TimeOut) /\ WF_vars(Tick) /\ WF_vars(CleanUp)
+    /\ WF_vars(KillLands) /\ WF_vars(TimeOut) /\ WF_vars(Tick)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -429,9 +403,6 @@ GrantPerPlacement == (ranLocal \/ prov # "none") => placement \in grants
 
 \* A terminal call never reaches a provider.
 TtyNeverPlaced == (tty /\ placement # "local") => prov = "none"
-
-\* An isolated sandbox gets no configured env.
-IsolatedNoKeys == placement = "isolated" => env = {}
 
 \* Bringing files back never overwrites an edit made here during the call.
 NoLostLocalEdit == ~lost
@@ -451,9 +422,4 @@ OrphanBounded == remote = "running" => age <= Timeout
 
 \* Every call ends.
 CallEnds == <>(phase = "done")
-
-\* An isolated sandbox that a crashed earlier run left stays only until the next
-\* isolated run: this run's sandbox never comes up while such a leftover remains.
-\* A state predicate, checked as an invariant in every reachable state.
-IsolatedCleanedUp == placement = "isolated" /\ sandbox = "up" => ~leftover
 =============================================================================

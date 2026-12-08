@@ -8,9 +8,6 @@ const provider_order = @import("../shared/provider_order.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const sandbox_team_key = "sandbox_team";
-pub const sandbox_project_key = "sandbox_project";
-
 pub const Where = enum {
     /// Profile `settings.json` and its workspace overrides. A project
     /// `.fx.json` that sets it is ignored with a warning.
@@ -224,8 +221,8 @@ pub const keys = [_]Key{
     .{ .name = "rex_resume_rule", .where = .profile, .kind = .boolean, .description = "Add fx's resume command to Rex's config, so Rex reopens sessions after a restart" },
     .{ .name = "rex_session_rename", .where = .profile, .kind = .boolean, .description = "In a Rex tab, name the Rex session after the chat's title when Rex lets agents rename sessions" },
     .{ .name = "sandbox", .where = .retired, .kind = .any, .description = retired_description },
-    .{ .name = "sandbox_project", .where = .profile, .kind = .string, .text = .resource_name, .description = "Vercel project name the remote runner copies the repository into; unset uses fx-sandbox" },
-    .{ .name = "sandbox_team", .where = .profile, .kind = .string, .text = .resource_name, .description = "Vercel team slug the remote runner copies the repository into; unset uses the Vercel CLI's current team" },
+    .{ .name = "sandbox_project", .where = .retired, .kind = .any, .description = retired_description },
+    .{ .name = "sandbox_team", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "session_titles", .where = .profile, .kind = .boolean, .description = "Name each session from its first prompt" },
     .{ .name = "shortcuts", .where = .profile, .kind = .shortcuts, .map = true, .top_level_only = true, .description = "Personal key shortcuts: a key chord such as ctrl+1 or alt+m runs one fx command line, such as \"/fast\", or a saved model preset" },
     // Retired, but still read so that fx can explain the migration.
@@ -547,17 +544,6 @@ test "a retired key is never a did-you-mean suggestion" {
     for (retired.known) |name| {
         try std.testing.expect(!std.mem.eql(u8, name, "sandbox"));
     }
-}
-
-test "sandbox names are profile settings that take a Vercel name" {
-    for ([_][]const u8{ "sandbox_team", "sandbox_project" }) |name| {
-        const key = find(name).?;
-        try std.testing.expectEqual(Where.profile, key.where);
-        try std.testing.expectEqual(Kind.string, key.kind);
-        try std.testing.expectEqual(Text.resource_name, key.text);
-        try std.testing.expect(ignoredInProject(name));
-    }
-    try std.testing.expectEqual(Text.any, find("theme").?.text);
 }
 
 test "a resource name is 1 to 100 bytes of letters, digits, dash, underscore, and dot" {

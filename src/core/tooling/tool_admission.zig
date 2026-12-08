@@ -3099,7 +3099,6 @@ pub fn runCommandContext(
         .workspace_clean => .workspace_clean,
         .native => try nativeCommandEnvironment(arena, args, execution_mode),
     };
-    var refusal: sandbox_policy.Refusal = .{};
     const placed = try placeShellCommand(
         input.sandbox_policy,
         arena,
@@ -3107,7 +3106,6 @@ pub fn runCommandContext(
         command,
         tool.captured_command_host == .native,
         runnerRequest(args),
-        &refusal,
     );
     return .{
         .command = command,
@@ -3116,8 +3114,6 @@ pub fn runCommandContext(
         .environment = environment_value,
         .execution_mode = execution_mode,
         .placement = placed.placement,
-        .placement_profile = placed.profile,
-        .sandbox = placed.launch,
     };
 }
 
@@ -3125,15 +3121,13 @@ pub const PlaceError = sandbox_policy.PlaceError;
 
 /// Every refusal fx gives a shell run before it starts begins with this text.
 pub const refusal_prefix = "fx did not run this command: ";
-/// E18: a built-in placement with no launch. It never runs locally.
-const runner_not_prepared_text = refusal_prefix ++
-    "remote setup did not prepare the built-in runner for this run. Run it again.";
+/// A remote run needs the sandbox. This build does not have it yet (PR 3 of the series).
+pub const remote_not_in_build_text = refusal_prefix ++ "remote runs are not in this build yet.";
 
 /// The refusal for a placed run whose approved placement changed before it started.
 pub const placement_changed_refusal = refusal_prefix ++
     "its sandbox placement changed after it was approved. Request it again.";
 
-const tty_sandbox_reason = "a tty=true command cannot run in a sandbox. Run it without tty, or change the rule in ~/.fx/sandbox/config.json.";
 const invalid_config_suffix = " Fix ~/.fx/sandbox/config.json, or turn off experimental.sandbox_execution.";
 
 /// Where a shell command runs. Without a policy, and for a host that runs its
@@ -3145,7 +3139,6 @@ pub fn placeShellCommand(
     command: []const u8,
     native: bool,
     runner: ?sandbox_policy.Request,
-    refusal: *sandbox_policy.Refusal,
 ) sandbox_policy.PlaceError!sandbox_policy.Placed {
     // WASM hosts never load the policy (A4), so every command stays local. The early return keeps the placement code out of the WASM builds.
     if (comptime host_target.is_wasm) return .{ .placement = .local };
@@ -3156,7 +3149,7 @@ pub fn placeShellCommand(
         return .{ .placement = .local };
     }
     const active = sandbox orelse return .{ .placement = .local };
-    return active.place(arena, workspace_root, command, runner, refusal);
+    return active.place(arena, workspace_root, command, runner);
 }
 
 /// The fields of a shell run that decide whether it may start away from this
@@ -3192,15 +3185,13 @@ pub fn shellRunRefusalTexts(
 ) Allocator.Error!?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
     const active = sandbox orelse return null;
-    var refusal: sandbox_policy.Refusal = .{};
-    const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner, &refusal) catch |err| {
-        return try placeErrorText(arena, active, err, refusal, fields.tty);
+    const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner) catch |err| {
+        return try placeErrorText(arena, active, err);
     };
     if (placed.placement == .local) return null;
     if (fields.shell) return .{ .model = try arena.dupe(u8, "shell applies only to local runs") };
     if (fields.reload) return .{ .model = try arena.dupe(u8, "reload applies only to local runs") };
     if (fields.profile_user) return .{ .model = try arena.dupe(u8, "profile applies only to local runs") };
-    if (fields.tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
     if (!try cwdInsideRoot(arena, workspace_root, fields.cwd)) {
         return try model_context_encoding.formatModelAndDisplay(
             arena,
@@ -3219,8 +3210,6 @@ pub fn placeErrorText(
     arena: Allocator,
     sandbox: *const sandbox_policy.Policy,
     err: sandbox_policy.PlaceError,
-    refusal: sandbox_policy.Refusal,
-    tty: bool,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -3229,28 +3218,7 @@ pub fn placeErrorText(
             "{s}{f}{s}",
             .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
         ),
-        error.SandboxLoginMissing => return .{ .model = try arena.dupe(u8, sandbox_policy.login_missing_text) },
-        error.SandboxRunnerNotPrepared => return .{ .model = try arena.dupe(u8, runner_not_prepared_text) },
-        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, refusal_prefix ++ "remote runners are not available in this host.") },
-        error.SandboxWorkspaceUnresolved => return try model_context_encoding.formatModelAndDisplay(
-            arena,
-            "{s}the workspace folder {f} could not be resolved: {f}",
-            .{ refusal_prefix, model_context_encoding.scalar(refusal.path), model_context_encoding.scalar(refusal.detail) },
-        ),
-        error.SandboxStateUnavailable => return try model_context_encoding.formatModelAndDisplay(
-            arena,
-            "{s}the sandbox state folder {f} could not be created: {f}",
-            .{ refusal_prefix, model_context_encoding.scalar(refusal.path), model_context_encoding.scalar(refusal.detail) },
-        ),
-        error.SandboxProviderUnavailable => {
-            if (tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
-            const reason = if (refusal.reason.len > 0) refusal.reason else sandbox.message();
-            return try model_context_encoding.formatModelAndDisplay(
-                arena,
-                "{s}the sandbox provider cannot be used: {f}",
-                .{ refusal_prefix, model_context_encoding.scalar(reason) },
-            );
-        },
+        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, remote_not_in_build_text) },
     }
 }
 
@@ -3259,12 +3227,6 @@ pub const ApprovedPlacement = struct {
     ctx: command_admission.CommandContext,
     reason: ?sandbox_policy.Reason,
 };
-
-/// Whether a placed run is remote with no launch. Nothing can start it: a
-/// built-in remote run gets its launch only after remote setup (spec R1, U10).
-pub fn launchlessRemote(command_ctx: command_admission.CommandContext) bool {
-    return command_ctx.placement == .remote and command_ctx.sandbox == null;
-}
 
 /// The command as admission approved it, with the placement and launch that
 /// the policy gives it now. Null when they differ from the approved fingerprint,
@@ -3277,14 +3239,11 @@ pub fn placementAsApprovedWithReason(
     command_ctx: command_admission.CommandContext,
     native: bool,
     runner: ?sandbox_policy.Request,
-    refusal: *sandbox_policy.Refusal,
 ) sandbox_policy.PlaceError!?ApprovedPlacement {
-    const placed = try placeShellCommand(sandbox, arena, workspace_root, command_ctx.command, native, runner, refusal);
+    const placed = try placeShellCommand(sandbox, arena, workspace_root, command_ctx.command, native, runner);
     var placed_ctx = command_ctx;
     placed_ctx.placement = placed.placement;
-    placed_ctx.placement_profile = placed.profile;
-    placed_ctx.sandbox = placed.launch;
-    if (!command_admission.keepsPlacement(approved, placed.placement, placed.profile)) return null;
+    if (!command_admission.keepsPlacement(approved, placed.placement)) return null;
     return .{ .ctx = placed_ctx, .reason = placed.reason };
 }
 
@@ -3297,8 +3256,7 @@ pub fn placementAsApproved(
     native: bool,
     runner: ?sandbox_policy.Request,
 ) sandbox_policy.PlaceError!?command_admission.CommandContext {
-    var refusal: sandbox_policy.Refusal = .{};
-    const placed = (try placementAsApprovedWithReason(sandbox, arena, workspace_root, approved, command_ctx, native, runner, &refusal)) orelse return null;
+    const placed = (try placementAsApprovedWithReason(sandbox, arena, workspace_root, approved, command_ctx, native, runner)) orelse return null;
     return placed.ctx;
 }
 
@@ -3398,20 +3356,17 @@ fn commandStateIdentity(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        command.placement_profile,
         placementDestination(command),
         identity,
     );
 }
 
-/// The project a placed command's grant names (spec A1). A built-in launch names
-/// its project. No launch yet means remote setup has not run, so the grant names
-/// `setup`. A third-party provider has a launch with no built-in section, so it
-/// names `provider`.
+/// The project a placed command's grant names. This build admits no remote run,
+/// so no project exists yet, and the empty project is never shown. PR 3 of the
+/// series names the project here.
 fn placementDestination(command: command_admission.CommandContext) command_environment.Destination {
-    const placed_launch = command.sandbox orelse return .setup;
-    const built_in = placed_launch.builtin orelse return .provider;
-    return .{ .project = built_in.project_id };
+    _ = command;
+    return .{ .project = "" };
 }
 
 pub fn permissionStateKeyForCall(
@@ -3474,7 +3429,6 @@ fn commandPermissionIdentityForContext(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        command.placement_profile,
         placementDestination(command),
         identity,
     );
@@ -4299,69 +4253,6 @@ test "interactive command approval keeps activity projection out of permission r
     try std.testing.expect(std.mem.endsWith(u8, approval_command, "\n" ++ raw_command));
 }
 
-test "terminal exec timeout and profile omission share user grants while clean stays isolated" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    const input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.disabled(),
-    );
-
-    const omitted = try permissionTargetForCall(input, arena, .{
-        .id = "omitted",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"printf scoped\",\"timeout_ms\":1}",
-    });
-    const clean = permissionTargetForCall(input, arena, .{
-        .id = "clean",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"printf scoped\",\"profile\":\"clean\",\"timeout_ms\":5000}",
-    }) catch |err| switch (err) {
-        error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
-        else => return err,
-    };
-    const user = try permissionTargetForCall(input, arena, .{
-        .id = "user",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"printf scoped\",\"profile\":\"user\",\"timeout_ms\":600000}",
-    });
-
-    try std.testing.expectEqualStrings(omitted, user);
-    try std.testing.expect(!std.mem.eql(u8, omitted, clean));
-    try std.testing.expect(!std.mem.eql(u8, clean, user));
-    const grants = try permissions.suggestedSessionGrants(
-        arena,
-        input.workspace_root,
-        "run_command",
-        clean,
-        .command_cwd,
-        shell_snapshot.processOwner().approvalEpoch(),
-    );
-    try std.testing.expect(permissions.sessionGrantAllowed(grants, "run_command", clean));
-    try std.testing.expect(!permissions.sessionGrantAllowed(grants, "run_command", user));
-    try std.testing.expect(!permissions.sessionGrantAllowed(grants, "run_command", omitted));
-
-    const request = try interactivePermissionRequest(input, arena, .{
-        .id = "user-prompt",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"printf scoped\",\"profile\":\"user\"}",
-    }, null);
-    const approval_command = request.command orelse return error.TestExpectedEqual;
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        approval_command,
-        "# shell.run profile=user shell=",
-    ));
-    try std.testing.expect(std.mem.endsWith(
-        u8,
-        approval_command,
-        "\nprintf scoped",
-    ));
-}
-
 test "interactive command approval keeps dangerous-command guidance" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4608,7 +4499,7 @@ test "admission refuses arguments the permission check cannot judge, in every mo
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const config = "{}";
     const policy = try loadSandboxTestPolicy(alloc, tmp.dir, fx_home, config);
     defer policy.destroy();
     const trace_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
@@ -4727,7 +4618,7 @@ test "admission returns out of memory for a shell call in every mode and never a
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const config = "{}";
     const policy = try loadSandboxTestPolicy(alloc, tmp.dir, fx_home, config);
     defer policy.destroy();
     var worker: WorkerRuntime = .{};
@@ -10872,103 +10763,6 @@ test "automatic trusted-root overwrite preserves configured read disclosure revi
     try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
 }
 
-test "command grant identity wraps the placement outermost" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const local: command_admission.CommandContext = .{ .command = "zig build test", .resolved_cwd = "/repo", .target_os = .linux };
-    try std.testing.expectEqualStrings("zig build test", try commandPermissionIdentityForContext(arena, local));
-
-    var remote = local;
-    remote.placement = .remote;
-    const remote_identity = try commandPermissionIdentityForContext(arena, remote);
-    try std.testing.expectEqualStrings("@fx-placement:remote:setup:zig build test", remote_identity);
-    try std.testing.expectEqualStrings("zig build test", command_environment.commandFromPermissionIdentity(remote_identity));
-
-    var tty_isolated = local;
-    tty_isolated.execution_mode = .tty;
-    tty_isolated.placement = .isolated;
-    tty_isolated.placement_profile = "media";
-    const tty_identity = try commandPermissionIdentityForContext(arena, tty_isolated);
-    try std.testing.expect(std.mem.startsWith(u8, tty_identity, "@fx-placement:isolated/media:setup:@fx-shell-mode:tty:"));
-    try std.testing.expectEqualStrings("zig build test", command_environment.commandFromPermissionIdentity(tty_identity));
-}
-
-test "a placed grant names its project, setup before one exists, and provider for a third-party launch" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const base: command_admission.CommandContext = .{ .command = "make", .resolved_cwd = "/repo", .target_os = .linux, .placement = .remote };
-    const before_setup = try commandStateIdentity(arena, base);
-    try std.testing.expectEqualStrings("@fx-placement:remote:setup:make", before_setup);
-
-    const project_one: sandbox_policy.Launch = .{
-        .provider = &.{},
-        .state_dir = "/fx/state",
-        .workspace_root = "/repo",
-        .grace_ms = 700,
-        .builtin = .{ .team_id = "team_1", .team_slug = "acme", .project_id = "prj_1", .project_name = "repo", .user_id = "usr_1", .token_sha256 = "00" },
-    };
-    var with_project = base;
-    with_project.sandbox = &project_one;
-    const project_identity = try commandStateIdentity(arena, with_project);
-    try std.testing.expectEqualStrings("@fx-placement:remote:prj_1:make", project_identity);
-    try std.testing.expect(!std.mem.eql(u8, before_setup, project_identity));
-
-    const project_two: sandbox_policy.Launch = .{
-        .provider = &.{},
-        .state_dir = "/fx/state",
-        .workspace_root = "/repo",
-        .grace_ms = 700,
-        .builtin = .{ .team_id = "team_1", .team_slug = "acme", .project_id = "prj_2", .project_name = "other", .user_id = "usr_1", .token_sha256 = "00" },
-    };
-    var other_project = base;
-    other_project.sandbox = &project_two;
-    try std.testing.expect(!std.mem.eql(u8, project_identity, try commandStateIdentity(arena, other_project)));
-
-    const third_party: sandbox_policy.Launch = .{ .provider = &.{"/opt/fx/provider"}, .state_dir = "/fx/state", .workspace_root = "/repo", .grace_ms = 700 };
-    var provider_run = base;
-    provider_run.sandbox = &third_party;
-    try std.testing.expectEqualStrings("@fx-placement:remote:provider:make", try commandStateIdentity(arena, provider_run));
-}
-
-test "session command keys keep local keys and bind sandbox placements" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const local: command_admission.CommandContext = .{ .command = "zig build test", .resolved_cwd = "/repo", .target_os = .linux };
-    try std.testing.expectEqualStrings("zig build test", try commandStateIdentity(arena, local));
-
-    var local_tty = local;
-    local_tty.execution_mode = .tty;
-    local_tty.environment = .{ .clean = "/bin/zsh" };
-    try std.testing.expectEqualStrings(
-        try command_environment.ttyPermissionCommandIdentity(arena, local_tty.environment, local_tty.command),
-        try commandStateIdentity(arena, local_tty),
-    );
-
-    var remote = local;
-    remote.placement = .remote;
-    try std.testing.expectEqualStrings("@fx-placement:remote:setup:zig build test", try commandStateIdentity(arena, remote));
-
-    var isolated_tty = local_tty;
-    isolated_tty.placement = .isolated;
-    isolated_tty.placement_profile = "media";
-    try std.testing.expect(std.mem.startsWith(
-        u8,
-        try commandStateIdentity(arena, isolated_tty),
-        "@fx-placement:isolated/media:setup:@fx-shell-mode:tty:",
-    ));
-
-    var isolated_captured = local;
-    isolated_captured.placement = .isolated;
-    isolated_captured.placement_profile = "media";
-    try std.testing.expectEqualStrings("@fx-placement:isolated/media:setup:zig build test", try commandStateIdentity(arena, isolated_captured));
-}
-
 /// Creates the test fx home under `dir` and returns its absolute path. With
 /// `provider_ready`, the home holds an executable provider named `fake-cli`.
 fn sandboxTestHome(arena: Allocator, dir: std.Io.Dir, provider_ready: bool) ![]const u8 {
@@ -10991,50 +10785,7 @@ fn loadSandboxTestPolicy(
     config_text: []const u8,
 ) !*sandbox_policy.Policy {
     try dir.writeFile(io_mod.getIo(), .{ .sub_path = "fxhome/sandbox/config.json", .data = config_text });
-    return sandbox_policy.load(alloc, fx_home, "/Users/example", null);
-}
-
-test "every placement error gives a refusal text that names its reason" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    // placeErrorText has no else branch, so a new placement error needs its text there.
-    const unavailable = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
-    defer unavailable.destroy();
-    const cases = [_]struct { err: sandbox_policy.PlaceError, refusal: sandbox_policy.Refusal = .{}, must_contain: []const u8 }{
-        .{ .err = error.SandboxLoginMissing, .must_contain = "no Vercel login" },
-        .{ .err = error.SandboxProviderUnavailable, .must_contain = "is not an executable file" },
-        .{ .err = error.RemoteRunnerUnavailable, .must_contain = "remote runners are not available in this host." },
-        .{
-            .err = error.SandboxWorkspaceUnresolved,
-            .refusal = .{ .path = "/Users/example/work", .detail = "FileNotFound" },
-            .must_contain = "the workspace folder /Users/example/work could not be resolved: FileNotFound",
-        },
-        .{
-            .err = error.SandboxStateUnavailable,
-            .refusal = .{ .path = "/Users/example/.fx/sandbox/state/0123456789abcdef", .detail = "NotDir" },
-            .must_contain = "the sandbox state folder /Users/example/.fx/sandbox/state/0123456789abcdef could not be created: NotDir",
-        },
-    };
-    inline for (cases) |case| {
-        const text = (try placeErrorText(arena, unavailable, case.err, case.refusal, false)).model;
-        try std.testing.expect(text.len > 0);
-        try std.testing.expect(std.mem.find(u8, text, case.must_contain) != null);
-    }
-    const e16 = (try placeErrorText(arena, unavailable, error.SandboxWorkspaceUnresolved, .{ .path = "/Users/example/work", .detail = "FileNotFound" }, false)).model;
-    try std.testing.expectEqualStrings("fx did not run this command: the workspace folder /Users/example/work could not be resolved: FileNotFound", e16);
-    const e18 = (try placeErrorText(arena, unavailable, error.SandboxRunnerNotPrepared, .{}, false)).model;
-    try std.testing.expectEqualStrings(
-        "fx did not run this command: remote setup did not prepare the built-in runner for this run. Run it again.",
-        e18,
-    );
-    const invalid = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{");
-    defer invalid.destroy();
-    const invalid_text = (try placeErrorText(arena, invalid, error.SandboxConfigInvalid, .{}, false)).model;
-    try std.testing.expect(std.mem.find(u8, invalid_text, "Fix ~/.fx/sandbox/config.json") != null);
+    return sandbox_policy.load(alloc, fx_home, "/Users/example");
 }
 
 test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic" {
@@ -11050,10 +10801,10 @@ test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic"
         .data = "{\"rules\":[{\"command\":\"ls\",\"runner\":\"sandbox\"}]}",
     });
     const bad_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, bad_home_rel);
-    const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example", null);
+    const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example");
     defer invalid.destroy();
 
-    const text = (try placeErrorText(arena, invalid, error.SandboxConfigInvalid, .{}, false)).model;
+    const text = (try placeErrorText(arena, invalid, error.SandboxConfigInvalid)).model;
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
@@ -11062,114 +10813,10 @@ test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic"
     try std.testing.expect(std.mem.endsWith(u8, text, invalid_config_suffix));
 }
 
-test "FXC-2113: placeErrorText encodes SandboxProviderUnavailable provider name" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const unavailable = try loadSandboxTestPolicy(
-        std.testing.allocator,
-        tmp.dir,
-        fx_home,
-        "{\"provider\":[\"/no/such/bad\\u001b[31m\\u0007\\n\\\"prov\"],\"rules\":[{\"command\":\"ls\",\"runner\":\"remote\"}]}",
-    );
-    defer unavailable.destroy();
-
-    const text = ((try shellRunRefusalTexts(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal).model;
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
-    try std.testing.expect(std.mem.find(u8, text, "the sandbox provider cannot be used: the provider /no/such/bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file") != null);
-
-    const direct = (try placeErrorText(
-        arena,
-        unavailable,
-        error.SandboxProviderUnavailable,
-        .{ .reason = "provider bad\x1b[31m\x07\n\"reason" },
-        false,
-    )).model;
-    try std.testing.expectEqualStrings(
-        "fx did not run this command: the sandbox provider cannot be used: provider bad&#x1b;[31m&#x07;&#x0a;&quot;reason",
-        direct,
-    );
-}
-
-test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
-    defer policy.destroy();
-
-    const text = (try placeErrorText(
-        arena,
-        policy,
-        error.SandboxWorkspaceUnresolved,
-        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"ws", .detail = "FileNotFound" },
-        false,
-    )).model;
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
-    try std.testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
-        text,
-    );
-}
-
-test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, "{\"provider\":[\"/no/such/fx-provider\"]}");
-    defer policy.destroy();
-
-    const text = (try placeErrorText(
-        arena,
-        policy,
-        error.SandboxStateUnavailable,
-        .{ .path = "/Users/example/bad\x1b[31m\x07\n\"state", .detail = "NotDir" },
-        false,
-    )).model;
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
-    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '"'));
-    try std.testing.expectEqualStrings(
-        "fx did not run this command: the sandbox state folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;state could not be created: NotDir",
-        text,
-    );
-}
-
 const builtin_remote_config = "{\"grace_ms\":2000,\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"repo\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
 
 /// A policy with its built-in remote destination set, as remote setup leaves
 /// it, so a remote run reaches the workspace and state folder checks (E16, E17).
-fn builtinRemotePolicy(alloc: Allocator, dir: std.Io.Dir, config_sub_path: []const u8, fx_home: []const u8) !*sandbox_policy.Policy {
-    try dir.writeFile(io_mod.getIo(), .{ .sub_path = config_sub_path, .data = builtin_remote_config });
-    const policy = try sandbox_policy.load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
-    errdefer policy.destroy();
-    try policy.provisionBuiltin();
-    try policy.remote.setDestination(.{
-        .team_id = "team_1",
-        .team_slug = "acme",
-        .project_id = "prj_1",
-        .project_name = "repo",
-        .user_id = "usr_1",
-    });
-    return policy;
-}
-
 /// Checks a refusal with an outside value: the model text holds no raw control
 /// byte or quote, and the display text holds `plain` as the person wrote it.
 /// The model text is encoded, and the display text shows `plain` with its quotes
@@ -11204,99 +10851,12 @@ test "FXC-2113: SandboxConfigInvalid refusal keeps the plain config path for dis
         .data = "{\"rules\":[{\"command\":\"ls\",\"runner\":\"sandbox\"}]}",
     });
     const bad_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, bad_home_rel);
-    const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example", null);
+    const invalid = try sandbox_policy.load(std.testing.allocator, bad_home, "/Users/example");
     defer invalid.destroy();
 
     const texts = (try shellRunRefusalTexts(arena, invalid, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
     try std.testing.expect(std.mem.find(u8, texts.model, "bad&#x1b;[31m&#x07;&#x0a;&quot;cfg/sandbox/config.json") != null);
     try expectPlainDisplay(texts, "bad\x1b[31m\x07\n\"cfg/sandbox/config.json");
-}
-
-test "FXC-2113: SandboxProviderUnavailable refusal keeps the plain provider name for display" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const unavailable = try loadSandboxTestPolicy(
-        std.testing.allocator,
-        tmp.dir,
-        fx_home,
-        "{\"provider\":[\"/no/such/bad\\u001b[31m\\u0007\\n\\\"prov\"],\"rules\":[{\"command\":\"ls\",\"runner\":\"remote\"}]}",
-    );
-    defer unavailable.destroy();
-
-    const texts = (try shellRunRefusalTexts(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, texts.model, "the provider /no/such/bad&#x1b;[31m&#x07;&#x0a;&quot;prov is not an executable file") != null);
-    try expectPlainDisplay(texts, "the provider /no/such/bad\x1b[31m\x07\n\"prov is not an executable file");
-}
-
-test "FXC-2113: SandboxWorkspaceUnresolved refusal keeps the plain folder for display" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const policy = try builtinRemotePolicy(std.testing.allocator, tmp.dir, "fxhome/sandbox/config.json", fx_home);
-    defer policy.destroy();
-
-    const texts = (try shellRunRefusalTexts(arena, policy, "/Users/example/bad\x1b[31m\x07\n\"ws", "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /Users/example/bad&#x1b;[31m&#x07;&#x0a;&quot;ws could not be resolved: FileNotFound",
-        texts.model,
-    );
-    try expectPlainDisplay(texts, "the workspace folder /Users/example/bad\x1b[31m\x07\n\"ws could not be resolved: FileNotFound");
-}
-
-test "FXC-2113: SandboxStateUnavailable refusal keeps the plain state folder for display" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const home_rel = "home\x1b[31m\x07\n\"state";
-    try tmp.dir.createDirPath(io_mod.getIo(), home_rel ++ "/sandbox/state");
-    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, home_rel);
-    const policy = try builtinRemotePolicy(std.testing.allocator, tmp.dir, home_rel ++ "/sandbox/config.json", fx_home);
-    defer policy.destroy();
-    try tmp.dir.createDirPath(io_mod.getIo(), "repo");
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
-    const key = try sandbox_policy.repoKey(arena, "usr_1", root);
-    // A regular file where the keyed folder must go makes its creation fail.
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = try arena.print("{s}/sandbox/state/{s}", .{ home_rel, key }), .data = "not a folder" });
-    const state_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "state", key });
-
-    const texts = (try shellRunRefusalTexts(arena, policy, root, "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
-    const encoded_path = try model_context_encoding.scalarAlloc(arena, state_path);
-    try std.testing.expect(std.mem.find(u8, texts.model, encoded_path) != null);
-    try expectPlainDisplay(texts, state_path);
-}
-
-test "FXC-2113: a sandbox refusal with a clean outside value has no display text" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const unavailable = try loadSandboxTestPolicy(
-        std.testing.allocator,
-        tmp.dir,
-        fx_home,
-        "{\"provider\":[\"/no/such/fx-provider\"],\"rules\":[{\"command\":\"ls\",\"runner\":\"remote\"}]}",
-    );
-    defer unavailable.destroy();
-    const provider_texts = (try shellRunRefusalTexts(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, provider_texts.model, "/no/such/fx-provider is not an executable file") != null);
-    try std.testing.expect(provider_texts.display == null);
-
-    const policy = try builtinRemotePolicy(std.testing.allocator, tmp.dir, "fxhome/sandbox/config.json", fx_home);
-    defer policy.destroy();
-    const workspace_texts = (try shellRunRefusalTexts(arena, policy, "/Users/example/work", "zig build test", .{ .runner = .remote }, true)) orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, workspace_texts.model, "the workspace folder /Users/example/work could not be resolved") != null);
-    try std.testing.expect(workspace_texts.display == null);
 }
 
 fn shellRunCall(arena: Allocator, command: []const u8, tty: bool) !ToolCall {
@@ -11334,30 +10894,6 @@ test "a cwd is inside the workspace by path segments, not by string prefix" {
     try std.testing.expect(pathing.pathInside("/", "/anywhere"));
 }
 
-test "a built-in remote run with no config is admitted, and gets no provider refusal" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example", null);
-    defer policy.destroy();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.sandbox_policy = policy;
-    // The cwd check resolves the workspace, so it must exist.
-    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\"", null);
-    const remote = try runCommandContext(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"remote\""));
-    try std.testing.expectEqual(command_environment.Placement.remote, remote.placement);
-    try std.testing.expect(launchlessRemote(remote));
-    const local = try runCommandContext(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"local\""));
-    try std.testing.expect(!launchlessRemote(local));
-}
-
 test "a refused shell run leaves one trace line that names the reason, and never the command (LOG-01)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11365,7 +10901,7 @@ test "a refused shell run leaves one trace line that names the reason, and never
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example", null);
+    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example");
     defer policy.destroy();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(std.testing.allocator);
@@ -11381,7 +10917,7 @@ test "a refused shell run leaves one trace line that names the reason, and never
 
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "secret-marker-command", ",\"runner\":\"remote\",\"tty\":true"));
     const pair = refusal orelse return error.TestExpectedEqual;
-    try std.testing.expectEqualStrings(refusal_prefix ++ tty_sandbox_reason, pair.model);
+    try std.testing.expectEqualStrings(remote_not_in_build_text, pair.model);
 
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer file.close(io_mod.getIo());
@@ -11391,62 +10927,21 @@ test "a refused shell run leaves one trace line that names the reason, and never
     try std.testing.expect(std.mem.find(u8, text, "secret-marker-command") == null);
 }
 
-test "a built-in remote tty run with no config is refused as a tty run, not as a missing provider" {
+test "a remote tty run is refused with the remote text, and starts nothing" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example", null);
+    const policy = try sandbox_policy.load(std.testing.allocator, fx_home, "/Users/example");
     defer policy.destroy();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(std.testing.allocator);
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.sandbox_policy = policy;
 
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true", refusal_prefix ++ tty_sandbox_reason);
-}
-
-test "a runner request places the run, and a remote run refuses the fields that apply only here" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-    try tmp.dir.createDirPath(io_mod.getIo(), "repo/sub");
-    try tmp.dir.createDirPath(io_mod.getIo(), "repo2");
-    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
-    const sub = try arena.print("{s}/sub", .{repo});
-    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo2");
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = repo;
-    input.sandbox_policy = policy;
-
-    const remote = try runCommandContext(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"remote\""));
-    try std.testing.expectEqual(command_environment.Placement.remote, remote.placement);
-    const local = try runCommandContext(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"local\""));
-    try std.testing.expectEqual(command_environment.Placement.local, local.placement);
-
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/zsh\"},\"tty\":true,\"reload\":true", "shell applies only to local runs");
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"reload\":true", "reload applies only to local runs");
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"profile\":\"user\"", "profile applies only to local runs");
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true,\"reload\":true", "reload applies only to local runs");
-    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true", refusal_prefix ++ tty_sandbox_reason);
-    try expectRunRefusal(
-        input,
-        arena,
-        try arena.print(",\"runner\":\"remote\",\"cwd\":\"{s}\"", .{outside}),
-        try arena.print("{s}a remote run needs a cwd inside the workspace {s}.", .{ refusal_prefix, repo }),
-    );
-    try expectRunRefusal(input, arena, try arena.print(",\"runner\":\"remote\",\"cwd\":\"{s}\"", .{sub}), null);
-    try expectRunRefusal(input, arena, ",\"runner\":\"local\",\"reload\":true,\"profile\":\"user\"", null);
+    try expectRunRefusal(input, arena, ",\"runner\":\"remote\",\"tty\":true", remote_not_in_build_text);
 }
 
 test "a remote runner on a host without native tools is refused with E11 before any permission step (A4, E11)" {
@@ -11456,7 +10951,7 @@ test "a remote runner on a host without native tools is refused with E11 before 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
+    const config = "{}";
     const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
     defer policy.destroy();
     try tmp.dir.createDirPath(io_mod.getIo(), "repo");
@@ -11474,46 +10969,9 @@ test "a remote runner on a host without native tools is refused with E11 before 
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"remote\""));
     const pair = refusal orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings(
-        "fx did not run this command: remote runners are not available in this host.",
+        "fx did not run this command: remote runs are not in this build yet.",
         pair.model,
     );
-}
-
-test "shell placement follows the sandbox rules and leaves other commands local" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print(
-        "{{\"provider\":[\"{s}/fake-cli\"],\"profiles\":{{\"media\":[\"--gpu\"]}}," ++
-            "\"rules\":[{{\"command\":\"zig build*\",\"runner\":\"remote\"}}," ++
-            "{{\"command\":\"convert *\",\"runner\":\"isolated:media\"}}]}}",
-        .{fx_home},
-    );
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = "/Users/example/repo";
-    input.sandbox_policy = policy;
-
-    const build = try runCommandContext(input, arena, try shellRunCall(arena, "zig build test", false));
-    try std.testing.expectEqual(command_environment.Placement.remote, build.placement);
-    try std.testing.expectEqual(@as(?[]const u8, null), build.placement_profile);
-    const build_launch = build.sandbox orelse return error.TestExpectedLaunch;
-    try std.testing.expectEqualStrings("/Users/example/repo", build_launch.workspace_root);
-
-    const convert = try runCommandContext(input, arena, try shellRunCall(arena, "convert a.png b.jpg", false));
-    try std.testing.expectEqual(command_environment.Placement.isolated, convert.placement);
-    try std.testing.expectEqualStrings("media", convert.placement_profile.?);
-
-    const local = try runCommandContext(input, arena, try shellRunCall(arena, "ls", false));
-    try std.testing.expectEqual(command_environment.Placement.local, local.placement);
-    try std.testing.expectEqual(@as(?[]const u8, null), local.placement_profile);
-    try std.testing.expect(local.sandbox == null);
 }
 
 test "an invalid sandbox config refuses a local shell run with its diagnostic" {
@@ -11547,33 +11005,6 @@ test "an invalid sandbox config refuses a local shell run with its diagnostic" {
     try std.testing.expect(outcome.execution_authority == null);
 }
 
-test "a placed shell run is refused when its provider cannot run, and a local run is not" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, false);
-    const config = try arena.print(
-        "{{\"provider\":[\"{s}/no-such-cli\"],\"rules\":[{{\"command\":\"zig build*\",\"runner\":\"remote\"}}]}}",
-        .{fx_home},
-    );
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.sandbox_policy = policy;
-
-    const placed = try requestPermissionOutcome(input, arena, try shellRunCall(arena, "zig build test", false), .ask, &.{});
-    const text = placed.tool_failure orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.startsWith(u8, text, refusal_prefix ++ "the sandbox provider cannot be used: "));
-    try std.testing.expect(std.mem.find(u8, text, "is not an executable file") != null);
-
-    const local = try requestPermissionOutcome(input, arena, try shellRunCall(arena, "ls", false), .ask, &.{});
-    try std.testing.expectEqual(@as(?[]const u8, null), local.tool_failure);
-}
-
 test "a tty shell run that the rules place in a sandbox is refused before any prompt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11581,10 +11012,7 @@ test "a tty shell run that the rules place in a sandbox is refused before any pr
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print(
-        "{{\"provider\":[\"{s}/fake-cli\"],\"rules\":[{{\"command\":\"zig build*\",\"runner\":\"remote\"}}]}}",
-        .{fx_home},
-    );
+    const config = "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"remote\"}]}";
     const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
     defer policy.destroy();
     var worker: WorkerRuntime = .{};
@@ -11595,7 +11023,7 @@ test "a tty shell run that the rules place in a sandbox is refused before any pr
     const outcome = try requestPermissionOutcome(input, arena, try shellRunCall(arena, "zig build test", true), .ask, &.{});
     const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
     try std.testing.expectEqualStrings(
-        refusal_prefix ++ "a tty=true command cannot run in a sandbox. Run it without tty, or change the rule in ~/.fx/sandbox/config.json.",
+        remote_not_in_build_text,
         text,
     );
     try std.testing.expect(outcome.execution_authority == null);
@@ -11613,46 +11041,9 @@ test "without a sandbox policy every shell run stays local, as before" {
 
     const context = try runCommandContext(input, arena, call);
     try std.testing.expectEqual(command_environment.Placement.local, context.placement);
-    try std.testing.expectEqual(@as(?[]const u8, null), context.placement_profile);
-    try std.testing.expect(context.sandbox == null);
 
     const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(?[]const u8, null), outcome.tool_failure);
-}
-
-test "a shell run keeps its approved placement only while the policy still gives it" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print(
-        "{{\"provider\":[\"{s}/fake-cli\"],\"rules\":[{{\"command\":\"zig build*\",\"runner\":\"remote\"}}]}}",
-        .{fx_home},
-    );
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = "/Users/example/repo";
-    input.sandbox_policy = policy;
-
-    const approved = try runCommandContext(input, arena, try shellRunCall(arena, "zig build test", false));
-    const fingerprint = command_admission.AdmissionFingerprint.init(approved);
-    var unplaced = approved;
-    unplaced.placement = .local;
-    unplaced.placement_profile = null;
-    unplaced.sandbox = null;
-
-    const same = (try placementAsApproved(policy, arena, input.workspace_root, fingerprint, unplaced, true, null)) orelse
-        return error.TestExpectedPlacement;
-    try std.testing.expectEqual(command_environment.Placement.remote, same.placement);
-    try std.testing.expect(same.sandbox != null);
-
-    // Sandbox execution turned off after approval: the run is refused, not run here.
-    try std.testing.expect((try placementAsApproved(null, arena, input.workspace_root, fingerprint, unplaced, true, null)) == null);
 }
 
 test "a run keeps its approved placement when its cwd resolves to another path" {
@@ -11673,38 +11064,6 @@ test "a run keeps its approved placement when its cwd resolves to another path" 
         return error.TestExpectedPlacement;
     try std.testing.expectEqual(command_environment.Placement.local, kept.placement);
     try std.testing.expectEqualStrings("/private/tmp", kept.resolved_cwd);
-}
-
-test "runCommandPlacement returns the policy placement for shell runs and null for other calls" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print(
-        "{{\"provider\":[\"{s}/fake-cli\"],\"rules\":[{{\"command\":\"uname*\",\"runner\":\"remote\"}},{{\"command\":\"convert*\",\"runner\":\"isolated\"}}]}}",
-        .{fx_home},
-    );
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    input.workspace_root = "/Users/example/repo";
-    input.sandbox_policy = policy;
-
-    const remote_call = try shellRunCall(arena, "uname -a", false);
-    const isolated_call = try shellRunCall(arena, "convert a.png b.jpg", false);
-    const local_call = try shellRunCall(arena, "echo ok", false);
-    const interact_call = ToolCall{ .id = "interact", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\"}" };
-
-    try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), try runCommandPlacement(input, arena, remote_call));
-    try std.testing.expectEqual(@as(?types.CommandPlacement, .isolated), try runCommandPlacement(input, arena, isolated_call));
-    try std.testing.expectEqual(@as(?types.CommandPlacement, .local), try runCommandPlacement(input, arena, local_call));
-    try std.testing.expectEqual(@as(?types.CommandPlacement, null), try runCommandPlacement(input, arena, interact_call));
-    input.sandbox_policy = null;
-    try std.testing.expectEqual(@as(?types.CommandPlacement, .local), try runCommandPlacement(input, arena, remote_call));
 }
 
 test "a review gets a reader for stored answers only when a result store exists" {
@@ -12619,85 +11978,6 @@ test "1998_U2: always on external no-op write survives two rechecks without read
     try std.testing.expect(r3.decision.isDenied());
 }
 
-test "remote runner cwd refusal encodes control bytes and quotes in workspace_root and leaves plain roots unchanged" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\n\"ws");
-    try tmp.dir.createDirPath(io_mod.getIo(), "plain-ws");
-    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
-    const bad_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "bad\x1b[31m\x07\n\"ws");
-    const plain_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "plain-ws");
-    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
-
-    const encoded_refusal = ((try shellRunRefusalTexts(
-        arena,
-        policy,
-        bad_repo,
-        "ls",
-        .{ .runner = .remote, .cwd = outside },
-        true,
-    )) orelse return error.TestExpectedRefusal).model;
-    try std.testing.expect(std.mem.startsWith(u8, encoded_refusal, refusal_prefix ++ "a remote run needs a cwd inside the workspace "));
-    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, 0x1b) == null);
-    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, 0x07) == null);
-    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, '\n') == null);
-    try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, '"') == null);
-    try std.testing.expect(std.mem.find(u8, encoded_refusal, "bad&#x1b;[31m&#x07;&#x0a;&quot;ws.") != null);
-
-    const plain_refusal = ((try shellRunRefusalTexts(
-        arena,
-        policy,
-        plain_repo,
-        "ls",
-        .{ .runner = .remote, .cwd = outside },
-        true,
-    )) orelse return error.TestExpectedRefusal).model;
-    try std.testing.expectEqualStrings(
-        try arena.print("{s}a remote run needs a cwd inside the workspace {s}.", .{ refusal_prefix, plain_repo }),
-        plain_refusal,
-    );
-}
-
-test "FXC-2596: remote cwd refusal display writes control bytes in workspace_root as visible escapes" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "bad\x1b[31m\x07\n\"ws");
-    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
-    const bad_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "bad\x1b[31m\x07\n\"ws");
-    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
-
-    const texts = (try shellRunRefusalTexts(
-        arena,
-        policy,
-        bad_repo,
-        "ls",
-        .{ .runner = .remote, .cwd = outside },
-        true,
-    )) orelse return error.TestExpectedRefusal;
-    const display = texts.display orelse return error.TestExpectedDisplay;
-    try std.testing.expect(std.mem.findScalar(u8, display, 0x1b) == null);
-    try std.testing.expect(std.mem.findScalar(u8, display, 0x07) == null);
-    try std.testing.expect(std.mem.findScalar(u8, display, '\n') == null);
-    try std.testing.expect(std.mem.find(u8, display, "bad\\x1b[31m\\x07\\x0a\"ws.") != null);
-    try std.testing.expect(std.mem.find(u8, texts.model, "bad&#x1b;[31m&#x07;&#x0a;&quot;ws.") != null);
-}
-
 test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or prompts after disk change" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -12927,57 +12207,6 @@ test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change 
     );
     try std.testing.expectEqual(@as(usize, 2), ask_seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, ask_second.decision);
-}
-
-test "FXC-2245: remote runner cwd refusal traces plain workspace_root while keeping scalar-encoded model text" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
-    const config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"]}}", .{fx_home});
-    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
-    defer policy.destroy();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "bad\"ws");
-    try tmp.dir.createDirPath(io_mod.getIo(), "outside");
-    const bad_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "bad\"ws");
-    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
-
-    const trace_dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(trace_dir);
-    const trace_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ trace_dir, "fxc2245-refusal.log" });
-    defer std.testing.allocator.free(trace_path);
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "permission");
-
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(std.testing.allocator);
-    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
-    const shell_tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
-    input.tool_registry = .{ .tools = &shell_tools };
-    input.sandbox_policy = policy;
-    input.workspace_root = bad_repo;
-
-    const call: ToolCall = .{
-        .id = "fxc2245-cwd",
-        .name = "shell",
-        .arguments_json = try arena.print("{{\"action\":\"run\",\"command\":\"ls\",\"runner\":\"remote\",\"cwd\":\"{s}\"}}", .{outside}),
-    };
-    const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-    const failure = outcome.tool_failure orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, failure, "bad&quot;ws.") != null);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, failure, "bad\"ws."));
-
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
-    defer file.close(io_mod.getIo());
-    const trace_text = try io_mod.readFileToEnd(std.testing.allocator, &file, 8192);
-    defer std.testing.allocator.free(trace_text);
-    try std.testing.expect(std.mem.find(u8, trace_text, "event=shell_refused site=admission") != null);
-    try std.testing.expect(std.mem.find(u8, trace_text, "bad\"ws.") != null);
-    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, trace_text, "bad&quot;ws."));
 }
 
 test "canonical Vision path call keeps the parsed request out of the turn arena" {

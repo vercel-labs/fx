@@ -1189,7 +1189,6 @@ fn destroyActiveSession(state: *ServerState) void {
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
         if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| h.destroy();
-        if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.

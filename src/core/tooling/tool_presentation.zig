@@ -2744,10 +2744,6 @@ test "tool presentation preserves plain action fallbacks" {
     defer alloc.free(remote_label);
     try std.testing.expectEqualStrings("Running on remote uname -a", remote_label);
 
-    const isolated_label = try formatPlainAction(alloc, .{ .tool_registry = test_tool_registry, .call = shell_call, .command_placement = .isolated });
-    defer alloc.free(isolated_label);
-    try std.testing.expectEqualStrings("Running on isolated uname -a", isolated_label);
-
     const local_label = try formatPlainAction(alloc, .{ .tool_registry = test_tool_registry, .call = shell_call, .command_placement = .local });
     defer alloc.free(local_label);
     try std.testing.expectEqualStrings("Running uname -a", local_label);

@@ -296,22 +296,19 @@ pub const McpToolName = struct {
     tool: []const u8,
 };
 
-/// Where an admitted shell command runs: on this machine (`local`), in the
-/// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
-/// Live lifecycle events and in-memory transcript records carry it; saved
-/// sessions never write it (R3.5).
+/// Where an admitted shell command runs: on this machine (`local`), or in the
+/// remote sandbox (`remote`). Live lifecycle events and in-memory transcript
+/// records carry it; saved sessions never write it (R3.5).
 pub const CommandPlacement = enum {
     local,
     remote,
-    isolated,
 
-    /// The runner phrase placed after the row verb (`"on remote"`, `"on isolated"`),
-    /// or null for a local run whose text does not change.
+    /// The runner phrase placed after the row verb (`"on remote"`), or null for a
+    /// local run whose text does not change.
     pub fn runnerPhrase(self: CommandPlacement) ?[]const u8 {
         return switch (self) {
             .local => null,
             .remote => "on remote",
-            .isolated => "on isolated",
         };
     }
 };

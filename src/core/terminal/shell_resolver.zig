@@ -1148,7 +1148,7 @@ test "bootstrap construction cleans every allocation failure" {
 test "the runner launch is /bin/sh -c with the exec text unchanged, without a login flag" {
     // The text `launch.invocation` writes for a runner whose root has a space, a single
     // quote and a dollar, and whose command has a quote and a dollar.
-    const text = "exec /opt/fx/fx __fx_runner__ run --root '/Users/example/my repo'\\''s $x' -- 'echo '\\''a b'\\'' $HOME'";
+    const text = "exec /opt/fx/fx __fx_helper__ run --root '/Users/example/my repo'\\''s $x' -- 'echo '\\''a b'\\'' $HOME'";
     const invocation = runnerLaunch(text);
     try std.testing.expectEqualStrings("/bin/sh", invocation.path);
     const argv = invocation.argv();

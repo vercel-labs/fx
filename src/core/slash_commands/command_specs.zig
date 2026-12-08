@@ -81,7 +81,6 @@ pub const SlashKind = enum {
     theme,
     workspace,
     shell,
-    sandbox,
     version,
 };
 
@@ -2794,7 +2793,7 @@ test "/theme completes the app's theme list with its descriptions" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry, ""));
+    try std.testing.expectEqual(@as(usize, 44), helpCatalogCount(registry, ""));
     try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
     try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
     try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));

@@ -1267,7 +1267,7 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// composer text: a turn that is already running queues it, and a
         /// prompt that waits to start holds it behind. The
         /// composer has already cleared its draft, so a refused prompt gets a
-        /// notice rather than vanishing. Only `/sandbox setup` calls this.
+        /// notice rather than vanishing. Only a command that sends a prompt itself calls this.
         pub fn submitUserPrompt(app: *App, text: []const u8) !void {
             if (app.subagentOnScreen()) {
                 try app.writeDomainNotice(.{
@@ -3420,22 +3420,6 @@ test "a waiting prompt that fails to queue puts the first prompt held behind it 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
 }
 
-test "/sandbox setup while the waiting prompt is queued sends its prompt to the worker behind it" {
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    var app = try pendingLifecycleFake(std.testing.allocator, 641);
-    defer app.deinit();
-    Runtime.noteCommittedFrame(&app, (&app).agent());
-    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
-
-    try Runtime.submitUserPrompt(&app, "Help me choose where fx runs remote shell commands.");
-
-    try std.testing.expectEqual(@as(usize, 1), app.enqueued_prompt_count);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
-    try std.testing.expectEqual(@as(u64, 641), app.agent().submission.pending.?.draft.turn_id);
-    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
-}
-
 /// A fake whose prompt has its frame and waits for a sign-in, with the retry the sign-in owes it.
 fn promptAwaitingSignIn(turn_id: u64) !PendingLifecycleFake {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
@@ -3531,19 +3515,6 @@ test "cancelling a waiting compaction forgets its sign-in retry" {
 
     try std.testing.expect(!app.agent().submission.compaction_pending);
     try std.testing.expect(!app.agent().submission.retry_after_auth);
-}
-
-test "past the held prompt cap, /sandbox setup writes one notice that says why and how to try again" {
-    const Runtime = SubmitRuntime(PendingLifecycleFake);
-    var app = try pendingLifecycleFake(std.testing.allocator, 633);
-    defer app.deinit();
-    for (0..submission_state.held_prompt_cap) |_| _ = try holdPrompt(&app, "held");
-
-    // The command cleared the composer, so its prompt does not stay there.
-    try Runtime.submitUserPrompt(&app, "Help me choose where fx runs remote shell commands.");
-    try std.testing.expectEqual(submission_state.held_prompt_cap, app.agent().submission.held.items.len);
-    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
-    try std.testing.expectEqualStrings("64 prompts already wait behind one that has not started, so this one was not sent. Run the command again to retry.", app.lastNotice());
 }
 
 test "past the held prompt cap a prompt stays in the composer with a notice that says why" {

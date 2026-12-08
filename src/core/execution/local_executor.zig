@@ -5,7 +5,6 @@ const command_admission = @import("../permissions/command_admission.zig");
 const direct_command = @import("../permissions/direct_command.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
-const launch = @import("../runner/runner.zig");
 
 pub const RouteKind = enum {
     direct_read_only,
@@ -162,51 +161,6 @@ test "local executor runs an approved shell command with its admitted context" {
     const foreground = executed.result.command_result.?;
     try std.testing.expectEqualStrings(command.approved_shell.command_ctx.command, foreground.command);
     try std.testing.expectEqualStrings(command.approved_shell.command_ctx.resolved_cwd, foreground.cwd);
-    try std.testing.expectEqual(@as(?i64, 0), foreground.exit_code);
-}
-
-test "local executor runs a placed command through its provider and names the user command" {
-    try self_exe.requireInstalledForTest();
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // The provider is /bin/echo, so the "provider" prints the argv it was given.
-    const provider = [_][]const u8{"/bin/echo"};
-    const sandbox: launch.Launch = .{
-        .provider = &provider,
-        .state_dir = "/tmp/fx-state",
-        .workspace_root = "/tmp",
-        .grace_ms = 1500,
-    };
-    const user_command = "printf local-executor";
-    // The test allocator fails the test if the invocation leaks.
-    const run_command = try launch.invocation(std.testing.allocator, &sandbox, user_command, "/tmp", .remote, null, null);
-    defer std.testing.allocator.free(run_command);
-    const command = PreparedCommand{ .approved_shell = .{
-        .command_ctx = .{
-            .command = user_command,
-            .resolved_cwd = "/tmp",
-            .target_os = @import("builtin").target.os.tag,
-            .placement = .remote,
-            .sandbox = &sandbox,
-        },
-        .reason = .dynamic_shell,
-        .run_command = run_command,
-        .termination_grace_ms = 1500,
-    } };
-    const executed = try executePreparedCommand(.{
-        .max_command_output_bytes = 4096,
-    }, arena, command);
-
-    try std.testing.expectEqual(RouteKind.approved_shell, executed.route);
-    try std.testing.expect(std.mem.find(
-        u8,
-        executed.result.output,
-        "run --mode remote --root /tmp --cwd /tmp --state /tmp/fx-state -- printf local-executor",
-    ) != null);
-    const foreground = executed.result.command_result.?;
-    try std.testing.expectEqualStrings(user_command, foreground.command);
     try std.testing.expectEqual(@as(?i64, 0), foreground.exit_code);
 }
 

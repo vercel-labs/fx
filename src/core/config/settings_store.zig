@@ -125,9 +125,6 @@ pub const UserSettingsPatch = struct {
     experimental_hooks: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
-    /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
-    sandbox_team: ?[]const u8 = null,
-    sandbox_project: ?[]const u8 = null,
     auto_upgrade: ?bool = null,
     rex_resume_rule: ?bool = null,
     max_agent_steps: ?u32 = null,
@@ -176,8 +173,6 @@ pub const UserSettingsPatch = struct {
             self.notification_max == null and
             self.experimental_hooks == null and
             self.theme == null and
-            self.sandbox_team == null and
-            self.sandbox_project == null and
             self.auto_upgrade == null and
             self.rex_resume_rule == null and
             self.max_agent_steps == null and
@@ -1025,12 +1020,6 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
         const value = themes.parseValue(theme) orelse return error.InvalidSettingsFormat;
         if (value == .named and !themes.validThemeName(value.named)) return error.InvalidSettingsFormat;
     }
-    if (patch.sandbox_team) |team| {
-        if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
-    }
-    if (patch.sandbox_project) |project| {
-        if (!settings_keys.fitsText(.resource_name, project)) return error.InvalidSettingsFormat;
-    }
     if (patch.max_tool_result_bytes) |bytes| {
         if (bytes < tool_result_limits.min_configured_tool_result_bytes) return error.InvalidSettingsFormat;
     }
@@ -1499,8 +1488,6 @@ fn applyUserPatchToRoot(
         }
     }
     if (patch.theme) |value| application.changed = try putString(arena, &root.object, "theme", value) or application.changed;
-    if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
-    if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
     if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
     if (patch.rex_resume_rule) |value| application.changed = try putBool(arena, &root.object, "rex_resume_rule", value) or application.changed;
     if (patch.max_agent_steps) |value| application.changed = try putInteger(arena, &root.object, "max_agent_steps", value) or application.changed;
@@ -1687,11 +1674,9 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [14]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [12]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
-        if (patch.sandbox_team != null) "sandbox_team" else null,
-        if (patch.sandbox_project != null) "sandbox_project" else null,
         if (patch.auto_upgrade != null) "auto_upgrade" else null,
         if (patch.rex_resume_rule != null) "rex_resume_rule" else null,
         if (patch.max_agent_steps != null) "max_agent_steps" else null,

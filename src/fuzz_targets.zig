@@ -137,15 +137,7 @@ test {
     _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/gaps_fuzz.zig");
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
-    _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
-    _ = @import("core/runner/consent.zig");
-    _ = @import("core/runner/vercel/api.zig");
-    _ = @import("core/runner/vercel/bring_back.zig");
-    _ = @import("core/runner/vercel/credentials.zig");
-    _ = @import("core/runner/vercel/exec.zig");
-    _ = @import("core/runner/vercel/isolated.zig");
-    _ = @import("core/runner/vercel/sandbox.zig");
     _ = @import("core/input/paste_framing.zig");
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/theme.zig");

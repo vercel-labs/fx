@@ -1134,106 +1134,6 @@ test "a command row keeps the notice of a call that a later call joined" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "├ fx: ran on local because of your rule for uname -s*"));
 }
 
-test "shell group headers format all-remote and mixed-runner groups" {
-    const alloc = std.testing.allocator;
-    // All-remote group: header says "Ran on remote ...".
-    {
-        const entries = [_]TranscriptEntry{
-            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran on remote uname -a\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran on remote sleep 1\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran on remote echo ok\n", .class = .tool_status } },
-        };
-        var details = [_]ToolDetailRecord{
-            storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"uname -a\"}", 0, "{\"output_delta\":\"Linux\\n\",\"exit_code\":0}"),
-            storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"sleep 1\"}", 0, "{\"output_delta\":\"\",\"exit_code\":0}"),
-            storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"echo ok\"}", 0, "{\"output_delta\":\"ok\\n\",\"exit_code\":0}"),
-        };
-        for (&details) |*d| d.command_placement = .remote;
-        details[0].command_display = @constCast("uname -a");
-        details[1].command_display = @constCast("sleep 1");
-        details[2].command_display = @constCast("echo ok");
-        const text = try groupTextForTest(alloc, &entries, &details);
-        defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Ran on remote uname, sleep, echo · 3 calls ✓", firstLineForTest(text));
-    }
-    // All-isolated group: header says "Ran on isolated ...".
-    {
-        const entries = [_]TranscriptEntry{
-            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran on isolated uname -a\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran on isolated echo ok\n", .class = .tool_status } },
-        };
-        var details = [_]ToolDetailRecord{
-            storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"uname -a\"}", 0, "{\"output_delta\":\"Linux\\n\",\"exit_code\":0}"),
-            storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"echo ok\"}", 0, "{\"output_delta\":\"ok\\n\",\"exit_code\":0}"),
-        };
-        for (&details) |*d| d.command_placement = .isolated;
-        details[0].command_display = @constCast("uname -a");
-        details[1].command_display = @constCast("echo ok");
-        const text = try groupTextForTest(alloc, &entries, &details);
-        defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Ran on isolated uname, echo · 2 calls ✓", firstLineForTest(text));
-    }
-    // Mixed group of commands only: keeps plain "Ran" and adds "(2 on remote)" before ✓.
-    {
-        const entries = [_]TranscriptEntry{
-            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran uname -a\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran on remote sleep 1\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran on remote echo ok\n", .class = .tool_status } },
-        };
-        var details = [_]ToolDetailRecord{
-            storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"uname -a\"}", 0, "{\"output_delta\":\"Linux\\n\",\"exit_code\":0}"),
-            storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"sleep 1\"}", 0, "{\"output_delta\":\"\",\"exit_code\":0}"),
-            storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"echo ok\"}", 0, "{\"output_delta\":\"ok\\n\",\"exit_code\":0}"),
-        };
-        details[0].command_display = @constCast("uname -a");
-        details[0].command_placement = .local;
-        details[1].command_display = @constCast("sleep 1");
-        details[1].command_placement = .remote;
-        details[2].command_display = @constCast("echo ok");
-        details[2].command_placement = .remote;
-        const text = try groupTextForTest(alloc, &entries, &details);
-        defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Ran uname, sleep, echo · 3 calls (2 on remote) ✓", firstLineForTest(text));
-    }
-    // Multi-row mixed group (read + local shell + remote shell): header adds "(1 on remote)" before ✓.
-    {
-        const entries = [_]TranscriptEntry{
-            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read notes.md\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran uname -a\n", .class = .tool_status } },
-            .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran on remote echo ok\n", .class = .tool_status } },
-        };
-        var details = [_]ToolDetailRecord{
-            storyReadDetailForTest(1, "notes.md"),
-            storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"uname -a\"}", 0, "{\"output_delta\":\"Linux\\n\",\"exit_code\":0}"),
-            storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"echo ok\"}", 0, "{\"output_delta\":\"ok\\n\",\"exit_code\":0}"),
-        };
-        details[1].command_display = @constCast("uname -a");
-        details[1].command_placement = .local;
-        details[2].command_display = @constCast("echo ok");
-        details[2].command_placement = .remote;
-        const text = try groupTextForTest(alloc, &entries, &details);
-        defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Ran commands, read a file (1 on remote) ✓", firstLineForTest(text));
-    }
-    // Restored row with no runner data (command_placement == null): shows no marker.
-    {
-        const entries = [_]TranscriptEntry{
-            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran uname -a\n", .class = .tool_status } },
-        };
-        var details = [_]ToolDetailRecord{
-            storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"uname -a\"}", 0, "{\"output_delta\":\"Linux\\n\",\"exit_code\":0}"),
-        };
-        details[0].origin = .recorded;
-        details[0].command_display = @constCast("uname -a");
-        details[0].command_placement = null;
-        const text = try groupTextForTest(alloc, &entries, &details);
-        defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Ran uname -a ✓", firstLineForTest(text));
-        try std.testing.expect(std.mem.find(u8, text, "on remote") == null);
-        try std.testing.expect(std.mem.find(u8, text, "on isolated") == null);
-    }
-}
-
 test "a failed command's reason leaves out escapes with intermediate bytes and OSC links" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1585,7 +1485,6 @@ const StoryTally = struct {
     commands: usize = 0,
     commands_local: usize = 0,
     commands_remote: usize = 0,
-    commands_isolated: usize = 0,
     /// Sessions that later calls sent input to or stopped. Those calls are
     /// not new commands, so they count here instead.
     followed_sessions: std.ArrayList([]const u8) = .empty,
@@ -1710,7 +1609,6 @@ const StoryTally = struct {
                     switch (record.command_placement orelse .local) {
                         .local => self.commands_local += 1,
                         .remote => self.commands_remote += 1,
-                        .isolated => self.commands_isolated += 1,
                     }
                 } else if (storyArgString(scratch, record, "session_id")) |id| {
                     try addDistinct(&self.followed_sessions, scratch, id);
@@ -1797,28 +1695,18 @@ const StoryTally = struct {
     fn uniformNonLocalPlacement(self: StoryTally) ?types.CommandPlacement {
         if (self.commands == 0) return null;
         if (self.commands_remote == self.commands) return .remote;
-        if (self.commands_isolated == self.commands) return .isolated;
         return null;
     }
 
     fn isMixedRunner(self: StoryTally) bool {
-        return self.uniformNonLocalPlacement() == null and
-            (self.commands_remote > 0 or self.commands_isolated > 0);
+        return self.uniformNonLocalPlacement() == null and self.commands_remote > 0;
     }
 
     fn mixedRunnerNote(self: StoryTally, scratch: std.mem.Allocator) ![]const u8 {
         if (!self.isMixedRunner()) return "";
         var out: std.Io.Writer.Allocating = .init(scratch);
         try out.writer.writeAll(" (");
-        var wrote_any = false;
-        if (self.commands_remote > 0) {
-            try writeCount(&out.writer, "", self.commands_remote, " on remote");
-            wrote_any = true;
-        }
-        if (self.commands_isolated > 0) {
-            if (wrote_any) try out.writer.writeAll(", ");
-            try writeCount(&out.writer, "", self.commands_isolated, " on isolated");
-        }
+        try writeCount(&out.writer, "", self.commands_remote, " on remote");
         try out.writer.writeByte(')');
         return out.written();
     }
@@ -2330,9 +2218,6 @@ fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]
                 .remote => break :blk if (running)
                     (if (one) "running a command on remote" else "running commands on remote")
                 else if (one) "ran a command on remote" else "ran commands on remote",
-                .isolated => break :blk if (running)
-                    (if (one) "running a command on isolated" else "running commands on isolated")
-                else if (one) "ran a command on isolated" else "ran commands on isolated",
                 .local => {},
             };
             break :blk if (running)
@@ -3158,7 +3043,7 @@ fn commandPhraseLabel(phrase: []const u8, command: []const u8) ?[]const u8 {
 
 /// Strips `"on remote "` or `"on isolated "` from the end of a command row label.
 fn baseCommandLabel(label: []const u8) []const u8 {
-    for ([_][]const u8{ "on remote ", "on isolated " }) |suffix| {
+    for ([_][]const u8{"on remote "}) |suffix| {
         if (label.len > suffix.len and std.mem.endsWith(u8, label, suffix) and label[label.len - suffix.len - 1] == ' ') {
             return label[0 .. label.len - suffix.len];
         }
