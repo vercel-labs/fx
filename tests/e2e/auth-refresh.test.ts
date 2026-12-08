@@ -121,11 +121,16 @@ function writeFxLogin(
   chmodSync(authPath, 0o600);
 }
 
+/**
+ * A fake fx login issuer. `tokenReply`, when given, answers a refresh in
+ * place of the default reply when it returns a response.
+ */
 function startFakeOAuth(
   tokens: string[],
   issuerPath = "",
   beforeTokenResponse?: () => Promise<void>,
   refreshTokens: string[] = [],
+  tokenReply?: () => Response | undefined,
 ) {
   const requests: Array<{
     method: string;
@@ -158,6 +163,8 @@ function startFakeOAuth(
       }
       if (url.pathname === `${issuerPath}/oauth/token`) {
         await beforeTokenResponse?.();
+        const replaced = tokenReply?.();
+        if (replaced) return replaced;
         const accessToken = tokens.shift();
         if (!accessToken) return new Response("unexpected refresh", { status: 500 });
         return Response.json({
@@ -300,7 +307,8 @@ function writeExpiredSubscriptionLogin(
  * Codex's or Grok's sign-in and model endpoints, answering refreshes after
  * `beforeTokenResponse`. `respond`, when given, answers model requests in
  * place of the default reply, and `tokenReply`, when given, is the body of
- * the refresh reply.
+ * the refresh reply. `userinfoReply`, when given, answers the account lookup
+ * in place of the saved account when it returns a response.
  */
 function startFakeSubscription(
   provider: Subscription,
@@ -308,8 +316,11 @@ function startFakeSubscription(
   beforeTokenResponse: () => Promise<void>,
   respond?: (request: Request) => Response,
   tokenReply?: string,
+  userinfoReply?: () => Response | undefined,
 ) {
   const tokenRequests: string[] = [];
+  /** Each refresh request's form body. */
+  const tokenBodies: string[] = [];
   const userinfoRequests: string[] = [];
   /** Each model request's headers. */
   const modelRequests: string[] = [];
@@ -330,12 +341,15 @@ function startFakeSubscription(
       }
       if (path === "/token") {
         tokenRequests.push(path);
+        tokenBodies.push(await request.text());
         await beforeTokenResponse();
         if (tokenReply) return new Response(tokenReply, { headers: { "content-type": "application/json" } });
         return Response.json({ access_token: refreshedAccessToken, refresh_token: `${provider}-refresh-next`, expires_in: 3600 });
       }
       if (path === "/userinfo") {
         userinfoRequests.push(path);
+        const replaced = userinfoReply?.();
+        if (replaced) return replaced;
         return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
       }
       const body = await request.text();
@@ -370,6 +384,7 @@ function startFakeSubscription(
     };
   return {
     tokenRequests,
+    tokenBodies,
     userinfoRequests,
     modelRequests,
     env,
@@ -2197,15 +2212,18 @@ for (const provider of ["codex", "grok"] as const) {
 }
 
 // A refresh reply that rotates the refresh token but gives a lifetime fx
-// can't use retires the login. fx used to free the rotated token twice here.
+// can't use is a malformed reply: Grok keeps the login, and Codex, which does
+// not decide through src/core/auth/plan.zig yet, retires it. fx used to free
+// the rotated token twice here.
 const unusableLifetimes = [
   { provider: "codex", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
   { provider: "grok", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
   { provider: "grok", lifetime: "no", extra: "" },
 ] as const;
 for (const { provider, lifetime, extra } of unusableLifetimes) {
+  const keepsLogin = provider === "grok";
   test(
-    `a ${provider} refresh that rotates the token with ${lifetime} lifetime retires the login`,
+    `a ${provider} refresh that rotates the token with ${lifetime} lifetime ${keepsLogin ? "keeps" : "retires"} the login`,
     async () => {
       const home = tempHome(`fx-auth-refresh-lifetime-${provider}-e2e-`);
       const fresh = subscriptionAccessToken(provider, "fresh");
@@ -2238,7 +2256,7 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
         expect(fake.tokenRequests).toHaveLength(1);
         expect(fake.modelRequests).toEqual([]);
         expect(gateway.requests).toHaveLength(0);
-        expect(existsSync(subscriptionAuthPath(home, provider))).toBe(false);
+        expect(existsSync(subscriptionAuthPath(home, provider))).toBe(keepsLogin);
       } finally {
         gateway.stop();
         fake.stop();
@@ -2248,6 +2266,128 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
     TIMEOUT,
   );
 }
+
+/** A loopback URL that nothing listens on, as an offline endpoint looks. */
+function deadEndpointUrl(path: string): string {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+  const port = server.port;
+  server.stop(true);
+  return `http://127.0.0.1:${port}${path}`;
+}
+
+function subscriptionEnv(home: string, gateway: { baseUrl: string; chatUrl: string }, fakeEnv: Record<string, string>) {
+  return {
+    HOME: home,
+    AI_GATEWAY_API_KEY: undefined,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    ...fakeEnv,
+  };
+}
+
+// xAI rotates the refresh token and then its user-info endpoint fails for a
+// moment. The rotated token is the only one xAI still takes, so fx keeps the
+// Grok login with it and says the refresh failed for now; the next ask
+// refreshes with it and answers (src/core/auth/plan.zig afterFailedRefresh).
+for (const failure of ["answers 503", "is offline"] as const) {
+  test(
+    `a Grok login whose user info ${failure} after xAI rotated the token stays signed in and the next ask answers`,
+    async () => {
+      const home = tempHome("fx-auth-refresh-grok-userinfo-e2e-");
+      const stale = subscriptionAccessToken("grok", "stale");
+      const fresh = subscriptionAccessToken("grok", "fresh");
+      let userinfoDown = true;
+      const fake = startFakeSubscription("grok", fresh, async () => {}, undefined, undefined, () =>
+        userinfoDown ? new Response("service unavailable", { status: 503 }) : undefined);
+      writeExpiredSubscriptionLogin(home, "grok", stale);
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+      const env = subscriptionEnv(home, gateway, fake.env);
+      const firstEnv = failure === "is offline"
+        ? { ...env, FX_TEST_GROK_USERINFO_URL: deadEndpointUrl("/userinfo") }
+        : env;
+
+      const first = await runFx(["ask", "--json", "--no-save", "first"], { env: firstEnv, timeoutMs: TIMEOUT });
+      const described = `stdout: ${first.stdout}\nstderr: ${first.stderr}`;
+      expect({ code: first.code, signal: first.signal }, described).toEqual({ code: 1, signal: null });
+      expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
+      expect(`${first.stdout}${first.stderr}`.toLowerCase(), described).not.toContain("sign in");
+      expect(fake.tokenRequests).toHaveLength(1);
+      expect(fake.modelRequests).toEqual([]);
+      const kept = JSON.parse(readFileSync(subscriptionAuthPath(home, "grok"), "utf8"));
+      expect(kept.refresh_token).toBe("grok-refresh-next");
+      expect(kept.access_token).toBe(stale);
+
+      const status = await runFx(["status", "--json"], { env, timeoutMs: TIMEOUT });
+      expect(status.code, `stdout: ${status.stdout}\nstderr: ${status.stderr}`).toBe(0);
+      expect(JSON.parse(status.stdout)).toMatchObject({ auth: "Grok subscription", auth_refreshable: true });
+
+      userinfoDown = false;
+      const second = await runFx(["ask", "--json", "--no-save", "second"], { env, timeoutMs: TIMEOUT });
+      expect(second.code, `stdout: ${second.stdout}\nstderr: ${second.stderr}`).toBe(0);
+      expect(JSON.parse(second.stdout).output).toContain("SUBSCRIPTION_ASK_DONE");
+      expect(fake.tokenBodies).toHaveLength(2);
+      expect(fake.tokenBodies[1]).toContain("refresh_token=grok-refresh-next");
+      expect(fake.modelRequests).toHaveLength(1);
+      expect(fake.modelRequests[0]).toContain(fresh);
+    },
+    TIMEOUT,
+  );
+}
+
+// A captive portal or a proxy can answer the fx login's token request with
+// JSON that holds no tokens. That is no refusal, so fx keeps the login, says
+// the refresh failed for now, and the next ask refreshes and answers.
+test(
+  "an fx login refresh answered with JSON without token fields keeps the login and the next ask answers",
+  async () => {
+    const home = tempHome("fx-auth-refresh-portal-json-e2e-");
+    let portal = true;
+    const oauth = startFakeOAuth([ISSUER_A_ACCESS_TOKEN], "", undefined, [], () =>
+      portal ? Response.json({ status: "ok", portal: "https://login.example" }) : undefined);
+    writeFxLogin(home, oauth.issuerUrl);
+    const saved = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+    const gateway = startFakeGateway([fakeGatewayFinalText("FX_LOGIN_KEPT_ANSWER")]);
+    const env = {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+    };
+
+    const first = await runFx(["ask", "--json", "--no-save", "first"], { env, timeoutMs: TIMEOUT });
+    const described = `stdout: ${first.stdout}\nstderr: ${first.stderr}`;
+    expect({ code: first.code, signal: first.signal }, described).toEqual({ code: 1, signal: null });
+    expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
+    expect(`${first.stdout}${first.stderr}`.toLowerCase(), described).not.toContain("sign in");
+    expect(gateway.requests).toHaveLength(0);
+    expect(readFileSync(join(home, ".fx", "auth.json"), "utf8")).toBe(saved);
+
+    const status = await runFx(["status", "--json"], { env, timeoutMs: TIMEOUT });
+    expect(status.code, `stdout: ${status.stdout}\nstderr: ${status.stderr}`).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({ auth: "fx login", auth_refreshable: true });
+
+    portal = false;
+    const second = await runFx(["ask", "--json", "--no-save", "second"], { env, timeoutMs: TIMEOUT });
+    expect(second.code, `stdout: ${second.stdout}\nstderr: ${second.stderr}`).toBe(0);
+    expect(JSON.parse(second.stdout).output).toContain("FX_LOGIN_KEPT_ANSWER");
+    expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${ISSUER_A_ACCESS_TOKEN}`);
+    const tokenRequests = oauth.requests.filter((request) => request.path === "/oauth/token");
+    expect(tokenRequests).toHaveLength(2);
+    for (const request of tokenRequests) expect(request.body).toContain("refresh_token=seeded-refresh-token");
+  },
+  TIMEOUT,
+);
 
 // A hook that holds its caller until the test ends, and says when it started.
 function holdForever() {

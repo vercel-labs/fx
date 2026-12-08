@@ -25,14 +25,19 @@
 (* and is no expiry at all, a case the model leaves out.                   *)
 (*                                                                         *)
 (* A refresh reply holds a new access token, perhaps a rotated refresh     *)
-(* token, and a lifetime. refreshReplacement checks the account, takes the *)
+(* token, and a lifetime. refreshReplacement checks the account (for Grok  *)
+(* xAI's user-info endpoint answers, or fails for a moment), takes the     *)
 (* refresh token (the rotated one, or a copy of the saved one) under an    *)
 (* errdefer, checks the lifetime, and builds the replacement session.      *)
-(* refreshSession saves it, or deletes the saved login when anything       *)
-(* fails. Each refresh-token buffer records its holders: the reply, the    *)
-(* errdefer's local, the replacement, and the saved session. A holder      *)
-(* frees what it holds when its scope ends, and a second free of the same  *)
-(* buffer crashes fx.                                                      *)
+(* refreshSession saves it. When anything fails, Grok asks                 *)
+(* src/core/auth/plan.zig afterFailedRefresh what to do with the saved     *)
+(* login: delete it only after a definite refusal, here another account,   *)
+(* and otherwise keep it, with the rotated refresh token when the reply    *)
+(* still holds one. Codex does not ask the plan yet and deletes the saved  *)
+(* login when anything fails. Each refresh-token buffer records its        *)
+(* holders: the reply, the errdefer's local, the replacement, and the      *)
+(* saved session. A holder frees what it holds when its scope ends, and a  *)
+(* second free of the same buffer crashes fx.                              *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -53,6 +58,11 @@ CONSTANTS
                       \* FALSE plants a bug.
     SaveRotated,      \* design: a refresh saves the rotated refresh token.
                       \* FALSE plants a bug.
+    GrokPlan,         \* design: a Grok refresh that fails asks plan.zig
+                      \* whether to keep the saved login. FALSE is fx before,
+                      \* which deleted it as Codex does.
+    KeepRotated,      \* design: a kept Grok login takes the rotated refresh
+                      \* token the reply still holds. FALSE plants a bug.
     SendAdd           \* how an MCP request adds the saved skew to the clock:
                       \* "saturate" is the design. "plain" is fx before, whose
                       \* checked add aborts on overflow. "wrap" plants a bug.
@@ -69,14 +79,19 @@ AllMargins == MinInt..MaxInt
 
 Commands == {"status", "ask", "send"}
 Lifetimes == {"ok", "missing", "overflow"}
-Replies == [rotated: BOOLEAN, lifetime: Lifetimes, account: {"same", "changed"}, save: {"ok", "fail"}]
-NoReply == [rotated |-> FALSE, lifetime |-> "none", account |-> "none", save |-> "none"]
+\* userinfo is how xAI's user-info endpoint answers the account lookup: with
+\* the account, or "temporary" for a 503, a timeout, or no connection. Codex
+\* reads the account from the token and never asks.
+Replies == [rotated: BOOLEAN, lifetime: Lifetimes, account: {"same", "changed"}, save: {"ok", "fail"},
+            userinfo: {"ok", "temporary"}]
+NoReply == [rotated |-> FALSE, lifetime |-> "none", account |-> "none", save |-> "none", userinfo |-> "none"]
 Buffers == {"rotated", "copy"}
 Holders == {"reply", "local", "replacement", "session"}
 Phases == {"deadline", "reply", "account", "take", "lifetime", "build", "save",
-           "fail", "retire", "unwind", "release", "send", "done"}
+           "fail", "settle", "unwind", "release", "send", "done"}
 Outcomes == {"none", "expired", "live", "due", "sent", "answered", "signed_out",
-             "account_changed", "save_failed", "abort", "crash"}
+             "temporary", "account_changed", "save_failed", "abort", "crash"}
+Errors == {"none", "account_changed", "userinfo_temporary", "bad_lifetime", "save_failed"}
 
 VARIABLES
     cmd,       \* the command fx runs
@@ -89,10 +104,11 @@ VARIABLES
     holders,   \* [Buffers -> SUBSET Holders]
     frees,     \* [Buffers -> Nat]: how many times each buffer was freed
     err,       \* the error refreshSession is returning
+    cause,     \* the failure that led to it, which settle keeps
     file,      \* the saved login: "saved", "rotated" (the new token), or "deleted"
     outcome    \* how the command ended
 
-vars == <<cmd, provider, stored, margin, reply, phase, made, holders, frees, err, file, outcome>>
+vars == <<cmd, provider, stored, margin, reply, phase, made, holders, frees, err, cause, file, outcome>>
 
 \* refreshDeadlineMs: @max(expires_at_ms - expiry_skew_ms, 0). The checked
 \* subtraction of fx before panics below MinInt + Skew; the saturating one
@@ -130,6 +146,7 @@ InitWith(c, p, e, m) ==
     /\ holders = [b \in Buffers |-> {}]
     /\ frees = [b \in Buffers |-> 0]
     /\ err = "none"
+    /\ cause = "none"
     /\ file = "saved"
     /\ outcome = "none"
 
@@ -145,6 +162,7 @@ Begin(c, p, e, m) ==
     /\ holders' = [b \in Buffers |-> {}]
     /\ frees' = [b \in Buffers |-> 0]
     /\ err' = "none"
+    /\ cause' = "none"
     /\ file' = "saved"
     /\ outcome' = "none"
 
@@ -169,25 +187,26 @@ CheckDeadline ==
                ELSE IF cmd = "status"
                     THEN phase' = "done" /\ outcome' = IF Expired(stored) THEN "expired" ELSE "live"
                     ELSE phase' = (IF Expired(stored) THEN "reply" ELSE "send") /\ UNCHANGED outcome
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, err>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, err, cause>>
 
 \* requestRefreshToken returns the issuer's reply, which owns a rotated token.
 Reply(r) ==
     /\ phase = "reply"
+    /\ r.userinfo = "temporary" => provider = "grok"
     /\ reply' = r
     /\ made' = IF r.rotated THEN {"rotated"} ELSE {}
     /\ holders' = [holders EXCEPT !["rotated"] = IF r.rotated THEN {"reply"} ELSE {}]
     /\ phase' = "account"
-    /\ UNCHANGED <<cmd, provider, stored, margin, frees, err, file, outcome>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, frees, err, cause, file, outcome>>
 
 \* refreshReplacement asks xAI (Grok) or reads the token (Codex) for the
 \* account before it takes the refresh token.
 CheckAccount ==
     /\ phase = "account"
-    /\ IF reply.account = "changed"
-       THEN err' = "account_changed" /\ phase' = "fail"
-       ELSE phase' = "take" /\ UNCHANGED err
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, file, outcome>>
+    /\ CASE reply.userinfo = "temporary" -> err' = "userinfo_temporary" /\ phase' = "fail"
+         [] reply.account = "changed" -> err' = "account_changed" /\ phase' = "fail"
+         [] OTHER -> phase' = "take" /\ UNCHANGED err
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, cause, file, outcome>>
 
 \* The rotated token, or a copy of the saved one, under an errdefer.
 Take ==
@@ -199,7 +218,7 @@ Take ==
        ELSE /\ holders' = [holders EXCEPT !["copy"] = {"local"}]
             /\ made' = made \cup {"copy"}
     /\ phase' = "lifetime"
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, frees, err, file, outcome>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, frees, err, cause, file, outcome>>
 
 \* A missing expires_in fails for Grok, and for Codex when the access token
 \* has no exp claim, as the driver's tokens do not. An expires_in whose
@@ -209,7 +228,7 @@ CheckLifetime ==
     /\ IF reply.lifetime = "ok"
        THEN phase' = "build" /\ UNCHANGED err
        ELSE err' = "bad_lifetime" /\ phase' = "fail"
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, file, outcome>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, cause, file, outcome>>
 
 \* The replacement takes the local's buffer. fx before also cleared the
 \* reply's field here, at the end of refreshReplacement.
@@ -220,7 +239,7 @@ Build ==
                      THEN (holders[b] \ {"local", "reply"}) \cup {"replacement"}
                      ELSE holders[b]]
     /\ phase' = "save"
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, frees, err, file, outcome>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, frees, err, cause, file, outcome>>
 
 \* mutation.save writes the replacement. On success the session takes it.
 Save ==
@@ -234,9 +253,9 @@ Save ==
             /\ phase' = "release"
             /\ UNCHANGED err
        ELSE /\ err' = "save_failed"
-            /\ phase' = "retire"
+            /\ phase' = "settle"
             /\ UNCHANGED <<holders, file>>
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, frees, outcome>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, frees, cause, outcome>>
 
 \* Every buffer `h` holds is freed once more, and `h` lets go of it. A free
 \* of a buffer that was freed already crashes fx.
@@ -251,27 +270,49 @@ FreeBy(h, next, done) ==
 \* refreshReplacement returns an error: its errdefer frees the local's buffer.
 UnwindLocal ==
     /\ phase = "fail"
-    /\ FreeBy("local", "retire", outcome)
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, err, file>>
+    /\ FreeBy("local", "settle", outcome)
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, err, cause, file>>
 
-\* retireRefreshSession deletes the saved login before refreshSession
-\* returns the error.
-Retire ==
-    /\ phase = "retire"
-    /\ file' = IF SignOutBadReply THEN "deleted" ELSE file
+\* plan.zig afterFailedRefresh: only another account is a definite refusal
+\* here, and a failed save of the replacement keeps the login as it is.
+PlanClears(e) == e = "account_changed"
+\* The rotated refresh token the reply still holds, which nothing has saved.
+\* A lifetime check fails after the take, so that token is already gone.
+RotatedInReply == "reply" \in holders["rotated"]
+
+\* Before refreshSession returns the error, the saved login is settled. Codex
+\* (retireRefreshSession) deletes it. Grok carries out the plan: delete it,
+\* keep it, or save the rotated refresh token into it, a write that fails
+\* the same way as the replacement's save would.
+Settle ==
+    /\ phase = "settle"
+    /\ cause' = err
+    /\ IF provider = "grok" /\ GrokPlan
+       THEN IF PlanClears(err)
+            THEN file' = "deleted" /\ UNCHANGED err
+            ELSE IF err # "save_failed" /\ RotatedInReply /\ KeepRotated
+                 THEN IF reply.save = "ok"
+                      THEN file' = "rotated" /\ UNCHANGED err
+                      ELSE err' = "save_failed" /\ UNCHANGED file
+                 ELSE UNCHANGED <<file, err>>
+       ELSE /\ file' = IF SignOutBadReply THEN "deleted" ELSE file
+            /\ UNCHANGED err
     /\ phase' = IF err = "save_failed" THEN "unwind" ELSE "release"
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, err, outcome>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, outcome>>
 
 \* A failed save returns: the errdefer frees the replacement.
 UnwindReplacement ==
     /\ phase = "unwind"
     /\ FreeBy("replacement", "release", outcome)
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, err, file>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, err, cause, file>>
 
+\* What the person sees: another account, a save that failed, or else a
+\* sign-in demand when the login is gone and a temporary error when it is not.
 ErrOutcome(e) ==
     CASE e = "account_changed" -> "account_changed"
-      [] e = "bad_lifetime" -> "signed_out"
       [] e = "save_failed" -> "save_failed"
+      [] file = "deleted" -> "signed_out"
+      [] OTHER -> "temporary"
 
 \* refreshSession's `defer token.deinit` frees what the reply still holds.
 ReleaseReply ==
@@ -279,14 +320,14 @@ ReleaseReply ==
     /\ IF err = "none"
        THEN FreeBy("reply", "send", outcome)
        ELSE FreeBy("reply", "done", ErrOutcome(err))
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, err, file>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, err, cause, file>>
 
 \* The prompt goes out and the provider answers it.
 Send ==
     /\ phase = "send"
     /\ phase' = "done"
     /\ outcome' = "answered"
-    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, err, file>>
+    /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, err, cause, file>>
 
 NextWith(R) ==
     \/ CheckDeadline
@@ -297,7 +338,7 @@ NextWith(R) ==
     \/ Build
     \/ Save
     \/ UnwindLocal
-    \/ Retire
+    \/ Settle
     \/ UnwindReplacement
     \/ ReleaseReply
     \/ Send
@@ -317,7 +358,8 @@ TypeOK ==
     /\ made \subseteq Buffers
     /\ holders \in [Buffers -> SUBSET Holders]
     /\ frees \in [Buffers -> 0..2]
-    /\ err \in {"none", "account_changed", "bad_lifetime", "save_failed"}
+    /\ err \in Errors
+    /\ cause \in Errors
     /\ file \in {"saved", "rotated", "deleted"}
     /\ outcome \in Outcomes
 
@@ -356,10 +398,25 @@ SendReadsExpiry ==
         /\ (margin >= 0 /\ stored <= Now) => outcome = "due"
         /\ (margin >= 0 /\ stored - margin > Now) => outcome = "sent"
 
-\* A refresh that fails deletes the saved login, so fx asks to sign in again.
+\* A Codex refresh that fails deletes the saved login, so fx asks to sign in
+\* again. Codex does not decide through plan.zig yet.
 BadReplySignsOut ==
-    (phase = "done" /\ outcome \in {"signed_out", "account_changed", "save_failed"}) =>
+    (phase = "done" /\ provider = "codex" /\ outcome \in {"signed_out", "account_changed", "save_failed"}) =>
         file = "deleted"
+
+\* A Grok login is deleted only after a definite refusal, never after a
+\* temporary user-info failure, a malformed lifetime, or a failed save, and
+\* fx then says the refresh failed for now, not that the person must sign in.
+ClearOnlyWithCause ==
+    (phase = "done" /\ provider = "grok" /\ cause # "none") =>
+        /\ file = "deleted" <=> PlanClears(cause)
+        /\ outcome # "signed_out"
+
+\* After xAI rotated the refresh token, a temporary user-info failure keeps
+\* the Grok login with the rotated token, when the profile can be written.
+RotatedTokenKept ==
+    (phase = "done" /\ provider = "grok" /\ cause = "userinfo_temporary" /\ reply.rotated /\ reply.save = "ok") =>
+        file = "rotated"
 
 \* A refresh that rotated the token saves the new one.
 RotatedTokenSaved ==

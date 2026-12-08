@@ -10,6 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const login_flow = @import("login_flow.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
+const login_plan = @import("plan.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
@@ -531,8 +532,7 @@ fn refreshSession(
     try form.append(&body.writer, "refresh_token", session.refresh_token);
     appendTeamPrincipal(alloc, &form, &body.writer, session.access_token) catch |err| switch (err) {
         error.InvalidGrokAccessToken => {
-            debug_trace.logf("auth", "retiring Grok session whose saved token names no usable Team", .{});
-            try retireRefreshSession(mutation);
+            try settleFailedRefresh(alloc, mutation, session.*, .saved_login_unusable, null);
             return error.CredentialRefreshRejected;
         },
         else => return err,
@@ -540,33 +540,22 @@ fn refreshSession(
     // Each request has its whole budget from a fresh stamp, so another fx
     // waits for this one however slowly xAI answers.
     mutation.restamp();
-    var token = requestRefreshToken(alloc, transport, body.written()) catch |err| switch (err) {
-        error.CredentialRefreshRejected,
-        error.InvalidGrokOAuthResponse,
-        => {
-            debug_trace.logf("auth", "retiring terminal Grok session reason={s}", .{@errorName(err)});
-            try retireRefreshSession(mutation);
-            return error.CredentialRefreshRejected;
-        },
-        else => return err,
+    var token = requestRefreshToken(alloc, transport, body.written()) catch |err| {
+        try settleFailedRefresh(alloc, mutation, session.*, refreshFailure(err), null);
+        return err;
     };
     defer token.deinit(alloc);
 
     // The replacement asks xAI for the account the new token belongs to.
     mutation.restamp();
     var replacement = refreshReplacement(alloc, transport, &token, session.*) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        debug_trace.logf("auth", "retiring unusable Grok refresh reason={s}", .{@errorName(err)});
-        try retireRefreshSession(mutation);
-        if (err == error.GrokAccountChanged) return err;
-        return error.CredentialRefreshRejected;
+        try settleFailedRefresh(alloc, mutation, session.*, refreshFailure(err), token.refresh_token);
+        return err;
     };
     errdefer replacement.deinit(alloc);
     mutation.save(alloc, replacement) catch |err| {
-        debug_trace.logf("auth", "retiring Grok session after refresh save failed err={s}", .{@errorName(err)});
-        retireRefreshSession(mutation) catch |cleanup_err| {
-            debug_trace.logf("auth", "Grok session retirement failed err={s}", .{@errorName(cleanup_err)});
-        };
+        debug_trace.logf("auth", "Grok refresh save failed err={s}", .{@errorName(err)});
+        try settleFailedRefresh(alloc, mutation, session.*, .save_failed, null);
         return error.CredentialRefreshPersistenceUncertain;
     };
 
@@ -575,6 +564,48 @@ fn refreshSession(
     replacement.access_token = &.{};
     replacement.refresh_token = &.{};
     replacement.account_id = &.{};
+}
+
+/// The kind of failure `err` from a Grok refresh request or its account
+/// lookup is, for `login_plan.afterFailedRefresh`.
+fn refreshFailure(err: anyerror) login_plan.RefreshFailure {
+    return switch (err) {
+        error.CredentialRefreshRejected => .issuer_refused,
+        error.GrokAccountChanged => .account_changed,
+        error.InvalidGrokOAuthResponse,
+        error.InvalidGrokUserInfoResponse,
+        error.InvalidGrokAccessToken,
+        => .malformed_reply,
+        else => .temporary,
+    };
+}
+
+/// Carries out what `login_plan.afterFailedRefresh` says for the saved login
+/// `saved` after a refresh failed. `rotated` is the refresh token xAI rotated
+/// that nothing has saved, if any.
+fn settleFailedRefresh(
+    alloc: Allocator,
+    mutation: *grok_session.Mutation,
+    saved: grok_session.Session,
+    failure: login_plan.RefreshFailure,
+    rotated: ?[]u8,
+) !void {
+    const saved_login = login_plan.afterFailedRefresh(failure, rotated != null);
+    debug_trace.logf("auth", "Grok refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
+    switch (saved_login) {
+        .clear => try retireRefreshSession(mutation),
+        .keep => {},
+        // The new access token's account is unconfirmed, so the login keeps
+        // the old one and refreshes again when it is due.
+        .keep_with_rotated_token => {
+            var kept = saved;
+            kept.refresh_token = rotated.?;
+            mutation.save(alloc, kept) catch |err| {
+                debug_trace.logf("auth", "Grok rotated refresh token not saved err={s}", .{@errorName(err)});
+                return error.CredentialRefreshPersistenceUncertain;
+            };
+        },
+    }
 }
 
 fn refreshReplacement(
@@ -1512,8 +1543,8 @@ test "a Grok refresh's account lookup is never cut off by a cancel" {
     var state = State{};
     var token: RefreshTokenResponse = .{ .access_token = try alloc.dupe(u8, "new-access"), .refresh_token = null, .expires_in = 3600 };
     defer token.deinit(alloc);
-    // A failed lookup here retires the session, whose refresh token the
-    // token request has already used up.
+    // The token request has already used up the saved refresh token, so a
+    // cancel must not cut off the lookup that lets the new login be saved.
     var replacement = try refreshReplacement(alloc, .{ .context = &state, .execute_fn = State.execute }, &token, .{
         .access_token = @constCast("old-access"),
         .refresh_token = @constCast("refresh"),
@@ -1582,4 +1613,180 @@ test "a Grok refresh reply, code exchange, or revocation gives back no block tha
         try revokeToken(scan.allocator(), .{ .context = &issuer, .execute_fn = Issuer.execute }, "SECRET_MARK_refresh");
         try scan.expectWiped();
     }
+}
+
+/// A HOME holding an expired Grok login, until `deinit`. `self` must stay in
+/// place while it is installed.
+const ExpiredGrokLogin = struct {
+    alloc: Allocator,
+    tmp: std.testing.TmpDir,
+    env: std.process.Environ.Map,
+    home: []u8,
+
+    const account = "acct_grok_kept";
+    const saved_access = "fxsentinel-l1g7-1-saved-access";
+    const saved_refresh = "fxsentinel-l1g7-2-saved-refresh";
+
+    fn install(self: *ExpiredGrokLogin, alloc: Allocator) !void {
+        self.* = .{ .alloc = alloc, .tmp = std.testing.tmpDir(.{}), .env = .init(alloc), .home = &.{} };
+        errdefer self.tmp.cleanup();
+        errdefer self.env.deinit();
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "");
+        errdefer alloc.free(self.home);
+        try self.env.put("HOME", self.home);
+        try self.env.put("FX_DISABLE_KEYCHAIN", "1");
+        io_mod.setEnvironMap(&self.env);
+        errdefer io_mod.resetEnvironForTest();
+        try grok_session.saveNewSession(alloc, .{
+            .access_token = @constCast(saved_access),
+            .refresh_token = @constCast(saved_refresh),
+            .expires_at_ms = 0,
+            .account_id = @constCast(account),
+        });
+    }
+
+    /// The saved login, owned by the caller, or null when it was deleted.
+    fn saved(self: *const ExpiredGrokLogin) !?grok_session.Session {
+        return grok_session.load(self.alloc);
+    }
+
+    fn authPath(self: *const ExpiredGrokLogin) ![]u8 {
+        return std.Io.Dir.path.join(self.alloc, &.{ self.home, ".fx", "grok-auth.json" });
+    }
+
+    fn deinit(self: *ExpiredGrokLogin) void {
+        io_mod.resetEnvironForTest();
+        self.env.deinit();
+        self.alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+};
+
+/// xAI for one Grok refresh: the token endpoint answers `token_reply`, and the
+/// user-info endpoint answers as `userinfo` says.
+const FakeXai = struct {
+    token_disposition: oauth_transport.Disposition = .accepted,
+    token_reply: []const u8,
+    userinfo: union(enum) {
+        same_account,
+        unavailable,
+        timeout,
+        /// Answers, after it made this auth file read-only, so the save fails.
+        same_account_read_only: []const u8,
+    } = .same_account,
+    token_calls: usize = 0,
+    userinfo_calls: usize = 0,
+
+    const rotated_reply = "{\"access_token\":\"fxsentinel-l1g7-3-new-access\",\"refresh_token\":\"fxsentinel-l1g7-4-rotated-refresh\",\"expires_in\":3600}";
+    const unrotated_reply = "{\"access_token\":\"fxsentinel-l1g7-3-new-access\",\"expires_in\":3600}";
+    const rotated_refresh = "fxsentinel-l1g7-4-rotated-refresh";
+
+    fn provider(self: *FakeXai) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *FakeXai = @ptrCast(@alignCast(raw.?));
+        if (request.method == .post_form) {
+            self.token_calls += 1;
+            return .{ .disposition = self.token_disposition, .status = 200, .body = try alloc.dupe(u8, self.token_reply) };
+        }
+        self.userinfo_calls += 1;
+        const same_account = "{\"sub\":\"" ++ ExpiredGrokLogin.account ++ "\"}";
+        switch (self.userinfo) {
+            .same_account => {},
+            .unavailable => return .{ .disposition = .rejected, .status = 503, .body = try alloc.dupe(u8, "service unavailable") },
+            .timeout => return error.Timeout,
+            .same_account_read_only => |auth_path| {
+                var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), auth_path, .{});
+                defer file.close(io_mod.getIo());
+                try file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o400));
+            },
+        }
+        return .{ .disposition = .accepted, .status = 200, .body = try alloc.dupe(u8, same_account) };
+    }
+};
+
+/// Refreshes the expired login through `xai` and expects `want` back.
+fn expectGrokRefreshError(xai: *FakeXai, want: anyerror) !void {
+    if (loadAccess(std.testing.allocator, xai.provider(), .if_needed)) |maybe_access| {
+        if (maybe_access) |access_value| {
+            var access = access_value;
+            access.deinit(std.testing.allocator);
+        }
+        return error.TestExpectedRefreshError;
+    } else |err| try std.testing.expectEqual(want, err);
+    try std.testing.expectEqual(@as(usize, 1), xai.token_calls);
+}
+
+test "a Grok refresh whose user info answers 503 after xAI rotated the token keeps the login and saves the rotated token" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredGrokLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    var xai: FakeXai = .{ .token_reply = FakeXai.rotated_reply, .userinfo = .unavailable };
+
+    try expectGrokRefreshError(&xai, error.GrokUserInfoRequestFailed);
+    try std.testing.expectEqual(@as(usize, 1), xai.userinfo_calls);
+    var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings(FakeXai.rotated_refresh, kept.refresh_token);
+    // The new access token's account is unconfirmed, so the login keeps the old one.
+    try std.testing.expectEqualStrings(ExpiredGrokLogin.saved_access, kept.access_token);
+    try std.testing.expectEqualStrings(ExpiredGrokLogin.account, kept.account_id);
+}
+
+test "a Grok refresh whose user info times out after xAI rotated the token keeps the login and saves the rotated token" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredGrokLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    var xai: FakeXai = .{ .token_reply = FakeXai.rotated_reply, .userinfo = .timeout };
+
+    try expectGrokRefreshError(&xai, error.Timeout);
+    var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings(FakeXai.rotated_refresh, kept.refresh_token);
+    try std.testing.expectEqualStrings(ExpiredGrokLogin.saved_access, kept.access_token);
+}
+
+test "a Grok refresh whose user info answers 503 without a rotation keeps the login as saved" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredGrokLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    var xai: FakeXai = .{ .token_reply = FakeXai.unrotated_reply, .userinfo = .unavailable };
+
+    try expectGrokRefreshError(&xai, error.GrokUserInfoRequestFailed);
+    var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings(ExpiredGrokLogin.saved_refresh, kept.refresh_token);
+    try std.testing.expectEqualStrings(ExpiredGrokLogin.saved_access, kept.access_token);
+}
+
+test "a Grok refresh whose save fails keeps the saved login" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredGrokLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    const auth_path = try login.authPath();
+    defer alloc.free(auth_path);
+    var xai: FakeXai = .{ .token_reply = FakeXai.rotated_reply, .userinfo = .{ .same_account_read_only = auth_path } };
+
+    try expectGrokRefreshError(&xai, error.CredentialRefreshPersistenceUncertain);
+    var kept = (try login.saved()) orelse return error.TestExpectedSavedLogin;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings(ExpiredGrokLogin.saved_access, kept.access_token);
+}
+
+test "a Grok refresh that xAI refuses with invalid_grant deletes the saved login" {
+    const alloc = std.testing.allocator;
+    var login: ExpiredGrokLogin = undefined;
+    try login.install(alloc);
+    defer login.deinit();
+    var xai: FakeXai = .{ .token_disposition = .rejected, .token_reply = "{\"error\":\"invalid_grant\"}" };
+
+    try expectGrokRefreshError(&xai, error.CredentialRefreshRejected);
+    try std.testing.expectEqual(@as(usize, 0), xai.userinfo_calls);
+    try std.testing.expect((try login.saved()) == null);
 }

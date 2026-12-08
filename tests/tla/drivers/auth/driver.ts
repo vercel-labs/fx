@@ -8,8 +8,10 @@
 // start from an expired login, and the fake issuer answers the refresh with
 // every reply the model knows: a rotated refresh token or none, a usable,
 // missing, or overflowing lifetime, the same account or another, and a save
-// that works or fails because the auth file was made read-only. Two more ask
-// runs start from the smallest i64.
+// that works or fails because the auth file was made read-only. For Grok the
+// fake user-info endpoint also answers 503, with a rotation or without and
+// with a save that works or fails. Two more ask runs start from the smallest
+// i64.
 //
 // Each MCP run is one `fx mcp show fixture --json` on a fresh profile whose
 // saved MCP login has a chosen expires_at_ms and skew_ms, both at the edges of
@@ -20,13 +22,14 @@
 // saved (sent).
 //
 // For each run the driver records the outcome (the expiry read as expired or
-// live, the prompt answered, the login signed out, the account changed, the
-// save failed, the MCP request due or sent, an integer overflow abort, or any
-// other crash) and what is left of the saved login. TLC replays the runs
-// through the model's own actions. --self-check also replays them through the
-// model of fx before the PR (ClearAtTake and Saturating FALSE, SendAdd
-// "plain") and the model of this PR's head before the MCP fix (SendAdd
-// "plain"), which must each reject them.
+// live, the prompt answered, the login signed out, a temporary refresh error,
+// the account changed, the save failed, the MCP request due or sent, an
+// integer overflow abort, or any other crash) and what is left of the saved
+// login. TLC replays the runs through the model's own actions. --self-check
+// also replays them through the model of fx before the subscription fix
+// (ClearAtTake and Saturating FALSE, SendAdd "plain"), the model of fx before
+// the MCP fix (SendAdd "plain"), and the model of fx before Grok asked
+// src/core/auth/plan.zig (GrokPlan FALSE), which must each reject them.
 //
 // fx runs only through `env -i` with every variable written out: a temporary
 // HOME and FX_HOME, FX_DISABLE_KEYCHAIN=1, FX_SOUND=0, the fake endpoints, and
@@ -48,9 +51,17 @@ import { TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
 
 type Provider = "codex" | "grok";
 type Lifetime = "ok" | "missing" | "overflow";
-type ReplySpec = { rotated: boolean; lifetime: Lifetime; account: "same" | "changed"; save: "ok" | "fail" };
-type ModelReply = ReplySpec | { rotated: false; lifetime: "none"; account: "none"; save: "none" };
-type Outcome = "expired" | "live" | "due" | "sent" | "answered" | "signed_out" | "account_changed" | "save_failed" | "abort" | "crash" | "unknown";
+type ReplySpec = {
+  rotated: boolean;
+  lifetime: Lifetime;
+  account: "same" | "changed";
+  save: "ok" | "fail";
+  userinfo: "ok" | "temporary";
+};
+type ModelReply = ReplySpec | { rotated: false; lifetime: "none"; account: "none"; save: "none"; userinfo: "none" };
+type Outcome =
+  | "expired" | "live" | "due" | "sent" | "answered" | "signed_out" | "temporary"
+  | "account_changed" | "save_failed" | "abort" | "crash" | "unknown";
 type FileState = "saved" | "rotated" | "deleted" | "unknown";
 type SubscriptionCase = { id: string; cmd: "status" | "ask"; provider: Provider; expiry: Expiry; reply: ModelReply };
 type McpCase = { id: string; cmd: "send"; provider: "mcp"; expiry: Expiry; skew: Skew; reply: ModelReply };
@@ -63,7 +74,7 @@ type Observation = Case & {
 };
 type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 
-const NO_REPLY: ModelReply = { rotated: false, lifetime: "none", account: "none", save: "none" };
+const NO_REPLY: ModelReply = { rotated: false, lifetime: "none", account: "none", save: "none", userinfo: "none" };
 // The one-minute margin of a subscription login (Skew in the model).
 const SUBSCRIPTION_SKEW_MODEL = 6;
 const ACCOUNT = "acct_tla_driver";
@@ -126,19 +137,24 @@ function cases(): Case[] {
     }
     const replies: ReplySpec[] = [];
     for (const rotated of [true, false]) {
-      replies.push({ rotated, lifetime: "ok", account: "same", save: "ok" });
-      replies.push({ rotated, lifetime: "ok", account: "same", save: "fail" });
-      replies.push({ rotated, lifetime: "missing", account: "same", save: "ok" });
-      replies.push({ rotated, lifetime: "overflow", account: "same", save: "ok" });
-      replies.push({ rotated, lifetime: "ok", account: "changed", save: "ok" });
+      replies.push({ rotated, lifetime: "ok", account: "same", save: "ok", userinfo: "ok" });
+      replies.push({ rotated, lifetime: "ok", account: "same", save: "fail", userinfo: "ok" });
+      replies.push({ rotated, lifetime: "missing", account: "same", save: "ok", userinfo: "ok" });
+      replies.push({ rotated, lifetime: "overflow", account: "same", save: "ok", userinfo: "ok" });
+      replies.push({ rotated, lifetime: "ok", account: "changed", save: "ok", userinfo: "ok" });
+      if (provider === "grok") {
+        replies.push({ rotated, lifetime: "ok", account: "same", save: "ok", userinfo: "temporary" });
+        replies.push({ rotated, lifetime: "ok", account: "same", save: "fail", userinfo: "temporary" });
+      }
     }
     for (const reply of replies) {
-      const id = `ask-${provider}-${reply.rotated ? "rotated" : "kept"}-${reply.lifetime}-${reply.account}-save-${reply.save}`;
+      const userinfo = reply.userinfo === "temporary" ? "-userinfo-503" : "";
+      const id = `ask-${provider}-${reply.rotated ? "rotated" : "kept"}-${reply.lifetime}-${reply.account}-save-${reply.save}${userinfo}`;
       out.push({ id, cmd: "ask", provider, expiry: byName("hour-ago"), reply });
     }
     out.push({
       id: `ask-${provider}-i64-min-rotated-ok`, cmd: "ask", provider, expiry: byName("i64-min"),
-      reply: { rotated: true, lifetime: "ok", account: "same", save: "ok" },
+      reply: { rotated: true, lifetime: "ok", account: "same", save: "ok", userinfo: "ok" },
     });
   }
   return out;
@@ -203,6 +219,7 @@ function startFakes(c: SubscriptionCase, authPath: string, helpers: any) {
         return new Response(tokenReply(c), { headers: { "content-type": "application/json" } });
       }
       if (path === "/userinfo" && c.provider === "grok") {
+        if (reply.userinfo === "temporary") return new Response("service unavailable", { status: 503 });
         return Response.json({ sub: reply.account === "changed" ? OTHER_ACCOUNT : ACCOUNT });
       }
       if (path === "/responses") {
@@ -308,6 +325,9 @@ function classify(c: SubscriptionCase, exit: number | null, signal: string | nul
       // The failed refresh deleted the login, so fx asks to sign in again.
       case "MissingCredentials":
         return "signed_out";
+      // The login is kept, and fx says the refresh failed for now.
+      case "CredentialTemporarilyUnavailable":
+        return "temporary";
       case "CredentialAuthorityChanged":
         return "account_changed";
       case "CredentialRefreshPersistenceUncertain":
@@ -570,7 +590,8 @@ async function runCase(c: Case, helpers: any, scratch: string): Promise<Observat
 const str = (value: string) => JSON.stringify(value);
 
 function replyValue(r: ModelReply): string {
-  return `[rotated |-> ${r.rotated ? "TRUE" : "FALSE"}, lifetime |-> ${str(r.lifetime)}, account |-> ${str(r.account)}, save |-> ${str(r.save)}]`;
+  return `[rotated |-> ${r.rotated ? "TRUE" : "FALSE"}, lifetime |-> ${str(r.lifetime)}, account |-> ${str(r.account)}, ` +
+    `save |-> ${str(r.save)}, userinfo |-> ${str(r.userinfo)}]`;
 }
 
 function observedModule(observations: Observation[]): string {
@@ -589,18 +610,20 @@ function observedModule(observations: Observation[]): string {
 }
 
 // The model the runs are replayed through: the design, or fx as it was.
-type Model = "design" | "before-pr" | "before-mcp-fix";
-const MODELS: Record<Model, { fixed: "TRUE" | "FALSE"; sendAdd: string }> = {
-  design: { fixed: "TRUE", sendAdd: "saturate" },
-  "before-pr": { fixed: "FALSE", sendAdd: "plain" },
-  // This PR's head before the MCP fix: the subscription logins were fixed.
-  "before-mcp-fix": { fixed: "TRUE", sendAdd: "plain" },
+type Model = "design" | "before-pr" | "before-mcp-fix" | "before-plan";
+const MODELS: Record<Model, { fixed: "TRUE" | "FALSE"; sendAdd: string; grokPlan: "TRUE" | "FALSE" }> = {
+  design: { fixed: "TRUE", sendAdd: "saturate", grokPlan: "TRUE" },
+  "before-pr": { fixed: "FALSE", sendAdd: "plain", grokPlan: "TRUE" },
+  // fx before the MCP fix: the subscription logins were fixed.
+  "before-mcp-fix": { fixed: "TRUE", sendAdd: "plain", grokPlan: "TRUE" },
+  // fx before a Grok refresh asked src/core/auth/plan.zig whether to keep the login.
+  "before-plan": { fixed: "TRUE", sendAdd: "saturate", grokPlan: "FALSE" },
 };
 
 async function runTrace(observations: Observation[], model: Model, parent: string): Promise<{ verdict: Verdict; dir: string }> {
   const dir = mkdtempSync(join(parent, `trace-${model}-`));
   writeFileSync(join(dir, "SubscriptionRefreshObserved.tla"), observedModule(observations));
-  const { fixed, sendAdd } = MODELS[model];
+  const { fixed, sendAdd, grokPlan } = MODELS[model];
   writeFileSync(join(dir, "trace.cfg"), [
     "SPECIFICATION TraceSpec",
     "CONSTANTS",
@@ -614,6 +637,8 @@ async function runTrace(observations: Observation[], model: Model, parent: strin
     `    Saturating = ${fixed}`,
     "    SignOutBadReply = TRUE",
     "    SaveRotated = TRUE",
+    `    GrokPlan = ${grokPlan}`,
+    "    KeepRotated = TRUE",
     `    SendAdd = "${sendAdd}"`,
     "INVARIANT NotAllMatched",
     "CHECK_DEADLOCK FALSE",
@@ -685,7 +710,12 @@ async function main(): Promise<number> {
     return 1;
   }
   if (options.selfCheck) {
-    for (const [model, name] of [["before-pr", "fx before the PR"], ["before-mcp-fix", "the PR's head before the MCP fix"]] as const) {
+    const older = [
+      ["before-pr", "fx before the subscription fix"],
+      ["before-mcp-fix", "fx before the MCP fix"],
+      ["before-plan", "fx before Grok asked plan.zig"],
+    ] as const;
+    for (const [model, name] of older) {
       const old = await runTrace(observations, model, out);
       console.log(`self-check, the model of ${name}: ${old.verdict} (must be REJECTED)`);
       if (old.verdict !== "REJECTED") return old.verdict === "TOOL_ERROR" ? 2 : 1;
