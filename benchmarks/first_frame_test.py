@@ -220,6 +220,23 @@ def exited_unreaped_child() -> subprocess.Popen:
     return child
 
 
+def first_signal_check_passes():
+    """os.kill passes on its first call, as for a process reaped just after
+    that check; later calls are the real os.kill."""
+    from unittest import mock
+
+    real_kill = os.kill
+    calls = 0
+
+    def kill(pid: int, signum: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            real_kill(pid, signum)
+
+    return mock.patch.object(os, "kill", kill)
+
+
 class PollProcessGoneTests(unittest.TestCase):
     # The deep review of #5000: os.kill(pid, 0) alone took a zombie for a
     # running process, so under a subreaper that reaps late the poll waited
@@ -237,7 +254,7 @@ class PollProcessGoneTests(unittest.TestCase):
 
         child = subprocess.Popen(["true"])
         child.wait()
-        with mock.patch.object(os, "kill"):
+        with first_signal_check_passes():
             self.assertTrue(poll_process_gone(child.pid, deadline_s=0.5))
 
     def test_this_process_is_not_gone(self) -> None:
@@ -268,6 +285,24 @@ class ProcessStateWithoutProcTests(unittest.TestCase):
             child.wait()
         with self.without_proc():
             self.assertIsNone(process_state.process_state(child.pid))
+
+    def test_a_live_process_whose_state_cannot_be_read_is_running(self) -> None:
+        # The #5017 gate: a hidden pid, or a `ps` that prints nothing for a
+        # process that runs, is not a process that stopped.
+        from unittest import mock
+
+        with self.subTest(case="no state"), mock.patch.object(process_state, "process_state", return_value=None):
+            self.assertTrue(process_state.running(os.getpid()))
+        with self.subTest(case="ps prints nothing"), self.without_proc(), mock.patch.object(process_state.subprocess, "run", return_value=mock.Mock(stdout="")):
+            self.assertTrue(process_state.running(os.getpid()))
+
+    def test_a_reaped_process_is_stopped_when_only_the_first_signal_check_passes(self) -> None:
+        child = subprocess.Popen(["true"])
+        child.wait()
+        with self.without_proc(), first_signal_check_passes():
+            self.assertFalse(process_state.running(child.pid))
+        with first_signal_check_passes():
+            self.assertFalse(process_state.running(child.pid))
 
     def test_ps_has_a_deadline(self) -> None:
         from unittest import mock

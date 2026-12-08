@@ -2439,11 +2439,22 @@ class UnreadablePathTests(unittest.TestCase):
         destination = self.root / "copy"
         failed = PgsoError(f"could not write the copy: {destination}: No space left on device")
         failed.add_note("the disk had 0 bytes free")
-        with mock.patch.object(model, "_copy_chunks", side_effect=failed), mock.patch.object(model, "_remove_partial_copy", return_value=False):
+        # The removal is refused, not mocked out, so the real cleanup still
+        # closes the writer (the deep review of #5012: a ResourceWarning).
+        opened = []
+
+        def recorded_open(*args, **kwargs):
+            stream = open(*args, **kwargs)
+            opened.append(stream)
+            return stream
+
+        with mock.patch.object(model, "_copy_chunks", side_effect=failed), denied("unlink", destination), mock.patch.object(model, "open", recorded_open, create=True):
             with self.assertRaises(PgsoError) as raised:
                 model.copy_file(source, destination, "the tool", "the copy")
         self.assertEqual(f"{failed}; the partial copy {destination} could not be removed", str(raised.exception))
         self.assertEqual(["the disk had 0 bytes free"], raised.exception.__notes__)
+        self.assertTrue(destination.exists())
+        self.assertEqual([True, True], [stream.closed for stream in opened])
 
     def test_copy_executable_removes_a_copy_whose_mode_cannot_be_set(self) -> None:
         from scripts.pgso import model
@@ -2878,6 +2889,174 @@ class UnreadablePathTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertEqual([], self.bare_file_calls((folder / module).read_text(encoding="utf-8"), names))
 
+    # The deep review of #5012, FOLLOW-UP 3: the remaining bare file calls in
+    # these modules were a raw OSError, now each names its file.
+
+    @staticmethod
+    def bare_file_calls_in(source: str) -> list[str]:
+        """Each Path mkdir, unlink, read_text, read_bytes, write_text and
+        write_bytes, each sha256_file and each stat().st_size anywhere in
+        `source` that no handler of OSError around it in its own function
+        guards, as `<function>: <call>`."""
+        import ast
+
+        methods = ("mkdir", "unlink", "read_text", "read_bytes", "write_text", "write_bytes")
+
+        def catches_os_error(handler: ast.ExceptHandler) -> bool:
+            if handler.type is None:
+                return True
+            kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+            return any(isinstance(kind, ast.Name) and kind.id in ("OSError", "PermissionError", "Exception", "BaseException") for kind in kinds)
+
+        found: list[str] = []
+
+        def visit(node: ast.AST, guarded: bool, function: str) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for child in node.body:
+                    visit(child, False, node.name)
+                return
+            if isinstance(node, ast.Try):
+                handles = any(catches_os_error(handler) for handler in node.handlers)
+                for child in node.body:
+                    visit(child, guarded or handles, function)
+                for child in (*node.handlers, *node.orelse, *node.finalbody):
+                    visit(child, guarded, function)
+                return
+            if not guarded:
+                if isinstance(node, ast.Call):
+                    method = isinstance(node.func, ast.Attribute) and node.func.attr in methods
+                    if method or (isinstance(node.func, ast.Name) and node.func.id == "sha256_file"):
+                        found.append(f"{function}: {ast.unparse(node)}")
+                if isinstance(node, ast.Attribute) and node.attr == "st_size" and isinstance(node.value, ast.Call):
+                    found.append(f"{function}: {ast.unparse(node)}")
+            for child in ast.iter_child_nodes(node):
+                visit(child, guarded, function)
+
+        for node in ast.parse(source).body:
+            visit(node, False, "<module>")
+        return found
+
+    def test_no_bare_file_call_is_left_in_the_reviewed_modules(self) -> None:
+        folder = pathlib.Path(pgso_main.__file__).parent
+        for module in ("corpus.py", "addon.py", "distributed.py", "pipeline.py", "qualify.py"):
+            with self.subTest(module=module):
+                self.assertEqual([], self.bare_file_calls_in((folder / module).read_text(encoding="utf-8")))
+
+    def test_the_file_helpers_name_each_failure(self) -> None:
+        from scripts.pgso import model
+
+        folder = self.root / "folder"
+        folder.mkdir()
+        file = folder / "file"
+        file.write_bytes(b"bytes")
+        with self.subTest(case="read_bytes"):
+            self.assertEqual(b"bytes", model.read_bytes(file, "the file"))
+            with denied("read_bytes", file), self.assertRaises(PgsoError) as raised:
+                model.read_bytes(file, "the file")
+            self.assertEqual(f"could not read the file: {file}: Permission denied", str(raised.exception))
+        with self.subTest(case="remove_file"):
+            with self.assertRaises(PgsoError) as raised:
+                model.remove_file(folder / "missing", "the file")
+            self.assertEqual(f"could not remove the file: {folder / 'missing'}: No such file or directory", str(raised.exception))
+            model.remove_file(folder / "missing", "the file", missing_ok=True)
+            with denied("unlink", file), self.assertRaises(PgsoError) as raised:
+                model.remove_file(file, "the file")
+            self.assertEqual(f"could not remove the file: {file}: Permission denied", str(raised.exception))
+            self.assertTrue(file.exists())
+        with self.subTest(case="make_folder without exist_ok"):
+            with self.assertRaises(PgsoError) as raised:
+                model.make_folder(folder, "the folder", exist_ok=False)
+            self.assertEqual(f"could not create the folder: {folder}: File exists", str(raised.exception))
+            with self.assertRaises(PgsoError) as raised:
+                model.make_folder(self.root / "a" / "b", "the folder", parents=False)
+            self.assertEqual(f"could not create the folder: {self.root / 'a' / 'b'}: No such file or directory", str(raised.exception))
+        with self.subTest(case="write_text with errors"):
+            model.write_text(file, "a\udcffb", "the file", errors="surrogateescape")
+            self.assertEqual(b"a\xffb", file.read_bytes())
+        with self.subTest(case="write_text_replacing"):
+            record = folder / "deep" / "record.json"
+            model.write_text_replacing(record, "new\n", "the record")
+            self.assertEqual("new\n", record.read_text(encoding="utf-8"))
+            self.assertEqual(["record.json"], [path.name for path in record.parent.iterdir()])
+        with self.subTest(case="write_text_replacing over a folder"):
+            record = folder / "taken"
+            record.mkdir()
+            with self.assertRaises(PgsoError) as raised:
+                model.write_text_replacing(record, "new\n", "the record")
+            # os.replace names its source, the temporary, which is removed.
+            self.assertRegex(str(raised.exception), rf"^could not write the record: {record}: {folder}/\.taken\.[0-9a-f]+\.tmp: (Is a directory|File exists|Operation not permitted|Directory not empty)$")
+            self.assertEqual(["taken"], sorted(path.name for path in folder.iterdir() if path.name == "taken" or path.name.startswith(".taken")))
+        with self.subTest(case="write_text_replacing whose temporary stays"):
+            record = folder / "kept.json"
+            real_unlink = pathlib.Path.unlink
+
+            def refused_temporary(path, *args, **kwargs):
+                if path.name.startswith(".kept.json."):
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch("os.replace", side_effect=PermissionError(13, "Permission denied", str(record))), mock.patch.object(pathlib.Path, "unlink", refused_temporary):
+                with self.assertRaises(PgsoError) as raised:
+                    model.write_text_replacing(record, "new\n", "the record")
+            self.assertEqual(f"could not write the record: {record}: Permission denied", str(raised.exception))
+            [temporary] = [path for path in folder.iterdir() if path.name.startswith(".kept.json.")]
+            self.assertEqual([f"the temporary the record {temporary} could not be removed"], raised.exception.__notes__)
+        for interrupt in (KeyboardInterrupt, SystemExit):
+            with self.subTest(case=f"write_text_replacing stopped by {interrupt.__name__}"):
+                # The ship gate of #5022: an interrupt during the move left
+                # the temporary file behind. The record keeps its old text.
+                record = folder / "stopped.json"
+                record.write_text("old\n", encoding="utf-8")
+                with mock.patch("os.replace", side_effect=interrupt()), self.assertRaises(interrupt):
+                    model.write_text_replacing(record, "new\n", "the record")
+                self.assertEqual("old\n", record.read_text(encoding="utf-8"))
+                self.assertEqual([], [path.name for path in folder.iterdir() if path.name.startswith(".stopped.json.")])
+
+    def test_a_corpus_manifest_whose_hash_cannot_be_read_is_named(self) -> None:
+        # The manifest is read as text first, so only its hash read, which
+        # opens it in binary mode, is refused.
+        manifest = self.corpus_repo()
+        real_open = pathlib.Path.open
+
+        def refused_binary_read(path, mode="r", *args, **kwargs):
+            if "b" in mode and path == manifest:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(pathlib.Path, "open", refused_binary_read), self.assertRaises(PgsoError) as raised:
+            corpus.load_corpus(manifest, repo_root=self.root)
+        self.assertEqual(f"could not read corpus manifest: {manifest}: Permission denied", str(raised.exception))
+
+    def test_a_compiler_runtime_archive_that_cannot_be_read_is_named(self) -> None:
+        archive = self.root / "libclang_rt.a"
+        archive.write_bytes(b"!<arch>\n")
+        archive.chmod(0)
+        try:
+            if not mode_holds(archive.read_bytes):
+                self.skipTest("this user reads any file")
+            with self.assertRaises(PgsoError) as raised:
+                pipeline.validate_archive_unchanged(archive, "0" * 64)
+        finally:
+            archive.chmod(0o644)
+        self.assertEqual(f"could not read compiler runtime archive: {archive}: Permission denied", str(raised.exception))
+
+    def test_an_evidence_manifest_that_cannot_be_written_is_named(self) -> None:
+        from scripts.pgso import qualify
+
+        folder = self.root / "evidence"
+        folder.mkdir()
+        folder.chmod(0o555)
+        try:
+            if not mode_holds(lambda: (folder / "probe").write_text("x")):
+                self.skipTest("this user writes any folder")
+            with self.assertRaises(PgsoError) as raised:
+                qualify.EvidenceRecorder(folder / "evidence.json", command="qualify", configuration={})
+            listed = sorted(path.name for path in folder.iterdir())
+        finally:
+            folder.chmod(0o755)
+        self.assertRegex(str(raised.exception), rf"^could not write evidence manifest: {folder}/\.evidence\.json\.[0-9a-f]+\.tmp: Permission denied$")
+        self.assertEqual([], listed)
+
     def test_a_behavior_corpus_folder_or_trace_that_cannot_be_made_or_removed(self) -> None:
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
         binary = self.root / "fx"
@@ -3046,9 +3225,45 @@ class CommandSafetyNetTests(unittest.TestCase):
             patches.enter_context(mock.patch.object(distributed, "run_training_shard", side_effect=PgsoError("seed manifest does not exist")))
             patches.enter_context(mock.patch.object(distributed, "_write_json", side_effect=PermissionError(13, "Permission denied", "failure.json")))
             shown = self.run_command("Distributed PGSO", patches, lambda: distributed.main(arguments))
-        self.assertIn("Distributed PGSO could not write failure.json: ", shown)
+        self.assertIn("Distributed PGSO could not record the failure: ", shown)
         self.assertIn("Distributed PGSO failed: seed manifest does not exist", shown)
         self.assertNotIn("Traceback", shown)
+
+    def test_a_named_failure_record_error_still_prints_the_error(self) -> None:
+        # The deep review of #5012: _write_json now names its own errors, so
+        # the handler that writes failure.json must catch a PgsoError too.
+        import os
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-unreadable-") as tmp:
+            output = pathlib.Path(tmp) / "out"
+            output.mkdir()
+            arguments = ["train-shard", "--seed-dir", str(pathlib.Path(tmp) / "seed"), "--output-dir", str(output), "--shard-id", "1", "--scenarios", "a", "--llvm-bin", "/x"]
+            failed = mock.patch.object(distributed, "run_training_shard", side_effect=PgsoError("seed manifest does not exist"))
+            with self.subTest(case="a named error from the record write"):
+                patches = contextlib.ExitStack()
+                patches.enter_context(failed)
+                patches.enter_context(mock.patch.object(distributed, "_write_json", side_effect=PgsoError("could not write failure.json: /out/failure.json: No space left on device")))
+                shown = self.run_command("Distributed PGSO", patches, lambda: distributed.main(arguments))
+                self.assertEqual(
+                    [
+                        "Distributed PGSO could not record the failure: could not write failure.json: /out/failure.json: No space left on device",
+                        "Distributed PGSO failed: seed manifest does not exist",
+                    ],
+                    shown.splitlines(),
+                )
+            output.chmod(0o555)
+            try:
+                if mode_holds(lambda: (output / "probe").write_text("x")):
+                    with self.subTest(case="an output folder that cannot be written"):
+                        shown = self.run_command("Distributed PGSO", mock.patch.object(distributed, "run_training_shard", side_effect=PgsoError("seed manifest does not exist")), lambda: distributed.main(arguments))
+                        self.assertRegex(
+                            shown,
+                            r"^Distributed PGSO could not record the failure: could not write failure\.json: .*/out/\.failure\.json\.[0-9a-f]+\.tmp: Permission denied\n"
+                            r"Distributed PGSO failed: seed manifest does not exist\n$",
+                        )
+                        self.assertEqual([], os.listdir(output))
+            finally:
+                output.chmod(0o755)
 
 
 if __name__ == "__main__":

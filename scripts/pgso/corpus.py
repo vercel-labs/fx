@@ -28,6 +28,7 @@ from scripts.pgso.model import (
     path_error,
     present,
     raw_profiles,
+    read_sha256,
     resolved,
     sha256_file,
 )
@@ -431,7 +432,7 @@ def load_corpus(
     return Corpus(
         repo_root=root,
         manifest_path=path,
-        manifest_sha256=sha256_file(path),
+        manifest_sha256=read_sha256(path, "corpus manifest"),
         scenarios=scenarios,
         intentional_exclusions=tuple(sorted(exclusions.items())),
         verification_scenarios=verification_scenarios,
@@ -974,17 +975,15 @@ def _run_scenarios(
                             # An interrupt is not an Exception: it is never
                             # retried. The first attempt's error, with its
                             # notes such as a tmux cleanup that failed, is
-                            # shown before the retry, and kept on the error
-                            # of a retry that fails too.
+                            # shown when the retry starts, and kept on the
+                            # error of a retry or a reset that fails. A
+                            # failed reset runs no retry, so it prints no
+                            # retry line.
                             if first_failure is not None:
                                 _note_first_attempt(error, first_failure)
                             if attempt_index + 1 >= attempts:
                                 raise
                             first_failure = error
-                            emit_progress(
-                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
-                                sink=sys.stderr,
-                            )
                             try:
                                 _reset_failed_tmux_e2e_attempt(
                                     runtime_home,
@@ -995,6 +994,10 @@ def _run_scenarios(
                             except Exception as reset_error:
                                 _note_first_attempt(reset_error, error)
                                 raise
+                            emit_progress(
+                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
+                                sink=sys.stderr,
+                            )
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
                 raw_profiles = finish(scenario, command_result, state)
