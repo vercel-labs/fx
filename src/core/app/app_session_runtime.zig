@@ -46,6 +46,7 @@ const tooling_presentation = @import("../tooling/tool_presentation.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const captured_command = @import("../tooling/captured_command.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
@@ -1669,6 +1670,9 @@ pub fn Runtime(comptime App: type) type {
             diagnostics.resetSession();
             _ = background_policy;
             agent.context_snapshot.deinit(app.alloc);
+            // The closed session's close keeps the cancel (`Session.close`),
+            // and its "Cancelling…" line went with its transcript.
+            if (comptime @hasField(AppAgent, "cancel_notice")) agent.cancel_notice = null;
             agent.approval_prompt.clear(app.alloc);
             if (comptime @hasField(App, "approval_screen")) {
                 app.approval_screen.clear();
@@ -5920,13 +5924,29 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasDecl(@TypeOf(sink.*), "attachHistoricalMcpToolName")) return;
             var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            const name = try recordedMcpToolNameIn(agent, replaySessionOf(agent, sink), arena, alias) orelse blk: {
-                if (comptime !@hasField(App, "mcp")) return;
-                const identity = try app.mcp.toolIdentity(arena, alias) orelse return;
-                break :blk types.McpToolName{ .server = identity.server, .tool = identity.tool };
-            };
+            const name = try replayedMcpToolName(app, agent, sink, arena_state.allocator(), alias) orelse return;
             try sink.attachHistoricalMcpToolName(entry_id, name);
+        }
+
+        /// The MCP tool `alias` named when a saved call ran: from the
+        /// session's record, which says what the call ran, else from the live
+        /// catalog. Null when neither knows it. Lives in `arena`.
+        fn replayedMcpToolName(app: *App, agent: *AppAgent, sink: anytype, arena: std.mem.Allocator, alias: []const u8) !?types.McpToolName {
+            if (try recordedMcpToolNameIn(agent, replaySessionOf(agent, sink), arena, alias)) |name| return name;
+            if (comptime !@hasField(App, "mcp")) return null;
+            const identity = try app.mcp.toolIdentity(arena, alias) orelse return null;
+            return .{ .server = identity.server, .tool = identity.tool };
+        }
+
+        /// A saved call with the MCP tool it runs or opens named
+        /// (`replayedMcpToolName`), so its status line names it as it did
+        /// live, before the servers connect. Lives in `arena`.
+        fn namedHistoricalCall(app: *App, agent: *AppAgent, sink: anytype, arena: std.mem.Allocator, call: types.ToolCall) !types.ToolCall {
+            var named = call;
+            if (try toolbox.mcpToolTarget(arena, call.name, call.arguments_json)) |alias| {
+                named.mcp_tool = try replayedMcpToolName(app, agent, sink, arena, alias);
+            }
+            return named;
         }
 
         /// The session whose saved calls `sink` replays: one the picker is
@@ -6030,7 +6050,7 @@ pub fn Runtime(comptime App: type) type {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
             const arena = action_arena.allocator();
-            const call = try shownHistoricalCall(app, agent, arena, model_call);
+            const call = try namedHistoricalCall(app, agent, sink, arena, try shownHistoricalCall(app, agent, arena, model_call));
             const target = if (cancelled_wait) |wait|
                 wait.waited_for
             else
@@ -6247,7 +6267,7 @@ pub fn Runtime(comptime App: type) type {
             // it, as its rows did live.
             var shown_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer shown_arena.deinit();
-            const call = try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call);
+            const call = try namedHistoricalCall(app, agent, sink, shown_arena.allocator(), try shownHistoricalCall(app, agent, shown_arena.allocator(), model_call));
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
 
@@ -6741,8 +6761,12 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             for (records) |record| {
                 if (!std.mem.eql(u8, record.call_id, call_id)) continue;
-                const status = try tooling_presentation.bridgeCallRowSummary(app.alloc, record.tool, record.outcome);
-                defer app.alloc.free(status);
+                var arena_state = std.heap.ArenaAllocator.init(app.alloc);
+                defer arena_state.deinit();
+                const arena = arena_state.allocator();
+                const name = if (comptime @hasField(@TypeOf(sink.*), "agent")) if (sink.agent) |agent| try replayedMcpToolName(app, agent, sink, arena, record.tool) else null else null;
+                const words = try mcp_tool_words.words(arena, record.tool, name, "") orelse mcp_tool_words.unnamed;
+                const status = try tooling_presentation.bridgeCallRowSummary(arena, words, record.outcome);
                 const kind = record.outcome.toolOutcome();
                 const entry_id = try writeCompletedToolStatus(sink, kind, status);
                 try sink.attachHistoricalBridgeCall(entry_id, record.tool, kind);
@@ -8300,10 +8324,18 @@ const TestApp = struct {
         if (std.mem.eql(u8, call.name, "run_command")) {
             return arena.dupe(u8, "● Ran pwd");
         }
+        if (try testMcpCallLine(arena, call, .completed)) |line| return line;
         if (display_target) |target| {
             return arena.print("● Completed {s} {s}", .{ call.name, target });
         }
         return arena.print("● Completed {s}", .{call.name});
+    }
+
+    /// An MCP call's line as fx writes it, from the names resume gave it.
+    fn testMcpCallLine(arena: Allocator, call: types.ToolCall, state: tooling_presentation.McpCallState) !?[]const u8 {
+        const words = try tooling_presentation.mcpRunWords(arena, call) orelse return null;
+        const line = try tooling_presentation.mcpCallLine(arena, state, words);
+        return try tooling_presentation.formatToolActionValue(arena, line.label, line.value);
     }
 
     fn describeToolActionDeniedWithAdvertised(self: *TestApp, _: anytype, arena: Allocator, call: types.ToolCall, target: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
@@ -8316,6 +8348,7 @@ const TestApp = struct {
             try self.denied_action_targets.append(self.alloc, owned);
         }
         if (self.bare_denied_action) return label;
+        if (try testMcpCallLine(arena, call, .{ .ended = label })) |line| return line;
         return arena.print("● {s} {s}", .{ label, call.name });
     }
 
@@ -9763,8 +9796,8 @@ test "a resume shows each saved fx mcp call row right after its shell call's row
     try std.testing.expectEqual(@as(usize, 5), statuses.len);
     // The test app names every command row the same way.
     try std.testing.expectEqualStrings("● Ran pwd\n", statuses[0]);
-    for (statuses[1..4], [_][]const u8{ "Ran MCP", "Ran MCP", "Failed" }) |status, label| {
-        const want = try tooling_presentation.formatToolActionValue(alloc, label, "mcp_fixture_echo");
+    for (statuses[1..4], [_][]const u8{ "Used", "Used", "Couldn't use" }) |status, label| {
+        const want = try tooling_presentation.formatToolActionValue(alloc, label, "Fixture to echo");
         defer alloc.free(want);
         try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, status, "\n"));
     }
@@ -9838,7 +9871,9 @@ test "a resumed MCP call names the server and tool its session recorded, and a f
         else => {},
     };
     errdefer std.debug.print("lines:\n{s}\n", .{lines.items});
-    try std.testing.expect(std.mem.find(u8, lines.items, "Failed mcp_my_srv_echo: Invalid input: labels require at least one item") != null);
+    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m \x1b[38;5;245mMy_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
+    try std.testing.expect(std.mem.find(u8, lines.items, "Team notes to echo · safety caution") != null);
+    try std.testing.expect(std.mem.find(u8, lines.items, "mcp_") == null);
 
     var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, projection.runtime.notebook.tool_details.items, 120, .{}, .{});
     defer group.deinit(alloc);
@@ -16433,7 +16468,11 @@ test "eb03: failed pending input restore scan shows error notice and keeps recor
     {
         var f = try tmp.dir.openFile(io_mod.getIo(), log_rel, .{ .mode = .read_write });
         defer f.close(io_mod.getIo());
-        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", 0);
+        // The open input's own line: the restore reads only the lines of the
+        // inputs still open, so a damaged line elsewhere doesn't stop it.
+        const at = std.mem.find(u8, saved_log, "keep across failed scan").?;
+        const line_start = if (std.mem.findScalarLast(u8, saved_log[0..at], '\n')) |end| end + 1 else 0;
+        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", line_start);
     }
 
     try eb03DrainPendingInputRestore(&app, (&app).agent());
@@ -17616,6 +17655,30 @@ test "a painted save-failure notice is not written again after Ctrl+L and /new" 
     try std.testing.expectEqual(@as(usize, 0), countVisibleSaveFailureNotices(&app.shell));
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
     try std.testing.expectEqual(@as(usize, 0), countTranscriptSaveFailureNotices(&app.shell));
+}
+
+test "a /new after Esc leaves the closed session's Cancelling for it, and the new session never says Cancelled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try initSwitchSaveNoticeTestApp(&app);
+
+    // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
+    app.agent().cancel_notice = .{ .turn_id = 41, .shown_on = .line };
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    // The closed session's close keeps its cancel; the new session's
+    // transcript has no line to change (`tests/tla/recovery/Resume.tla`
+    // ShownCancelKept).
+    try std.testing.expect(app.agent().cancel_notice == null);
 }
 
 test "an unpainted save-failure notice shows again after Ctrl+L, once" {

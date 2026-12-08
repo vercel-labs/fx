@@ -788,6 +788,46 @@ test "the last shutdown report write is traced when it starts and ends, and save
     try std.testing.expect(std.mem.find(u8, report, "\"name\":\"complete\"") != null);
 }
 
+test "the last shutdown report write traces its start, its failure, and its end when the diagnostics folder cannot be made" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // A regular file where the profile folder goes: the verified open refuses it, whatever the sandbox lets a
+    // read-only file take.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.rootName(), .data = "not a folder" });
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shutdown");
+
+    var trace = ShutdownStageTrace.init();
+    trace.mark("complete");
+    // Best effort: a write that fails never fails exit (R7.1).
+    writeLastShutdownReport(alloc, &trace);
+
+    const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
+        .bytes => |bytes| bytes,
+        else => return error.TestExpectedBytes,
+    };
+    defer alloc.free(trace_text);
+    const write_begin = std.mem.find(u8, trace_text, "[shutdown] stage_begin name=shutdown_report_write ") orelse
+        return error.TestExpectedReportWriteBegin;
+    const failed = std.mem.find(u8, trace_text, "[shutdown] last shutdown report write failed err=DurablePathUnsafe") orelse
+        return error.TestExpectedReportWriteFailure;
+    const written = std.mem.find(u8, trace_text, "[shutdown] stage name=shutdown_report_written ") orelse
+        return error.TestExpectedReportWritten;
+    try std.testing.expect(write_begin < failed and failed < written);
+    try std.testing.expectEqual(@as(usize, 2), trace.recordedStages().len);
+}
+
 test "shutdown stage trace bounds recorded stages" {
     var trace = ShutdownStageTrace.init();
     for (0..ShutdownStageTrace.max_recorded_stages + 4) |_| trace.mark("stage");

@@ -33,7 +33,7 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from scripts.pgso import linux, macos
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, path_error, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
@@ -161,12 +161,26 @@ class Tools:
 
     @classmethod
     def discover(cls, zig: str, llvm_bin: str) -> Tools:
+        # os.access() says False for a tool in a folder without search
+        # permission too; a tool that is there and cannot be checked is an
+        # error that names it, not a missing one; and a tool must be a file,
+        # as Toolchain.discover asks, not a folder with a tool's name
+        # (`checked_is_file`).
         root = pathlib.Path(llvm_bin).expanduser().resolve()
         for name in LLVM_TOOLS:
-            if not os.access(root / name, os.X_OK):
-                raise PgsoError(f"missing LLVM tool: {root / name}")
+            tool = root / name
+            try:
+                usable = checked_is_file(tool) and os.access(tool, os.X_OK)
+            except OSError as error:
+                raise PgsoError(f"could not read LLVM tool: {path_error(tool, error)}") from error
+            if not usable:
+                raise PgsoError(f"missing LLVM tool: {tool}")
         libllvm = root.parent / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")
-        if not libllvm.is_file():
+        try:
+            found = checked_is_file(libllvm)
+        except OSError as error:
+            raise PgsoError(f"could not read LLVM C library: {path_error(libllvm, error)}") from error
+        if not found:
             raise PgsoError(f"missing LLVM C library: {libllvm}")
         return cls(zig=zig, llvm_bin=root, libllvm=libllvm)
 

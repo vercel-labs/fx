@@ -78,7 +78,8 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "cancel_keeps_relaunch", "cancel_unsaved", "fail_open",
          "guard_asks", "no_guard", "tool_death_uncounted",
          "rerun_death_uncounted", "guard_late", "no_cancel_mark",
-         "close_ignores_cancel", "shows_cancelled_at_esc", "tools_run_unsaved",
+         "close_ignores_cancel", "shows_cancelled_at_esc",
+         "shows_cancelled_when_done", "tools_run_unsaved",
          "tools_run_unsaved_later"}
 
 Procs == {1, 2}
@@ -124,9 +125,11 @@ NoTurn == [req |-> 0, st |-> "done", rec |-> NoRec, work |-> "none",
 \* and the turn not yet committed; "tools" runs the turn's tool calls between
 \* requests; "ask" shows a question at launch; "held" has the turn stopped at
 \* its save before a send while a restart waits (Hold); "cancelling" has
-\* the person's Esc in memory, and the request ends as cancelled next.
+\* the person's Esc in memory, and the request ends as cancelled next;
+\* "ending" has the turn's thread done with the cancelled request, whose end
+\* the loop has not saved yet.
 PCs == {"off", "idle", "ask", "save", "rerun", "flight", "late", "wait",
-        "need", "tools", "final", "held", "cancelling"}
+        "need", "tools", "final", "held", "cancelling", "ending"}
 Questions == {"none", "crash", "other"}
 
 ProcStates == [pc: PCs, req: 0..MaxReq, cont: BOOLEAN, md: 0..CrashLoopAfter,
@@ -380,11 +383,12 @@ EscAsk(p) ==
                     IF Bug = "shows_cancelled_at_esc" THEN "cancelled" ELSE "cancelling"]
     /\ UNCHANGED <<turn, lock, faults, fate, answered, deaths, stranded, up, split, closeAsked>>
 
-\* fx appends the cancel's mark to the open turn and syncs it. From here the
-\* transcript shows "Cancelled", and no launch continues the request.
-\* no_cancel_mark plants fx today, which has no mark.
+\* fx appends the cancel's mark to the open turn and syncs it, before or after
+\* the turn's thread is done with the request. From here the transcript shows
+\* "Cancelled", and no launch continues the request. no_cancel_mark plants fx
+\* today, which has no mark.
 CancelMark(p) ==
-    /\ ps[p].pc = "cancelling"
+    /\ ps[p].pc \in {"cancelling", "ending"}
     /\ ~MarkedNow(p)
     /\ Bug # "no_cancel_mark"
     /\ turn' = Marked(p)
@@ -392,10 +396,22 @@ CancelMark(p) ==
     /\ shown' = [shown EXCEPT ![ps[p].req] = "cancelled"]
     /\ UNCHANGED <<lock, ps, faults, answered, deaths, stranded, up, split, closeAsked>>
 
-\* The turn's thread ends the request as cancelled, after its mark.
-EscEnd(p) ==
+\* The turn's thread is done with the request it cancelled, with its mark or
+\* before it, and hands the turn's end to the loop, which has not saved it
+\* yet (WorkerRuntime.hasUnsavedFinish). A kill from here until CancelMark or
+\* EscEnd loses the cancel. shows_cancelled_when_done plants fx before the
+\* end was saved, which said "Cancelled" once the worker was done.
+EscDone(p) ==
     /\ ps[p].pc = "cancelling"
-    /\ MarkedNow(p) \/ Bug = "no_cancel_mark"
+    /\ ps' = [ps EXCEPT ![p].pc = "ending"]
+    /\ shown' = IF Bug = "shows_cancelled_when_done"
+                   THEN [shown EXCEPT ![ps[p].req] = "cancelled"]
+                   ELSE shown
+    /\ UNCHANGED <<turn, lock, faults, fate, answered, deaths, stranded, up, split, closeAsked>>
+
+\* The loop saves the turn's end as cancelled.
+EscEnd(p) ==
+    /\ ps[p].pc = "ending"
     /\ turn' = Cancelled(p)
     /\ fate' = [fate EXCEPT ![ps[p].req] = "cancel"]
     /\ ps' = [ps EXCEPT ![p] = Idle(ps[p].req)]
@@ -416,7 +432,7 @@ Quit(p) ==
     /\ CASE pc = "final" ->
               /\ turn' = [turn EXCEPT !.st = "done", !.rec = NoRec]
               /\ fate' = [fate EXCEPT ![Cur] = "ok"]
-         [] pc \in {"ask", "save", "rerun", "flight", "late", "wait", "need", "tools", "held", "cancelling"} ->
+         [] pc \in {"ask", "save", "rerun", "flight", "late", "wait", "need", "tools", "held", "cancelling", "ending"} ->
               /\ turn' = Cancelled(p)
               /\ fate' = [fate EXCEPT ![ps[p].req] = "cancel"]
          [] OTHER -> UNCHANGED <<turn, fate>>
@@ -597,7 +613,7 @@ Close(p) ==
         \* A close while the person's cancel is in memory saves the cancel's
         \* mark, not the turn as closed. close_ignores_cancel plants a close
         \* that saves it as closed anyway.
-        cancelling == ps[p].pc = "cancelling"
+        cancelling == ps[p].pc \in {"cancelling", "ending"}
         marks == cancelling /\ Proposed /\ Bug \notin {"no_cancel_mark", "close_ignores_cancel"}
     IN
     /\ ps[p].pc # "off" /\ CanFault
@@ -719,7 +735,7 @@ Init ==
 Next ==
     \E p \in Procs :
         \/ Launch(p) \/ Prompt(p) \/ UserContinue(p) \/ Enter(p) \/ Steer(p) \/ Esc(p)
-        \/ EscAsk(p) \/ CancelMark(p) \/ EscEnd(p)
+        \/ EscAsk(p) \/ CancelMark(p) \/ EscDone(p) \/ EscEnd(p)
         \/ Quit(p) \/ Rerun(p) \/ RerunDone(p) \/ Save(p) \/ LateSave(p)
         \/ Respond(p) \/ ToolsSaveFails(p) \/ Finish(p) \/ ToolsDone(p) \/ Fail(p) \/ Retry(p)
         \/ NeedFail(p) \/ EndFail(p) \/ Kill(p) \/ Close(p) \/ Upgrade(p)

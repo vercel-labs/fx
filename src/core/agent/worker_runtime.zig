@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
+const wait = @import("../wait/wait.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
 const testing_event = @import("../shared/testing_event.zig");
@@ -219,6 +220,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
+    .{ .field = "theme_setting_source", .reason = "where the theme preference is set, for fx theme show" },
     .{ .field = "theme_notice", .reason = "a terminal notice" },
 };
 
@@ -956,6 +958,11 @@ pub const WorkerRuntime = struct {
     /// and end between two looks at its state, as one that ends at once
     /// after an answer does. Guarded by `worker_mutex`.
     began_work: bool = false,
+    /// What the turn waits for, which the activity row names: its start
+    /// until the provider admits its first request, or a more exact wait
+    /// that takes over for a while, such as the model list. A cancel that
+    /// stops the turn clears it. Guarded by `worker_mutex`.
+    turn_wait: wait.TurnWait = .{},
     active_turn_id: u64 = 0,
     active_tool_calls: collections.StringArrayMap(void) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
@@ -1279,6 +1286,7 @@ pub const WorkerRuntime = struct {
     pub fn requestStop(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         self.worker_stop_requested = true;
+        self.turn_wait.cancel();
         if (self.queued_context_compaction) |task| {
             if (task.operation_id) |id| self.compaction_presentation.settle(id, .{ .outcome = .cancelled }, io_mod.milliTimestamp());
         }
@@ -1327,6 +1335,7 @@ pub const WorkerRuntime = struct {
         self.clearHandoffLocked();
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
@@ -1360,6 +1369,7 @@ pub const WorkerRuntime = struct {
         self.clearHandoffLocked();
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
@@ -1372,6 +1382,7 @@ pub const WorkerRuntime = struct {
         self.clearHandoffLocked();
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
         _ = self.resolvePendingPermissionLocked(
             permission_request.OwnedPermissionResponse.init(
@@ -1478,6 +1489,10 @@ pub const WorkerRuntime = struct {
         var tool_transition = try self.prepareActiveToolTransitionLocked(alloc, event);
         errdefer tool_transition.deinit(alloc);
         self.worker_events.appendAssumeCapacity(event);
+        // A turn's phase is published from the provider's admission of its
+        // request on (`ProviderAdmission` in runtime/orchestrator.zig), so the
+        // turn no longer waits to start.
+        if (event == .turn_phase_update) self.turn_wait.settle();
         if (self.commit_gate and event == .finish_prompt) self.noteFinishPushedLocked();
         // Logged under the lock the main loop drains with, so this line
         // always comes before the line that applies the event.
@@ -1572,6 +1587,7 @@ pub const WorkerRuntime = struct {
         self.steering_cancel_turn_id = null;
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.turn_wait.cancel();
         self.stopCompactionActivityLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
@@ -2058,6 +2074,7 @@ pub const WorkerRuntime = struct {
         if (self.active_context_compaction) {
             self.turn_cancel_requested.store(true, .seq_cst);
             self.worker_cancel_requested.store(true, .seq_cst);
+            self.turn_wait.cancel();
             self.stopCompactionActivityLocked();
             self.worker_cond.broadcast(io_mod.getIo());
             self.worker_mutex.unlock(io_mod.getIo());
@@ -2202,8 +2219,13 @@ pub const WorkerRuntime = struct {
         if (interrupt_after_admission) {
             const joins = sameTurnSteeringEligible(queued);
             self.steering_cancel_turn_id = if (joins) self.active_turn_id else null;
-            // An image or `$skill` ends the turn so it can run next.
-            if (!joins) self.handed_off_turn_id = self.active_turn_id;
+            // An image or `$skill` ends the turn so it can run next, and
+            // that turn says it starts. A steer that joins goes out with the
+            // turn's first request, so the turn still waits to start.
+            if (!joins) {
+                self.handed_off_turn_id = self.active_turn_id;
+                self.turn_wait.cancel();
+            }
             self.worker_cancel_requested.store(true, .seq_cst);
         }
     }
@@ -2637,6 +2659,16 @@ pub const WorkerRuntime = struct {
         }
         self.commit_gate_logged = false;
         self.worker_cond.broadcast(io_mod.getIo());
+    }
+
+    /// Whether a turn's finish the worker pushed is still waiting for the
+    /// main loop to commit or drop it, so that turn's end is not in its
+    /// session's log yet. Always false without the commit gate, which alone
+    /// counts finishes.
+    pub fn hasUnsavedFinish(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.commit_gate and self.unacknowledged_finishes > 0;
     }
 
     fn noteFinishPushedLocked(self: *WorkerRuntime) void {
@@ -3301,6 +3333,8 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
+        // Before the main loop can take the begin event, under the lock it takes it with.
+        self.turn_wait.begin(io_mod.milliTimestamp());
         self.active_turn_id = job.turn_id;
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
@@ -3350,6 +3384,7 @@ pub const WorkerRuntime = struct {
         }
         debug_trace.eventf("worker", "processing_finished", .{ .turn_id = finished_turn_id }, "worker={x} deferred={d}", .{ @intFromPtr(self), deferred });
         self.worker_processing = false;
+        self.turn_wait.end();
         self.active_turn_id = 0;
         self.steering_cancel_turn_id = null;
         self.clearActiveToolCallsLocked();
@@ -3516,6 +3551,28 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.turn_begins = count;
+    }
+
+    /// What the turn waits for now, or null.
+    pub fn turnWait(self: *WorkerRuntime) ?wait.Wait {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.turn_wait.current();
+    }
+
+    /// Lets `name` show over the turn's own wait until the caller gives the
+    /// hold back with `releaseTurnWait`. Null, and nothing shows, once a
+    /// cancel stopped the turn.
+    pub fn holdTurnWait(self: *WorkerRuntime, name: wait.Name) ?wait.TurnWait.Hold {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.turn_wait.hold(name, io_mod.milliTimestamp());
+    }
+
+    pub fn releaseTurnWait(self: *WorkerRuntime, given: ?wait.TurnWait.Hold) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.turn_wait.release(given);
     }
 
     /// Tells the watcher in `turn_begins`, if any, that a turn began: after
@@ -4440,11 +4497,22 @@ pub const WorkerRuntime = struct {
         self.pending_permission_any_time = any_time;
 
         if (observer) |value| {
-            value.observe_fn(
-                value.context,
-                self,
-                self.pending_permission_request_shared.?.view(),
-            ) catch |err| {
+            // The observer tells whoever answers the request, such as a
+            // subagent's note to its parent, and that takes the parent host's
+            // locks. The parent's close holds them while it cancels this
+            // turn, which takes this lock, so the observer runs with it free.
+            // The request already waits: an answer or a stop that lands
+            // meanwhile stays for the wait below. Only this call frees the
+            // request while it waits, so the view stays valid.
+            const request_view = self.pending_permission_request_shared.?.view();
+            self.worker_mutex.unlock(io_mod.getIo());
+            const observed = value.observe_fn(value.context, self, request_view);
+            self.worker_mutex.lockUncancelable(io_mod.getIo());
+            observed catch |err| {
+                if (self.pending_permission_response) |response| {
+                    self.discardPermissionResponse(response, "observer_failed");
+                }
+                self.pending_permission_response = null;
                 self.pending_permission_waiting = false;
                 self.pending_permission_any_time = false;
                 self.pending_permission_request_shared.?.deinit(alloc);
@@ -4477,9 +4545,8 @@ pub const WorkerRuntime = struct {
     }
 
     /// Whether a turn of this worker waits for the answer to a permission
-    /// request, and has not been stopped. It reads under the lock a request
-    /// holds while its observer registers it, so a request that is being
-    /// registered counts once it is.
+    /// request, and has not been stopped. A request waits from before its
+    /// observer registers it, so one that is being registered counts.
     pub fn permissionWaiting(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -6067,6 +6134,97 @@ test "context compaction commit is allocation-failure atomic" {
         )) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a prompt turn waits to start until the provider admits its first request, or until the turn ends" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "first", "model"));
+    const first = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, first);
+    const starting = runtime.turnWait().?;
+    try std.testing.expectEqual(wait.Name.starting_turn, starting.name);
+    try std.testing.expect(starting.started_ms > 0);
+
+    // A more exact wait takes over the row, and the turn's start comes back after it with its own seconds.
+    const loading = runtime.holdTurnWait(.loading_models);
+    try std.testing.expectEqual(wait.Name.loading_models, runtime.turnWait().?.name);
+    runtime.releaseTurnWait(loading);
+    try std.testing.expectEqual(@as(?wait.Wait, starting), runtime.turnWait());
+
+    // The provider's admission publishes the turn's phase just before the request can go out.
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = first.turn_id, .step_id = 1, .phase = .thinking } });
+    try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+    runtime.finishProcessing();
+
+    // A turn that ends before any request leaves no wait behind.
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "second", "model"));
+    const second = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, second);
+    try std.testing.expectEqual(wait.Name.starting_turn, runtime.turnWait().?.name);
+    runtime.finishProcessing();
+    try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+}
+
+test "a cancel that stops a turn before its first request clears its wait, and a steer that joins the turn keeps it" {
+    const alloc = std.testing.allocator;
+    const Cancel = enum { interactive, request, approval, stop, hand_off };
+    for (std.enums.values(Cancel)) |cancel| {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "first", "model"));
+        const first = (try runtime.tryTakeNextPrompt(alloc)).?;
+        defer freeQueuedPrompt(alloc, first);
+        try std.testing.expectEqual(wait.Name.starting_turn, runtime.turnWait().?.name);
+        // A steer that joins the turn goes out with its first request, so the turn still waits to start.
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer", "model"));
+        try std.testing.expect(!runtime.cancellationStopsTurn());
+        try std.testing.expectEqual(wait.Name.starting_turn, runtime.turnWait().?.name);
+        switch (cancel) {
+            // Esc.
+            .interactive => runtime.requestInteractiveCancel(),
+            // A session change, a closed subagent, or shutdown.
+            .request => runtime.requestCancel(),
+            .approval => runtime.cancelApprovalTurn(),
+            .stop => runtime.requestStop(),
+            // An image ends the turn so that it can run next.
+            .hand_off => try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look", "model")),
+        }
+        try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+        runtime.finishProcessing();
+    }
+}
+
+test "model-list holds that cross leave no wait behind, and none takes over a cancelled turn" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "first", "model"));
+    const first = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, first);
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = first.turn_id, .step_id = 1, .phase = .thinking } });
+    // Two subagent calls check their models on their own threads, and the first gives its hold back first.
+    const a = runtime.holdTurnWait(.loading_models);
+    const b = runtime.holdTurnWait(.loading_models);
+    try std.testing.expectEqual(wait.Name.loading_models, runtime.turnWait().?.name);
+    runtime.releaseTurnWait(a);
+    try std.testing.expectEqual(wait.Name.loading_models, runtime.turnWait().?.name);
+    runtime.releaseTurnWait(b);
+    try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+    // A cancel ends the hold taken before it, and a hold asked for after it shows nothing.
+    const before = runtime.holdTurnWait(.loading_models);
+    runtime.requestInteractiveCancel();
+    try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+    const after = runtime.holdTurnWait(.loading_models);
+    try std.testing.expectEqual(@as(?wait.TurnWait.Hold, null), after);
+    try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+    runtime.releaseTurnWait(before);
+    runtime.releaseTurnWait(after);
+    try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
+    runtime.finishProcessing();
 }
 
 test "queued prompts begin with the latest checkpoint and its suffix" {
@@ -9365,6 +9523,119 @@ test "permission capacity rejection removes the unpublished waiter" {
     try std.testing.expect(runtime.pending_permission_request_shared == null);
     try std.testing.expect(runtime.pending_permission_review == null);
     try std.testing.expect(runtime.pending_permission_response == null);
+}
+
+// A subagent's observer posts its approval note to the parent, which takes
+// the parent host's admission lock. The parent's close holds that lock while
+// it cancels the subagent's turn, which takes this worker's lock. So the
+// observer must run with the worker's lock free, or the two wait on each
+// other for ever and the screen freezes with them.
+test "a permission request's observer runs without the worker's lock, so a close's cancel does not wait on it" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    const Close = struct {
+        runtime: *WorkerRuntime,
+        // Stands for the parent host's admission lock.
+        host_lock: std.Io.Mutex = .init,
+        holding: std.Io.Event = .unset,
+        cancelled: std.Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            self.host_lock.lockUncancelable(io_mod.getIo());
+            defer self.host_lock.unlock(io_mod.getIo());
+            self.holding.set(io_mod.getIo());
+            self.runtime.requestTurnCancel();
+            self.cancelled.set(io_mod.getIo());
+        }
+    };
+    const Note = struct {
+        close: *Close,
+        thread: ?std.Thread = null,
+        cancel_waited: bool = false,
+
+        fn observe(
+            raw: *anyopaque,
+            _: *WorkerRuntime,
+            _: permission_request.PermissionRequest,
+        ) error{
+            OutOfMemory,
+            PermissionRegistrationFailed,
+            PermissionCapacityExceeded,
+        }!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.thread = std.Thread.spawn(.{}, Close.run, .{self.close}) catch return error.PermissionRegistrationFailed;
+            self.close.holding.waitUncancelable(io_mod.getIo());
+            // The note would take the host's lock here; the close holds it
+            // until its cancel returns.
+            self.close.cancelled.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+                self.cancel_waited = true;
+            };
+        }
+    };
+    var close = Close{ .runtime = &runtime };
+    var note = Note{ .close = &close };
+    var response = try runtime.requestPermissionBlockingObserved(
+        alloc,
+        .{ .id = 12, .label = "action a parent must approve" },
+        null,
+        .{ .context = &note, .observe_fn = Note.observe },
+    );
+    defer response.deinit();
+    if (note.thread) |thread| thread.join();
+    try std.testing.expect(!note.cancel_waited);
+    // The close's cancel declined the request.
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, response.decision);
+    try std.testing.expect(!runtime.pending_permission_waiting);
+    try std.testing.expect(runtime.pending_permission_request_shared == null);
+}
+
+// The observer runs with the worker's lock free, so an answer can land while
+// it posts the note. When the note then fails, the request is refused with the
+// observer's error, the answer is dropped and freed, and nothing waits.
+test "an answer that lands while the observer runs is dropped when the observer fails" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+
+    const AnswerThenFail = struct {
+        result: ?PermissionSubmissionResult = null,
+
+        fn observe(
+            raw: *anyopaque,
+            worker: *WorkerRuntime,
+            request: permission_request.PermissionRequest,
+        ) error{
+            OutOfMemory,
+            PermissionRegistrationFailed,
+            PermissionCapacityExceeded,
+        }!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const feedback = try std.testing.allocator.dupe(u8, "allowed while the note was posted");
+            self.result = worker.submitPermissionResponse(
+                request.id,
+                permission_request.OwnedPermissionResponse.init(std.testing.allocator, .once, feedback),
+            );
+            return error.PermissionRegistrationFailed;
+        }
+    };
+    var observer = AnswerThenFail{};
+    try std.testing.expectError(
+        error.PermissionRegistrationFailed,
+        runtime.requestPermissionBlockingObserved(
+            alloc,
+            .{ .id = 13, .label = "action whose note fails" },
+            null,
+            .{ .context = &observer, .observe_fn = AnswerThenFail.observe },
+        ),
+    );
+    try std.testing.expectEqual(@as(?PermissionSubmissionResult, .accepted), observer.result);
+    try std.testing.expect(runtime.pending_permission_response == null);
+    try std.testing.expect(!runtime.pending_permission_waiting);
+    try std.testing.expect(runtime.pending_permission_request_shared == null);
 }
 
 test "waitAndTakeNextPrompt emits bound skill prompt event when queued prompt has bindings" {

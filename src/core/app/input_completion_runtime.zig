@@ -1330,23 +1330,36 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// The rows of the `/model` column for `query`, the one it highlights,
         /// and the first row it shows. The footer draws it and the keys act
-        /// on it, so both always agree on the highlighted model.
+        /// on it, so both always agree on the highlighted model. The footer
+        /// fits `window_start` to the rows it draws, so it stays as stored.
         pub const ModelColumn = struct {
             rows: []const []const u8,
             index: usize,
             window_start: usize,
+            /// The highlight is on the model the arrows moved to.
+            follows_arrows: bool = false,
         };
 
         pub fn modelColumn(app: *App, query: []const u8, buf: *[32][]const u8) ModelColumn {
             const rows = buf[0..modelPickerCompletions(app, query, buf)];
+            const typed = std.mem.trim(u8, query, " \t");
             const highlighted = if (app.input_runtime.picker.modelHighlight()) |model| modelCompletionIndex(rows, model) else null;
+            const exact = if (typed.len > 0) modelRowNamed(rows, typed) else null;
             const current = if (comptime provider_runtime.supported(App)) modelCompletionIndex(rows, pickerTargetModel(app)) else null;
-            const index = picker_columns.highlightRow(highlighted, current, isBlank(query));
             return .{
                 .rows = rows,
-                .index = index,
-                .window_start = list_window.updateEdgeStart(app.input_runtime.picker.model_completion_window_start, rows.len, index, list_window.default_max_picker_rows),
+                .index = picker_columns.highlightRow(highlighted, exact, current, typed.len == 0),
+                .window_start = app.input_runtime.picker.model_completion_window_start,
+                .follows_arrows = highlighted != null,
             };
+        }
+
+        /// The row of the model `typed` names in full, in any case.
+        fn modelRowNamed(rows: []const []const u8, typed: []const u8) ?usize {
+            for (rows, 0..) |row, index| {
+                if (std.ascii.eqlIgnoreCase(row, typed)) return index;
+            }
+            return null;
         }
 
         fn isBlank(text: []const u8) bool {
@@ -1452,7 +1465,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const model = try app.alloc.dupe(u8, query.model);
                     defer app.alloc.free(model);
                     const raw = query.capabilities;
-                    const effort = exactEffortCompletionFrom(raw, query.query) orelse return false;
+                    const effort = exactEffortCompletionFrom(query.command, raw, query.query) orelse return false;
                     const capabilities = pickerCapabilitiesFrom(model, raw);
                     if (!capabilities.supports_fast_mode and !capabilities.supports_ultrafast_mode) return false;
 
@@ -1502,10 +1515,10 @@ pub fn CompletionRuntime(comptime App: type) type {
                     // Read before the composer changes: a level the person
                     // moved to or typed is their own.
                     const untouched = app.input_runtime.picker.effort_highlight == null and isBlank(query.query);
-                    if (capabilities.supports_fast_mode) {
+                    if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                         // The speed column starts on the speed in use.
                         try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.displayLabel() });
-                        if (untouched) app.input_runtime.picker.untouched_effort = effort;
+                        if (untouched) app.input_runtime.picker.untouched_effort = .of(effort, app.input_runtime.edit_state.input.items);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         const saved = if (untouched) pickedEffort(app, agent, raw, effort) else effort;
@@ -1549,11 +1562,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
+        /// The model Enter and Tab pick: the highlighted one when the arrows
+        /// moved there, else the one typed in full, else the highlighted one.
         fn selectedModelCompletion(app: *App, query: picker_state.ModelPickerQuery) ?[]const u8 {
             if (query.stage != .model) return null;
-            if (exactModelCompletion(app, query.query)) |model| return model;
             var buf: [32][]const u8 = undefined;
             const column = modelColumn(app, query.query, &buf);
+            if (column.follows_arrows) return column.rows[column.index];
+            if (exactModelCompletion(app, query.query)) |model| return model;
             if (column.rows.len == 0) return null;
             return column.rows[column.index];
         }
@@ -1683,10 +1699,10 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         /// Whether the level the speed column's text holds is the one an
-        /// untouched Enter in the effort column wrote.
+        /// untouched Enter in the effort column wrote, in text not edited since.
         fn untouchedEffortPick(app: *App, query: picker_state.ModelPickerQuery) bool {
             const untouched = app.input_runtime.picker.untouched_effort orelse return false;
-            return untouched.eql(query.effort);
+            return untouched.level.eql(query.effort) and untouched.holds(app.input_runtime.edit_state.input.items);
         }
 
         /// The effort an untouched pick of `picked` saves: the saved effort
@@ -1776,6 +1792,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             count: usize = 0,
             index: usize = 0,
             window_start: usize = 0,
+            /// The highlight is on the level the arrows moved to.
+            follows_arrows: bool = false,
 
             pub fn highlighted(self: *const EffortColumn) ?types.ReasoningEffort {
                 if (self.count == 0) return null;
@@ -1795,9 +1813,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             column.count = effortCompletionValuesFrom(query.command, capabilities, typed, &column.values);
             const rows = column.values[0..column.count];
             const highlighted = if (app.input_runtime.picker.effort_highlight) |level| effortRow(rows, level) else null;
+            const exact = if (exactEffortCompletionFrom(query.command, capabilities, typed)) |level| effortRow(rows, level) else null;
             const current = if (effortInUse(app, query.command, capabilities)) |level| effortRow(rows, level) else null;
-            column.index = picker_columns.highlightRow(highlighted, current, typed.len == 0);
-            column.window_start = list_window.updateEdgeStart(app.input_runtime.picker.model_picker_effort_window_start, column.count, column.index, list_window.default_max_picker_rows);
+            column.index = picker_columns.highlightRow(highlighted, exact, current, typed.len == 0);
+            column.window_start = app.input_runtime.picker.model_picker_effort_window_start;
+            column.follows_arrows = highlighted != null;
             return column;
         }
 
@@ -1858,13 +1878,27 @@ pub fn CompletionRuntime(comptime App: type) type {
             return count;
         }
 
-        /// The level the query names exactly, when `capabilities` offers it.
-        fn exactEffortCompletionFrom(capabilities: model_capabilities.Capabilities, raw_query: []const u8) ?types.ReasoningEffort {
-            if (capabilities.reasoning_efforts.len == 0) return null;
+        /// The level the query names exactly, when the column `command` opens
+        /// lists it for a model with `capabilities`.
+        fn exactEffortCompletionFrom(
+            command: picker_state.ModelPickerCommand,
+            capabilities: model_capabilities.Capabilities,
+            raw_query: []const u8,
+        ) ?types.ReasoningEffort {
             const query = std.mem.trim(u8, raw_query, " \t");
-            const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
-            if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
-            return effort;
+            return switch (command) {
+                // The same rule that tells whether the effort word is picked
+                // (`modelPickerQuery`), so a model without levels takes
+                // `default` and `auto`, the row its column lists.
+                .model => modelLevelNamed(capabilities, query),
+                // `/effort ` lists no row for a model without levels.
+                .effort => {
+                    if (capabilities.reasoning_efforts.len == 0) return null;
+                    const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
+                    if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
+                    return effort;
+                },
+            };
         }
 
         fn selectedEffortCompletion(app: *App, query: picker_state.ModelPickerQuery) ?types.ReasoningEffort {
@@ -1876,9 +1910,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// `selectedEffortCompletion` for the model whose levels `capabilities` describes, read once by the caller.
         pub fn selectedEffortCompletionFrom(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
             if (query.stage != .effort) return null;
-
-            if (exactEffortCompletionFrom(capabilities, query.query)) |effort| return effort;
-            return effortColumnFrom(app, query, capabilities).highlighted();
+            // The level the arrows moved to, else the one typed in full,
+            // else the highlighted one: the row the footer shows.
+            const column = effortColumnFrom(app, query, capabilities);
+            if (column.follows_arrows) return column.highlighted();
+            if (exactEffortCompletionFrom(query.command, capabilities, query.query)) |effort| return effort;
+            return column.highlighted();
         }
 
         pub const SpeedSelection = struct {
@@ -1909,6 +1946,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             count: usize = 0,
             index: usize = 0,
             window_start: usize = 0,
+            /// The highlight is on the speed the arrows moved to.
+            follows_arrows: bool = false,
 
             pub fn rows(self: *const SpeedColumn) []const []const u8 {
                 return self.labels[0..self.count];
@@ -1922,8 +1961,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             column.count = speedPickerLabelsFrom(capabilities, typed, &column.labels);
             const rows = column.labels[0..column.count];
             const highlighted = if (app.input_runtime.picker.speed_highlight) |label| speedRow(rows, label) else null;
-            column.index = picker_columns.highlightRow(highlighted, speedRow(rows, speedInUse(app)), typed.len == 0);
-            column.window_start = list_window.updateEdgeStart(app.input_runtime.picker.model_picker_fast_window_start, column.count, column.index, list_window.default_max_picker_rows);
+            const exact = if (speedSelection(typed)) |speed| speedRow(rows, speed.label) else null;
+            column.index = picker_columns.highlightRow(highlighted, exact, speedRow(rows, speedInUse(app)), typed.len == 0);
+            column.window_start = app.input_runtime.picker.model_picker_fast_window_start;
+            column.follows_arrows = highlighted != null;
             return column;
         }
 
@@ -1959,17 +2000,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             return null;
         }
 
-        /// The speed Enter picks in the `/model` speed column: the one typed in
-        /// full, else the highlighted one. `capabilities` is the picked
+        /// The speed Enter picks in the `/model` speed column: the row the
+        /// footer highlights (`speedColumn`). `capabilities` is the picked
         /// model's, read once by the caller.
         pub fn selectedSpeedCompletion(app: *App, query: picker_state.ModelPickerQuery, capabilities: model_capabilities.Capabilities) ?SpeedSelection {
             if (query.stage != .fast) return null;
             const column = speedColumn(app, query, capabilities);
             if (column.count == 0) return null;
-            if (speedSelection(std.mem.trim(u8, query.query, " \t"))) |typed| {
-                if (speedRow(column.rows(), typed.label) == null) return null;
-                return typed;
-            }
             return speedSelection(column.labels[column.index]);
         }
     };
