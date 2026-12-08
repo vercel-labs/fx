@@ -203,9 +203,11 @@ Queue ==
 (* for its own connection (`AuthRuntime.configuredCredentialFor`). The     *)
 (* planted bug holds a configured check on screen whatever the credential, *)
 (* the code before this fix. With the record, the clears on leaving the    *)
-(* screen and before a hook check are a second defense: the planted bugs   *)
-(* that leave one out keep that old rule too, so each shows that its clear *)
-(* alone closes the hole.                                                  *)
+(* screen and before a hook check are a second defense. The planted bugs   *)
+(* that leave one out keep the old rule, and ScreenCredentialChange is off *)
+(* for them, since the old rule fails on it whatever the clears do         *)
+(* ("configured_holds_on_screen" shows that). So each of the two fails     *)
+(* only through its missing clear, which shows that the clear matters.     *)
 HoldsIn(onScreen) ==
   IF configured
     THEN onScreen /\ (credServes \/ Mutant \in {"configured_holds_on_screen",
@@ -519,6 +521,7 @@ OtherAgentCheck ==
 (* launch. The credential may or may not serve this prompt.               *)
 ScreenCredentialChange ==
   /\ shown
+  /\ Mutant \notin {"clear_after_hook_return", "clear_only_on_tick"}
   /\ credServes' = ~credServes
   /\ UNCHANGED <<promptVars, shown, admitted, foreign, hookPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
