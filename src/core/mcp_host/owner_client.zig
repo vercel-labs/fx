@@ -25,6 +25,7 @@ const signal_storm = @import("../shared/testing_signal_storm.zig");
 const owner = @import("owner.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
+const share_key = @import("share_key.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,6 +38,9 @@ pub const initial_retry_ms: u64 = 5;
 pub const max_retry_ms: u64 = 100;
 /// An owner is started at most this often while a session waits for one.
 pub const spawn_retry_ms = 1000;
+/// The longest a wait for an owner's ready byte goes without looking for a
+/// cancel of the connect task.
+const cancel_check_ms: i64 = 100;
 
 pub const Error = Allocator.Error || std.Io.net.UnixAddress.InitError || error{
     /// No owner answered within the server's startup timeout, the socket path
@@ -72,6 +76,14 @@ pub const Client = struct {
     reader: ?std.Io.Future(std.Io.Cancelable!void) = null,
     closed: bool = false,
     last_spawn_ms: i64 = 0,
+    /// The task that finds or starts an owner and connects, while one runs
+    /// (`startConnect`). Only the runtime's thread starts, takes, or cancels
+    /// it; it sets `connect_done` and wakes that thread as it ends.
+    connecting: ?std.Io.Future(ConnectOutcome) = null,
+    connect_done: std.atomic.Value(bool) = .init(false),
+    /// The outcome of a connect that ran on the caller's thread, because no
+    /// task could start, until the runtime takes it.
+    inline_outcome: ?ConnectOutcome = null,
     /// The connection's entry in the process door's list, from the reader's
     /// start until `close`. A close's pass shuts the connection down, as
     /// fx's end would, so the owner drops this process's calls and stops
@@ -114,36 +126,92 @@ pub const Client = struct {
         return std.Io.Clock.awake.now(c.io).toMilliseconds();
     }
 
-    fn sleepBackoff(pause_ms: u64) void {
+    fn sleepBackoff(c: *Client, pause_ms: u64) std.Io.Cancelable!void {
         if (comptime builtin.is_test) {
             if (owner_test_controls.sleep_ms_hook) |hook| {
                 hook(pause_ms);
                 return;
             }
         }
-        io_mod.sleep(pause_ms * std.time.ns_per_ms);
+        try c.io.sleep(.fromMilliseconds(@intCast(pause_ms)), .awake);
     }
 
     /// Connected, or `SharingUnavailable`: connects, else starts an owner and
     /// waits on its ready pipe (or backs off from 5 ms to 100 ms when no fresh
     /// spawn ran) until the startup timeout.
     pub fn ensureReady(c: *Client, startup_timeout_ms: u32) Error!void {
-        // An owner started before this point may have exited: its process is
-        // reaped here, so a session that outlives many owners leaves no
-        // zombies behind it.
-        process_group.reapOutliving();
-        if (c.stream != null) {
-            if (!c.isClosed()) return;
-            // The owner went away: this connection closes, and one attempt
-            // below finds or starts the next owner.
-            c.close();
+        if (c.connecting != null or c.inline_outcome != null) {
+            return switch (c.awaitConnect().?) {
+                .connected => {},
+                .unavailable => error.SharingUnavailable,
+            };
         }
+        if (c.isConnected()) return;
+        return c.findOrStart(startup_timeout_ms);
+    }
+
+    /// Whether a connection is open, after it closes one that ended. An
+    /// owner started before this point may have exited: its process is
+    /// reaped here, so a session that outlives many owners leaves no zombies
+    /// behind it.
+    fn isConnected(c: *Client) bool {
+        process_group.reapOutliving();
+        if (c.stream == null) return false;
+        if (!c.isClosed()) return true;
+        // The owner went away: this connection closes, and the next attempt
+        // finds or starts the next owner.
+        c.close();
+        return false;
+    }
+
+    /// Starts the task that finds or starts an owner and connects, unless one
+    /// runs or a connection is open. It never waits: the task wakes the
+    /// runtime's thread as it ends, which takes its outcome with
+    /// `takeConnect`. A process that can start no task connects here, on the
+    /// caller's thread, as before.
+    pub fn startConnect(c: *Client, startup_timeout_ms: u32) void {
+        if (c.connecting != null or c.inline_outcome != null) return;
+        if (c.isConnected()) return;
+        c.connect_done.store(false, .release);
+        c.connecting = c.io.concurrent(connectTask, .{ c, startup_timeout_ms }) catch |err| {
+            debug_trace.logf("mcp-owner", "owner connect task not started err={s}", .{@errorName(err)});
+            c.inline_outcome = if (c.findOrStart(startup_timeout_ms)) .connected else |_| .unavailable;
+            return;
+        };
+    }
+
+    /// The outcome of the connect task once it ended, or null while it runs
+    /// or none was started. Taking it ends the task.
+    pub fn takeConnect(c: *Client) ?ConnectOutcome {
+        if (c.inline_outcome == null and !c.connect_done.load(.acquire)) return null;
+        return c.awaitConnect();
+    }
+
+    /// Waits for the connect task, which keeps the startup deadline it was
+    /// started with, and takes its outcome; null when none was started.
+    pub fn awaitConnect(c: *Client) ?ConnectOutcome {
+        if (c.inline_outcome) |outcome| {
+            c.inline_outcome = null;
+            return outcome;
+        }
+        var task = c.connecting orelse return null;
+        c.connecting = null;
+        return task.await(c.io);
+    }
+
+    pub fn isConnecting(c: *const Client) bool {
+        return c.connecting != null or c.inline_outcome != null;
+    }
+
+    /// Finds or starts an owner and connects, until the startup deadline.
+    fn findOrStart(c: *Client, startup_timeout_ms: u32) Error!void {
         const deadline = c.now() + startup_timeout_ms;
         var backoff_ms: u64 = initial_retry_ms;
         while (true) {
             // A refused or missing socket is expected here: the loop below
             // starts an owner when it may, and tries again until the deadline.
-            c.connect(deadline) catch {};
+            // A cancel of the connect task ends the loop: the session is closing.
+            c.connect(deadline) catch |err| if (err == error.Canceled) return error.SharingUnavailable;
             if (comptime builtin.is_test) {
                 if (owner_test_controls.on_connect_attempt) |hook| hook(c.stream != null);
             }
@@ -175,8 +243,9 @@ pub const Client = struct {
             }
             const pause_ms: u64 = @min(backoff_ms, @as(u64, @intCast(left)));
             // Another owner may be starting or exiting under the lock without a
-            // ready pipe to this session, so back off briefly before probing again.
-            sleepBackoff(pause_ms);
+            // ready pipe to this session, so back off briefly before probing
+            // again. A cancel ends the wait: the session is closing.
+            c.sleepBackoff(pause_ms) catch return error.SharingUnavailable;
             backoff_ms = nextRetryMs(backoff_ms);
         }
     }
@@ -202,13 +271,23 @@ pub const Client = struct {
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             }};
-            const outcome = poll_once.pollOnce(&fds, left) catch |err| {
+            // In slices, so a cancel of the connect task is seen between them.
+            const slice = @min(left, cancel_check_ms);
+            const outcome = poll_once.pollOnce(&fds, slice) catch |err| {
                 debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={s}", .{@errorName(err)});
                 return .eof;
             };
             switch (outcome) {
-                .interrupted => continue,
+                .interrupted => {
+                    // A cancel of the connect task ends the wait: the session is closing.
+                    c.io.checkCancel() catch return .timeout;
+                    continue;
+                },
                 .timed_out => {
+                    if (slice < left) {
+                        c.io.checkCancel() catch return .timeout;
+                        continue;
+                    }
                     debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
                     return .timeout;
                 },
@@ -296,9 +375,10 @@ pub const Client = struct {
         // after the save is shut down at once
         // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
         process_group.beginConnection() catch return error.SharingUnavailable;
-        const stream = address.connect(c.io) catch {
+        const stream = address.connect(c.io) catch |err| {
             process_group.abandonConnection();
-            return error.SharingUnavailable;
+            // A cancel is the connect task's, and must end its loop.
+            return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
         };
         const slot = process_group.listConnection(stream.socket.handle) orelse {
             stream.close(c.io);
@@ -316,12 +396,12 @@ pub const Client = struct {
         // The welcome names the owner, and its version must match ours.
         var header: [wire.header_bytes]u8 = undefined;
         try c.waitReadable(stream, deadline);
-        readExact(c.io, stream, &header) catch return error.SharingUnavailable;
+        readExact(c.io, stream, &header) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
         const length = wire.readLength(&header) catch return error.SharingUnavailable;
         var buffer: [1024]u8 = undefined;
         if (length > buffer.len) return error.SharingUnavailable;
         try c.waitReadable(stream, deadline);
-        readExact(c.io, stream, buffer[0..length]) catch return error.SharingUnavailable;
+        readExact(c.io, stream, buffer[0..length]) catch |err| return if (err == error.Canceled) error.Canceled else error.SharingUnavailable;
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
         const message = wire.decode(arena.allocator(), buffer[0..length]) catch return error.SharingUnavailable;
@@ -332,8 +412,12 @@ pub const Client = struct {
             },
             .client => return error.SharingUnavailable,
         }
+        // Under the lock: the runtime's thread reads `closed` while the
+        // connect task runs.
+        c.mutex.lockUncancelable(c.io);
         c.stream = stream;
         c.closed = false;
+        c.mutex.unlock(c.io);
         c.reader = c.io.concurrent(readerTask, .{ c, stream }) catch |err| {
             // A connection with no reader could only wait for frames that
             // never come: say so, and let the session run every server itself.
@@ -366,7 +450,7 @@ pub const Client = struct {
         // A connection the reader saw end carries nothing more: saying so here
         // lets the session take the close in now, not after a write that never
         // lands.
-        if (c.isClosed()) return error.Closed;
+        if (c.isClosed() or c.isConnecting()) return error.Closed;
         const stream = c.stream orelse return error.Closed;
         return c.sendOn(stream, message);
     }
@@ -417,6 +501,13 @@ pub const Client = struct {
 
     /// Closes the connection; the next need or call connects again.
     pub fn close(c: *Client) void {
+        // A connect that runs is cancelled and waited for first, so nothing
+        // writes the connection while it closes.
+        if (c.connecting) |*task| {
+            _ = task.cancel(c.io);
+            c.connecting = null;
+        }
+        c.inline_outcome = null;
         c.mutex.lockUncancelable(c.io);
         const stream = c.stream;
         c.stream = null;
@@ -436,6 +527,19 @@ pub const Client = struct {
         if (stream) |open| open.close(c.io);
     }
 };
+
+pub const ConnectOutcome = enum { connected, unavailable };
+
+/// The connect task: finds or starts an owner and connects, then wakes the
+/// runtime's thread to take the outcome.
+fn connectTask(c: *Client, startup_timeout_ms: u32) ConnectOutcome {
+    defer {
+        c.connect_done.store(true, .release);
+        c.wake.wake(c.wake.context);
+    }
+    c.findOrStart(startup_timeout_ms) catch return .unavailable;
+    return .connected;
+}
 
 /// The connection's reader, as a task, with its own copy of the stream: a read
 /// blocked on the socket ends with `error.Canceled` when the client closes,
@@ -477,6 +581,97 @@ fn readerTask(c: *Client, stream: std.Io.net.Stream) std.Io.Cancelable!void {
         c.queued_bytes += payload.len;
         c.mutex.unlock(c.io);
         c.wake.wake(c.wake.context);
+    }
+}
+
+pub const Peeked = @FieldType(wire.OwnerMessage, "peeked");
+
+/// The most bytes a frame that answers a peek takes: a welcome, a refusal, or
+/// one key's answer.
+const max_peek_frame_bytes = 4096;
+
+/// What the owner of this build runs for `keys`, asked on a connection of its
+/// own (`fx mcp list`): it starts no owner, registers nothing, starts no
+/// task, and gives up at `timeout_ms`. One answer per key, in any order; past
+/// `wire.max_peek_keys` the keys are not asked. The answers live in `arena`.
+pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const share_key.Key, timeout_ms: u32) Error![]Peeked {
+    const asked = keys[0..@min(keys.len, wire.max_peek_keys)];
+    if (asked.len == 0) return &.{};
+    const socket_path = try std.Io.Dir.path.join(arena, &.{ fx_home, owner.run_dir_name, &owner.names().socket });
+    if (socket_path.len > max_socket_path) return error.SharingUnavailable;
+    const address = std.Io.net.UnixAddress.init(socket_path) catch return error.SharingUnavailable;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+    // Through the door, as every connection to the owner: none opens once
+    // fx's end began, and a close's pass shuts this one down too.
+    process_group.beginConnection() catch return error.SharingUnavailable;
+    const stream = address.connect(io) catch {
+        process_group.abandonConnection();
+        return error.SharingUnavailable;
+    };
+    const slot = process_group.listConnection(stream.socket.handle) orelse {
+        stream.close(io);
+        return error.SharingUnavailable;
+    };
+    defer {
+        process_group.releaseConnection(slot);
+        stream.close(io);
+    }
+    try sendMessage(io, arena, stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+    switch (try readOwnerFrame(io, arena, stream, deadline)) {
+        .welcome => {},
+        else => return error.SharingUnavailable,
+    }
+    try sendMessage(io, arena, stream, .{ .peek = .{ .id = 1, .keys = asked } });
+    const answers = try arena.alloc(Peeked, asked.len);
+    for (answers) |*answer| {
+        answer.* = switch (try readOwnerFrame(io, arena, stream, deadline)) {
+            .peeked => |peeked| peeked,
+            else => return error.SharingUnavailable,
+        };
+    }
+    // Best effort: the owner hears the close either way.
+    sendMessage(io, arena, stream, .bye) catch {};
+    return answers;
+}
+
+fn sendMessage(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, message: wire.ClientMessage) Error!void {
+    const frame = wire.encode(arena, message) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return error.SharingUnavailable,
+    };
+    var buffer: [1024]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    writer.interface.writeAll(frame) catch return error.SharingUnavailable;
+    writer.interface.flush() catch return error.SharingUnavailable;
+}
+
+/// One small owner frame, each read bounded by `deadline`.
+fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadline: i64) Error!wire.OwnerMessage {
+    var header: [wire.header_bytes]u8 = undefined;
+    try waitReadableUntil(io, stream, deadline);
+    readExact(io, stream, &header) catch return error.SharingUnavailable;
+    const length = wire.readLength(&header) catch return error.SharingUnavailable;
+    if (length > max_peek_frame_bytes) return error.SharingUnavailable;
+    const payload = try arena.alloc(u8, length);
+    try waitReadableUntil(io, stream, deadline);
+    readExact(io, stream, payload) catch return error.SharingUnavailable;
+    const message = wire.decode(arena, payload) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SharingUnavailable,
+    };
+    return switch (message) {
+        .owner => |said| said,
+        .client => error.SharingUnavailable,
+    };
+}
+
+fn waitReadableUntil(io: std.Io, stream: std.Io.net.Stream, deadline: i64) Error!void {
+    while (true) {
+        const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        if (left <= 0) return error.SharingUnavailable;
+        var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const outcome = poll_once.pollOnce(&fds, left) catch return error.SharingUnavailable;
+        if (outcome == .ready) return;
     }
 }
 
@@ -907,6 +1102,75 @@ test "an fx home whose socket path is too long cannot share" {
     var woken: u8 = 0;
     const wake: Wake = .{ .context = &woken, .wake = wakeNothing };
     try testing.expectError(error.SharingUnavailable, Client.init(testing.io, alloc, long, false, wake));
+}
+
+fn countWake(context: *anyopaque) void {
+    const woken: *std.atomic.Value(u32) = @ptrCast(@alignCast(context));
+    _ = woken.fetchAdd(1, .acq_rel);
+}
+
+test "a connect task that finds no owner ends unavailable and wakes the runtime" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "task");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    client.startConnect(60);
+    try testing.expect(client.isConnecting());
+    // A second start while one runs starts nothing.
+    client.startConnect(60);
+    try testing.expectEqual(@as(?ConnectOutcome, .unavailable), client.awaitConnect());
+    try testing.expect(!client.isConnecting());
+    try testing.expectEqual(@as(u32, 1), woken.load(.acquire));
+    try testing.expectEqual(@as(?ConnectOutcome, null), client.takeConnect());
+}
+
+test "closing a client whose connect task waits for an owner returns at once" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "cancel");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken = std.atomic.Value(u32).init(0);
+    var client = try Client.init(testing.io, alloc, home, false, .{ .context = &woken, .wake = countWake });
+    defer client.deinit();
+    client.startConnect(30_000);
+    const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
+    client.close();
+    try testing.expect(std.Io.Clock.awake.now(testing.io).toMilliseconds() - started < 1_000);
+    try testing.expect(!client.isConnecting());
+}
+
+test "a peek with no owner is sharing unavailable, and an owner that holds no slot for a key answers not held" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "peek");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const key: share_key.Key = "00112233445566778899aabbccddeeff".*;
+    try testing.expectError(error.SharingUnavailable, peek(testing.io, arena.allocator(), home, &.{key}, 500));
+
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveOnThread, .{ testing.io, alloc, home, &stop });
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+    const path = try owner.socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    try waitForSocket(path);
+    const answers = try peek(testing.io, arena.allocator(), home, &.{key}, 5_000);
+    try testing.expectEqual(@as(usize, 1), answers.len);
+    try testing.expectEqual(key, answers[0].key);
+    try testing.expect(!answers[0].held);
 }
 
 test "an fx home of 73 bytes can share and one of 74 cannot" {

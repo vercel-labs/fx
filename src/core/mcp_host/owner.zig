@@ -337,6 +337,7 @@ const Owner = struct {
                 .gone => |id| id,
                 .bye => |id| id,
                 .need => |n| n.client,
+                .peek => |p| p.client,
                 .call => |c| c.client,
                 .cancel => |c| c.client,
                 .respond => |r| r.client,
@@ -1125,6 +1126,7 @@ fn frameAbout(a: Allocator, message: wire.OwnerMessage) Allocator.Error![]const 
         .stopped_idle => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
         .refused => |m| if (m.key) |key| fmt_rt.allocPrint(a, "key={s} reason={s}", .{ key[0..], @tagName(m.reason) }) else a.print("call={?d} reason={s}", .{ m.call, @tagName(m.reason) }),
         .status => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
+        .peeked => |m| fmt_rt.allocPrint(a, "key={s} peek={d}", .{ m.key[0..], m.id }),
         .called => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
         .progress => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
         .input => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
@@ -1222,6 +1224,10 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             const index = liveSlotOf(owner, engine_value, need.key) orelse continue;
             if (engine_value.status(index).tools_pending) owner.push(.{ .core = .{ .engine_status = .{ .key = need.key } } });
         },
+        .peek => |peek| {
+            const conn = owner.connectionOf(peek.to) orelse continue;
+            sendFrame(owner, conn, peekedMessage(owner, engine_value, peek.id, peek.key, peek.held), a);
+        },
         .call => |call| {
             const handle = engine_value.call(&call.key, call.tool, call.arguments) catch |err| {
                 debug_trace.logf("mcp-owner", "owner call not issued err={s}", .{@errorName(err)});
@@ -1281,6 +1287,24 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         },
         .log => |log| debug_trace.logf("mcp-owner", "owner dropped user state what={s} client={?d}", .{ @tagName(log.what), if (log.client) |c| @backingInt(c) else null }),
     };
+}
+
+/// What the owner runs for one peeked key, read from the engine's status. A
+/// key the owner holds no slot for, or whose slot the engine does not have,
+/// answers not held.
+fn peekedMessage(owner: *Owner, engine_value: *engine.Engine, id: u32, key: core.Key, held: bool) wire.OwnerMessage {
+    const not_held: wire.OwnerMessage = .{ .peeked = .{ .id = id, .key = key, .held = false } };
+    if (!held) return not_held;
+    const index = liveSlotOf(owner, engine_value, key) orelse return not_held;
+    const status = engine_value.status(index);
+    return .{ .peeked = .{
+        .id = id,
+        .key = key,
+        .held = true,
+        .phase = status.phase,
+        .tools = std.math.cast(u32, status.tools) orelse std.math.maxInt(u32),
+        .tools_known = status.tools_known,
+    } };
 }
 
 fn broadcastMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key: core.Key, what: core.Broadcast) ?wire.OwnerMessage {
@@ -1540,6 +1564,7 @@ fn readerLoop(conn: *Connection) !void {
                     owner.push(.{ .core = .{ .bye = conn.id } });
                     return error.Left;
                 },
+                .peek => |peek| for (peek.keys) |key| owner.push(.{ .core = .{ .peek = .{ .client = conn.id, .id = peek.id, .key = key } } }),
             },
             // The owner's messages are not for it.
             .owner => return error.WrongDirection,

@@ -339,6 +339,10 @@ pub const CapabilityResolver = struct {
         if (!provider.reports_connection) return;
         if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
         self.leaveLoadForOtherAccess(provider, input.access);
+        // A load left before has ended by now or will; free those that have,
+        // or a server whose setup replies take loads only through
+        // `startLoad` and `adoptEndedLoad` keeps every one until `deinit`.
+        self.freeEndedAbandonedLoads(alloc);
         if (self.pending_load != null) return;
         self.pending_load = CatalogLoad.start(alloc, provider, input, self.load_ended_fd) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
@@ -367,6 +371,7 @@ pub const CapabilityResolver = struct {
         provider: model_catalog.Provider,
         access: credentials.CatalogAccess,
     ) bool {
+        self.freeEndedAbandonedLoads(alloc);
         const load = self.pending_load orelse return false;
         if (!load.finished.load(.acquire) or !load.serves(provider, access)) return false;
         self.pending_load = null;
@@ -1466,6 +1471,34 @@ test "a catalog load writes to its owner's wake file when it ends, and is taken 
     var copy = try resolver.snapshot(alloc);
     defer copy.deinit(alloc);
     try std.testing.expect(copy.load_ended_fd == null);
+}
+
+test "early catalog loads left for other access are freed once they end, not kept until deinit" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const inputs = [_]model_catalog.FetchInput{
+        .{ .endpoint = "/v1/models" },
+        .{ .endpoint = "/v1/models", .access = .host_managed },
+    };
+
+    // Each early load for the other access leaves the one before it, which
+    // ends at its cancel.
+    for (0..6) |round| {
+        resolver.startLoad(alloc, gated.provider(), inputs[round % 2]);
+        if (resolver.abandoned_loads) |left| try std.testing.expect(loadEndedForTest(left));
+    }
+    // Taking a load frees the ended ones too.
+    _ = resolver.adoptEndedLoad(alloc, gated.provider(), inputs[1].access);
+    var ended: usize = 0;
+    var link = resolver.abandoned_loads;
+    while (link) |load| : (link = load.next) {
+        if (load.finished.load(.acquire)) ended += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), ended);
+    gated.released.store(true, .seq_cst);
 }
 
 test "an early catalog load for other access is left by the next early load, which starts its own" {

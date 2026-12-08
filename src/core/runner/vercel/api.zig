@@ -402,7 +402,8 @@ fn settle(
 // --- Reply parsing -----------------------------------------------------------
 
 const ParseError = reply.ParseError;
-const parseRoot = reply.parseRoot;
+const Parse = reply.Parse;
+const parseWiped = reply.parseWiped;
 const objectOf = reply.objectOf;
 const requiredText = reply.requiredText;
 
@@ -433,23 +434,6 @@ const ProjectEntry = struct {
     name: ?std.json.Value = null,
 };
 const ProjectsPageReply = struct { projects: ?[]const ProjectEntry = null };
-
-/// A setup reply parser: it decodes `bytes` on `scratch` and copies every value it returns
-/// onto `arena`, which owns the result.
-fn Parse(comptime T: type) type {
-    return fn (arena: Allocator, scratch: Allocator, bytes: []const u8) ParseError!T;
-}
-
-/// Runs `parse` with a scratch arena that is wiped before it gives its blocks back. A decoded
-/// reply can hold the sent token that its bytes only quote escaped, such as in `pagination` or
-/// in a field that fails its check, and the caller's arena gives its blocks back as they are
-/// (R4.8). The result is on `arena` and holds nothing of the scratch arena.
-fn parseWiped(comptime T: type, arena: Allocator, bytes: []const u8, comptime parse: Parse(T)) ParseError!T {
-    var wiping: secret.Wiping = .init(arena);
-    var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
-    defer scratch.deinit();
-    return parse(arena, scratch.allocator(), bytes);
-}
 
 /// Parses a setup reply into its typed fields on `scratch`, skipping every other field.
 fn parseSetup(comptime T: type, scratch: Allocator, bytes: []const u8) ParseError!T {

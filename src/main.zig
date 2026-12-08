@@ -1038,11 +1038,17 @@ const App = struct {
         try NotificationAppRuntime.configure(self);
     }
 
+    pub fn installCooperativePulse(_: *App, agent: *agents.Agent) void {
+        app_callbacks.Bindings(App).installCooperativePulse(agent);
+    }
+
     pub fn rebindAfterInit(self: *App, agent: *agents.Agent) void {
         SessionAppRuntime.rebindAfterMove(self, agent);
         // The phase lives in the app, so main's worker can point at it only
         // at the app's final address.
         AgentsAppRuntime.shareRestartPhase(self, agent);
+        // The pulse points at main's agent, so it waits for the final address too.
+        self.installCooperativePulse(agent);
         self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
         // The bootstrap set the one tty writer on `init`'s local app. Left
         // there, every terminal query, mode, and title would change the
