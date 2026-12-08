@@ -1,8 +1,8 @@
 [
   {
     "description": "The owner serves without taking the lock, so two copies of the server run (OneOwner)",
-    "old": "    /\\ owners >= 1 /\\ lock = None\n",
-    "new": "    /\\ owners >= 1\n",
+    "old": "    /\\ owners[b] >= 1 /\\ lock[b] = None\n",
+    "new": "    /\\ owners[b] >= 1\n",
     "invariant": "OneOwner"
   },
   {
@@ -13,8 +13,8 @@
   },
   {
     "description": "The idle timer counts only the session whose quiet armed it, so another session's call is cut",
-    "old": "    /\\ IF phase = \"ready\" /\\ Quiet\n",
-    "new": "    /\\ IF phase = \"ready\" /\\ QuietFor(armed)\n",
+    "old": "    /\\ IF phase[b] = \"ready\" /\\ QuietOn(b)\n",
+    "new": "    /\\ IF phase[b] = \"ready\" /\\ QuietFor(armed[b])\n",
     "invariant": "IdleEndsNothing"
   },
   {
@@ -28,5 +28,12 @@
     "old": "WaitEof(x) ==\n    /\\ alive[x] /\\ wait[x] = \"eof\"\n",
     "new": "WaitEof(x) ==\n    /\\ alive[x] /\\ wait[x] = \"eof\" /\\ FALSE\n",
     "property": "WaitEnds"
+  },
+  {
+    "description": "current-old-owner: the socket's name carries only the wire version, as before the build id, so a session joins an owner of another build (OwnerMatchesBuild)",
+    "old": "OwnerFor(x) == {Build(x)}\n",
+    "new": "OwnerFor(x) == Builds\n",
+    "invariant": "OwnerMatchesBuild",
+    "config": "SharedServers.builds.cfg"
   }
 ]

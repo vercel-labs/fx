@@ -459,6 +459,69 @@ describe("shared MCP servers", () => {
     await expectExited([serverPid!, secondPid, ...ownerPids(root.fxHome)]);
   }, 120_000);
 
+  test("two builds get two owners", async () => {
+    // A slow call keeps each session's server busy while the other session
+    // starts, so both owners are alive when both calls have arrived.
+    const root = createRoot("builds", { callDelayMs: 3_000 });
+    const owners = watchOwners(root.fxHome);
+    const askAs = (build: string, finalText: string) =>
+      runFx(["ask", "--json", "--auto", "--no-save", "Call the shared MCP tool."], {
+        cwd: root.workspace,
+        // The owner's names carry this in place of the version and the commit.
+        env: { ...envFor(root, gatewayFor(finalText)), FX_TEST_MCP_OWNER_BUILD: build },
+        timeoutMs: CALL_TIMEOUT_MS,
+      });
+    const first = askAs("one", "BUILD_ONE_DONE");
+    const second = askAs("two", "BUILD_TWO_DONE");
+    await waitFor("both calls", () => toolCalls(root.wire).length >= 2, 30_000);
+    const runningOwners = ownerPids(root.fxHome);
+    for (const pid of [...runningOwners, ...serverPids(root.wire)]) cleanupPids.add(pid);
+    // Each build joins only an owner of its own build, and each owner runs
+    // its own copy of the server.
+    expect(runningOwners).toHaveLength(2);
+    expect(new Set(toolCalls(root.wire).map((call) => call.pid)).size).toBe(2);
+
+    const [one, two] = await Promise.all([first, second]);
+    expect(one.code, one.stderr || one.stdout).toBe(0);
+    expect(two.code, two.stderr || two.stdout).toBe(0);
+    expect(JSON.parse(one.stdout).output).toContain("BUILD_ONE_DONE");
+    expect(JSON.parse(two.stdout).output).toContain("BUILD_TWO_DONE");
+    await expectExited([...serverPids(root.wire), ...owners.stop()]);
+  }, 120_000);
+
+  test("an owner's exit leaves no zombie", async () => {
+    const root = createRoot("reap");
+    // The model's answer to the call's result waits for the test, so the
+    // session lives on, connected to its owner, with no MCP call to make.
+    let answer!: (response: Response) => void;
+    const held = new Promise<Response>((resolve) => (answer = resolve));
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "shared" } }),
+      () => held,
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateways.push(gateway);
+    const session = ask(root, gateway, "Call the shared MCP tool.");
+    try {
+      await waitFor("the call's result to reach the model", () => gateway.requestCount() >= 3, 30_000);
+      for (const pid of serverPids(root.wire)) cleanupPids.add(pid);
+      const [owner] = ownerPids(root.fxHome);
+      expect(owner).toBeDefined();
+      cleanupPids.add(owner!);
+      process.kill(owner!, "SIGKILL");
+      // A zombie keeps its pid until its parent, the session, waits for it.
+      const state = () => Bun.spawnSync(["ps", "-o", "stat=", "-p", String(owner)]).stdout.toString().trim();
+      await waitFor("the session to reap its owner", () => state() === "", 5_000).catch((err: Error) => {
+        throw new Error(`${err.message}: ps state of owner ${owner} is ${JSON.stringify(state())}`);
+      });
+    } finally {
+      answer(fakeGatewayFinalText("REAP_DONE"));
+    }
+    const result = await session;
+    expect(result.code, result.stderr || result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout).output).toContain("REAP_DONE");
+  }, 120_000);
+
   test("the session connects as soon as the owner signals ready on its pipe", async () => {
     const root = createRoot("ready-trace");
     const tracePath = join(root.root, "owner-trace.log");
