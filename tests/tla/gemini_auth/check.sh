@@ -17,6 +17,12 @@
 # before the gate) fails CancelStaysCancel, and each sign-in-mutant-* config
 # fails the rule named below.
 #
+# GoogleAccountRefresh.tla: fx processes that refresh the Google account they
+# hold while others sign in other accounts. account-design (the account check
+# on the record read inside google-auth.lock) holds every rule and Settles;
+# account-today (the check on a read taken before the lock) fails
+# NoForeignRedeem, and each account-mutant-* config fails the rule named below.
+#
 # tests/tla/drivers/gemini_auth/ runs real fx along GeminiDpopRefreshTrace.tla:
 #   zig build && cd tests/tla/drivers/gemini_auth && bun test
 #
@@ -49,4 +55,8 @@ GoogleSignInCancel sign-in-mutant-check-before-lock RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cancel-error-only RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cancelled-save-fails RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cli-ignores-cancel ToldMatchesSaved
+GoogleAccountRefresh account-design -
+GoogleAccountRefresh account-today NoForeignRedeem
+GoogleAccountRefresh account-mutant-refresh-expected ActiveOnlyBySignIn
+GoogleAccountRefresh account-mutant-sign-in-saves-peek NoLostAccount
 EOF

@@ -1,0 +1,19 @@
+%% GoogleAccountRefresh.tla: an fx that holds account A's login refreshes it
+%% while another fx signs in account B. Checked by tests/tla/gemini_auth/check.sh:
+%% account-design passes; account-today fails NoForeignRedeem.
+%% Left out: kill -9 at any step (a save landed or not), token errors and DPoP
+%% nonces (GeminiDpopRefresh.tla), and sign-out.
+stateDiagram-v2
+    [*] --> HoldsA: fx loads account A's login
+    HoldsA --> Waiting: Gemini answers 401; fx reads the store, A is active, and waits for the lock
+    Waiting --> OtherSignsIn: another fx signs in account B and makes it active
+    Waiting --> LockedA: fx takes the lock; A is still active
+    OtherSignsIn --> LockedB: fx takes the lock; B is active
+    LockedA --> Refreshed: fx redeems A's refresh token and saves A
+    LockedB --> Refused: fx sees B in the file it read under the lock and sends nothing
+    LockedB --> ForeignRedeem: fx trusts the read before the lock and redeems B's token (fx before the fix)
+    LockedB --> Swapped: fx refreshes A and makes A active again (a wrong fix)
+    note right of ForeignRedeem: breaks NoForeignRedeem
+    note right of Swapped: breaks ActiveOnlyBySignIn
+    Refreshed --> [*]
+    Refused --> [*]
