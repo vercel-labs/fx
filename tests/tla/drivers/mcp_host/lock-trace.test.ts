@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { tlcToolchain } from "../lib/tlc";
-import { lastRecordAt, pastRecords, searchBudget, tieRank, traceOrder } from "./lock-trace";
+import { type Holder, type Lock, lastRecordAt, lockKey, pastRecords, searchBudget, tieRank, traceOrder } from "./lock-trace";
 import { checkTrace, type TraceRecord } from "./trace";
 
 const rec = (event: string, p: string | undefined, at: number): TraceRecord => ({ event, data: p === undefined ? { at } : { p, at }, at });
@@ -393,6 +393,56 @@ test("every sequence of 4 records in one millisecond with no name keeps rules (a
   expect(four.runs).toBe(6_561);
   expect(four.broken).toBe(0);
 }, 30_000);
+
+const lockOf = (owner: Holder | null, frozen: Holder[] = [], killed: Holder[] = []): Lock => ({ owner, frozen: new Set(frozen), killed: new Set(killed) });
+
+test("lockKey tells apart no one, no name, and names that look like the key's own marks", () => {
+  const locks = [
+    lockOf(null), lockOf(undefined), lockOf(""), lockOf("?"), lockOf("=x"), lockOf("x"), lockOf("0:"),
+    // Names with the key's marks and digits, as owner and in a set.
+    lockOf("a"), lockOf("1:a"), lockOf("2:=a"), lockOf("a|"), lockOf("|"), lockOf(":"),
+    lockOf("a", ["b"]), lockOf("a|=b"), lockOf("a", [], ["b"]), lockOf("a", ["", "b"]), lockOf("a", ["=b"]),
+    lockOf(null, ["a", "b"]), lockOf(null, ["a=b"]), lockOf(null, ["1:a"]), lockOf(null, ["a"]),
+    // One name frozen, killed, or both.
+    lockOf(null, ["x"]), lockOf(null, [], ["x"]), lockOf(null, ["x"], ["x"]),
+    lockOf(null, [undefined]), lockOf(null, [], [undefined]), lockOf(null, [""]), lockOf(null, ["?"]),
+  ];
+  const keys = locks.map(lockKey);
+  expect(new Set(keys).size).toBe(locks.length);
+});
+
+test("lockKey gives one key to sets with the same names in another order", () => {
+  const names: Holder[] = ["b", "1:a", undefined, "a|", ""];
+  const reversed = [...names].reverse();
+  expect(lockKey(lockOf("x", names, names))).toBe(lockKey(lockOf("x", reversed, reversed)));
+  expect(lockKey(lockOf(undefined, names, ["a"]))).toBe(lockKey(lockOf(undefined, reversed, ["a"])));
+});
+
+test("lockKey gives two locks one key exactly when they are equal, over every lock of seven names", () => {
+  // Each lock is built once from its own owner and sets, so two keys may
+  // match only for one lock built two ways: its sets in another order.
+  const names: Holder[] = [undefined, "", "?", "a", "=a", "a|", "1:a"];
+  const subsets = Array.from({ length: 1 << names.length }, (_, bits) => names.filter((_, k) => bits & (1 << k)));
+  const seen = new Map<string, string>();
+  let locks = 0;
+  let collision: string | null = null;
+  for (const [o, owner] of ([null, ...names] as (Holder | null)[]).entries()) {
+    for (const [f, frozen] of subsets.entries()) {
+      for (const [k, killed] of subsets.entries()) {
+        const id = `${o}/${f}/${k}`;
+        // Half the sets are built in reverse order, which must not change the key.
+        const key = lockKey(lockOf(owner, (f + k) % 2 ? [...frozen].reverse() : frozen, killed));
+        const other = seen.get(key);
+        if (other !== undefined) collision ??= `locks ${other} and ${id} share the key ${JSON.stringify(key)}`;
+        seen.set(key, id);
+        locks += 1;
+      }
+    }
+  }
+  expect(collision).toBeNull();
+  expect(locks).toBe(8 * 128 * 128);
+  expect(seen.size).toBe(locks);
+});
 
 test("a kind with no rank goes after every ranked one, and the input is left as it was", () => {
   const input = [rec("mystery", "a", 1), rec("stamp", "b", 1)];

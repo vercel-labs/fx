@@ -50,14 +50,14 @@ const writerOf = (r: TraceRecord) => (harnessSteps.has(r.event) ? "harness" : ho
 const opensHold: ReadonlySet<string> = new Set(["take", "foreign"]);
 const endsHold: ReadonlySet<string> = new Set(["release", "kill", "foreign_release"]);
 
-type Holder = string | undefined;
+export type Holder = string | undefined;
 
 /**
  * What the records so far say: who holds the lock, which processes are
  * frozen, and which are killed. A thaw ends a freeze, never a kill: a killed
  * process writes nothing again.
  */
-interface Lock {
+export interface Lock {
   owner: Holder | null;
   frozen: ReadonlySet<Holder>;
   killed: ReadonlySet<Holder>;
@@ -69,8 +69,9 @@ interface Lock {
  * each other and from every name, and the frozen and killed processes.
  * Each name has its length first, so no name can run into what follows;
  * the two sets, almost always empty, add only their ends then.
+ * lock-trace.test.ts checks this directly.
  */
-function lockKey(lock: Lock): string {
+export function lockKey(lock: Lock): string {
   const name = (p: Holder | null) => {
     const text = p === null ? "" : p === undefined ? "?" : `=${p}`;
     return `${text.length}:${text}`;
