@@ -3301,7 +3301,8 @@ pub const Runtime = struct {
         if (s.transport != .http or s.held != null or r.loginFor(i) != null) return false;
         const taken = try r.takeSaved(i);
         if (lostHeldLogin(taken, r.flags[i])) {
-            try r.signOutAfterLoginGone(i);
+            // No request goes out to leave an event with the drop's reason, as below.
+            if (try r.signOutAfterLoginGone(i)) |record| sign_in_events.record(s.name, .needs_login, .{ .login = record.reason().kind });
             return false;
         }
         if (taken != .taken) {
@@ -3375,7 +3376,9 @@ pub const Runtime = struct {
             // undo that (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
             if (f.lock) |*l| l.release();
             f.lock = null;
-            return r.signOutAfterLoginGone(f.server);
+            // The request that started the refresh goes out again with no login: its 401 leaves the event.
+            _ = try r.signOutAfterLoginGone(f.server);
+            return;
         }
         // Nothing goes out once a saved login replaced the refresh.
         try r.sendRefresh(f);
@@ -3384,8 +3387,9 @@ pub const Runtime = struct {
     /// Server `i`'s login was saved and is gone: another fx logged out of it,
     /// removed the server, or dropped it. This fx signs out too. A login that
     /// still worked, even only for what it had before a step-up, says once
-    /// that it dropped, for the reason the record gives.
-    fn signOutAfterLoginGone(r: *Runtime, i: usize) !void {
+    /// that it dropped, for the reason the record gives. Returns the record of
+    /// the drop, null after a logout.
+    fn signOutAfterLoginGone(r: *Runtime, i: usize) !?dropped_logins.Record {
         const s = r.resolved.servers[i];
         const record = r.ensureCredentialStore().droppedRecord(r.gpa, s.credentialKey());
         if (record) |gone| {
@@ -3396,6 +3400,7 @@ pub const Runtime = struct {
         r.flags[i] = flagsAfterLoginGone(record);
         const now = r.flags[i].login.view();
         if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
+        return record;
     }
 
     /// The flags of a server whose saved login another fx removed: signed out

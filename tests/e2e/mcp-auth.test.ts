@@ -2537,12 +2537,13 @@ describe("MCP login", () => {
     root: ReturnType<typeof createRoot>,
     drive: (session: TmuxSession) => Promise<void>,
     replies: FakeGatewayResponse[] = [],
+    width = 140,
   ): Promise<TraceReport> => {
     const traceDir = join(root.home, "tmp");
     mkdirSync(traceDir, { recursive: true });
     gateway = startFakeGateway(replies, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
-      isolated: true, cwd: root.workspace, width: 140, height: 36,
+      isolated: true, cwd: root.workspace, width, height: 36,
       env: {
         ...v2Env(root), TMPDIR: traceDir, FX_TRACE_LOG: undefined, FX_TRACE_SCOPES: undefined,
         FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -4390,25 +4391,38 @@ describe("MCP login", () => {
     expect(existsSync(root.openLog)).toBe(false);
   }, 120_000);
 
-  /** A shell signed in to the fixture whose model makes one tool call for each prompt, "Call N done." after call N. */
-  const shellWithCalls = async (root: ReturnType<typeof createRoot>, env: ReturnType<typeof v2Env>, calls: number) => {
-    const script = [];
+  /** A model that makes one tool call of the fixture for each prompt, and says "Call N done." after call N. */
+  const callScript = (calls: number) => {
+    const script: FakeGatewayResponse[] = [];
     for (let n = 1; n <= calls; n++) {
       script.push(fakeGatewayToolCall(`select${n}`, "toolbox", { open: "mcp_fixture_echo" }));
       script.push(fakeGatewayToolCall(`call${n}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: `call ${n}` } }));
       script.push(fakeGatewayFinalText(`Call ${n} done.`));
     }
-    gateway = startFakeGateway(script, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    return script;
+  };
+  /** Asks the shell for call `n` of `callScript`, and waits for its turn to end. */
+  const callNumber = async (n: number) => {
+    await tui!.waitForComposer(10_000);
+    await tui!.sendText(`Call number ${n}.`);
+    await tui!.waitForReplyAndTurnEnd(`Call ${n} done.`, 20_000);
+  };
+  /** A shell signed in to the fixture whose model makes `callScript(calls)`'s calls. */
+  const shellWithCalls = async (root: ReturnType<typeof createRoot>, env: ReturnType<typeof v2Env>, calls: number) => {
+    gateway = startFakeGateway(callScript(calls), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true, cwd: root.workspace, width: 200, height: 50,
       env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
     });
     await tui.waitForComposer(15_000);
-    return async (n: number) => {
-      await tui!.waitForComposer(10_000);
-      await tui!.sendText(`Call number ${n}.`);
-      await tui!.waitForReplyAndTurnEnd(`Call ${n} done.`, 20_000);
-    };
+    return callNumber;
+  };
+  /** The fixture's sign-in events in `report`: after a step-up and then a drop, the drop's reason is the last, and named once. */
+  const expectDropNamedOnce = (report: TraceReport) => {
+    const events = signInEvents(report).filter((event) => event.server === "fixture");
+    expect(events.filter((event) => event.reason === "refresh_refused")).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+    expect(events.at(-1)).toEqual({ server: "fixture", kind: "needs_login", reason: "refresh_refused" });
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
   };
   const RENEWAL_REFUSED_NOTICE = /fixture needs login: The sign-in server refused to renew the saved login \(invalid_grant\) on [A-Z][a-z]{2} \d{1,2} at \d{2}:\d{2}\. To log in again, run \/mcp login fixture\./;
   const noticesIn = async (session: TmuxSession) =>
@@ -4417,6 +4431,7 @@ describe("MCP login", () => {
 
   // A login that asked for more access is still the shell's own. When another fx drops it, `/mcp list`
   // finds it gone and says why, once, with no call needed (`Runtime.pickUpLogin`, `lostHeldLogin`).
+  // No request follows, so `/trace` names the drop only if `pickUpLogin` records it.
   test.skipIf(!tmuxAvailable())("a login that asked for more access, then another fx dropped it, says why at /mcp list, once and with no call", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { rejectRefresh?: boolean } = {};
@@ -4424,31 +4439,37 @@ describe("MCP login", () => {
     const root = createRoot(auth);
     const env = v2Env(root);
     expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
-    const call = await shellWithCalls(root, env, 2);
-    await call(1);
-    auth.askForMoreScopes("tools.write");
-    await call(2);
-    await tui!.waitForText("fixture needs login · more access needed · /mcp", 10_000);
-    // Another fx's refresh is refused, and it drops the login both hold, with the record of why.
-    auth.validTokens.clear();
-    options.rejectRefresh = true;
-    const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
-    expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
-    const callsBefore = toolCalls();
-    await tui!.waitForComposer(5_000);
-    await tui!.sendText("/mcp list");
-    await tui!.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
-    await tui!.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
-    await tui!.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
-    expect(await noticesIn(tui!)).toBe(1);
-    // `/mcp` then names the drop, not the step-up.
-    await tui!.waitForComposer(5_000);
-    await tui!.sendText("/mcp");
-    await tui!.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
-    await tui!.waitForText(/ fixture +needs login · renewal refused/, 10_000);
-    expect(await tui!.capturePane()).not.toContain("more access needed");
+    let callsBefore = 0;
+    const report = await traceOfSignIn(root, async (session) => {
+      await callNumber(1);
+      auth!.askForMoreScopes("tools.write");
+      await callNumber(2);
+      await session.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+      // Another fx's refresh is refused, and it drops the login both hold, with the record of why.
+      auth!.validTokens.clear();
+      options.rejectRefresh = true;
+      const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+      expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+      callsBefore = toolCalls();
+      await session.waitForComposer(5_000);
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+      await session.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+      expect(await noticesIn(session)).toBe(1);
+      // `/mcp` then names the drop, not the step-up.
+      await session.waitForComposer(5_000);
+      await session.sendText("/mcp");
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+      await session.waitForText(/ fixture +needs login · renewal refused/, 10_000);
+      expect(await session.capturePane()).not.toContain("more access needed");
+      await session.sendKeys("C-c");
+      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await session.waitForComposer(5_000);
+    }, callScript(2), 200);
     expect(toolCalls()).toBe(callsBefore);
     expect(auth.refreshes).toBe(1);
+    expectDropNamedOnce(report);
   }, 120_000);
 
   // A login that asked for more access is still the shell's own. When another fx drops it while a call is
@@ -4460,34 +4481,38 @@ describe("MCP login", () => {
     const root = createRoot(auth);
     const env = v2Env(root);
     expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
-    const call = await shellWithCalls(root, env, 4);
-    await call(1);
-    auth.askForMoreScopes("tools.write");
-    await call(2);
-    await tui!.waitForText("fixture needs login · more access needed · /mcp", 10_000);
-    expect(await noticesIn(tui!)).toBe(0);
-    // The token stops working. The shell's next call goes out while the login is still saved, and waits;
-    // meanwhile another fx's refresh is refused, and it drops the login both hold.
-    auth.validTokens.clear();
-    options.rejectRefresh = true;
-    const hold = auth.holdNextToolCall();
-    await tui!.waitForComposer(10_000);
-    await tui!.sendText("Call number 3.");
-    try {
-      await hold.arrived;
-      const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
-      expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
-    } finally {
-      hold.release();
-    }
-    await tui!.waitForReplyAndTurnEnd("Call 3 done.", 20_000);
-    await tui!.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
-    await tui!.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
-    // The shell sent no refresh of its own: it found the login gone.
-    expect(auth.refreshes).toBe(1);
-    expect(await noticesIn(tui!)).toBe(1);
-    await call(4);
-    expect(await noticesIn(tui!)).toBe(1);
+    const report = await traceOfSignIn(root, async (session) => {
+      await callNumber(1);
+      auth!.askForMoreScopes("tools.write");
+      await callNumber(2);
+      await session.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+      expect(await noticesIn(session)).toBe(0);
+      // The token stops working. The shell's next call goes out while the login is still saved, and waits;
+      // meanwhile another fx's refresh is refused, and it drops the login both hold.
+      auth!.validTokens.clear();
+      options.rejectRefresh = true;
+      const hold = auth!.holdNextToolCall();
+      await session.waitForComposer(10_000);
+      await session.sendText("Call number 3.");
+      try {
+        await hold.arrived;
+        const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+        expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+      } finally {
+        hold.release();
+      }
+      await session.waitForReplyAndTurnEnd("Call 3 done.", 20_000);
+      await session.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+      await session.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+      // The shell sent no refresh of its own: it found the login gone.
+      expect(auth!.refreshes).toBe(1);
+      expect(await noticesIn(session)).toBe(1);
+      await callNumber(4);
+      expect(await noticesIn(session)).toBe(1);
+      await session.waitForComposer(5_000);
+    }, callScript(4), 200);
+    // The call that found the login gone went out again with none: its 401 named the drop, once.
+    expectDropNamedOnce(report);
   }, 120_000);
 
   // A logout ends what a drop said: once the shell is signed out, the server's next refusal asks for a login again.
