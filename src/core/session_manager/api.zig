@@ -50,6 +50,8 @@ const Verified = session_mod.Verified;
 pub const VerifyOptions = session_mod.VerifyOptions;
 pub const Stop = session_mod.Stop;
 const LockStatus = session_mod.LockStatus;
+pub const LockOwner = session_mod.LockOwner;
+pub const LockOwnerStatus = session_mod.LockOwnerStatus;
 pub const Summary = catalog_mod.Summary;
 const ListPage = catalog_mod.Page;
 pub const ListCursor = catalog_mod.Cursor;
@@ -237,6 +239,12 @@ pub const Manager = struct {
     /// Test and driver builds only: route storage through a fault injector.
     pub fn setFault(m: *Manager, fault: if (storage.hooks) *storage.Fault else void) void {
         if (storage.hooks) m.env.s.fault = fault;
+    }
+
+    /// Sets the process instance token written into session lock files beside
+    /// the PID and host. Call once at startup before opening sessions.
+    pub fn setLockToken(m: *Manager, token: ?[]const u8) void {
+        m.env.setLockToken(token);
     }
 
     fn ready(m: *Manager) storage.IoFault!void {
@@ -490,6 +498,14 @@ pub const Manager = struct {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
         return session_mod.lockStatus(&m.env, id);
+    }
+
+    /// Whether another process has session `id` open for writing, and its
+    /// owner metadata (PID, host, optional process token) when recorded.
+    pub fn lockOwner(m: *Manager, id: []const u8) OpenError!LockOwnerStatus {
+        try checkId(id);
+        if (!try readyToRead(m)) return error.NotFound;
+        return session_mod.lockOwner(&m.env, id);
     }
 
     pub fn getBlob(m: *Manager, gpa: std.mem.Allocator, id: []const u8, hash: []const u8) BlobError![]u8 {

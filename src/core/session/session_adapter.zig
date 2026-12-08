@@ -66,6 +66,10 @@ const session_store = @import("session_store.zig");
 const session_summary_codec = @import("session_summary_codec.zig");
 const v1_conversion = @import("v1_conversion.zig");
 const session_catalog_cache = @import("session_catalog_cache.zig");
+const session_catalog = @import("session_catalog.zig");
+const session_takeover = @import("session_takeover.zig");
+const process_provider_mod = @import("../execution/process_provider.zig");
+const host_profile = @import("../hosts/host.zig");
 const child_state = @import("../subagent/child_state.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const artifact_digest = @import("artifact_digest.zig");
@@ -237,11 +241,85 @@ pub const Store = struct {
     /// Told once when converting a v1 session runs past
     /// `slow_conversion_ms`, so the host can say why the open is slow (D61).
     notice: ?Notice = null,
+    /// Process identity verifier used to record this process's lock token and
+    /// verify the holder before a session takeover sends SIGTERM.
+    process_provider: process_provider_mod.Provider = process_provider_mod.unavailable_provider,
+    /// Delivers SIGTERM to a verified holder PID during takeover; overridden
+    /// only in tests.
+    signal_term_fn: *const fn (i64) TermSignalOutcome = defaultSendSigterm,
+    /// Bounded wait for a signaled fx to exit and release its lock.
+    takeover_budget_ms: u64 = session_takeover.takeover_wait_ms,
+
+    pub const TermSignalOutcome = enum {
+        signaled,
+        already_gone,
+        failed,
+    };
+
+    pub const TakeoverSignalResult = enum {
+        already_free,
+        signaled,
+        refused_same_process,
+        refused,
+        failed,
+    };
 
     pub const Notice = struct {
         context: ?*anyopaque,
         emit: *const fn (context: ?*anyopaque, text: []const u8) void,
     };
+
+    /// Installs `provider` on this store and records the current process's
+    /// instance token on the underlying session manager so lock files written
+    /// by this process can be verified by another fx during takeover.
+    pub fn setProcessProvider(store: *Store, provider: process_provider_mod.Provider) void {
+        store.process_provider = provider;
+        if (store.pid <= 0) {
+            store.manager.setLockToken(null);
+            return;
+        }
+        var pid_buf: [32]u8 = undefined;
+        const pid_text = std.mem.print(&pid_buf, "{d}", .{store.pid}) catch {
+            store.manager.setLockToken(null);
+            return;
+        };
+        var scratch_buf: [512]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&scratch_buf);
+        const token = provider.captureToken(fba.allocator(), pid_text) catch {
+            store.manager.setLockToken(null);
+            return;
+        };
+        store.manager.setLockToken(token.view());
+    }
+
+    fn canSignalTakeover(store: *const Store) bool {
+        if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return false;
+        if (!host_profile.current().process_control) return false;
+        return store.process_provider.match_token_fn != process_provider_mod.unavailable_provider.match_token_fn;
+    }
+
+    fn defaultSendSigterm(pid: i64) TermSignalOutcome {
+        if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return .failed;
+        const target_pid = std.math.cast(std.posix.pid_t, pid) orelse return .failed;
+        if (target_pid <= 0) return .failed;
+        std.posix.kill(target_pid, .TERM) catch |err| return switch (err) {
+            error.ProcessNotFound => .already_gone,
+            else => .failed,
+        };
+        return .signaled;
+    }
+
+    fn lockStateForTakeover(status: *const sm.LockOwnerStatus) session_takeover.LockState {
+        return switch (status.*) {
+            .free => .free,
+            .busy => |*maybe_owner| .{ .busy = if (maybe_owner.*) |*owner| .{
+                .pid = owner.pid,
+                .is_app_host = owner.host == .app,
+                .has_known_host = owner.host != null,
+                .token = owner.token(),
+            } else null },
+        };
+    }
 
     /// The file and the reason the last refused conversion found its v1
     /// session unreadable, or null. Borrowed until the next conversion.
@@ -515,6 +593,87 @@ pub const Store = struct {
             .free => null,
             .busy => |pid| pid,
         };
+    }
+
+    /// Classifies why session `id` is busy so the resume picker can offer
+    /// Shift+Enter takeover when another standalone `fx` TUI owns the lock,
+    /// warn if a turn is active there, or distinguish a session already open
+    /// in this same process. Runs off the UI thread (`RULES.md` R2.1).
+    pub fn inspectBusySession(store: *Store, alloc: Allocator, id: []const u8) session_catalog.ResumeFailure {
+        const status = store.manager.lockOwner(id) catch |err| {
+            debug_trace.logf("session", "event=busy_owner_unread session={s} err={s}", .{ id, @errorName(err) });
+            return .open_elsewhere;
+        };
+        const eligibility = session_takeover.planEligibility(
+            store.pid,
+            lockStateForTakeover(&status),
+            store.canSignalTakeover(),
+        );
+        var turn_open = false;
+        if (eligibility == .eligible) {
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            if (store.manager.peek(scratch.allocator(), id)) |peeked| {
+                turn_open = peeked.state.open_turn != null;
+            } else |err| {
+                debug_trace.logf("session", "event=busy_peek_failed session={s} err={s}", .{ id, @errorName(err) });
+            }
+        }
+        return session_takeover.classifyBusyFailure(eligibility, turn_open);
+    }
+
+    /// Verifies the lock owner of session `id` and sends SIGTERM to it when it
+    /// is another standalone `fx` TUI matching its recorded `ProcessInstanceToken`.
+    /// Never escalates to SIGKILL, never removes the lock file, and fails closed
+    /// on any identity mismatch or non-`app` host (`RULES.md` R3.6).
+    pub fn signalSessionTakeover(store: *Store, alloc: Allocator, id: []const u8) TakeoverSignalResult {
+        const status = store.manager.lockOwner(id) catch |err| {
+            debug_trace.logf("session", "event=session_takeover_owner_unread session={s} err={s}", .{ id, @errorName(err) });
+            return .failed;
+        };
+        const target = switch (session_takeover.planEligibility(
+            store.pid,
+            lockStateForTakeover(&status),
+            store.canSignalTakeover(),
+        )) {
+            .already_free => return .already_free,
+            .refused => |reason| {
+                debug_trace.logf("session", "event=session_takeover_refused session={s} reason={s}", .{ id, @tagName(reason) });
+                return if (reason == .same_process) .refused_same_process else .refused;
+            },
+            .eligible => |t| t,
+        };
+        var pid_buf: [32]u8 = undefined;
+        const pid_text = std.mem.print(&pid_buf, "{d}", .{target.pid}) catch return .failed;
+        switch (store.process_provider.matchToken(alloc, pid_text, target.token)) {
+            .matched => {},
+            .missing => {
+                debug_trace.logf("session", "event=session_takeover_holder_gone session={s} pid={d}", .{ id, target.pid });
+                return .already_free;
+            },
+            .mismatched => {
+                debug_trace.logf("session", "event=session_takeover_identity_mismatch session={s} pid={d}", .{ id, target.pid });
+                return .failed;
+            },
+            .unavailable => {
+                debug_trace.logf("session", "event=session_takeover_identity_unavailable session={s} pid={d}", .{ id, target.pid });
+                return .refused;
+            },
+        }
+        switch (store.signal_term_fn(target.pid)) {
+            .signaled => {
+                debug_trace.logf("session", "event=session_takeover_signaled session={s} pid={d}", .{ id, target.pid });
+                return .signaled;
+            },
+            .already_gone => {
+                debug_trace.logf("session", "event=session_takeover_holder_gone session={s} pid={d}", .{ id, target.pid });
+                return .already_free;
+            },
+            .failed => {
+                debug_trace.logf("session", "event=session_takeover_signal_failed session={s} pid={d}", .{ id, target.pid });
+                return .failed;
+            },
+        }
     }
 
     /// A child's whole history, read without its lock: every turn, oldest
@@ -22919,6 +23078,106 @@ test "holderPid names the process that has a session open, and is null when it c
     try t.tmp.dir.writeFile(io, .{ .sub_path = lock_path, .data = "not-a-pid" });
     try testing.expect(try t.store.manager.isBusy(id));
     try testing.expectEqual(@as(?i64, null), t.store.holderPid(id));
+}
+
+test "inspectBusySession and signalSessionTakeover enforce host, self-pid, and process token checks" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    const process_identity = @import("../execution/process_identity.zig");
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var model = "test-model".*;
+    const created = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    try created.commitTurn(assistantTurn("hello", "world"), types.ConversationLanguage.default());
+    const id = try alloc.dupe(u8, created.id());
+    defer alloc.free(id);
+    created.close();
+
+    const other_pid: i64 = t.store.pid + 1000;
+    const valid_token_text = "macos:00112233445566778899aabbccddeeff:1700000000:42";
+
+    const Fake = struct {
+        var match_result: process_identity.TokenMatch = .matched;
+        var signal_outcome: Store.TermSignalOutcome = .signaled;
+        var signaled_pid: ?i64 = null;
+
+        fn capture(_: ?*anyopaque, _: Allocator, _: []const u8) process_provider_mod.ProviderError!process_identity.ProcessInstanceToken {
+            return process_identity.ProcessInstanceToken.parse(valid_token_text) catch unreachable;
+        }
+        fn match(_: ?*anyopaque, _: Allocator, _: []const u8, _: process_identity.ProcessInstanceToken) process_identity.TokenMatch {
+            return match_result;
+        }
+        fn signal(_: ?*anyopaque, _: Allocator, _: []const u8, _: process_identity.ProcessInstanceToken) process_provider_mod.ProviderError!void {
+            return error.Unsupported;
+        }
+        fn sendTerm(pid: i64) Store.TermSignalOutcome {
+            signaled_pid = pid;
+            return signal_outcome;
+        }
+    };
+
+    t.store.setProcessProvider(.{
+        .capture_token_fn = Fake.capture,
+        .match_token_fn = Fake.match,
+        .signal_process_fn = Fake.signal,
+    });
+    t.store.signal_term_fn = Fake.sendTerm;
+
+    const lock_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", id, "lock" });
+    defer alloc.free(lock_path);
+    var lock_file = try t.tmp.dir.openFile(io, lock_path, .{ .mode = .read_write });
+    defer lock_file.close(io);
+    try testing.expect(try lock_file.tryLock(io, .exclusive));
+    defer lock_file.unlock(io);
+
+    const writeLock = struct {
+        fn write(file: std.Io.File, text: []const u8) !void {
+            try file.writePositionalAll(io_mod.getIo(), text, 0);
+            try file.setLength(io_mod.getIo(), text.len);
+        }
+    }.write;
+
+    // 1. Standalone app in another PID with valid token -> eligible and signals SIGTERM.
+    const app_record = try alloc.print("{d} app {s}\n", .{ other_pid, valid_token_text });
+    defer alloc.free(app_record);
+    try writeLock(lock_file, app_record);
+    try testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere_takeover, t.store.inspectBusySession(alloc, id));
+
+    Fake.signaled_pid = null;
+    Fake.match_result = .matched;
+    Fake.signal_outcome = .signaled;
+    try testing.expectEqual(Store.TakeoverSignalResult.signaled, t.store.signalSessionTakeover(alloc, id));
+    try testing.expectEqual(@as(?i64, other_pid), Fake.signaled_pid);
+
+    // 2. Identity mismatch (PID reuse) -> fails closed without signaling.
+    Fake.signaled_pid = null;
+    Fake.match_result = .mismatched;
+    try testing.expectEqual(Store.TakeoverSignalResult.failed, t.store.signalSessionTakeover(alloc, id));
+    try testing.expectEqual(@as(?i64, null), Fake.signaled_pid);
+
+    // 3. Process already gone -> returns already_free without signaling.
+    Fake.match_result = .missing;
+    try testing.expectEqual(Store.TakeoverSignalResult.already_free, t.store.signalSessionTakeover(alloc, id));
+    try testing.expectEqual(@as(?i64, null), Fake.signaled_pid);
+
+    // 4. Non-app host (acp) -> not eligible, never signaled.
+    Fake.match_result = .matched;
+    const acp_record = try alloc.print("{d} acp {s}\n", .{ other_pid, valid_token_text });
+    defer alloc.free(acp_record);
+    try writeLock(lock_file, acp_record);
+    try testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, t.store.inspectBusySession(alloc, id));
+    try testing.expectEqual(Store.TakeoverSignalResult.refused, t.store.signalSessionTakeover(alloc, id));
+    try testing.expectEqual(@as(?i64, null), Fake.signaled_pid);
+
+    // 5. Same process -> reports open_in_same_fx and refuses without signaling.
+    const self_record = try alloc.print("{d} app {s}\n", .{ t.store.pid, valid_token_text });
+    defer alloc.free(self_record);
+    try writeLock(lock_file, self_record);
+    try testing.expectEqual(session_catalog.ResumeFailure.open_in_same_fx, t.store.inspectBusySession(alloc, id));
+    try testing.expectEqual(Store.TakeoverSignalResult.refused_same_process, t.store.signalSessionTakeover(alloc, id));
+    try testing.expectEqual(@as(?i64, null), Fake.signaled_pid);
 }
 
 test "forkSession forks a live session with an open turn without taking its lock" {

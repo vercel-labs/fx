@@ -21,6 +21,19 @@ pub const LoadState = enum {
 
 pub const ResumeFailure = enum {
     open_elsewhere,
+    /// Open in another standalone fx TUI whose owner can be verified and
+    /// cleanly closed with SIGTERM (`session_takeover.zig`).
+    open_elsewhere_takeover,
+    /// Running an active turn in another standalone fx TUI that can be taken
+    /// over cleanly with SIGTERM.
+    running_elsewhere_takeover,
+    /// Open in this same fx process (for example, another agent under Ctrl+X).
+    open_in_same_fx,
+    /// Takeover sent SIGTERM, but the other fx did not release the lock before
+    /// the bounded wait expired.
+    takeover_timed_out,
+    /// Takeover could not verify or signal the other fx process.
+    takeover_failed,
     being_updated,
     /// The session's custom connection changed or was removed in settings
     /// (`config_runtime.sessionConnectionNotice`).
@@ -32,6 +45,13 @@ pub const ResumeFailure = enum {
     grok_model_not_selected,
     model_not_selected,
     unavailable,
+
+    pub fn allowsTakeover(self: ResumeFailure) bool {
+        return switch (self) {
+            .open_elsewhere_takeover, .running_elsewhere_takeover => true,
+            else => false,
+        };
+    }
 };
 
 /// What the picker's row says when opening its session failed with `err`.
@@ -55,6 +75,11 @@ pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
 pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
     return switch (failure) {
         .open_elsewhere => "This session is open in another fx. Close it there, then press enter to retry.",
+        .open_elsewhere_takeover => "This session is open in another fx. Enter to retry, shift+enter to take over.",
+        .running_elsewhere_takeover => "This session is busy in another fx. Enter to retry, shift+enter to take over.",
+        .open_in_same_fx => "This session is already open in this fx.",
+        .takeover_timed_out => "The other fx did not close in time. Close it there, then press enter to retry.",
+        .takeover_failed => "Could not close the other fx. Close it there, then press enter to retry.",
         .being_updated => "This session is being updated. Wait a moment, then press enter to retry.",
         .connection_changed => "This session's custom connection changed in settings. Change it back, or start a new session.",
         .connection_removed => "This session's custom connection is no longer in settings. Add it back, or start a new session.",

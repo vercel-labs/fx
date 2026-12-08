@@ -2240,6 +2240,10 @@ const App = struct {
         return SessionAppRuntime.resumeSelectedSession(self, agent);
     }
 
+    pub fn takeOverSelectedSession(self: *App, agent: *agents.Agent) !bool {
+        return SessionAppRuntime.takeOverSelectedSession(self, agent);
+    }
+
     /// As the picker's open installs its session: whether this is the
     /// startup picker, which resumes a whole host, where an in-app
     /// `/resume` brings back only the session chosen. Asked once. A

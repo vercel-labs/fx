@@ -13,6 +13,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
 const session_catalog = @import("session_catalog.zig");
+const session_takeover = @import("session_takeover.zig");
 const session_codec = @import("session_codec.zig");
 const js_host_session_store = @import("js_host_session_store.zig");
 const session_title_generation = @import("session_title_generation.zig");
@@ -706,6 +707,9 @@ pub const SessionPickerOpen = struct {
         /// The person chose to open the session here though it works in
         /// another folder, so the read does not ask again.
         stay_here: bool = false,
+        /// The person pressed Shift+Enter on a busy session to close the other
+        /// standalone `fx` via SIGTERM and wait for its lock (`session_takeover.zig`).
+        take_over: bool = false,
 
         pub fn init(session_id: []const u8, workspace_root: []const u8) !Request {
             const id = try Task.alloc.dupe(u8, session_id);
@@ -760,6 +764,9 @@ pub const SessionPickerOpen = struct {
         /// read stopped before it opened the session, so the person can
         /// choose where it works (D112).
         other_folder: ?[]u8 = null,
+        /// Refined busy classification computed on the worker when `failure`
+        /// is `error.SessionBusy` (e.g. whether takeover is available or timed out).
+        busy_failure: ?session_catalog.ResumeFailure = null,
         failure: ?anyerror = null,
         started_ns: i128,
         read_ns: i128 = 0,
@@ -799,14 +806,25 @@ pub const SessionPickerOpen = struct {
 
         fn read(self: *Task) !void {
             if (self.cancelled()) return error.Cancelled;
-            if (try self.asksForFolder()) return;
             const id = self.request.session_id;
             const workspace = self.request.workspace_root;
             // A session open in another fx shows as busy at once (D38). A
             // conversion tells this task, never the store's hook, which
             // writes to the screen the UI thread draws.
             const notice: session_adapter.Store.Notice = .{ .context = self, .emit = keepNotice };
-            self.session = try session_adapter.Session.resumeSessionOffThread(alloc, self.store, .{ .id = id }, workspace, .app, notice);
+            if (self.request.take_over) {
+                if (try self.readWithTakeover(id, workspace, notice)) return;
+            } else {
+                const asks = self.asksForFolder() catch |err| {
+                    if (err == error.SessionBusy) self.busy_failure = self.store.inspectBusySession(alloc, id);
+                    return err;
+                };
+                if (asks) return;
+                self.session = session_adapter.Session.resumeSessionOffThread(alloc, self.store, .{ .id = id }, workspace, .app, notice) catch |err| {
+                    if (err == error.SessionBusy) self.busy_failure = self.store.inspectBusySession(alloc, id);
+                    return err;
+                };
+            }
             const session = self.session.?;
             self.resumed = try session.durableState(alloc, workspace);
             self.ran_only_here = try session.ranOnlyIn(workspace);
@@ -823,6 +841,68 @@ pub const SessionPickerOpen = struct {
             };
             var visitor = Visitor{ .task = self };
             self.holds_previous_cycle = try session.visitHistorySinceCompaction(alloc, &visitor);
+        }
+
+        /// Sends SIGTERM to a verified standalone `fx` holding `id`, then polls
+        /// until the kernel releases its `flock`, respecting Esc cancellation
+        /// and the bounded wait (`session_takeover.zig`, R2.3, R3.6). Returns
+        /// true when the open stopped at the cross-folder question (no lock
+        /// held), false once `self.session` is open.
+        fn readWithTakeover(
+            self: *Task,
+            id: []const u8,
+            workspace: []const u8,
+            notice: session_adapter.Store.Notice,
+        ) !bool {
+            switch (self.store.signalSessionTakeover(alloc, id)) {
+                .already_free, .signaled => {},
+                .refused_same_process => {
+                    self.busy_failure = .open_in_same_fx;
+                    return error.SessionBusy;
+                },
+                .refused => {
+                    self.busy_failure = .open_elsewhere;
+                    return error.SessionBusy;
+                },
+                .failed => {
+                    self.busy_failure = .takeover_failed;
+                    return error.SessionBusy;
+                },
+            }
+            const started_ns = io_mod.nanoTimestamp();
+            const budget_ms = self.store.takeover_budget_ms;
+            while (true) {
+                if (self.cancelled()) return error.Cancelled;
+                if (!self.store.sessionBusy(id)) {
+                    const asks: ?bool = self.asksForFolder() catch |err| switch (err) {
+                        error.SessionBusy => null,
+                        else => return err,
+                    };
+                    if (asks) |should_ask| {
+                        if (should_ask) return true;
+                        if (session_adapter.Session.resumeSessionOffThread(alloc, self.store, .{ .id = id }, workspace, .app, notice)) |session| {
+                            self.session = session;
+                            return false;
+                        } else |err| switch (err) {
+                            error.SessionBusy => {},
+                            else => return err,
+                        }
+                    }
+                }
+                const elapsed_ns = io_mod.nanoTimestamp() - started_ns;
+                const elapsed_ms: u64 = if (elapsed_ns > 0)
+                    @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms))
+                else
+                    0;
+                switch (session_takeover.planWait(self.cancelled(), elapsed_ms, budget_ms)) {
+                    .give_up => {
+                        if (self.cancelled()) return error.Cancelled;
+                        self.busy_failure = .takeover_timed_out;
+                        return error.SessionBusy;
+                    },
+                    .sleep_ms => |ms| io_mod.sleep(ms * std.time.ns_per_ms),
+                }
+            }
         }
 
         /// Reads the folder the session works in before the open, which
@@ -990,6 +1070,14 @@ pub const SessionPickerOpen = struct {
         if (self.pending) |request| return request.session_id;
         const task = self.task orelse return null;
         return if (task.abandoned) null else task.request.session_id;
+    }
+
+    /// Whether the visible in-flight open is taking over a session held by
+    /// another `fx`, so the row shows "Taking over…" instead of "Opening…".
+    pub fn openingTakingOver(self: *const SessionPickerOpen) bool {
+        if (self.pending) |request| return request.take_over;
+        const task = self.task orelse return false;
+        return !task.abandoned and task.request.take_over;
     }
 
     pub fn busy(self: *const SessionPickerOpen) bool {
@@ -2913,4 +3001,106 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
     try cache.install(&whole, null);
     try std.testing.expect(cache.isFresh());
     try std.testing.expectEqual(@as(usize, 2), cache.catalog.summaries.items.len);
+}
+
+test "SessionPickerOpen takeover signals a verified holder, waits for lock release, and opens the session" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const process_identity = @import("../execution/process_identity.zig");
+    const process_provider_mod = @import("../execution/process_provider.zig");
+
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+
+    const valid_token_text = "macos:00112233445566778899aabbccddeeff:1700000000:99";
+    const other_pid = home.store.pid + 500;
+
+    const lock_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", home.id, "lock" });
+    defer alloc.free(lock_path);
+
+    const Fake = struct {
+        var lock_file: ?std.Io.File = null;
+        var release_on_signal: bool = true;
+        var signaled: std.atomic.Value(bool) = .init(false);
+
+        fn capture(_: ?*anyopaque, _: Allocator, _: []const u8) process_provider_mod.ProviderError!process_identity.ProcessInstanceToken {
+            return process_identity.ProcessInstanceToken.parse(valid_token_text) catch unreachable;
+        }
+        fn match(_: ?*anyopaque, _: Allocator, _: []const u8, _: process_identity.ProcessInstanceToken) process_identity.TokenMatch {
+            return .matched;
+        }
+        fn signal(_: ?*anyopaque, _: Allocator, _: []const u8, _: process_identity.ProcessInstanceToken) process_provider_mod.ProviderError!void {
+            return error.Unsupported;
+        }
+        fn sendTerm(_: i64) session_adapter.Store.TermSignalOutcome {
+            signaled.store(true, .release);
+            if (release_on_signal) {
+                if (lock_file) |file| {
+                    file.unlock(io_mod.getIo());
+                    lock_file = null;
+                }
+            }
+            return .signaled;
+        }
+    };
+
+    home.store.setProcessProvider(.{
+        .capture_token_fn = Fake.capture,
+        .match_token_fn = Fake.match,
+        .signal_process_fn = Fake.signal,
+    });
+    home.store.signal_term_fn = Fake.sendTerm;
+    home.store.takeover_budget_ms = 80;
+
+    var lock_file = try home.tmp.dir.openFile(io, lock_path, .{ .mode = .read_write });
+    defer {
+        if (Fake.lock_file != null) {
+            lock_file.unlock(io);
+            Fake.lock_file = null;
+        }
+        lock_file.close(io);
+    }
+    try std.testing.expect(try lock_file.tryLock(io, .exclusive));
+    const owner_line = try alloc.print("{d} app {s}\n", .{ other_pid, valid_token_text });
+    defer alloc.free(owner_line);
+    try lock_file.writePositionalAll(io, owner_line, 0);
+    try lock_file.setLength(io, owner_line.len);
+
+    // 1. Normal open fails with open_elsewhere_takeover.
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    try std.testing.expect(!open.openingTakingOver());
+    const busy_task = try waitForOpenStage(&open);
+    try std.testing.expectEqual(@as(?anyerror, error.SessionBusy), busy_task.failure);
+    try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, .open_elsewhere_takeover), busy_task.busy_failure);
+    try open.finish();
+
+    // 2. Takeover timeout when the other holder ignores SIGTERM.
+    Fake.lock_file = lock_file;
+    Fake.release_on_signal = false;
+    Fake.signaled.store(false, .release);
+    var timeout_req = try home.request();
+    timeout_req.take_over = true;
+    try std.testing.expect(try open.enter(&home.store, timeout_req));
+    try std.testing.expect(open.openingTakingOver());
+    const timed_out = try waitForOpenStage(&open);
+    try std.testing.expect(Fake.signaled.load(.acquire));
+    try std.testing.expectEqual(@as(?anyerror, error.SessionBusy), timed_out.failure);
+    try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, .takeover_timed_out), timed_out.busy_failure);
+    try open.finish();
+
+    // 3. Takeover succeeds when the signaled holder releases the flock.
+    Fake.lock_file = lock_file;
+    Fake.release_on_signal = true;
+    Fake.signaled.store(false, .release);
+    var ok_req = try home.request();
+    ok_req.take_over = true;
+    try std.testing.expect(try open.enter(&home.store, ok_req));
+    const ok_task = try waitForOpenStage(&open);
+    try std.testing.expect(Fake.signaled.load(.acquire));
+    try std.testing.expectEqual(@as(?anyerror, null), ok_task.failure);
+    try std.testing.expect(ok_task.session != null);
+    try open.finish();
 }

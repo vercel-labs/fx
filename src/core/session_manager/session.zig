@@ -65,9 +65,30 @@ pub const Env = struct {
     root: storage.Dir,
     options: Options = .{},
     diagnostics: ?diag.Sink = null,
+    /// Process instance token recorded beside the PID and host in session lock
+    /// files when set. Written once before sessions open; empty means unset.
+    lock_token_bytes: [storage.lock_token_max_bytes]u8 = undefined,
+    lock_token_len: u8 = 0,
     observer: if (hooks) ?Observer else void = if (hooks) null else {},
     catalog_observer: if (hooks) ?CatalogObserver else void = if (hooks) null else {},
     planted: if (hooks) trace.Planted else void = if (hooks) .none else {},
+
+    pub fn setLockToken(env: *Env, token: ?[]const u8) void {
+        const text = token orelse {
+            env.lock_token_len = 0;
+            return;
+        };
+        if (!storage.isValidLockToken(text)) {
+            env.lock_token_len = 0;
+            return;
+        }
+        @memcpy(env.lock_token_bytes[0..text.len], text);
+        env.lock_token_len = @intCast(text.len);
+    }
+
+    pub fn lockToken(env: *const Env) ?[]const u8 {
+        return if (env.lock_token_len > 0) env.lock_token_bytes[0..env.lock_token_len] else null;
+    }
 
     /// Hooks only: reports a catalog-level step (`tests/tla/session_manager/Catalog.tla`).
     pub fn observeCatalog(env: *const Env, id: []const u8, what: CatalogStep) void {
@@ -699,7 +720,7 @@ pub const Session = struct {
         const lock = s.createFile(dir, "lock") catch |io_err| return storage.ioFault(io_err);
         errdefer s.closeFile(lock);
         if (!(s.tryLock(lock) catch |io_err| return storage.ioFault(io_err))) return error.Io;
-        s.writeLockPid(lock, currentPid());
+        s.writeLockOwner(lock, currentPid(), @tagName(session.identity.host), env.lockToken());
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
         if (!rename_first) try session.publishRename(tmp);
         s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
@@ -1491,7 +1512,7 @@ fn openParts(env: *const Env, options: ResumeOptions) OpenError!Parts {
     const locked = !env.isPlanted(.skip_flock);
     if (locked) {
         try acquireLock(env, lock, options.lock_wait_ms orelse env.options.lock_wait_ms);
-        s.writeLockPid(lock, currentPid());
+        s.writeLockOwner(lock, currentPid(), @tagName(options.host), env.lockToken());
     }
     // Declared after `closeFile`, so it runs first: the PID is cleared before the file closes.
     errdefer if (locked) s.clearLockPid(lock);
@@ -2706,6 +2727,35 @@ pub fn discardStaging(env: *const Env, id_: []const u8) storage.IoFault!void {
     s.deleteTree(tmp, id_) catch |io_err| return storage.ioFault(io_err);
 }
 
+pub const LockOwner = struct {
+    pid: i64,
+    host: ?schema.Host = null,
+    token_bytes: [storage.lock_token_max_bytes]u8 = undefined,
+    token_len: u8 = 0,
+
+    pub fn token(self: *const LockOwner) ?[]const u8 {
+        return if (self.token_len > 0) self.token_bytes[0..self.token_len] else null;
+    }
+
+    fn fromRecord(rec: storage.LockRecord) LockOwner {
+        var owner: LockOwner = .{
+            .pid = rec.pid,
+            .host = if (rec.host()) |name| std.meta.stringToEnum(schema.Host, name) else null,
+        };
+        if (rec.token()) |tok| {
+            @memcpy(owner.token_bytes[0..tok.len], tok);
+            owner.token_len = @intCast(tok.len);
+        }
+        return owner;
+    }
+};
+
+pub const LockOwnerStatus = union(enum) {
+    free,
+    /// Held by another process; null when no valid PID was recorded.
+    busy: ?LockOwner,
+};
+
 pub const LockStatus = union(enum) {
     free,
     /// Held by another process; null when no valid PID was recorded.
@@ -2717,9 +2767,10 @@ fn currentPid() i64 {
     return std.c.getpid();
 }
 
-/// Whether another process has session `id_` open for writing, and its PID
-/// when it recorded one. When none has, this holds the lock for an instant.
-pub fn lockStatus(env: *const Env, id_: []const u8) DeleteError!LockStatus {
+/// Whether another process has session `id_` open for writing, and its owner
+/// record (PID, host, and optional process token) when recorded. When none
+/// has, this holds the lock for an instant.
+pub fn lockOwner(env: *const Env, id_: []const u8) DeleteError!LockOwnerStatus {
     const s = env.s;
     if (!schema.validId(id_)) return error.NotFound;
     const dir = s.openDir(env.root, id_) catch |err| return notFoundOr(err);
@@ -2730,10 +2781,19 @@ pub fn lockStatus(env: *const Env, id_: []const u8) DeleteError!LockStatus {
     };
     defer s.closeFile(lock);
     if (!(s.tryLock(lock) catch |io_err| return storage.ioFault(io_err))) {
-        return .{ .busy = s.readLockPid(lock) };
+        return .{ .busy = if (s.readLockOwner(lock)) |rec| LockOwner.fromRecord(rec) else null };
     }
     s.unlock(lock);
     return .free;
+}
+
+/// Whether another process has session `id_` open for writing, and its PID
+/// when it recorded one. When none has, this holds the lock for an instant.
+pub fn lockStatus(env: *const Env, id_: []const u8) DeleteError!LockStatus {
+    return switch (try lockOwner(env, id_)) {
+        .free => .free,
+        .busy => |owner| .{ .busy = if (owner) |o| o.pid else null },
+    };
 }
 
 pub fn isBusy(env: *const Env, id_: []const u8) DeleteError!bool {
@@ -5547,6 +5607,43 @@ const session_tests = struct {
         crash(&t, again);
         try expectLockStatus(&t.env, id, .free);
         try testing.expect(try lockFileLength(&t, id) > 0);
+    }
+
+    test "lockOwner records writer PID, host, and process token on publish and resume" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const token = "macos:00112233445566778899aabbccddeeff:1234:5678";
+        t.env.setLockToken(token);
+
+        const writer = try newRoot(&t);
+        _ = try writer.append(&.{ .turn_started, .turn_committed });
+        const id = try gpa.dupe(u8, writer.id());
+        defer gpa.free(id);
+
+        switch (try lockOwner(&t.env, id)) {
+            .busy => |maybe| {
+                const owner = maybe orelse return error.TestUnexpectedResult;
+                try testing.expectEqual(currentPid(), owner.pid);
+                try testing.expectEqual(@as(?schema.Host, .app), owner.host);
+                try testing.expectEqualStrings(token, owner.token().?);
+            },
+            .free => return error.TestUnexpectedResult,
+        }
+        try closeAndDestroy(writer);
+        try testing.expectEqual(LockOwnerStatus.free, try lockOwner(&t.env, id));
+
+        const acp = try session_mod.openResume(&t.env, .{ .id = id, .workspace = "/w", .host = .acp });
+        switch (try lockOwner(&t.env, id)) {
+            .busy => |maybe| {
+                const owner = maybe orelse return error.TestUnexpectedResult;
+                try testing.expectEqual(currentPid(), owner.pid);
+                try testing.expectEqual(@as(?schema.Host, .acp), owner.host);
+                try testing.expectEqualStrings(token, owner.token().?);
+            },
+            .free => return error.TestUnexpectedResult,
+        }
+        try closeAndDestroy(acp);
     }
 
     test "raw log with input_accepted, input_delivered, and input_withdrawn lines reads as known kinds" {

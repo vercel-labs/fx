@@ -1014,6 +1014,9 @@ pub fn Runtime(comptime App: type) type {
             };
             const store = try agent.session_persistence.adoptStore(app.alloc, opened);
             store.notice = .{ .context = app, .emit = conversionNotice };
+            if (comptime @hasField(App, "terminal_client")) {
+                store.setProcessProvider(app.terminal_client.process_provider);
+            }
         }
 
         pub fn enableSessionStores(app: *App, agent: *AppAgent) void {
@@ -2138,6 +2141,23 @@ pub fn Runtime(comptime App: type) type {
         /// While an open runs, Enter does nothing. Returns false when no
         /// session row is selected.
         pub fn resumeSelectedSession(app: *App, agent: *AppAgent) !bool {
+            return startSelectedSessionOpen(app, agent, false);
+        }
+
+        /// Shift+Enter on a selected session whose open failed because another
+        /// standalone `fx` holds its lock: starts an off-thread takeover that
+        /// verifies the holder, sends SIGTERM, and waits for lock release
+        /// (`session_takeover.zig`). Returns false when no takeover is offered.
+        pub fn takeOverSelectedSession(app: *App, agent: *AppAgent) !bool {
+            const picker = &agent.session_persistence.session_picker;
+            if (!picker.active) return false;
+            const failure = picker.selection_failure orelse return false;
+            if (!failure.allowsTakeover()) return false;
+            if (agent.session_persistence.session_picker_open.question != null) return false;
+            return startSelectedSessionOpen(app, agent, true);
+        }
+
+        fn startSelectedSessionOpen(app: *App, agent: *AppAgent, take_over: bool) !bool {
             const picker = &agent.session_persistence.session_picker;
             const selected_id = picker.selectedId(app.input_runtime.edit_state.input.items) orelse return false;
             const v2_store = agent.session_persistence.v2_store orelse return false;
@@ -2147,7 +2167,8 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             picker.selection_failure = null;
-            const request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
+            var request = try session_persistence.SessionPickerOpen.Request.init(selected_id, app.workspace_root);
+            request.take_over = take_over;
             _ = try open.enter(v2_store, request);
             requestPickerFrame(app);
             return true;
@@ -2311,7 +2332,7 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("session", "event=picker_open_failed stage={s} session={s} err={s}", .{ @tagName(task.stage), task.request.session_id, @errorName(err) });
             noteConversionProblem(app, task.store, err);
             const picker = &agent.session_persistence.session_picker;
-            const failure = session_catalog.classifyResumeFailure(err);
+            const failure = task.busy_failure orelse session_catalog.classifyResumeFailure(err);
             const still_selected = if (picker.selectedId(app.input_runtime.edit_state.input.items)) |selected| std.mem.eql(u8, selected, task.request.session_id) else false;
             if (still_selected) {
                 picker.selection_failure = failure;

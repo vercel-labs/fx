@@ -343,16 +343,32 @@ pub const Storage = struct {
         file.handle.unlock(s.io);
     }
 
+    /// Records the writer's PID and optional host and process token in the
+    /// lock file the caller holds. Best effort: a failed write leaves the file
+    /// as it was, and `readLockOwner` then reports what remains. It skips
+    /// `mutate`, so fault schedules see only the session's own writes.
+    pub fn writeLockOwner(s: Storage, file: File, pid: i64, host_name: ?[]const u8, token_text: ?[]const u8) void {
+        if (pid <= 0) return;
+        var buf: [lock_owner_max_bytes]u8 = undefined;
+        const valid_host = if (host_name) |h| if (isValidLockHost(h)) h else null else null;
+        const valid_token = if (valid_host != null)
+            (if (token_text) |t| if (isValidLockToken(t)) t else null else null)
+        else
+            null;
+        const text = if (valid_host) |h| (if (valid_token) |t|
+            std.mem.print(&buf, "{d} {s} {s}\n", .{ pid, h, t }) catch return
+        else
+            std.mem.print(&buf, "{d} {s}\n", .{ pid, h }) catch return) else std.mem.print(&buf, "{d}\n", .{pid}) catch return;
+        file.handle.writePositionalAll(s.io, text, 0) catch return;
+        file.handle.setLength(s.io, text.len) catch return;
+    }
+
     /// Records the writer's PID in the lock file the caller holds. Best
     /// effort: a failed write leaves the file as it was, and `readLockPid`
     /// then reports no PID. It skips `mutate`, so fault schedules see only
     /// the session's own writes.
     pub fn writeLockPid(s: Storage, file: File, pid: i64) void {
-        if (pid <= 0) return;
-        var buf: [lock_pid_max_bytes]u8 = undefined;
-        const text = std.mem.print(&buf, "{d}\n", .{pid}) catch return;
-        file.handle.writePositionalAll(s.io, text, 0) catch return;
-        file.handle.setLength(s.io, text.len) catch return;
+        s.writeLockOwner(file, pid, null, null);
     }
 
     /// Empties the PID record on a clean close, so a free lock file reads as
@@ -361,16 +377,23 @@ pub const Storage = struct {
         file.handle.setLength(s.io, 0) catch return;
     }
 
-    /// The PID the lock file's writer recorded, or null when none is readable.
-    pub fn readLockPid(s: Storage, file: File) ?i64 {
-        var buf: [lock_pid_max_bytes]u8 = undefined;
+    /// The owner record the lock file's writer wrote, or null when no valid
+    /// PID is readable.
+    pub fn readLockOwner(s: Storage, file: File) ?LockRecord {
+        var buf: [lock_owner_max_bytes]u8 = undefined;
         var done: usize = 0;
         while (done < buf.len) {
             const n = file.handle.readPositional(s.io, &.{buf[done..]}, done) catch return null;
             if (n == 0) break;
             done += n;
         }
-        return parseLockPid(buf[0..done]);
+        return parseLockOwner(buf[0..done]);
+    }
+
+    /// The PID the lock file's writer recorded, or null when none is readable.
+    pub fn readLockPid(s: Storage, file: File) ?i64 {
+        const rec = s.readLockOwner(file) orelse return null;
+        return rec.pid;
     }
 
     /// Renames within the root. A file rename replaces an existing file; a
@@ -444,19 +467,82 @@ pub const Storage = struct {
     }
 };
 
-/// Bytes read from a lock file to find its writer's PID. A signed 64-bit
-/// number has at most 19 digits, so this leaves room for the newline.
-const lock_pid_max_bytes: usize = 32;
+/// Maximum bytes of the host tag and process token stored in a lock file.
+pub const lock_host_max_bytes: usize = 16;
+pub const lock_token_max_bytes: usize = 128;
+
+/// Bytes read from a lock file to find its writer's PID, host, and process
+/// token. Holds a 19-digit PID, a 16-byte host name, a 128-byte process
+/// token, two spaces, and a trailing newline with headroom.
+const lock_owner_max_bytes: usize = 256;
+
+/// Owner metadata written to a lock file (`<pid>[ <host>[ <token>]]\n`).
+/// Session-agnostic: L4 maps `host()` to `schema.Host`.
+pub const LockRecord = struct {
+    pid: i64,
+    host_bytes: [lock_host_max_bytes]u8 = undefined,
+    host_len: u8 = 0,
+    token_bytes: [lock_token_max_bytes]u8 = undefined,
+    token_len: u8 = 0,
+
+    pub fn host(self: *const LockRecord) ?[]const u8 {
+        return if (self.host_len > 0) self.host_bytes[0..self.host_len] else null;
+    }
+
+    pub fn token(self: *const LockRecord) ?[]const u8 {
+        return if (self.token_len > 0) self.token_bytes[0..self.token_len] else null;
+    }
+};
+
+fn isValidLockHost(bytes: []const u8) bool {
+    if (bytes.len == 0 or bytes.len > lock_host_max_bytes) return false;
+    for (bytes) |byte| {
+        if (byte < 'a' or byte > 'z') return false;
+    }
+    return true;
+}
+
+pub fn isValidLockToken(bytes: []const u8) bool {
+    if (bytes.len == 0 or bytes.len > lock_token_max_bytes) return false;
+    for (bytes) |byte| {
+        if (byte <= 0x20 or byte > 0x7e) return false;
+    }
+    return true;
+}
+
+/// Parses `<pid>[ <host>[ <token>]]` from a lock file. The first token must be
+/// digits only naming a positive process; anything else returns null. A valid
+/// PID followed by an unknown host or extra tokens keeps the PID and drops the
+/// unrecognized metadata so newer formats remain readable (R3.5).
+fn parseLockOwner(bytes: []const u8) ?LockRecord {
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    var parts = std.mem.splitScalar(u8, trimmed, ' ');
+    const pid_text = parts.next() orelse return null;
+    if (pid_text.len == 0) return null;
+    for (pid_text) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const pid = std.fmt.parseInt(i64, pid_text, 10) catch return null;
+    if (pid <= 0) return null;
+
+    var record: LockRecord = .{ .pid = pid };
+    const host_text = parts.next() orelse return record;
+    if (!isValidLockHost(host_text)) return record;
+    @memcpy(record.host_bytes[0..host_text.len], host_text);
+    record.host_len = @intCast(host_text.len);
+
+    const token_text = parts.next() orelse return record;
+    if (parts.next() != null) return record;
+    if (!isValidLockToken(token_text)) return record;
+    @memcpy(record.token_bytes[0..token_text.len], token_text);
+    record.token_len = @intCast(token_text.len);
+    return record;
+}
 
 /// The PID a lock file's writer recorded: digits only, with surrounding
 /// whitespace allowed, naming a positive process. Anything else is null.
 fn parseLockPid(bytes: []const u8) ?i64 {
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    for (trimmed) |byte| if (!std.ascii.isDigit(byte)) return null;
-    const pid = std.fmt.parseInt(i64, trimmed, 10) catch return null;
-    if (pid <= 0) return null;
-    return pid;
+    const rec = parseLockOwner(bytes) orelse return null;
+    return rec.pid;
 }
 
 const Listing = struct {
@@ -878,6 +964,41 @@ test "a lock file with bytes that are not a PID reads as no PID" {
     try testing.expectEqual(@as(?i64, null), s.readLockPid(lock));
 }
 
+test "a lock file records owner host and token, replaces shorter records, and tolerates unknown fields" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    const lock = try s.createFile(root, "lock");
+    defer s.closeFile(lock);
+    try testing.expect(try s.tryLock(lock));
+
+    s.writeLockOwner(lock, 9001, "app", "macos:00112233445566778899aabbccddeeff:100:200");
+    const full = s.readLockOwner(lock).?;
+    try testing.expectEqual(@as(i64, 9001), full.pid);
+    try testing.expectEqualStrings("app", full.host().?);
+    try testing.expectEqualStrings("macos:00112233445566778899aabbccddeeff:100:200", full.token().?);
+
+    s.writeLockOwner(lock, 42, "acp", null);
+    const host_only = s.readLockOwner(lock).?;
+    try testing.expectEqual(@as(i64, 42), host_only.pid);
+    try testing.expectEqualStrings("acp", host_only.host().?);
+    try testing.expectEqual(@as(?[]const u8, null), host_only.token());
+
+    const legacy = parseLockOwner("777\n").?;
+    try testing.expectEqual(@as(i64, 777), legacy.pid);
+    try testing.expectEqual(@as(?[]const u8, null), legacy.host());
+    try testing.expectEqual(@as(?[]const u8, null), legacy.token());
+
+    // Extra trailing tokens drop the token so verification fails closed.
+    const extra = parseLockOwner("777 app tok extra\n").?;
+    try testing.expectEqual(@as(i64, 777), extra.pid);
+    try testing.expectEqualStrings("app", extra.host().?);
+    try testing.expectEqual(@as(?[]const u8, null), extra.token());
+
+    s.unlock(lock);
+}
+
 test "lock pid parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzLockPid, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_lock_pid.*) });
 }
@@ -887,12 +1008,14 @@ test "every saved input of the session_lock_pid fuzz target starts with the leng
 }
 
 /// The most bytes of a lock file `fuzzLockPid` reads. A longer one reads as empty.
-const lock_pid_buffer_bytes = 64;
+const lock_pid_buffer_bytes = lock_owner_max_bytes;
 
 fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {
     var buffer: [lock_pid_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
-    if (parseLockPid(buffer[0..len])) |pid| {
-        try testing.expect(pid > 0);
+    if (parseLockOwner(buffer[0..len])) |rec| {
+        try testing.expect(rec.pid > 0);
+        if (rec.host()) |h| try testing.expect(isValidLockHost(h));
+        if (rec.token()) |t| try testing.expect(isValidLockToken(t));
     }
 }
