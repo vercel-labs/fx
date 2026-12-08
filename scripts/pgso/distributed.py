@@ -28,6 +28,7 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    copy_file,
     path_error,
     sha256_file,
     verify_identity,
@@ -441,16 +442,15 @@ def _copy_seed_control_link(seed_logs: pathlib.Path, logs: pathlib.Path) -> None
     names the seed's C runtime and libc by path and checks their hashes. A
     seed with no record has none to copy; a record that cannot be checked or
     read, such as one without read permission, is an error that names it, and
-    so is a copy that cannot be written to `logs`."""
+    so is a copy that cannot be written to `logs`, also for a full disk
+    (`copy_file`)."""
     control_link = seed_logs / "control-link.json"
-    copy = logs / control_link.name
     try:
-        if checked_is_file(control_link):
-            shutil.copy2(control_link, copy)
+        recorded = checked_is_file(control_link)
     except OSError as error:
-        if error.filename is not None and pathlib.Path(os.fsdecode(error.filename)) == copy:
-            raise PgsoError(f"could not write seed control link copy: {path_error(copy, error)}") from error
         raise PgsoError(f"could not read seed control link record: {path_error(control_link, error)}") from error
+    if recorded:
+        copy_file(control_link, logs / control_link.name, "seed control link record", "seed control link copy")
 
 
 def _parse_names(value: str) -> tuple[str, ...]:
