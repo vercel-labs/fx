@@ -429,6 +429,22 @@ describe("fx doctor areas", () => {
     expect(oddJson.mcp.servers).toEqual([]);
     expect(oddJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
     expect(oddJson.checks[0].detail).toBe("~/.fx/mcp.json server 'bad\\x1bname' was skipped: its name has a character fx won't print.");
+
+    // A server that needs a variable that is not set is held back, as the
+    // MCP host holds it back, and its note is the area's line.
+    const unset = makeRoot();
+    writeFileSync(join(unset.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { needs_env: { command: ["/bin/true", "${DOCTOR_E2E_UNSET_VAR}"] } } }));
+    const unsetJson = JSON.parse((await doctor(unset, env(unset), ["mcp", "--json"])).stdout);
+    expect(unsetJson.mcp.servers).toEqual([]);
+    expect(unsetJson.checks.map((check: any) => check.name)).toEqual(["mcp_config"]);
+    expect(unsetJson.checks[0].detail).toContain("server 'needs_env' field argument requires environment variable 'DOCTOR_E2E_UNSET_VAR'");
+
+    // With no HOME, fx starts no MCP server, so a project's servers are not
+    // checked, and the area says so.
+    const project = makeRoot();
+    writeFileSync(join(project.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const projectText = await doctor(project, env(project, { HOME: undefined }), ["mcp"]);
+    expect(projectText.stdout).toContain("\nMCP servers\n  ! mcp        1 MCP server was not checked: HOME is not set to an absolute path\n               fix: set HOME, then run fx doctor mcp again\n");
   }, TIMEOUT);
 
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {

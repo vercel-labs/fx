@@ -6910,11 +6910,31 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     defer if (unconfirmed) |detail| alloc.free(detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
     // An area the person named always gets a line, so the report says it was
-    // checked; only MCP has no line of its own when nothing is configured.
-    if (opts.areas.contains(.mcp) and mcp_inspection.snapshot.servers.len == 0) {
+    // checked. MCP has none of its own when no server is configured, or when
+    // the configured servers were never checked, as with no HOME, where fx
+    // starts no MCP server.
+    var unchecked_mcp: ?[]u8 = null;
+    defer if (unchecked_mcp) |detail| alloc.free(detail);
+    if (opts.areas.contains(.mcp)) {
         var mcp_lines = false;
         for (checks.items) |entry| mcp_lines = mcp_lines or entry.name.area() == .mcp;
-        if (!mcp_lines) try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+        const configured = mcp_inspection.snapshot.servers.len;
+        if (!mcp_lines and configured == 0) {
+            try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+        } else if (!mcp_lines) {
+            const no_home = io_mod.homeDir() == null;
+            unchecked_mcp = try alloc.print("{d} MCP server{s} not checked: {s}", .{
+                configured,
+                if (configured == 1) " was" else "s were",
+                if (no_home) io_mod.no_home_dir_reason else "fx could not load them",
+            });
+            try checks.append(alloc, .{
+                .name = .mcp,
+                .status = .warn,
+                .detail = unchecked_mcp.?,
+                .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
+            });
+        }
     }
 
     var failed = false;
