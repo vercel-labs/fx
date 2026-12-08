@@ -2714,9 +2714,15 @@ pub const Grid = struct {
 
     /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
     pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
-        if (a.cols != b.cols or row == 0 or row > a.rows or row > b.rows) return false;
-        const a_base = a.rowBase(row);
-        const b_base = b.rowBase(row);
+        return rowsMatchAt(a, row, b, row);
+    }
+
+    /// Whether row `a_row` of `a` and row `b_row` of `b`, grids as wide,
+    /// hold the same cells. A row outside its grid matches nothing.
+    pub fn rowsMatchAt(a: Grid, a_row: u16, b: Grid, b_row: u16) bool {
+        if (a.cols != b.cols or a_row == 0 or b_row == 0 or a_row > a.rows or b_row > b.rows) return false;
+        const a_base = a.rowBase(a_row);
+        const b_base = b.rowBase(b_row);
         var col: usize = 0;
         while (col < a.cols) : (col += 1) {
             if (!cellsEqual(a, a.cells[a_base + col], b, b.cells[b_base + col])) return false;
