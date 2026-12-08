@@ -1012,6 +1012,62 @@ class PgsoCorpusTests(unittest.TestCase):
         # test run's own stderr.
         self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails\n", stderr.getvalue())
 
+    def test_a_tmux_cleanup_note_reaches_the_corpus_error(self) -> None:
+        # The deep review of #4968: _cleanup_tmux noted that the tmux folder
+        # could not be removed, but _run_scenarios raised a new CorpusRunError
+        # from str(error), so the note never reached the person.
+        from scripts.pgso.runner import error_with_notes
+
+        scenario = self.make_scenario("tui-cleanup", requires_tmux=True)
+        corpus = self.make_corpus(scenario)
+        binary = self.root / "cleanup-candidate-fx"
+        binary.write_bytes(b"candidate")
+
+        def command_runner(*_args, **_kwargs):
+            return CommandResult(argv=("bun",), returncode=0, stdout="ok\n", stderr="", elapsed_seconds=0.25)
+
+        def cleanup_tmux(_environment, tmux_dir):
+            tmux_dir.rmdir()
+            error = PgsoError(f"could not read tmux directory: {tmux_dir}: Permission denied")
+            error.add_note(f"the tmux directory {tmux_dir} could not be removed")
+            raise error
+
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), self.assertRaises(CorpusRunError) as raised:
+            run_behavior_corpus(corpus, binary, self.root / "cleanup-behavior-output", command_runner=command_runner)
+        shown = error_with_notes(raised.exception)
+        self.assertIn("behavior corpus scenario failed: tui-cleanup: could not read tmux directory:", shown)
+        self.assertRegex(shown, r"\nthe tmux directory \S+ could not be removed$")
+        recorded = raised.exception.result.results[-1].error
+        self.assertIn("could not be removed", recorded)
+
+    def test_a_tmux_cleanup_that_fails_after_the_scenario_failed_is_noted(self) -> None:
+        # The deep review of #4968 (follow-up): when the scenario itself
+        # failed, a cleanup that failed too was dropped without a word.
+        from scripts.pgso.runner import error_with_notes
+
+        scenario = self.make_scenario("tui-both", requires_tmux=True)
+        corpus = self.make_corpus(scenario)
+        binary = self.root / "both-candidate-fx"
+        binary.write_bytes(b"candidate")
+
+        def command_runner(*_args, **_kwargs):
+            raise PgsoError("scenario boom")
+
+        def cleanup_tmux(_environment, tmux_dir):
+            tmux_dir.rmdir()
+            error = PgsoError("could not read tmux directory: locked")
+            error.add_note("the tmux directory locked could not be removed")
+            raise error
+
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), self.assertRaises(CorpusRunError) as raised:
+            run_behavior_corpus(corpus, binary, self.root / "both-behavior-output", command_runner=command_runner)
+        self.assertEqual(
+            "behavior corpus scenario failed: tui-both: scenario boom\n"
+            "the tmux cleanup also failed: could not read tmux directory: locked\n"
+            "the tmux directory locked could not be removed",
+            error_with_notes(raised.exception),
+        )
+
     def test_non_tmux_e2e_failure_is_not_retried(self) -> None:
         scenario = dataclasses_replace_test_file(
             self.make_scenario("plain-e2e"),
