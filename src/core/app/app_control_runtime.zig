@@ -4,7 +4,8 @@
 //! Layout under `<root>/<session_id>/`:
 //! - `wait.json`: atomic snapshot of the active question, approval, or recovery
 //!   prompt; removed when no modal prompt is active or on exit.
-//! - `inbox/<name>.json`: one command written atomically by an external caller.
+//! - `inbox/<id>.json`: one command written atomically by an external caller,
+//!   named by its own `id`.
 //! - `acks/<id>.json`: atomic receipt written before the inbox file is removed.
 //! - `rejected/<name>.json`: a command fx did not apply, moved out of inbox/
 //!   after its ack, so the caller can still read what it sent.
@@ -12,7 +13,9 @@
 //! An `answer_question` names the ask it answers by `wait_id`, the prompt in
 //! this process's wait.json, or by `call_id`, the `ask_user_question` call a
 //! stopped turn left open: a resume applies a waiting answer for that call
-//! before the turn goes on (`takeResumedAnswer`).
+//! before the turn goes on (`takeResumedAnswer`). A live prompt does not know
+//! its call id, so a live answer uses `wait_id`. An approval that allows a
+//! tool names its `request_id`, so it can only allow the request it saw.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -189,6 +192,9 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
             .deny
         else
             return error.InvalidCommand;
+        // An allow without the request's id could allow a request the caller
+        // never saw (RULES.md R4.2); a deny needs none.
+        if (decision != .deny and request_id == null) return error.InvalidCommand;
         return .{
             .id = id_val.string,
             .op_name = op_name,
@@ -546,7 +552,11 @@ pub fn Runtime(comptime App: type) type {
             }
             const root_dir = app.control.root_dir orelse return false;
             const dir = ensureSafeDirectoryLayout(app.alloc, root_dir, session_id) catch |err| {
-                debug_trace.logf("control", "init_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("control", "init_failed err={s} control=off", .{@errorName(err)});
+                noteSetupFailed(app, root_dir, err);
+                // Off for the rest of the process, so no tick tries again.
+                app.alloc.free(root_dir);
+                app.control.root_dir = null;
                 return false;
             };
             const sid_copy = app.alloc.dupe(u8, session_id) catch {
@@ -557,6 +567,15 @@ pub fn Runtime(comptime App: type) type {
             app.control.session_dir = dir;
             app.control.next_poll_ms = 0;
             return true;
+        }
+
+        /// Says once that the control dir cannot be used (RULES.md R2.3).
+        fn noteSetupFailed(app: *App, root_dir: []const u8, err: anyerror) void {
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            var buffer: [512]u8 = undefined;
+            const body = std.mem.print(&buffer, "fx could not use the control dir {f} ({s}), so control through files is off for this session.", .{ text_utils.terminalSafe(root_dir), @errorName(err) }) catch "fx could not use the control dir, so control through files is off for this session.";
+            app.writeDomainNotice(.{ .topic = "control", .tone = .@"error", .body = body }, true) catch |write_err|
+                debug_trace.logf("control", "init_failed_notice_failed err={s}", .{@errorName(write_err)});
         }
 
         fn syncWaitFile(app: *App, session_id: []const u8) void {
@@ -662,35 +681,54 @@ pub fn Runtime(comptime App: type) type {
             return names.items;
         }
 
+        const InboxRead = union(enum) {
+            bytes: []const u8,
+            too_large,
+        };
+
         /// Reads one command file. Null when it is not a regular file or
-        /// cannot be read; `bytes` past `max_command_bytes` means too large.
-        fn readInboxFile(arena: Allocator, inbox_dir: std.Io.Dir, name: []const u8) ?[]const u8 {
+        /// cannot be read.
+        fn readInboxFile(arena: Allocator, inbox_dir: std.Io.Dir, name: []const u8) ?InboxRead {
             const io = io_mod.getIo();
             const stat = inbox_dir.statFile(io, name, .{ .follow_symlinks = false }) catch return null;
             if (stat.kind != .file) return null;
+            if (stat.size > max_command_bytes) return .too_large;
             var file = inbox_dir.openFile(io, name, .{ .follow_symlinks = false }) catch return null;
             defer file.close(io);
-            return io_mod.readFileToEnd(arena, &file, max_command_bytes + 1) catch null;
+            const bytes = io_mod.readFileToEnd(arena, &file, max_command_bytes) catch |err| switch (err) {
+                error.StreamTooLong => return .too_large,
+                else => return null,
+            };
+            return .{ .bytes = bytes };
         }
 
         fn processInboxFile(app: *App, session_dir: []const u8, inbox_dir: std.Io.Dir, name: []const u8) void {
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            const bytes = readInboxFile(arena, inbox_dir, name) orelse return;
+            const read = readInboxFile(arena, inbox_dir, name) orelse return;
 
-            const fallback_id = name[0 .. name.len - ".json".len];
-            if (bytes.len > max_command_bytes) {
-                writeAck(app, session_dir, fallback_id, "unknown", .rejected, "command_too_large");
-                keepRejected(app, session_dir, inbox_dir, name, "command_too_large");
-                return;
-            }
+            const file_id = name[0 .. name.len - ".json".len];
+            const bytes = switch (read) {
+                .bytes => |value| value,
+                .too_large => {
+                    writeAck(app, session_dir, file_id, "unknown", .rejected, "command_too_large");
+                    keepRejected(app, session_dir, inbox_dir, name, "command_too_large");
+                    return;
+                },
+            };
 
             const cmd = decodeCommand(arena, bytes) catch {
-                writeAck(app, session_dir, fallback_id, "unknown", .rejected, "invalid_command");
+                writeAck(app, session_dir, file_id, "unknown", .rejected, "invalid_command");
                 keepRejected(app, session_dir, inbox_dir, name, "invalid_command");
                 return;
             };
+            // The caller watches for the ack under the file's name.
+            if (!std.mem.eql(u8, cmd.id, file_id)) {
+                writeAck(app, session_dir, file_id, cmd.op_name, .rejected, "id_not_file_name");
+                keepRejected(app, session_dir, inbox_dir, name, "id_not_file_name");
+                return;
+            }
 
             const outcome = applyCommand(app, cmd);
             writeAck(app, session_dir, cmd.id, cmd.op_name, outcome.status, outcome.reason);
@@ -749,9 +787,14 @@ pub fn Runtime(comptime App: type) type {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
             for (inboxNames(arena, inbox_dir)) |name| {
-                const bytes = readInboxFile(arena, inbox_dir, name) orelse continue;
-                // A command that fails to decode is the poll's to reject.
+                // A command that is too large, fails to decode, or is not named
+                // by its id is the poll's to reject.
+                const bytes = switch (readInboxFile(arena, inbox_dir, name) orelse continue) {
+                    .bytes => |value| value,
+                    .too_large => continue,
+                };
                 const cmd = decodeCommand(arena, bytes) catch continue;
+                if (!std.mem.eql(u8, cmd.id, name[0 .. name.len - ".json".len])) continue;
                 const q = switch (cmd.op) {
                     .answer_question => |value| value,
                     else => continue,
@@ -966,6 +1009,11 @@ test "decodeCommand parses every supported op and rejects unsafe ids and malform
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_question\",\"answers\":[]}"));
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"send_prompt\",\"text\":\"   \"}"));
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "not json"));
+    // An allow must name the request it allows; a deny need not.
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_once\"}"));
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_session\"}"));
+    const bare_deny = try decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"deny\"}");
+    try std.testing.expectEqual(@as(?u64, null), bare_deny.op.answer_approval.request_id);
 }
 
 test "ensureSafeDirectoryLayout creates inbox and acks and refuses symlinks" {

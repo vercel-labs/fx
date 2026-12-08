@@ -332,6 +332,29 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       expect(typeof waitState.request_id).toBe("number");
       expect(waitState.approval?.tool_name).toBe("shell");
 
+      // An allow that does not name the request it allows is refused, and the
+      // approval stays open.
+      dropCommand(dir, "cmd-allow-no-id", { op: "answer_approval", decision: "allow_once" });
+      const noIdAck = await waitForAck(dir, "cmd-allow-no-id");
+      expect(noIdAck.status).toBe("rejected");
+      expect(noIdAck.reason).toBe("invalid_command");
+      expect(existsSync(join(dir, "rejected", "cmd-allow-no-id.json"))).toBe(true);
+
+      // A command over the size cap and one whose id is not its file name are
+      // refused under the file's name and kept in rejected/.
+      dropCommand(dir, "cmd-too-big", { op: "send_prompt", text: "x".repeat(300 * 1024) });
+      const bigAck = await waitForAck(dir, "cmd-too-big");
+      expect(bigAck.status).toBe("rejected");
+      expect(bigAck.reason).toBe("command_too_large");
+      expect(existsSync(join(dir, "rejected", "cmd-too-big.json"))).toBe(true);
+      writeFileSync(join(dir, "inbox", ".cmd-renamed.tmp"), JSON.stringify({ id: "cmd-other-name", op: "quit" }));
+      renameSync(join(dir, "inbox", ".cmd-renamed.tmp"), join(dir, "inbox", "cmd-renamed.json"));
+      const renamedAck = await waitForAck(dir, "cmd-renamed");
+      expect(renamedAck.status).toBe("rejected");
+      expect(renamedAck.reason).toBe("id_not_file_name");
+      expect(existsSync(join(dir, "rejected", "cmd-renamed.json"))).toBe(true);
+      expect(existsSync(join(dir, "wait.json"))).toBe(true);
+
       dropCommand(dir, "cmd-deny", {
         op: "answer_approval",
         request_id: waitState.request_id,
@@ -346,6 +369,39 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
       dropCommand(dir, "cmd-quit", { op: "quit", mode: "when_rest_or_waiting" });
       expect((await waitForAck(dir, "cmd-quit")).status).toBe("applied");
       expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a control dir fx cannot use says so once and fx writes nothing through it",
+    async () => {
+      root = mkdtempSync(join(tmpdir(), "fx-control-dir-s-"));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const target = join(root, "elsewhere");
+      const linked = join(root, "linked-control");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(target, { recursive: true });
+      symlinkSync(target, linked);
+      writeFileSync(stderrPath, "");
+      gateway = startDynamicFakeGateway(async () => fakeGatewayFinalText("UNEXPECTED"));
+
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --control-dir ${shellQuote(linked)}`,
+        cwd: workspace,
+        env: gatewayEnv(home, gateway),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      const pane = await active.waitForText("could not use the control dir", TIMEOUT);
+      expect(pane.split("could not use the control dir").length - 1).toBe(1);
+      expect(readdirSync(target)).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
