@@ -35,11 +35,21 @@ def denied(method: str, target: pathlib.Path) -> Iterator[None]:
         yield
 
 
-def failing_io(target: pathlib.Path, method: str, number: int, reason: str) -> contextlib.AbstractContextManager:
-    """The file that model.copy_file opens at `target` raises OSError(number)
-    from its `method` (read, write or close), as a disk or a full disk does."""
-    import builtins
+def is_target(path, target) -> bool:
+    """Whether `path`, as open() got it, is `target`: a path, or a test of a
+    path for a file whose name is not known before, such as a temporary one."""
     import os
+
+    if not isinstance(path, (str, os.PathLike)):
+        return False
+    return target(pathlib.Path(path)) if callable(target) else pathlib.Path(path) == target
+
+
+def failing_io(target, method: str, number: int, reason: str) -> contextlib.AbstractContextManager:
+    """The file that model.copy_file opens at `target` (see is_target) raises
+    OSError(number) from its `method` (read, write or close), as a disk or a
+    full disk does."""
+    import builtins
 
     from scripts.pgso import model
 
@@ -63,35 +73,35 @@ def failing_io(target: pathlib.Path, method: str, number: int, reason: str) -> c
             return self
 
         def __exit__(self, *exc):
-            self._file.close()
+            # As IOBase.__exit__: a close that fails is seen here too.
+            self.close()
             return False
 
     def fake(path, *args, **kwargs):
         file = real_open(path, *args, **kwargs)
-        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
-            return Failing(file)
-        return file
+        return Failing(file) if is_target(path, target) else file
 
     return mock.patch.object(model, "open", fake, create=True)
 
 
-def full_disk(target: pathlib.Path) -> contextlib.AbstractContextManager:
-    """A write to the copy at `target` fails as on a full disk (ENOSPC)."""
+def full_disk(target) -> contextlib.AbstractContextManager:
+    """A write to the copy at `target` (see is_target) fails as on a full
+    disk (ENOSPC)."""
     return failing_io(target, "write", 28, "No space left on device")
 
 
-def refused_open(target: pathlib.Path) -> contextlib.AbstractContextManager:
-    """model.copy_file cannot open `target`: PermissionError, as for mode 000."""
+def refused_open(target) -> contextlib.AbstractContextManager:
+    """model.copy_file cannot open `target` (see is_target): PermissionError,
+    as for mode 000."""
     import builtins
-    import os
 
     from scripts.pgso import model
 
     real_open = builtins.open
 
     def fake(path, *args, **kwargs):
-        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
-            raise PermissionError(13, "Permission denied", str(target))
+        if is_target(path, target):
+            raise PermissionError(13, "Permission denied", str(path))
         return real_open(path, *args, **kwargs)
 
     return mock.patch.object(model, "open", fake, create=True)
@@ -914,28 +924,35 @@ class UnreadablePathTests(unittest.TestCase):
                 self.fail("the binary must not be installed")
         self.assertEqual(f"training binary is missing or empty: {binary}", str(raised.exception))
 
+    @staticmethod
+    def temporary_training_copy(path: pathlib.Path) -> bool:
+        """Whether `path` is the temporary copy of the training binary in
+        zig-out/bin, whose name is random."""
+        return path.parent.name == "bin" and path.name.startswith(".fx.") and path.suffix == ".tmp"
+
     def test_a_training_binary_that_cannot_be_copied_or_hashed(self) -> None:
         # The deep review of #4898: the binary passed its stat check, then the
         # copy or the hash raised a raw PermissionError (a mode-000 binary).
+        import re
+
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
         binary = self.root / "fx\x1b[2J"
         binary.write_bytes(b"binary")
         canonical = self.root / "zig-out" / "bin" / "fx"
-        refused = PermissionError(13, "Permission denied", str(binary))
-        with mock.patch.object(corpus.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+        with refused_open(binary), self.assertRaises(PgsoError) as raised:
             with corpus._installed_training_binary(loaded, binary):
                 self.fail("the binary must not be installed")
         self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
-        # A failure while the data is copied names both files: shutil's fast
-        # copy cannot say which side failed.
-        full = OSError(28, "No space left on device", str(binary), None, str(canonical.parent / ".fx.x.tmp"))
-        with mock.patch.object(corpus.shutil, "copy2", side_effect=full), self.assertRaises(PgsoError) as raised:
+        # The deep review of #4931: shutil's fast copy named both files for a
+        # full disk; copy_file names the side that failed, the copy.
+        with full_disk(self.temporary_training_copy), self.assertRaises(PgsoError) as raised:
             with corpus._installed_training_binary(loaded, binary):
                 self.fail("the binary must not be installed")
-        self.assertEqual(
-            f"could not copy training binary: {display(str(binary))} to {canonical}: No space left on device",
+        self.assertRegex(
             str(raised.exception),
+            rf"^could not write canonical training binary: {re.escape(f'{canonical.parent}/.fx.')}[^/]+\.tmp: No space left on device$",
         )
+        self.assertEqual([], list(canonical.parent.iterdir()))
         real_hash = corpus.sha256_file
 
         def hash_refused(path):
@@ -1509,7 +1526,7 @@ class UnreadablePathTests(unittest.TestCase):
     # PermissionError for a binary that cannot be read.
 
     def test_a_startup_binary_that_cannot_be_copied(self) -> None:
-        from scripts.pgso import qualify
+        from scripts.pgso import model, qualify
 
         binary = self.root / "control" / "fx"
         binary.parent.mkdir()
@@ -1520,7 +1537,7 @@ class UnreadablePathTests(unittest.TestCase):
         refused_mode = PermissionError(13, "Permission denied", str(copy))
         cases = (
             ("open", refused_open(binary), directory, f"could not read startup binary: {binary}: Permission denied"),
-            ("mode", mock.patch.object(qualify.shutil, "copymode", side_effect=refused_mode), directory, f"could not write startup copy: {copy}: Permission denied"),
+            ("mode", mock.patch.object(model.shutil, "copymode", side_effect=refused_mode), directory, f"could not write startup copy: {copy}: Permission denied"),
             ("same file", contextlib.nullcontext(), binary.parent, f"startup copy is the same file as startup binary: {binary}"),
         )
         for name, patch, into, message in cases:
@@ -1636,21 +1653,22 @@ class UnreadablePathTests(unittest.TestCase):
         binary.write_bytes(b"new")
         canonical = self.root / "zig-out" / "bin" / "fx"
         folder = canonical.parent
-        copy_error = f"could not copy training binary: {binary} to {canonical}: No space left on device"
 
-        def full_disk_copy(source, temporary):
-            raise OSError(28, "No space left on device", str(source), None, str(temporary))
+        def copy_error(left: pathlib.Path) -> str:
+            # copy_file says that it could not remove its partial copy, and
+            # the install step says the same of its temporary file.
+            return f"could not write canonical training binary: {left}: No space left on device; the partial copy {left} could not be removed"
 
         with self.subTest(case="after a copy error"):
             self.reset_canonical_folder(b"old")
             with (
-                mock.patch.object(corpus.shutil, "copy2", side_effect=full_disk_copy),
+                full_disk(self.temporary_training_copy),
                 self.refused_unlink(lambda path: path.suffix == ".tmp"),
                 self.assertRaises(PgsoError) as raised,
             ):
                 self.install(loaded, binary)
             (left,) = folder.glob(".fx.*.tmp")
-            self.assertEqual(copy_error, str(raised.exception))
+            self.assertEqual(copy_error(left), str(raised.exception))
             self.assertEqual([f"the temporary copy {left} could not be removed"], raised.exception.__notes__)
             self.assertEqual(b"old", canonical.read_bytes())
         with self.subTest(case="after the move"):
@@ -1665,18 +1683,22 @@ class UnreadablePathTests(unittest.TestCase):
         with self.subTest(case="a real mode 555 folder after a copy error"):
             self.reset_canonical_folder(b"old")
 
-            def copy_then_lock(source, temporary):
-                folder.chmod(0o555)
-                full_disk_copy(source, temporary)
+            def lock_when_opened(path: pathlib.Path) -> bool:
+                # The folder turns 0555 once the copy is open, so each later
+                # removal and the restore are refused for real.
+                opened = self.temporary_training_copy(path)
+                if opened:
+                    folder.chmod(0o555)
+                return opened
 
             try:
-                with mock.patch.object(corpus.shutil, "copy2", side_effect=copy_then_lock), self.assertRaises(PgsoError) as raised:
+                with full_disk(lock_when_opened), self.assertRaises(PgsoError) as raised:
                     self.install(loaded, binary)
             finally:
                 folder.chmod(0o755)
             (left,) = folder.glob(".fx.*.tmp")
             (backup,) = folder.glob(".fx.pgso-backup-*")
-            self.assertEqual(copy_error, str(raised.exception))
+            self.assertEqual(copy_error(left), str(raised.exception))
             self.assertEqual(
                 [
                     f"the temporary copy {left} could not be removed",
@@ -1731,6 +1753,218 @@ class UnreadablePathTests(unittest.TestCase):
                 with denied("symlink_to", link), self.assertRaises(PgsoError) as raised:
                     corpus._prepare_runtime_home(other, allow_keychain=True)
                 self.assertEqual(f"could not prepare runtime home: {other}: {link}: Permission denied", str(raised.exception))
+
+    # The #4938 gate (item B): an install whose context was closed without an
+    # exit, by close() or by garbage collection, noted a failed restore on the
+    # GeneratorExit, and close() dropped both without a word.
+
+    def test_a_failed_restore_when_the_install_is_closed_without_an_exit(self) -> None:
+        import gc
+        import sys
+        import types
+
+        canonical = self.reset_canonical_folder(b"old")
+        folder = canonical.parent
+        binary = self.root / "new"
+        binary.write_bytes(b"new")
+        loaded = types.SimpleNamespace(repo_root=self.root)
+
+        def backup() -> pathlib.Path:
+            (found,) = folder.glob(".fx.pgso-backup-*")
+            return found
+
+        def restore_error() -> str:
+            return f"could not restore canonical training binary: {canonical}: {backup()}: Permission denied; the old binary is at {backup()}"
+
+        def refused_restore():
+            return self.refused_replace(lambda moved: moved.name.startswith(".fx.pgso-backup-"))
+
+        def entered():
+            context = corpus._installed_training_binary(loaded, binary)
+            self.assertEqual(canonical, context.__enter__())
+            return context
+
+        with self.subTest(case="closed by hand"):
+            context = entered()
+            with refused_restore(), self.assertRaises(PgsoError) as raised:
+                context.gen.close()
+            self.assertEqual(restore_error(), str(raised.exception))
+            # It failed while the close ran: the refused move's context.
+            self.assertIsInstance(raised.exception.__cause__.__context__, GeneratorExit)
+            self.assertEqual((b"new", b"old"), (canonical.read_bytes(), backup().read_bytes()))
+        with self.subTest(case="garbage collected"):
+            self.reset_canonical_folder(b"old")
+            unraisable: list[BaseException] = []
+            context = entered()
+            with refused_restore(), mock.patch.object(sys, "unraisablehook", lambda hook: unraisable.append(hook.exc_value)):
+                del context
+                gc.collect()
+            self.assertEqual([restore_error()], [str(error) for error in unraisable])
+        if self.mode_555_holds():
+            with self.subTest(case="closed by hand at a real mode 555"):
+                self.reset_canonical_folder(b"old")
+                context = entered()
+                folder.chmod(0o555)
+                try:
+                    with self.assertRaises(PgsoError) as raised:
+                        context.gen.close()
+                finally:
+                    folder.chmod(0o755)
+                self.assertEqual(restore_error(), str(raised.exception))
+        with self.subTest(case="closed by hand, restored"):
+            self.reset_canonical_folder(b"old")
+            entered().gen.close()
+            self.assertEqual([canonical], list(folder.iterdir()))
+            self.assertEqual(b"old", canonical.read_bytes())
+
+    # The deep review of #4931, FOLLOW-UP 1 and 3.
+
+    def test_copy_file_names_a_source_that_cannot_be_closed(self) -> None:
+        # The source's close was outside any handler, so its OSError
+        # escaped raw.
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"data")
+        destination = self.root / "destination"
+        with failing_io(source, "close", 5, "Input/output error"), self.assertRaises(PgsoError) as raised:
+            model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(f"could not read the source: {source}: Input/output error", str(raised.exception))
+        self.assertFalse(destination.exists())
+
+    def test_copy_file_copies_an_empty_file(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "empty"
+        source.write_bytes(b"")
+        destination = self.root / "destination"
+        destination.write_bytes(b"old")
+        model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(b"", destination.read_bytes())
+
+    def test_copy_file_lets_an_interrupt_through_and_removes_the_partial_copy(self) -> None:
+        import builtins
+
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"x" * (2 * model.COPY_CHUNK_BYTES + 1))
+        destination = self.root / "destination"
+        real_open = builtins.open
+
+        class InterruptedOnSecondWrite:
+            def __init__(self, file):
+                self._file = file
+                self.writes = 0
+
+            def __getattr__(self, name):
+                return getattr(self._file, name)
+
+            def write(self, chunk):
+                self.writes += 1
+                if self.writes == 2:
+                    raise KeyboardInterrupt
+                return self._file.write(chunk)
+
+        def fake(path, *args, **kwargs):
+            file = real_open(path, *args, **kwargs)
+            return InterruptedOnSecondWrite(file) if is_target(path, destination) else file
+
+        with mock.patch.object(model, "open", fake, create=True), self.assertRaises(KeyboardInterrupt):
+            model.copy_file(source, destination, "the source", "the copy")
+        self.assertFalse(destination.exists())
+
+    # The deep review of #4931, FOLLOW-UP 2: the other copies in scripts/pgso
+    # used shutil, which raised raw, or named both files for one failure.
+
+    def test_every_pgso_copy_names_the_side_that_failed(self) -> None:
+        import ast
+
+        found = []
+        for path in sorted(pathlib.Path(corpus.__file__).parent.glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                function = node.func if isinstance(node, ast.Call) else None
+                if isinstance(function, ast.Attribute) and function.attr in ("copy", "copy2", "copyfile") and ast.unparse(function.value) == "shutil":
+                    found.append(f"{path.name}:{node.lineno}: {ast.unparse(function)}")
+        self.assertEqual([], found, "copy through model.copy_file or model.copy_executable")
+
+    def test_the_control_addon_copy_names_its_side(self) -> None:
+        import types
+
+        from scripts.pgso import addon
+
+        source = self.root / "control-prefix" / "lib" / "libfx.node"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"addon")
+        paths = types.SimpleNamespace(root=self.root, logs=self.root / "logs", control=self.root / "control" / "libfx.node")
+        built = mock.Mock(stdout="", stderr="", stdout_truncated=False, stderr_truncated=False)
+        patches = contextlib.ExitStack()
+        patches.enter_context(mock.patch.object(addon, "zig_build_argv", return_value=("zig", "build")))
+        patches.enter_context(mock.patch.object(addon, "run_checked", return_value=built))
+        patches.enter_context(mock.patch.object(addon, "addon_compile_argv", return_value=["cc"]))
+
+        def build():
+            return addon.build_control(mock.Mock(), paths, (), "dev")
+
+        cases = (
+            ("read", refused_open(source), f"could not read control addon: {source}: Permission denied"),
+            ("write", full_disk(paths.control), f"could not write control addon copy: {paths.control}: No space left on device"),
+        )
+        with patches:
+            for name, patch, message in cases:
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        build()
+                    self.assertEqual(message, str(raised.exception))
+                    self.assertFalse(paths.control.exists())
+            source.chmod(0)
+            try:
+                if mode_holds(lambda: source.open("rb").close()):
+                    with self.subTest(case="a real mode 000 addon"):
+                        with self.assertRaises(PgsoError) as raised:
+                            build()
+                        self.assertEqual(f"could not read control addon: {source}: Permission denied", str(raised.exception))
+            finally:
+                source.chmod(0o644)
+            self.assertEqual(["cc"], build())
+            self.assertEqual(b"addon", paths.control.read_bytes())
+
+    def test_a_startup_profile_copy_names_its_side(self) -> None:
+        import hashlib
+
+        shard = self.root / "shard-1"
+        profile = shard / "profiles" / "startup" / "direct-help.profdata"
+        profile.parent.mkdir(parents=True)
+        profile.write_bytes(b"profile")
+        document = {"startup_profiles": {"direct-help": hashlib.sha256(b"profile").hexdigest()}}
+        destination = self.root / "candidate" / "startup"
+        copy = destination / "direct-help.profdata"
+
+        def collect():
+            return distributed.collect_startup_profiles((shard / "manifest.json",), (document,), ("direct-help",), destination)
+
+        cases = (
+            ("read", refused_open(profile), f"could not read direct-help startup profile: {profile}: Permission denied"),
+            ("write", full_disk(copy), f"could not write direct-help startup profile copy: {copy}: No space left on device"),
+        )
+        for name, patch, message in cases:
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    collect()
+                self.assertEqual(message, str(raised.exception))
+                self.assertFalse(copy.exists())
+        destination.chmod(0o555)
+        try:
+            if mode_holds(lambda: copy.write_bytes(b"")):
+                with self.subTest(case="a real mode 555 destination"):
+                    with self.assertRaises(PgsoError) as raised:
+                        collect()
+                    self.assertEqual(f"could not write direct-help startup profile copy: {copy}: Permission denied", str(raised.exception))
+        finally:
+            destination.chmod(0o755)
+        copy.unlink(missing_ok=True)
+        self.assertEqual({"direct-help": document["startup_profiles"]["direct-help"]}, collect())
+        self.assertEqual(b"profile", copy.read_bytes())
 
 
 class CommandSafetyNetTests(unittest.TestCase):

@@ -125,7 +125,7 @@ def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, w
         reader = open(source, "rb")
     except OSError as error:
         raise read_failed(error) from error
-    with reader:
+    try:
         try:
             same = present(destination) and os.path.samefile(source, destination)
         except OSError as error:
@@ -145,11 +145,24 @@ def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, w
             raise PgsoError(
                 f"{error}; the partial copy {display(str(destination))} could not be removed"
             ) from error.__cause__
+    finally:
+        _close_quietly(reader)
+
+
+def copy_executable(source: pathlib.Path, destination: pathlib.Path, read_what: str, write_what: str) -> None:
+    """copy_file, and then `source`'s mode on `destination`, so a program
+    stays one: a failure to set the mode is `could not write <write_what>:
+    <destination>: ...`."""
+    copy_file(source, destination, read_what, write_what)
+    try:
+        shutil.copymode(source, destination)
+    except OSError as error:
+        raise PgsoError(f"could not write {write_what}: {path_error(destination, error)}") from error
 
 
 def _copy_chunks(reader, writer, read_failed, write_failed) -> None:
-    """Writes every chunk `reader` gives to `writer` and closes `writer`. Each
-    failed step raises the PgsoError of its side."""
+    """Writes every chunk `reader` gives to `writer`, then closes `reader`
+    and `writer`. Each failed step raises the PgsoError of its side."""
     while True:
         try:
             chunk = reader.read(COPY_CHUNK_BYTES)
@@ -162,9 +175,23 @@ def _copy_chunks(reader, writer, read_failed, write_failed) -> None:
         except OSError as error:
             raise write_failed(error) from error
     try:
+        reader.close()
+    except OSError as error:
+        raise read_failed(error) from error
+    try:
         writer.close()
     except OSError as error:
         raise write_failed(error) from error
+
+
+def _close_quietly(reader) -> None:
+    """Closes `reader` once the copy is over. On success _copy_chunks closed
+    it already and checked that close; after a failure the error in flight
+    says what failed, so a close that fails too adds nothing."""
+    try:
+        reader.close()
+    except OSError:
+        pass
 
 
 def _remove_partial_copy(writer, destination: pathlib.Path) -> bool:

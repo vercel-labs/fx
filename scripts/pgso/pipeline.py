@@ -6,7 +6,6 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import stat
 import sys
 import uuid
@@ -18,6 +17,7 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    copy_file,
     path_error,
     present,
     sha256_file,
@@ -724,7 +724,7 @@ def emit_bitcode(
     # `pgso-ir` installed the optimized module here; it must not survive.
     paths.bitcode.unlink()
     if kept.is_file():
-        shutil.copyfile(kept, paths.bitcode)
+        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
     else:
         run_checked(
             compile_argv,
@@ -741,7 +741,7 @@ def emit_bitcode(
     if not kept.is_file():
         kept.parent.mkdir(parents=True, exist_ok=True)
         staged = kept.with_name(kept.name + ".staged")
-        shutil.copyfile(paths.bitcode, staged)
+        copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
         os.replace(staged, kept)
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
@@ -1391,7 +1391,7 @@ def exempt_cold_startup_functions(
     filtered_text = paths.logs / "production-startup-exempt.proftext"
     filtered_text.write_text(filtered, encoding="utf-8")
     original = paths.profiles / "merged-before-startup-exemption.profdata"
-    shutil.copy2(paths.merged_profile, original)
+    copy_file(paths.merged_profile, original, "merged profile", "profile before startup exemption")
     _merge_profiles(toolchain, (filtered_text,), paths.merged_profile, paths.logs / "production-startup-exempt.json")
 
     startup_order = paths.logs / "startup-profile.order"
