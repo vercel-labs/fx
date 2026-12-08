@@ -887,9 +887,12 @@ const AskContext = struct {
     /// MCP bridge write stderr from other tasks while the answer streams.
     answer_line_open: std.atomic.Value(bool) = .init(false),
     has_model_output: bool = false,
-    /// A command's output on stderr left its line open. Atomic: the
-    /// command's worker task writes it while the agent thread ends commands.
-    command_output_line_open: std.atomic.Value(bool) = .init(false),
+    /// A command's output on stderr left its line open. Guarded by
+    /// `command_output_mutex`, which also holds each write that changes it:
+    /// the command's worker task writes its output while the agent thread
+    /// ends commands.
+    command_output_line_open: bool = false,
+    command_output_mutex: std.Io.Mutex = .init,
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
     final_source: std.ArrayList(u8) = .empty,
@@ -4778,8 +4781,12 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.output_mode.isTerminal() or !ctx.command_output_line_open.swap(false, .acq_rel)) return;
+    if (ctx.output_mode.isTerminal()) return;
+    ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.command_output_mutex.unlock(io_mod.getIo());
+    if (!ctx.command_output_line_open) return;
     try ctx.writeStderr("\n");
+    ctx.command_output_line_open = false;
 }
 
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
@@ -4815,8 +4822,10 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
 fn onCommandOutputChunk(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, chunk: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
+    ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.command_output_mutex.unlock(io_mod.getIo());
     try ctx.writeStderr(chunk);
-    if (chunk.len > 0) ctx.command_output_line_open.store(chunk[chunk.len - 1] != '\n', .release);
+    if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -11194,8 +11203,8 @@ test "piped fx ask keeps the answer's open line safe for stderr writers on other
 
 /// A command's output on its worker task and the end of that command on the
 /// agent thread, sharing one ask's open command output line. The writers
-/// drop their bytes. A ThreadSanitizer build reports the flag if it is not
-/// synchronized.
+/// drop their bytes. A ThreadSanitizer build reports the flag if its reads
+/// and writes are not held by one lock.
 const CommandLineRace = struct {
     const rounds = 2000;
 
@@ -11228,11 +11237,48 @@ test "fx ask keeps a command's open output line safe for the command's worker ta
 
     // The command's last chunk left its line open; its end closes it once.
     try onCommandOutputChunk(&ctx, null, .stdout, "tail");
-    try std.testing.expect(ctx.command_output_line_open.load(.acquire));
+    try std.testing.expect(ctx.command_output_line_open);
     try pushCommandOutputComplete(&ctx, null);
-    try std.testing.expect(!ctx.command_output_line_open.load(.acquire));
+    try std.testing.expect(!ctx.command_output_line_open);
     try pushCommandOutputComplete(&ctx, null);
-    try std.testing.expect(!ctx.command_output_line_open.load(.acquire));
+    try std.testing.expect(!ctx.command_output_line_open);
+}
+
+/// A stderr that refuses the first line break written to it and keeps the
+/// rest of the bytes.
+const FailFirstLineBreak = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    refused: bool = false,
+
+    fn write(raw_ctx: ?*anyopaque, text: []const u8) !void {
+        const self: *FailFirstLineBreak = @ptrCast(@alignCast(raw_ctx.?));
+        if (!self.refused and std.mem.eql(u8, text, "\n")) {
+            self.refused = true;
+            return error.WouldBlock;
+        }
+        try self.bytes.appendSlice(std.testing.allocator, text);
+    }
+};
+
+test "fx ask keeps a command's output line open when its line break fails to write" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var stderr: FailFirstLineBreak = .{};
+    defer stderr.bytes.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.write_stderr = FailFirstLineBreak.write;
+    deps.stderr_ctx = &stderr;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    try onCommandOutputChunk(&ctx, null, .stdout, "x");
+    try std.testing.expectError(error.WouldBlock, pushCommandOutputComplete(&ctx, null));
+    try pushCommandOutputComplete(&ctx, null);
+    try std.testing.expectEqualStrings("x\n", stderr.bytes.items);
 }
 
 test "piped fx ask starts a notice on its own line after an unended answer line" {
