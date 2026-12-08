@@ -9,7 +9,7 @@ import re
 import uuid
 from collections.abc import Sequence
 
-from scripts.pgso.model import PgsoError, missing_or_empty, path_error
+from scripts.pgso.model import PgsoError, make_folder, missing_or_empty, path_error, read_text, write_text
 from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
@@ -419,13 +419,21 @@ def _remove_temporaries(temporaries: Sequence[tuple[pathlib.Path, str]]) -> None
         raise PgsoError(f"could not remove temporary {what}: {path_error(path, error)}") from error
 
 
-def _read_text(path: pathlib.Path, what: str, *, errors: str = "strict") -> str:
-    """The UTF-8 text of `path`; a read that fails is PgsoError `could not
-    read <what>: <path>: ...`."""
-    try:
-        return path.read_text(encoding="utf-8", errors=errors)
-    except OSError as error:
-        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+def _dump_profile_texts(
+    toolchain: Toolchain,
+    *,
+    production_profile: pathlib.Path,
+    benchmark_profile: pathlib.Path,
+    production_text: pathlib.Path,
+    benchmark_text: pathlib.Path,
+    log_dir: pathlib.Path,
+) -> None:
+    """Dumps the production and benchmark profiles as text profiles."""
+    for profile, destination, label in (
+        (production_profile, production_text, "production"),
+        (benchmark_profile, benchmark_text, "benchmark"),
+    ):
+        _dump_profile_text(toolchain, profile, destination, label=label, log_dir=log_dir)
 
 
 def _replace(temporary: pathlib.Path, destination: pathlib.Path, what: str) -> None:
@@ -457,41 +465,38 @@ def create_profile_supplement(
     ):
         if missing_or_empty(path, label):
             raise PgsoError(f"{label} is missing or empty: {path}")
-    output_text.parent.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(output_text.parent, "profile supplement folder")
+    make_folder(log_dir, "profile supplement log folder")
     production_text = output_text.with_suffix(".production.txt")
     benchmark_text = output_text.with_suffix(".benchmark.txt")
     # Each temporary is removed after any failure from here on, a failed
     # dump of the second text profile too.
     temporaries = ((production_text, "production text profile"), (benchmark_text, "benchmark text profile"))
     try:
-        for profile, destination, label in (
-            (production_profile, production_text, "production"),
-            (benchmark_profile, benchmark_text, "benchmark"),
-        ):
-            _dump_profile_text(
-                toolchain,
-                profile,
-                destination,
-                label=label,
-                log_dir=log_dir,
-            )
-        benchmark_profile_text = _read_text(benchmark_text, "benchmark text profile")
+        _dump_profile_texts(
+            toolchain,
+            production_profile=production_profile,
+            benchmark_profile=benchmark_profile,
+            production_text=production_text,
+            benchmark_text=benchmark_text,
+            log_dir=log_dir,
+        )
+        benchmark_profile_text = read_text(benchmark_text, "benchmark text profile")
         speed_functions = speed_shaped_functions(
-            _read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
+            read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
             allowed_prefixes,
             benchmark_text=benchmark_profile_text,
             source_module=source_module,
         )
         supplement = extract_compatible_profile(
-            _read_text(production_text, "production text profile"),
+            read_text(production_text, "production text profile"),
             benchmark_profile_text,
             source_module=source_module,
             destination_module=destination_module,
             allowed_prefixes=allowed_prefixes,
             speed_functions=speed_functions,
         )
-        output_text.write_text(supplement.text, encoding="utf-8")
+        write_text(output_text, supplement.text, "profile supplement")
     except BaseException as error:
         _note_temporaries_left(error, temporaries)
         raise
@@ -516,9 +521,9 @@ def create_mapped_benchmark_profile(
     ):
         if missing_or_empty(path, label):
             raise PgsoError(f"{label} is missing or empty: {path}")
-    output_text.parent.mkdir(parents=True, exist_ok=True)
-    output_profile.parent.mkdir(parents=True, exist_ok=True)
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(output_text.parent, "mapped profile text folder")
+    make_folder(output_profile.parent, "mapped profile folder")
+    make_folder(log_dir, "profile supplement log folder")
     production_text = output_text.with_suffix(".production.txt")
     benchmark_text = output_text.with_suffix(".benchmark.txt")
     temporary = output_profile.with_name(
@@ -530,24 +535,21 @@ def create_mapped_benchmark_profile(
         (benchmark_text, "benchmark text profile"),
     )
     try:
-        for profile, destination, label in (
-            (production_profile, production_text, "production"),
-            (benchmark_profile, benchmark_text, "benchmark"),
-        ):
-            _dump_profile_text(
-                toolchain,
-                profile,
-                destination,
-                label=label,
-                log_dir=log_dir,
-            )
+        _dump_profile_texts(
+            toolchain,
+            production_profile=production_profile,
+            benchmark_profile=benchmark_profile,
+            production_text=production_text,
+            benchmark_text=benchmark_text,
+            log_dir=log_dir,
+        )
         mapped = map_production_profile(
-            _read_text(production_text, "production text profile"),
-            _read_text(benchmark_text, "benchmark text profile"),
+            read_text(production_text, "production text profile"),
+            read_text(benchmark_text, "benchmark text profile"),
             source_module=source_module,
             destination_module=destination_module,
         )
-        output_text.write_text(mapped.text, encoding="utf-8")
+        write_text(output_text, mapped.text, "mapped benchmark text profile")
         run_checked(
             (
                 str(toolchain.llvm_profdata),

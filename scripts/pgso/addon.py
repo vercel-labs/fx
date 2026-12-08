@@ -32,7 +32,7 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from scripts.pgso import linux, macos
-from scripts.pgso.model import PgsoError, checked_is_file, copy_file, path_error, present, sha256_file
+from scripts.pgso.model import PgsoError, checked_is_file, copy_file, path_error, present, raw_profiles, raw_profiles_under, resolved, sha256_file
 from scripts.pgso.pipeline import GENERATION_FLAGS, USE_FLAGS, verify_release_safe_ir
 # The fx candidate's gate reads its p50 and p95 the same way (scripts/pgso/README.md).
 from scripts.pgso.qualify import percentile
@@ -501,12 +501,12 @@ def train(tools: Tools, paths: AddonPaths) -> dict[str, object]:
                 scenario.argv, cwd=copy, env=scenario_environment(paths, scenario, folder / RAW_PROFILE_NAME),
                 timeout_s=SCENARIO_TIMEOUT_S, log_path=paths.logs / f"train-{scenario.name}.json",
             )
-            profiles = sorted(folder.glob("*.profraw"))
+            profiles = sorted(raw_profiles(folder))
             if not profiles:
                 raise PgsoError(f"training scenario {scenario.name} wrote no profile")
             evidence[scenario.name] = {"seconds": round(result.elapsed_seconds, 1), "profiles": len(profiles)}
     # Children that set their own environment write to the addon's built-in path.
-    profiles = sorted(paths.raw_profiles.rglob("*.profraw"))
+    profiles = sorted(raw_profiles_under(paths.raw_profiles, "raw profile folder"))
     _run(tools, (tools.llvm("llvm-profdata"), "merge", "--failure-mode=all", "-o", paths.profile, *profiles), paths, "merge-profiles")
     summary = profile_summary(_run(tools, (tools.llvm("llvm-profdata"), "show", paths.profile), paths, "profile-summary").stdout)
     if summary["functions"] == 0 or summary["maximum_count"] == 0:
@@ -726,7 +726,8 @@ def measure(paths: AddonPaths, control: pathlib.Path, candidate: pathlib.Path, r
 
 
 def fresh_output(path: pathlib.Path) -> AddonPaths:
-    path = path.resolve()
+    # A symlink loop is RuntimeError on Python 3.12 (`resolved`).
+    path = resolved(path, "output directory")
     try:
         # exists() is False on Python 3.14 for a path it cannot check.
         found = present(path)

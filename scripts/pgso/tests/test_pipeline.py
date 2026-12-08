@@ -421,6 +421,93 @@ class PgsoPipelineTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary_directory.cleanup()
 
+    # The deep review of #4965: Path.glob gave no profiles for a profile
+    # folder it could not list. In verify_candidate that let
+    # reject_profile_outputs pass without seeing a profile the candidate
+    # wrote.
+
+    def profile_run(self, folder: pathlib.Path, name: str, *, write: bool, lock_after: bool = False):
+        """A fake run_checked: the `help` run, or any run but `--version`,
+        writes `folder/name` when `write`, and then sets `folder` to mode 000
+        when `lock_after`."""
+
+        def run(argv, **_kwargs):
+            if argv[-1] != "--version" and write:
+                (folder / name).write_bytes(b"profile")
+                if lock_after:
+                    folder.chmod(0)
+            stdout = "0.1\n" if argv[-1] == "--version" else "Usage: fx\n"
+            return runner.CommandResult(argv=tuple(argv), returncode=0, stdout=stdout, stderr="", elapsed_seconds=0.1)
+
+        return run
+
+    def test_a_candidate_profile_folder_that_cannot_be_listed_is_named(self) -> None:
+        from scripts.pgso import pipeline
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unlistable_folder
+
+        folder = self.paths.candidate_profiles
+        self.paths.candidate_binary.write_bytes(b"candidate")
+        toolchain = mock.Mock()
+        toolchain.platform.SIZE_CEILING_MIB = 100.0
+        profile = folder / "candidate-1.profraw"
+        message = f"could not read candidate profile folder: {folder}: Permission denied"
+
+        def verify(run):
+            with mock.patch.object(pipeline, "run_checked", run):
+                return pipeline.verify_candidate(toolchain, self.paths, {})
+
+        for case, when in (("before the run", lambda: True), ("after the candidate wrote a profile", profile.exists)):
+            with self.subTest(case=case):
+                with unlistable_folder(folder, when), self.assertRaises(PgsoError) as raised:
+                    verify(self.profile_run(folder, profile.name, write=True))
+                self.assertEqual(message, str(raised.exception))
+            profile.unlink(missing_ok=True)
+        probe = self.root / "probe"
+        probe.mkdir()
+        probe.chmod(0)
+        holds = mode_holds(lambda: os.listdir(probe))
+        probe.chmod(0o755)
+        if holds:
+            with self.subTest(case="a real mode 000 folder after the candidate wrote a profile"):
+                try:
+                    with self.assertRaises(PgsoError) as raised:
+                        verify(self.profile_run(folder, profile.name, write=True, lock_after=True))
+                finally:
+                    folder.chmod(0o755)
+                self.assertEqual(message, str(raised.exception))
+            profile.unlink(missing_ok=True)
+        with self.subTest(case="a profile the candidate wrote"):
+            with self.assertRaises(PgsoError) as raised:
+                verify(self.profile_run(folder, profile.name, write=True))
+            self.assertEqual(f"candidate created profile output: {profile}", str(raised.exception))
+        profile.unlink()
+        self.assertEqual("0.1", verify(self.profile_run(folder, profile.name, write=False)).version_output)
+
+    def test_an_instrumented_profile_folder_that_cannot_be_listed_is_named(self) -> None:
+        from scripts.pgso import pipeline
+        from scripts.pgso.tests.test_unreadable_paths import unlistable_folder
+
+        folder = self.paths.raw_profiles
+        self.paths.instrumented_binary.write_bytes(b"instrumented")
+        profile = folder / "smoke-1.profraw"
+
+        def collect(run):
+            with mock.patch.object(pipeline, "run_checked", run):
+                return pipeline.collect_instrumented_profile(self.toolchain, self.paths, training_argv=("help",), training_name="smoke")
+
+        message = f"could not read raw profile folder: {folder}: Permission denied"
+        for case, when in (("before the run", lambda: True), ("after the run wrote a profile", profile.exists)):
+            with self.subTest(case=case):
+                with unlistable_folder(folder, when), self.assertRaises(PgsoError) as raised:
+                    collect(self.profile_run(folder, profile.name, write=True))
+                self.assertEqual(message, str(raised.exception))
+            profile.unlink(missing_ok=True)
+        self.assertEqual((profile,), collect(self.profile_run(folder, profile.name, write=True)))
+        profile.unlink()
+        with self.assertRaises(PgsoError) as raised:
+            collect(self.profile_run(folder, profile.name, write=False))
+        self.assertEqual("instrumented smoke must create one raw profile; found 0", str(raised.exception))
+
     def test_open_reconstructs_an_existing_artifact_layout(self) -> None:
         marker = self.paths.bitcode
         marker.write_bytes(b"bitcode")

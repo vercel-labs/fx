@@ -122,6 +122,21 @@ def refused_chmod(target) -> contextlib.AbstractContextManager:
     return mock.patch.object(os, "chmod", fake)
 
 
+def unlistable_folder(folder: pathlib.Path, when=lambda: True) -> contextlib.AbstractContextManager:
+    """os.scandir refuses `folder` while `when()` is true: PermissionError,
+    as for a folder at mode 000. Path.glob and os.walk list through it."""
+    import os
+
+    real_scandir = os.scandir
+
+    def fake(path=".", *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder and when():
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_scandir(path, *args, **kwargs)
+
+    return mock.patch.object(os, "scandir", fake)
+
+
 def mode_holds(attempt) -> bool:
     """Whether a permission mode the test set refuses `attempt`. A user that
     reads any file, such as root or the Linux sandbox's user with its read
@@ -2621,18 +2636,80 @@ class UnreadablePathTests(unittest.TestCase):
         import hashlib
         import inspect
 
+        from scripts.pgso import model
+
         artifact = self.root / "fx"
         artifact.write_bytes(b"binary")
         self.assertEqual(
             {"sha256": hashlib.sha256(b"binary").hexdigest(), "size_bytes": 6},
-            distributed._hash_and_size(artifact, "candidate control binary"),
+            model.hash_and_size(artifact, "candidate control binary"),
         )
         with denied("stat", artifact), self.assertRaises(PgsoError) as raised:
-            distributed._hash_and_size(artifact, "candidate control binary")
+            model.hash_and_size(artifact, "candidate control binary")
         self.assertEqual(f"could not read candidate control binary: {artifact}: Permission denied", str(raised.exception))
         source = inspect.getsource(distributed.run_candidate)
         self.assertNotIn(".stat().st_size", source)
-        self.assertEqual(2, source.count("_hash_and_size("))
+        self.assertEqual(2, source.count("hash_and_size("))
+        # The deep review of #4965 and FXC-3521: run_candidate's read of the
+        # profile-use IR and its folder for the control binary were bare too.
+        self.assertNotIn(".read_text(", source)
+        self.assertNotIn(".mkdir(", source)
+        self.assertIn('read_text(paths.profile_use_ir, "production profile-use IR"', source)
+        self.assertIn('make_folder(paths.control_binary.parent, "candidate control binary folder")', source)
+
+    def test_a_symlink_loop_is_a_named_error(self) -> None:
+        # FXC-3521 and FXC-3508: Path.resolve() raises RuntimeError for a
+        # symlink loop on Python 3.12, and it reached the caller as a
+        # traceback. 3.13 and later return the path, and the next check
+        # names the loop.
+        from scripts.pgso import addon
+
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        real_resolve = pathlib.Path.resolve
+
+        def looping(path, *args, **kwargs):
+            if path == loop:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}")
+            return real_resolve(path, *args, **kwargs)
+
+        for prefix, run in (
+            ("could not read output directory: ", lambda: addon.fresh_output(loop)),
+            ("could not read scenario cwd: ", lambda: corpus._resolve_cwd(self.root, "loop")),
+        ):
+            with self.subTest(prefix=prefix, case="3.12"):
+                with mock.patch.object(pathlib.Path, "resolve", looping), self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertEqual(f"{prefix}{loop}: symlink loop", str(raised.exception))
+            with self.subTest(prefix=prefix, case="a real loop"):
+                with self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertTrue(str(raised.exception).startswith(f"{prefix}{loop}: "), str(raised.exception))
+                self.assertNotIn("\n", str(raised.exception))
+
+    # FXC-3521: the folders, writes and moves that were a raw OSError.
+
+    def test_a_folder_or_text_that_cannot_be_made_or_written_is_named(self) -> None:
+        from scripts.pgso import model
+
+        blocker = self.root / "file"
+        blocker.write_text("x", encoding="utf-8")
+        folder = blocker / "logs"
+        with self.assertRaises(PgsoError) as raised:
+            model.make_folder(folder, "corpus log folder")
+        self.assertEqual(f"could not create corpus log folder: {folder}: Not a directory", str(raised.exception))
+        made = self.root / "a" / "b"
+        model.make_folder(made, "corpus log folder")
+        model.make_folder(made, "corpus log folder")
+        self.assertTrue(made.is_dir())
+        target = self.root / "out.txt"
+        target.mkdir()
+        with self.assertRaises(PgsoError) as raised:
+            model.write_text(target, "x", "profile supplement")
+        self.assertEqual(f"could not write profile supplement: {target}: Is a directory", str(raised.exception))
+        with denied("read_text", blocker), self.assertRaises(PgsoError) as raised:
+            model.read_text(blocker, "candidate layout")
+        self.assertEqual(f"could not read candidate layout: {blocker}: Permission denied", str(raised.exception))
 
 
 class CommandSafetyNetTests(unittest.TestCase):

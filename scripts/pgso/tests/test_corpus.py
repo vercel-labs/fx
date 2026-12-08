@@ -6,7 +6,9 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -1146,7 +1148,79 @@ class PgsoCorpusTests(unittest.TestCase):
         finally:
             profile_dir.chmod(0o755)
 
+    def test_a_corpus_folder_that_cannot_be_made_is_named(self) -> None:
+        # FXC-3521: run_corpus's three folders were a raw OSError.
+        corpus = self.make_corpus(self.make_scenario("first"))
+        output = self.root / "output"
+        blocked = self.root / "blocked"
+        blocked.write_text("a file in the way", encoding="utf-8")
+        with self.assertRaises(PgsoError) as raised:
+            corpus_module.run_corpus(corpus, self.root / "fx", blocked / "raw", output / "merged.profdata", toolchain=object())
+        self.assertEqual(f"could not create raw profile folder: {blocked / 'raw'}: Not a directory", str(raised.exception))
+        for what, path, reason in (
+            ("corpus log folder", output / "logs", "Not a directory"),
+            ("corpus runtime home", output / "profiles" / "home", "File exists"),
+        ):
+            with self.subTest(what=what):
+                shutil.rmtree(output, ignore_errors=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("a file in the way", encoding="utf-8")
+                folder = output / "logs" / "corpus" if what == "corpus log folder" else path
+                with self.assertRaises(PgsoError) as raised:
+                    self.run_fixture(corpus)
+                self.assertEqual(f"could not create {what}: {folder}: {reason}", str(raised.exception))
+
+    def test_a_failed_attempt_whose_profile_cannot_be_removed_is_named(self) -> None:
+        # FXC-3521: the reset before a retried tmux E2E scenario removed its
+        # new raw profiles with a bare unlink().
+        from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds
+
+        runtime_home = self.root / "home"
+        scenario = self.make_scenario("first")
+        profile_dir = self.root / "raw"
+        profile_dir.mkdir()
+        environment = {"LLVM_PROFILE_FILE": str(profile_dir / "first-%p.profraw")}
+        profile = profile_dir / "first-1.profraw"
+
+        def reset() -> None:
+            (runtime_home / scenario.name).mkdir(parents=True, exist_ok=True)
+            profile.write_bytes(b"profile")
+            corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, scenario, environment, set())
+
+        message = f"could not remove raw profile: {profile}: Permission denied"
+        with self.subTest(case="a refused unlink"):
+            with denied("unlink", profile), self.assertRaises(PgsoError) as raised:
+                reset()
+            self.assertEqual(message, str(raised.exception))
+        profile.unlink()
+        probe = self.root / "probe"
+        probe.mkdir()
+        (probe / "file").write_bytes(b"x")
+        probe.chmod(0o555)
+        holds = mode_holds(lambda: (probe / "file").unlink())
+        probe.chmod(0o755)
+        if holds:
+            with self.subTest(case="a real folder that cannot be written"):
+                (runtime_home / scenario.name).mkdir(parents=True, exist_ok=True)
+                profile.write_bytes(b"profile")
+                profile_dir.chmod(0o555)
+                try:
+                    with self.assertRaises(PgsoError) as raised:
+                        corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, scenario, environment, set())
+                finally:
+                    profile_dir.chmod(0o755)
+                self.assertEqual(message, str(raised.exception))
+        profile.unlink(missing_ok=True)
+        reset()
+        self.assertFalse(profile.exists())
+        self.assertFalse((runtime_home / scenario.name).exists())
+        with self.assertRaises(PgsoError) as raised:
+            corpus_module._reset_failed_tmux_e2e_attempt(runtime_home, scenario, environment, set())
+        self.assertEqual(f"could not remove scenario home: {runtime_home / scenario.name}: No such file or directory", str(raised.exception))
+
     def test_the_raw_profile_listing_finds_what_glob_found(self) -> None:
+        from scripts.pgso.model import raw_profiles
+
         profile_dir = self.root / "raw"
         profile_dir.mkdir()
         (profile_dir / "folder.profraw").mkdir()
@@ -1156,8 +1230,8 @@ class PgsoCorpusTests(unittest.TestCase):
         (profile_dir / "broken.profraw").symlink_to(profile_dir / "gone")
         found = set(profile_dir.glob("*.profraw"))
         self.assertEqual(6, len(found))
-        self.assertEqual(found, corpus_module._raw_profiles(profile_dir))
-        self.assertEqual(set(), corpus_module._raw_profiles(self.root / "missing"))
+        self.assertEqual(found, raw_profiles(profile_dir))
+        self.assertEqual(set(), raw_profiles(self.root / "missing"))
 
     def test_a_raw_profile_that_cannot_be_checked_is_not_called_missing(self) -> None:
         # The deep review of #4954: the bare is_file() raised a raw
@@ -1536,7 +1610,7 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
         # The first error stays the one raised, and the folder that rmtree
         # left is noted on it, not dropped.
         from scripts.pgso import corpus
-        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds, refused_chmod
 
         tmux_dir, default = self.tmux_dir_with_a_server()
         message = f"could not read tmux directory: {tmux_dir}: {default}: Permission denied"
@@ -1550,14 +1624,124 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
         default.parent.chmod(0o400)
         try:
             if mode_holds(lambda: os.lstat(default)):
-                with self.subTest(case="a real mode 0400 tmux-<uid>"):
-                    with self.assertRaises(PgsoError) as raised:
+                # Its mode cannot be given back either (`_restore_owner_access`).
+                with self.subTest(case="a real mode 0400 tmux-<uid> whose mode cannot be changed"):
+                    with refused_chmod(default.parent), self.assertRaises(PgsoError) as raised:
                         corpus._cleanup_tmux({}, tmux_dir)
                     self.assertEqual(message, str(raised.exception))
                     self.assertEqual(left, raised.exception.__notes__)
                     self.assertTrue(tmux_dir.exists())
         finally:
             default.parent.chmod(0o700)
+
+    # The #4968 gate: a server under a folder that a test locked was not
+    # stopped, and nor was a server whose socket was in a folder whose name
+    # does not start with tmux-; rmtree then removed its socket.
+
+    def test_owner_access_comes_back_to_each_real_folder_and_never_through_a_link(self) -> None:
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        outside = pathlib.Path(tempfile.mkdtemp(prefix="fxp-out-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        self.addCleanup(outside.chmod, 0o700)
+        modes = {"tmux-1": 0o400, "zero": 0o000, "search": 0o100, "zero/inner": 0o000, "other": 0o750}
+        for name in modes:
+            (tmux_dir / name).mkdir()
+        (tmux_dir / "file").write_text("x", encoding="utf-8")
+        (tmux_dir / "link").symlink_to(outside, target_is_directory=True)
+        for name, mode in sorted(modes.items(), key=lambda item: -len(item[0])):
+            (tmux_dir / name).chmod(mode)
+        (tmux_dir / "file").chmod(0o400)
+        outside.chmod(0o500)
+        tmux_dir.chmod(0o500)
+        corpus._restore_owner_access(tmux_dir)
+        for name, mode in {"": 0o500, **modes}.items():
+            with self.subTest(folder=name or "tmux_dir"):
+                self.assertEqual(mode | 0o700, stat.S_IMODE((tmux_dir / name).lstat().st_mode))
+        self.assertEqual(0o400, stat.S_IMODE((tmux_dir / "file").lstat().st_mode))
+        self.assertEqual(0o500, stat.S_IMODE(outside.stat().st_mode))
+
+    def test_every_real_socket_under_the_tmux_folder_is_listed(self) -> None:
+        from scripts.pgso import corpus
+
+        tmux_dir, default = self.tmux_dir_with_a_server()
+        sockets = [default, tmux_dir / "other" / "server", tmux_dir / "direct"]
+        (tmux_dir / "other").mkdir()
+        (tmux_dir / "other" / "nested").mkdir()
+        for path in (*sockets[1:], tmux_dir / "other" / "nested" / "deeper"):
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(str(path))
+            listener.close()
+        (tmux_dir / "other" / "file").write_text("x", encoding="utf-8")
+        self.assertEqual(sorted(sockets), corpus._tmux_sockets(tmux_dir))
+
+    @staticmethod
+    def own_tmux(socket_path: pathlib.Path, *arguments: str) -> subprocess.CompletedProcess:
+        """tmux on the server of `socket_path` only, never the default one or
+        the one TMUX names."""
+        environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
+        return subprocess.run(
+            ["tmux", "-S", str(socket_path), "-f", "/dev/null", *arguments],
+            env=environment, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+        )
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def stop_own_server(self, socket_path: pathlib.Path, pid: int) -> None:
+        """Stops this test's own server if the cleanup left it, by its own
+        socket. Its folder gets its mode back, and a socket that rmtree
+        removed is made again by the server itself (SIGUSR1 to this test's
+        own server)."""
+        import time
+
+        if not self.alive(pid):
+            return
+        for folder in (socket_path.parent.parent, socket_path.parent):
+            if folder.exists():
+                folder.chmod(0o700)
+        if not socket_path.exists():
+            socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.kill(pid, signal.SIGUSR1)
+            deadline = time.monotonic() + 3
+            while not socket_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+        self.own_tmux(socket_path, "kill-server")
+
+    @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+    def test_the_cleanup_stops_servers_under_locked_and_other_folders(self) -> None:
+        import time
+
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        folders = {f"tmux-{os.getuid()}": 0o400, "zero": 0o000, "search": 0o100, "other": 0o700, "locked-other": 0o400}
+        servers: dict[str, tuple[pathlib.Path, int]] = {}
+        for name in folders:
+            (tmux_dir / name).mkdir(mode=0o700)
+            socket_path = tmux_dir / name / ("default" if name.startswith("tmux-") else "server")
+            started = self.own_tmux(socket_path, "new-session", "-d", "-s", "cleanup-test")
+            self.assertEqual(0, started.returncode, started.stderr)
+            pid = int(self.own_tmux(socket_path, "display-message", "-p", "#{pid}").stdout)
+            servers[name] = (socket_path, pid)
+            self.addCleanup(self.stop_own_server, socket_path, pid)
+        for name, mode in folders.items():
+            (tmux_dir / name).chmod(mode)
+        environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
+        corpus._cleanup_tmux({**environment, "TMUX_TMPDIR": str(tmux_dir)}, tmux_dir)
+        self.assertFalse(tmux_dir.exists())
+        deadline = time.monotonic() + 5
+        while any(self.alive(pid) for _path, pid in servers.values()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual([], [name for name, (_path, pid) in servers.items() if self.alive(pid)])
 
     def test_a_tmux_folder_that_cannot_be_listed_is_named(self) -> None:
         # The deep review of #4954: Path.glob gave nothing for a tmux folder
