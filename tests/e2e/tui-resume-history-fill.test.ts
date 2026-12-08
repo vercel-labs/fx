@@ -7,8 +7,8 @@
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
-import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, owesTerminal, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
-import { tmuxAvailable } from "./tmux-helpers";
+import { DONE, FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, owesTerminal, paintedRead, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
+import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
 /// minutes, and the resize one reports numbers rather than checking them.
@@ -87,6 +87,38 @@ describe("the harness reads only what fx traces after the stop", () => {
 
   test("a progress report the terminal has not taken is owed too", () => {
     expect(owesTerminal(beforeStop + "4 [terminal] progress owed bytes=71 owed_total=71 owed_progress=1 owed_titles=0\n")).toBe(true);
+  });
+});
+
+describe("the harness reads tmux only while fx owes the terminal nothing", () => {
+  // The turn's end is one synchronized frame: it clears the status row and
+  // writes the reply's end, then repaints the rows above it. A busy terminal
+  // took only its first 1024 bytes, which end inside a reply row, and fx owed
+  // the rest for 15 ms. The pane already showed the turn's end then.
+  const turnEnded = (pane: string) => pane.includes(DONE) && turnSettled(pane);
+  const pane = [
+    "  reply row 03976 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    "  reply row 03977 alpha beta gamma delta alpha beta gamma delta alph",
+    "  reply row 03978 alpha beta gamma delta alpha beta gamma delta alpha beta gam",
+    `  ${DONE}`,
+    "",
+    "┃",
+  ].join("\n");
+  const drained = "1 [terminal] owed bytes drained\n";
+  const cutTurnEnd = drained +
+    "2 [terminal] frame owed bytes=2688\n" +
+    "2 [frame_commit] wire_frame bytes=3712 accepted_bytes=1024 applied_scroll_rows=1 cleanup=none err=WouldBlock owed_bytes=2688\n";
+
+  test("a turn's end in a cut frame does not count as painted, though the pane shows it", () => {
+    expect(turnEnded(pane)).toBe(true);
+    expect(paintedRead(pane, drained, cutTurnEnd, turnEnded)).toBe(false);
+    expect(paintedRead(pane, cutTurnEnd, cutTurnEnd, turnEnded)).toBe(false);
+  });
+
+  test("a frame cut and drained while tmux answered does not count either", () => {
+    const after = cutTurnEnd + "3 [terminal] owed bytes drained\n";
+    expect(paintedRead(pane, drained, after, turnEnded)).toBe(false);
+    expect(paintedRead(pane, after, after, turnEnded)).toBe(true);
   });
 });
 

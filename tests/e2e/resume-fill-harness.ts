@@ -21,6 +21,7 @@ import {
   shellQuote,
   startDynamicFakeGateway,
   tmuxRawPasteFlags,
+  turnSettled,
 } from "./tmux-helpers";
 
 export const TIMEOUT = 30_000;
@@ -205,6 +206,32 @@ export function refusalAfterStop(trace: string, stoppedAt: number): number | nul
 }
 
 const REPLY_TEXT = LINE_FILL.slice(0, 60);
+
+/// Whether `read`, what tmux showed, can be checked: fx owed the terminal
+/// nothing when the read began (`before`, fx's trace then) and when it ended
+/// (`after`), it cut no frame in between, and the read shows what `shows`
+/// asks for. While a cut frame's tail is owed, tmux holds only the frame's
+/// first bytes, inside its open synchronized update: the turn's end can
+/// already show while a row above it is half written.
+export function paintedRead(read: string, before: string, after: string, shows: (read: string) => boolean = () => true): boolean {
+  return !owesTerminal(before) && !owesTerminal(after) && !after.slice(before.length).includes("frame owed bytes=") && shows(read);
+}
+
+/// Every read of tmux that a check compares goes through here. It reads
+/// only while fx owes the terminal nothing, and reads again until the read
+/// is `paintedRead`.
+async function readPainted(trace: () => string, what: string, read: () => Promise<string>, shows?: (read: string) => boolean, timeout = TIMEOUT * 2): Promise<string> {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const before = trace();
+    if (!owesTerminal(before)) {
+      const value = await read();
+      if (paintedRead(value, before, trace(), shows)) return value;
+    }
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
+    await Bun.sleep(25);
+  }
+}
 
 /// Waits until the stopped terminal refuses a write fx traces after
 /// `stoppedAt`, and returns where the commit of that frame begins. A row of
@@ -560,27 +587,24 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       await terminal.waitForComposer(TIMEOUT);
       await terminal.sendText(SECOND);
     }
+    const turnEnded = (pane: string) => pane.includes(DONE) && turnSettled(pane);
     if (scenario.replyEndsBeforeFill) {
       hold.release(DONE);
-      await terminal.waitForReplyAndTurnEnd(DONE, TIMEOUT * 2);
+      await readPainted(trace, "the reply's end and the turn's end", () => session.capturePane(), turnEnded);
     }
     await waitFor(() => historyWritten(trace()), "every history row in scrollback");
     let keyShown = false;
     if (scenario.busyTerminal) {
       // Keys keep working on the busy terminal.
       await terminal.sendLiteral("z");
-      const deadline = Date.now() + TIMEOUT;
-      while (!keyShown && Date.now() < deadline) {
-        keyShown = composerContains(await terminal.capturePane(), "z");
-        if (!keyShown) await Bun.sleep(25);
-      }
+      keyShown = await readPainted(trace, "the typed key in the composer", () => session.capturePane(), (pane) => composerContains(pane, "z"), TIMEOUT).then(() => true, () => false);
       await terminal.sendKeys("BSpace");
       await terminal.waitForComposer(TIMEOUT);
     }
     await scenario.afterFill?.(terminal);
     if (!scenario.replyEndsBeforeFill) {
       hold.release(DONE);
-      await terminal.waitForReplyAndTurnEnd(DONE, TIMEOUT * 2);
+      await readPainted(trace, "the reply's end and the turn's end", () => session.capturePane(), turnEnded);
     }
     let nativeClear: { owed_before_clear: number; recovering_at_clear: boolean; checks_after_clear: string[]; recovery_requested: boolean; key_shown: boolean } | undefined;
     if (scenario.clearAfterRecovery) {
@@ -598,10 +622,10 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         recovering_at_clear: before.lastIndexOf("transcript_transition_commit state=recovering") > before.lastIndexOf("transcript_transition_commit state=stable"),
         checks_after_clear: checks(),
         recovery_requested: after().includes("native_clear_recovery_requested"),
-        key_shown: (await terminal.waitForPane((pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false)),
+        key_shown: await readPainted(trace, "the key after the clear in the composer", () => session.capturePane(), (pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false),
       };
     }
-    const scrollback = await terminal.captureFullScrollback();
+    const scrollback = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
