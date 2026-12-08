@@ -94,11 +94,18 @@ class UnreadablePathTests(unittest.TestCase):
     def test_an_output_directory_that_cannot_be_listed(self) -> None:
         output = self.root / "out"
         output.mkdir()
-        for method in ("exists", "is_dir", "iterdir"):
+        for method in ("stat", "is_dir", "iterdir"):
             with self.subTest(method=method), denied(method, output), self.assertRaises(PgsoError) as caught:
                 pgso_main.ensure_fresh_output(output)
             self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
             self.assert_named_error(caught.exception, output)
+        # The deep review of #4879: on Python 3.14 exists() is False for a new
+        # output path in a folder without search permission, so it passed.
+        fresh = self.root / "locked" / "out"
+        with unsearchable_on_3_14(fresh), self.assertRaises(PgsoError) as caught:
+            pgso_main.ensure_fresh_output(fresh)
+        self.assertTrue(str(caught.exception).startswith("could not read PGSO output directory: "))
+        self.assertEqual(self.root / "missing-out", pgso_main.ensure_fresh_output(self.root / "missing-out"))
 
     def test_a_report_manifest_that_cannot_be_checked(self) -> None:
         manifest = self.root / "manifest.json"
@@ -451,6 +458,21 @@ class UnreadablePathTests(unittest.TestCase):
         recorded = json.loads((paths.logs / "control-link.json").read_text(encoding="utf-8"))
         self.assertEqual({str(crt1), str(libc)}, set(recorded["inputs"]))
 
+    def test_an_addon_llvm_tool_must_be_a_file(self) -> None:
+        # The deep review of #4879: the tool check took any path that was
+        # there, so a folder named `llc` passed as the tool.
+        import shutil
+
+        from scripts.pgso import addon
+
+        llvm_bin = self.llvm_tree()
+        (llvm_bin / "llc").unlink()
+        (llvm_bin / "llc").mkdir()
+        self.addCleanup(shutil.rmtree, llvm_bin / "llc", ignore_errors=True)
+        with self.assertRaises(PgsoError) as raised:
+            addon.Tools.discover("zig", str(llvm_bin))
+        self.assertEqual(f"missing LLVM tool: {llvm_bin / 'llc'}", str(raised.exception))
+
     def test_an_addon_llvm_tool_that_cannot_be_read_is_not_called_missing(self) -> None:
         import sys
 
@@ -513,6 +535,52 @@ class UnreadablePathTests(unittest.TestCase):
                 self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
         distributed._copy_seed_control_link(seed_logs, logs)
         self.assertEqual("{}", (logs / "control-link.json").read_text(encoding="utf-8"))
+
+    def test_a_seed_control_link_record_that_cannot_be_copied(self) -> None:
+        # The deep review of #4879: the copy ran outside the handler, so a
+        # record that can be checked but not read (mode 000) raised a raw
+        # PermissionError from shutil.copy2.
+        seed_logs = self.root / "seed-logs"
+        logs = self.root / "logs"
+        seed_logs.mkdir()
+        logs.mkdir()
+        record = seed_logs / "control-link.json"
+        record.write_text("{}", encoding="utf-8")
+        refused = PermissionError(13, "Permission denied", str(record))
+        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
+        self.assertFalse((logs / "control-link.json").exists())
+        # The #4919 gate: a copy that logs/ refuses is a write, not a read.
+        copy = logs / "control-link.json"
+        refused = PermissionError(13, "Permission denied", str(copy))
+        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual(f"could not write seed control link copy: {copy}: Permission denied", str(raised.exception))
+
+    def test_a_stray_link_in_the_shard_root_is_skipped(self) -> None:
+        # The deep review of #4879: the root walk checked an entry's target
+        # before it skipped links, so a stray symlink loop in the shard root
+        # stopped the walk with an error; main skipped it.
+        import os
+
+        shard = self.root / "shard-1"
+        shard.mkdir()
+        (shard / "manifest.json").write_text("{}", encoding="utf-8")
+        os.symlink(self.root / "loop-b", self.root / "loop-a")
+        os.symlink(self.root / "loop-a", self.root / "loop-b")
+        os.symlink(self.root / "gone", self.root / "dangling")
+        self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # The #4919 gate: a root manifest.json that is a loop was the same
+        # kind of stray link, but its check raised before any skip.
+        os.symlink(self.root / "manifest.json", self.root / "manifest.json")
+        self.assertEqual((shard / "manifest.json",), distributed._artifact_document_paths(self.root))
+        # A root manifest.json that links to a file still counts, as it did.
+        linked = self.root / "linked-root"
+        linked.mkdir()
+        (linked / "real.json").write_text("{}", encoding="utf-8")
+        os.symlink(linked / "real.json", linked / "manifest.json")
+        self.assertEqual((linked / "manifest.json",), distributed._artifact_document_paths(linked))
 
     def test_a_locked_folder_in_the_shard_root_is_named(self) -> None:
         import os

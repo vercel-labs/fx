@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
@@ -14418,6 +14419,48 @@ test "an interrupted turn's end names a running call with its own cancelled word
     const named_row = rawEntryBytesForTest(&runtime, runtime.toolActivityRecord(named).?.entry_id);
     try std.testing.expect(std.mem.find(u8, named_row, "Cancelled ./hold.sh") != null);
     try std.testing.expect(std.mem.find(u8, rawEntryBytesForTest(&runtime, unnamed_entry_id), "Tool cancelled") != null);
+}
+
+test "a nameless late streamed start on a cancelled row is traced as ignored" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "ui-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "ui_activity");
+
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    const id = lifecycleId(1, "streamed");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .cancelled_summary = "Cancelled notes.md",
+    } });
+    try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+    const entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    const shown = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(shown);
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = null,
+        .activity_kind = .read,
+    } });
+    try std.testing.expectEqualStrings(shown, rawEntryBytesForTest(&runtime, entry_id));
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    errdefer std.debug.print("trace:\n{s}\n", .{trace});
+    try std.testing.expect(std.mem.find(u8, trace, "late lifecycle event ignored turn_id=1 kind=provisional") != null);
 }
 
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {

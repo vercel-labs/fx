@@ -4150,6 +4150,115 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a prompt sent while main waits on its subagent keeps the activity row's bullet in every frame, whatever the animation phase",
+    async () => {
+      // The "waiting on 1 subagent" row animates. The first frame of a prompt
+      // sent then is the wait's grace, which paints with the phase that row
+      // left. Sent in the bullet's off half, the grace once painted a blank
+      // row for a frame (`render_input.frameActivityBlink`).
+      const reviewer = held();
+      const folder = mkdtempSync(join(tmpdir(), "fx-grace-bullet-"));
+      const tracePath = join(folder, "trace.log");
+      const traceText = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      // The bullet shows in the first half of each 20-phase blink, as
+      // `render_request.markerBlinkVisible`.
+      const bulletOff = (phase: number) => (((phase + 8) % 20) + 20) % 20 >= 10;
+      const phases = (trace: string, step: string) =>
+        [...trace.matchAll(new RegExp(`\\[frame_schedule\\] ${step} .*?animation_phase=(-?\\d+)(?: animation_generation=(\\d+))?`, "g"))];
+      // The phase the newest prompt's first frame paints with: the committed
+      // one, or the next when the frame is an animation step.
+      const firstFramePhase = (trace: string) => {
+        const lines = trace.split("\n");
+        const installed = lines.findLastIndex((line) => line.includes("pending_prompt_installed"));
+        if (installed < 0) return null;
+        const begin = phases(lines.slice(installed).join("\n"), "attempt_begin")[0];
+        if (!begin) return null;
+        const committed = Number(begin[1]);
+        return Number(begin[2] ?? 0) === 0 ? committed : committed + 1 > 31 ? -8 : committed + 1;
+      };
+      const waitRow = /\u2022 waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/;
+      let childCalls = 0;
+      // Each round's reply waits until its turn's row shows, so the frames
+      // between the send and the reply are painted.
+      let roundReply = held();
+      try {
+        await withFx(async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            await reviewer.promise;
+            return text("child_answer", "GRACE_CHILD_DONE");
+          }
+          if (!body.includes('"main_sub"')) {
+            return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "Review src/parser.zig for bugs" } });
+          }
+          const round = /GRACE_PROMPT_(\d)/.exec(latestUserText(body))?.[1];
+          if (!round) return text("main_wait", "GRACE_MAIN_WAITING");
+          await roundReply.promise;
+          return text("main_reply", `GRACE_REPLY_${round}`);
+        }, async (session, { tape }) => {
+          await session.sendText("SWITCH_USER plan it");
+          await session.waitForReplyAndTurnEnd("GRACE_MAIN_WAITING", 30_000);
+          await until("the reviewer's turn", () => childCalls >= 1);
+
+          // Each round sends a prompt while the wait row animates in the
+          // bullet's off half, until one's first frame paints in it.
+          let offRounds = 0;
+          const sent: number[] = [];
+          for (let round = 1; round <= 4 && offRounds === 0; round += 1) {
+            await session.waitForPane((pane) => waitRow.test(pane) && hasEmptyComposer(pane), 15_000);
+            await until("a wait row frame in the bullet's off half", () => {
+              const last = phases(traceText(), "attempt_end outcome=committed").at(-1);
+              const phase = last ? Number(last[1]) : NaN;
+              return Number.isFinite(phase) && bulletOff(phase) && bulletOff(phase + 5);
+            }, 10_000);
+            roundReply = held();
+            await session.sendText(`GRACE_PROMPT_${round} hello`);
+            await session.waitForPane((pane) => /^\s*\u2022? ?Thinking\b/m.test(pane), 15_000);
+            roundReply.release();
+            await session.waitForReplyAndTurnEnd(`GRACE_REPLY_${round}`, 30_000);
+            sent.push(round);
+            const phase = firstFramePhase(traceText());
+            if (phase !== null && bulletOff(phase)) offRounds += 1;
+          }
+          expect(offRounds).toBeGreaterThan(0);
+          reviewer.release();
+          await session.waitForPane((pane) => !pane.includes("subagent working") && !waitRow.test(pane), 30_000);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(30_000)).toBe(true);
+
+          // Every frame from each prompt's send to its reply shows the
+          // activity row: the lit bullet of the grace, then the turn's row.
+          const framesDir = join(folder, "frames");
+          const replay = bunSpawnFxSync(["replay", tape, "--frames-dir", framesDir], { stdout: "pipe", stderr: "pipe" });
+          expect(replay.exitCode).toBe(0);
+          const grids = readdirSync(join(framesDir, "frames"))
+            .filter((name) => name.endsWith(".grid.txt"))
+            .sort()
+            .map((name) => readFileSync(join(framesDir, "frames", name), "utf8")
+              .split("\n").map((line) => line.replace(/^\|(.*)\|$/, "$1").trimEnd()).join("\n"));
+          // A bullet in its off half leaves a space, never an empty row.
+          const activityRow = /^\s*\u2022$|^\s*\u2022? ?(?:Thinking|Starting|Generating)\b/m;
+          let checked = 0;
+          for (const round of sent) {
+            for (const grid of grids) {
+              const sentThen = grid.includes(`GRACE_PROMPT_${round}`) && !(lastComposerLine(grid) ?? "").includes(`GRACE_PROMPT_${round}`);
+              if (!sentThen || grid.includes(`GRACE_REPLY_${round}`)) continue;
+              checked += 1;
+              if (!activityRow.test(grid)) throw new Error(`a frame after GRACE_PROMPT_${round} has no activity row:\n${grid}`);
+            }
+          }
+          expect(checked).toBeGreaterThan(0);
+        }, () => {}, true, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,frame_schedule" });
+      } finally {
+        reviewer.release();
+        roundReply.release();
+        rmSync(folder, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "the main agent's turn ending while its subagent works keeps the terminal busy and holds the completion sound until the subagent finishes",
     async () => {
       const reviewer = held();
