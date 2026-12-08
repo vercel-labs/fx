@@ -388,6 +388,7 @@ jobs:
   # requires them.
   tla-control-files:
     name: TLA+ control-file guard models
+    if: ${{ !inputs.dev_gate }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
