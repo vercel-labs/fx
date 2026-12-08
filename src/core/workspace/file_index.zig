@@ -1198,9 +1198,10 @@ fn alphaMask(bytes: []const u8) u32 {
 
 const non_ascii_mask: u32 = @as(u32, 1) << 31;
 pub const max_search_results: usize = 64;
-/// How many sorted runs of paths a generation records: the primary root and
-/// up to this many minus one added roots in order. More roots cost a scan.
-const max_sorted_runs: usize = 8;
+/// How many sorted runs of paths a generation records: one for each root a
+/// workspace can have, so a recent path is always found by binary search.
+/// Only an index fed paths out of order, as in tests, falls back to a scan.
+const max_sorted_runs: usize = workspace_access.max_additional_directories + 1;
 /// How many recent paths a search takes into account.
 pub const max_recent_paths: usize = 8;
 /// How many recent paths a search looks up, so a path the index no longer
@@ -3426,6 +3427,24 @@ test "recent paths are found in the sorted prefix and after it" {
         &.{ "d", "b", "/abs/x", "a", "c", "b2" },
         try search.runRecent(&index, "", &.{ "d", "b", "/abs/x", "nope" }),
     );
+}
+
+test "a generation records a sorted run for every root a workspace can have" {
+    const alloc = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    // Each root's paths are in order, and each root sorts before the last.
+    var root: usize = max_sorted_runs;
+    while (root > 0) : (root -= 1) try raw.print(alloc, "/root{d:0>2}/a\n/root{d:0>2}/b\n", .{ root, root });
+    var index = FileIndex{};
+    defer index.deinit(alloc);
+    try index.buildFromRaw(alloc, raw.items);
+    const generation = index.active_generation.?;
+    try std.testing.expectEqual(@as(u32, max_sorted_runs - 1), generation.closed_runs.load(.acquire));
+    try std.testing.expectEqual(std.math.maxInt(u32), generation.unsorted_from.load(.acquire));
+
+    var search: TestSearchBuffer(2) = .{};
+    try expectSearchPaths(&.{ "/root01/b", "/root17/a" }, try search.runRecent(&index, "", &.{ "gone", "/root01/b", "/root17/a" }));
 }
 
 test "recent paths are found past the runs a generation records" {
