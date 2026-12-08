@@ -13207,6 +13207,9 @@ fn processQueuedPromptLoop(
             if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) try deps.push_text(deps.ctx, .{ .operational = "\n" });
             try deps.push_text(deps.ctx, .{ .operational = notice });
             try deps.push_text(deps.ctx, .{ .operational = "\n" });
+            // Only continued text joins the cut part; any other next reply
+            // is a new answer.
+            if (action != .continue_text) try deps.push_text(deps.ctx, .answer_break);
             // Tool activity ends an answer the model was continuing: its text
             // stays a reply of its own.
             if (tool_cut) continued_answer.endAtToolActivity("a cut tool call");
