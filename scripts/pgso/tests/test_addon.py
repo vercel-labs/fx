@@ -251,7 +251,7 @@ class TrainingTests(unittest.TestCase):
             patches.enter_context(mock.patch.object(addon, "repository_copy", lambda *_args, **_kwargs: contextlib.nullcontext(root)))
             patches.enter_context(mock.patch.object(addon, "run_checked", run_scenario))
             patches.enter_context(mock.patch.object(addon, "_run", run_llvm))
-            patches.enter_context(mock.patch.object(addon, "sha256_file", return_value="s" * 64))
+            patches.enter_context(mock.patch.object(addon, "read_sha256", return_value="s" * 64))
             addon.train(tools, paths)
         return merges
 

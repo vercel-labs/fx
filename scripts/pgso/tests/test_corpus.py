@@ -973,7 +973,7 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertEqual(["tui-retry-module-2-.profraw"], merged_profiles)
         # The deep review of #4730: the retry line goes to stderr through
         # emit_progress, with its prefix, and nothing else does.
-        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-retry\n", stderr.getvalue())
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-retry: transient tmux failure\n", stderr.getvalue())
 
     def test_tmux_e2e_second_failure_remains_fatal(self) -> None:
         scenario = dataclasses_replace_test_file(
@@ -1010,7 +1010,126 @@ class PgsoCorpusTests(unittest.TestCase):
         # The deep review of #4790: the behavior corpus path writes the same
         # one retry line as the profile path, and the test kept it off the
         # test run's own stderr.
-        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails\n", stderr.getvalue())
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails: persistent tmux failure\n", stderr.getvalue())
+
+    def retried_tmux_scenario(self, name: str, outcomes: list[BaseException | None], cleanups: list[BaseException | None]):
+        """run_behavior_corpus on one tmux E2E scenario whose attempts end as
+        `outcomes` say (an error to raise, or None for a pass) and whose tmux
+        cleanups after them as `cleanups` say. Returns the result or the
+        error, the stderr, and the number of attempts run."""
+        scenario = dataclasses_replace_test_file(self.make_scenario(name, requires_tmux=True), f"{name}.test.ts")
+        binary = self.root / f"{name}-candidate-fx"
+        binary.write_bytes(b"candidate")
+        attempts = iter(outcomes)
+        cleanup_errors = iter(cleanups)
+        ran = 0
+
+        def command_runner(argv, **_kwargs):
+            nonlocal ran
+            ran += 1
+            error = next(attempts)
+            if error is not None:
+                raise error
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="ok\n", stderr="", elapsed_seconds=0.25)
+
+        def cleanup_tmux(_environment, tmux_dir):
+            tmux_dir.rmdir()
+            error = next(cleanup_errors)
+            if error is not None:
+                raise error
+
+        stderr = io.StringIO()
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux), contextlib.redirect_stderr(stderr):
+            try:
+                outcome = run_behavior_corpus(self.make_corpus(scenario), binary, self.root / f"{name}-output", command_runner=command_runner)
+            except BaseException as error:
+                outcome = error
+        return outcome, stderr.getvalue(), ran
+
+    @staticmethod
+    def noted(message: str, *notes: str) -> PgsoError:
+        error = PgsoError(message)
+        for note in notes:
+            error.add_note(note)
+        return error
+
+    def test_a_profile_merge_error_keeps_its_notes(self) -> None:
+        # The deep review of #4976 and FXC-3525: the "profile merge failed"
+        # error was made from str(error), so its notes were dropped.
+        corpus = self.make_corpus(self.make_scenario("first"))
+        output = self.root / "merge-output"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "merge-fx"
+        binary.write_bytes(b"instrumented")
+
+        def command_runner(argv, **kwargs):
+            raw = pathlib.Path(kwargs["env"]["LLVM_PROFILE_FILE"].replace("%m", "m").replace("%p", "1").replace("%c", ""))
+            raw.write_bytes(b"profile")
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.1)
+
+        def profile_merger(*_args):
+            raise self.noted("llvm-profdata merge failed", "the staged merge /tmp/x could not be removed")
+
+        with self.assertRaises(CorpusRunError) as raised:
+            run_corpus(corpus, binary, profile_dir, output / "merged.profdata", toolchain=object(), command_runner=command_runner, profile_merger=profile_merger)
+        self.assertEqual("training corpus scenario failed: first: profile merge failed: llvm-profdata merge failed", str(raised.exception))
+        self.assertEqual(["the staged merge /tmp/x could not be removed"], raised.exception.__notes__)
+        self.assertEqual(
+            "profile merge failed: llvm-profdata merge failed\nthe staged merge /tmp/x could not be removed",
+            raised.exception.result.results[-1].error,
+        )
+
+    def test_a_failed_restore_keeps_its_notes_on_the_first_error(self) -> None:
+        # FXC-3525: a restore that failed was noted by its message only.
+        corpus = self.make_corpus(self.make_scenario("first"))
+        binary = self.root / "restore-fx"
+        binary.write_bytes(b"candidate")
+        restore = self.noted("could not restore canonical training binary", "the old binary is at /b/.fx.pgso-backup-1")
+        with mock.patch.object(corpus_module, "_restore_canonical_binary", side_effect=restore), self.assertRaises(PgsoError) as raised:
+            with corpus_module._installed_training_binary(corpus, binary):
+                raise PgsoError("the scenario failed")
+        self.assertEqual("the scenario failed", str(raised.exception))
+        self.assertEqual(["could not restore canonical training binary", "the old binary is at /b/.fx.pgso-backup-1"], raised.exception.__notes__)
+
+    def test_a_retried_tmux_scenario_keeps_the_first_attempts_error(self) -> None:
+        # The deep review of #4976: the retry dropped attempt 0's error and
+        # its notes, such as a tmux folder that could not be removed.
+        from scripts.pgso.runner import error_with_notes
+
+        cleanup = self.noted("could not read tmux directory: /tmp/fxp-tmux-a: Permission denied", "the tmux directory /tmp/fxp-tmux-a could not be removed")
+        retry_line = (
+            "[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-twice: first \\x1b[2J failure\n"
+            "     | the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied\n"
+            "     | the tmux directory /tmp/fxp-tmux-a could not be removed\n"
+        )
+        with self.subTest(case="a retry that fails too"):
+            outcome, stderr, ran = self.retried_tmux_scenario(
+                "tui-twice", [PgsoError("first \x1b[2J failure"), PgsoError("second failure")], [cleanup, None]
+            )
+            self.assertEqual(2, ran)
+            self.assertEqual(retry_line, stderr)
+            self.assertIsInstance(outcome, CorpusRunError)
+            self.assertEqual("behavior corpus scenario failed: tui-twice: second failure", str(outcome))
+            notes = [
+                "the first attempt also failed: first \x1b[2J failure",
+                "the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied",
+                "the tmux directory /tmp/fxp-tmux-a could not be removed",
+            ]
+            self.assertEqual(notes, outcome.__notes__)
+            self.assertEqual("\n".join(["second failure", *notes]), outcome.result.results[-1].error)
+            self.assertEqual("\n".join([str(outcome), *notes]), error_with_notes(outcome))
+        with self.subTest(case="a retry that passes"):
+            outcome, stderr, ran = self.retried_tmux_scenario("tui-twice", [PgsoError("first \x1b[2J failure"), None], [cleanup, None])
+            self.assertEqual(2, ran)
+            self.assertEqual(retry_line, stderr)
+            self.assertEqual(1, outcome.passed)
+            self.assertEqual(0, outcome.failed)
+        for interrupt in (KeyboardInterrupt(), SystemExit(3)):
+            with self.subTest(case=type(interrupt).__name__):
+                outcome, stderr, ran = self.retried_tmux_scenario("tui-stop", [interrupt, None], [None, None])
+                self.assertIs(interrupt, outcome)
+                self.assertEqual(1, ran)
+                self.assertEqual("", stderr)
 
     def test_a_tmux_cleanup_note_reaches_the_corpus_error(self) -> None:
         # The deep review of #4968: _cleanup_tmux noted that the tmux folder
@@ -1801,6 +1920,101 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
             while not socket_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.own_tmux(socket_path, "kill-server")
+
+    # FXC-3525: when one folder could not be listed, the cleanup stopped no
+    # server at all, not even the ones it had found in the other folders.
+
+    @staticmethod
+    def unlistable_entries(folder: pathlib.Path):
+        """corpus._entries cannot list `folder`, as for one that stays at
+        mode 000 after _restore_owner_access."""
+        from scripts.pgso import corpus
+
+        real_entries = corpus._entries
+
+        def entries(path):
+            if path == folder:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_entries(path)
+
+        return mock.patch.object(corpus, "_entries", entries)
+
+    def test_the_servers_found_are_stopped_when_one_folder_cannot_be_listed(self) -> None:
+        from scripts.pgso import corpus
+
+        log = pathlib.Path(tempfile.mkdtemp(prefix="fxp-log-", dir="/tmp")) / "tmux-calls"
+        self.addCleanup(shutil.rmtree, log.parent, True)
+        fake_bin = log.parent / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "tmux").write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PGSO_TMUX_LOG\"\n")
+        (fake_bin / "tmux").chmod(0o755)
+        environment = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}", "PGSO_TMUX_LOG": str(log)}
+        for case in ("the folder is removed", "the folder cannot be removed"):
+            with self.subTest(case=case):
+                log.unlink(missing_ok=True)
+                tmux_dir, default = self.tmux_dir_with_a_server()
+                locked = tmux_dir / "locked"
+                locked.mkdir()
+                message = f"could not read tmux directory: {tmux_dir}: {locked}: Permission denied"
+                patches = contextlib.ExitStack()
+                patches.enter_context(self.unlistable_entries(locked))
+                notes = []
+                if case == "the folder cannot be removed":
+                    patches.enter_context(mock.patch.object(corpus.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied", str(locked))))
+                    notes = [f"the tmux directory {tmux_dir} could not be removed"]
+                with patches, self.assertRaises(PgsoError) as raised:
+                    corpus._cleanup_tmux(environment, tmux_dir)
+                self.assertEqual(message, str(raised.exception))
+                self.assertEqual(notes, getattr(raised.exception, "__notes__", []))
+                self.assertEqual([f"-S {default} kill-server"], log.read_text().splitlines())
+
+    @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+    def test_a_real_server_found_is_stopped_when_another_folder_stays_locked(self) -> None:
+        import time
+
+        from scripts.pgso import corpus
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        servers: dict[str, tuple[pathlib.Path, int]] = {}
+        for name in ("open", "locked"):
+            (tmux_dir / name).mkdir(mode=0o700)
+            socket_path = tmux_dir / name / "server"
+            started = self.own_tmux(socket_path, "new-session", "-d", "-s", "partial-test")
+            self.assertEqual(0, started.returncode, started.stderr)
+            servers[name] = (socket_path, int(self.own_tmux(socket_path, "display-message", "-p", "#{pid}").stdout))
+            self.addCleanup(self.stop_own_server, *servers[name])
+        locked = tmux_dir / "locked"
+        # macOS: mode 000 and the user immutable flag, so the cleanup cannot
+        # give the mode back. Elsewhere, or for a user that reads any file,
+        # the listing of that folder is made to fail.
+        really_locked = False
+        if hasattr(os, "chflags") and hasattr(stat, "UF_IMMUTABLE"):
+            locked.chmod(0)
+            os.chflags(locked, stat.UF_IMMUTABLE)
+
+            def unlock() -> None:
+                os.chflags(locked, 0)
+                locked.chmod(0o700)
+
+            self.addCleanup(unlock)
+            really_locked = mode_holds(lambda: os.listdir(locked))
+        if not really_locked:
+            patch = self.unlistable_entries(locked)
+            patch.start()
+            self.addCleanup(patch.stop)
+        environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
+        with self.assertRaises(PgsoError) as raised:
+            corpus._cleanup_tmux({**environment, "TMUX_TMPDIR": str(tmux_dir)}, tmux_dir)
+        self.assertEqual(f"could not read tmux directory: {tmux_dir}: {locked}: Permission denied", str(raised.exception))
+        if really_locked:
+            self.assertEqual([f"the tmux directory {tmux_dir} could not be removed"], raised.exception.__notes__)
+        deadline = time.monotonic() + 5
+        while self.alive(servers["open"][1]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self.alive(servers["open"][1]))
+        self.assertTrue(self.alive(servers["locked"][1]))
 
     def test_an_exited_process_that_is_not_reaped_is_not_alive(self) -> None:
         # The deep review of #4971: alive() took a zombie for a running

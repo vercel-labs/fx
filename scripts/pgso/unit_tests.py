@@ -20,7 +20,7 @@ from collections.abc import Sequence
 
 from scripts import unit_test_shards
 from scripts.pgso import linux
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, copy_notes
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -321,16 +321,19 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     try:
         return {**_run_once(binary, repo_root, log_path), "retried": False}
     except PgsoError as error:
+        first_error = error
         first = {"error": str(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
     retry_log = log_path.with_name(f"{log_path.stem}-retry{log_path.suffix}")
     try:
         summary = _run_once(binary, repo_root, retry_log)
     except PgsoError as error:
-        raise PgsoError(
+        # Both runs' notes go with the error, which is made from their text.
+        failed_twice = PgsoError(
             f"unit tests failed twice: {first['error']}, failed {first['failed_tests']}; "
             f"retry: {error}, failed {failed_tests(_logged_stderr(retry_log))}; "
             f"logs: {log_path} and {retry_log}"
-        ) from error
+        )
+        raise copy_notes(error, copy_notes(first_error, failed_twice)) from error
     # The test names come from the run's stderr and the error from a child,
     # so both are outside text; display_line() keeps the annotation one line
     # and starts no "##[" command in it.

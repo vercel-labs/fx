@@ -36,6 +36,7 @@ from scripts.pgso.model import (
     read_sha256,
     read_text,
     resolve_executable,
+    resolved,
     sha256_file,
     verify_identity,
 )
@@ -427,7 +428,7 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
 
 
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
-    path = path.resolve()
+    path = resolved(path, "output directory")
     try:
         # exists() is False on Python 3.14 for a path it cannot check.
         found = present(path)
@@ -958,9 +959,9 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "artifact_sha256": instrumented_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(result),
-            "profile_sha256": sha256_file(output / "profile.profdata"),
+            "profile_sha256": read_sha256(output / "profile.profdata", "training shard profile"),
             "startup_profiles": {
-                name: sha256_file(startup_profile_dir / f"{name}.profdata")
+                name: read_sha256(startup_profile_dir / f"{name}.profdata", "startup profile")
                 for name in startup_scenarios
             },
         }

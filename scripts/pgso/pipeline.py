@@ -21,6 +21,9 @@ from scripts.pgso.model import (
     path_error,
     present,
     raw_profiles,
+    read_sha256,
+    read_size,
+    resolved,
     sha256_file,
     size_gate,
 )
@@ -236,7 +239,7 @@ class PipelinePaths:
         *,
         selector: str = "fx",
     ) -> "PipelinePaths":
-        root = root.resolve()
+        root = resolved(root, "pipeline output directory")
         try:
             found = checked_is_dir(root)
         except OSError as error:
@@ -256,7 +259,7 @@ class PipelinePaths:
         if selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {selector}")
         _, binary_name, bitcode_name = ARTIFACT_LAYOUTS[selector]
-        root = root.resolve()
+        root = resolved(root, "pipeline output directory")
         control_prefix = root / "control"
         ir_prefix = root / "ir"
         instrumented = root / "instrumented"
@@ -1934,7 +1937,7 @@ def link_candidate(
 
 def validate_candidate_size(candidate: pathlib.Path, ceiling_mib: float) -> ArtifactEvidence:
     _require_nonempty_file(candidate, "candidate executable")
-    return size_gate(candidate.stat().st_size, ceiling_mib)
+    return size_gate(read_size(candidate, "candidate executable"), ceiling_mib)
 
 
 def reject_profile_outputs(
@@ -1990,7 +1993,7 @@ def verify_candidate(
 
     return CandidateEvidence(
         artifact=artifact,
-        sha256=sha256_file(paths.candidate_binary),
+        sha256=read_sha256(paths.candidate_binary, "candidate executable"),
         metadata=metadata,
         version_output=version_result.stdout.strip(),
     )

@@ -9,7 +9,7 @@ import subprocess
 from typing import Any
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, resolve_executable
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, resolve_executable, resolved
 
 
 REQUIRED_ZIG_VERSION = "0.17.1"
@@ -59,7 +59,8 @@ def llvm_profile_runtime(clang: pathlib.Path, relative: str) -> pathlib.Path:
     """LLVM's profile runtime at `relative` in the `lib` folder of clang's resource directory."""
     resource_dir = pathlib.Path(
         _capture((str(clang), "--print-resource-dir"), "clang resource directory")
-    ).expanduser().resolve()
+    ).expanduser()
+    resource_dir = resolved(resource_dir, "clang resource directory")
     runtime = resource_dir / "lib" / relative
     try:
         missing = not checked_is_file(runtime) or runtime.stat().st_size == 0
@@ -135,7 +136,7 @@ class Toolchain:
 
         # A folder, tool, or library that is there and cannot be checked is
         # an error that names it, not a missing one (`checked_is_file`).
-        llvm_root = pathlib.Path(llvm_bin).expanduser().resolve()
+        llvm_root = resolved(pathlib.Path(llvm_bin).expanduser(), "LLVM bin folder")
         try:
             found = checked_is_dir(llvm_root)
         except OSError as error:
@@ -161,12 +162,12 @@ class Toolchain:
                 raise PgsoError(f"could not read LLVM tool: {path_error(candidate, error)}") from error
             if not usable:
                 raise PgsoError(f"missing executable: {name}")
-            resolved = candidate.resolve()
-            if resolved.parent != llvm_root:
+            tool = resolved(candidate, "LLVM tool")
+            if tool.parent != llvm_root:
                 raise PgsoError(
-                    f"LLVM tool escapes configured root: {name}: {resolved}"
+                    f"LLVM tool escapes configured root: {name}: {tool}"
                 )
-            llvm_tools[name] = resolved
+            llvm_tools[name] = tool
 
         versions = {
             name: require_llvm_version(path, name)
@@ -174,7 +175,7 @@ class Toolchain:
         }
         llvm_version = versions["opt"]
 
-        libllvm = (llvm_root.parent / "lib" / host.LIBLLVM_NAME).resolve()
+        libllvm = resolved(llvm_root.parent / "lib" / host.LIBLLVM_NAME, "LLVM library")
         try:
             missing = not checked_is_file(libllvm) or libllvm.stat().st_size == 0
         except OSError as error:
@@ -201,7 +202,7 @@ class Toolchain:
             ir_size=IR_SIZE_SCRIPT,
             platform=host,
             tools=tools,
-            profile_runtime=profile_runtime.resolve(),
+            profile_runtime=resolved(profile_runtime, "LLVM profile runtime"),
             zig_version=zig_version,
             llvm_version=llvm_version,
             target=target,

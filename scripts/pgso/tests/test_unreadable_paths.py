@@ -2429,6 +2429,22 @@ class UnreadablePathTests(unittest.TestCase):
             with self.subTest(case="a destination that is not there", path=str(path)):
                 self.assertFalse(model._is_file_of(os.stat(source), path, lambda error: self.fail(f"not a write error: {error}")))
 
+    def test_a_partial_copy_that_cannot_be_removed_keeps_the_copy_errors_notes(self) -> None:
+        # FXC-3525: the error that names the partial copy was made from
+        # str(error), so the copy error's notes were dropped.
+        from scripts.pgso import model
+
+        source = self.root / "tool"
+        source.write_bytes(b"#!/bin/sh\n")
+        destination = self.root / "copy"
+        failed = PgsoError(f"could not write the copy: {destination}: No space left on device")
+        failed.add_note("the disk had 0 bytes free")
+        with mock.patch.object(model, "_copy_chunks", side_effect=failed), mock.patch.object(model, "_remove_partial_copy", return_value=False):
+            with self.assertRaises(PgsoError) as raised:
+                model.copy_file(source, destination, "the tool", "the copy")
+        self.assertEqual(f"{failed}; the partial copy {destination} could not be removed", str(raised.exception))
+        self.assertEqual(["the disk had 0 bytes free"], raised.exception.__notes__)
+
     def test_copy_executable_removes_a_copy_whose_mode_cannot_be_set(self) -> None:
         from scripts.pgso import model
 
@@ -2711,6 +2727,232 @@ class UnreadablePathTests(unittest.TestCase):
         with denied("read_text", blocker), self.assertRaises(PgsoError) as raised:
             model.read_text(blocker, "candidate layout")
         self.assertEqual(f"could not read candidate layout: {blocker}: Permission denied", str(raised.exception))
+
+    # The deep review of #4971, FOLLOW-UP 1: the bare Path.resolve() calls
+    # left, each a RuntimeError traceback on Python 3.12 for a symlink loop.
+
+    KEPT_RESOLVES = {
+        # model.resolved itself.
+        ("model.py", "resolved", "path.resolve()"),
+        # The callers pass REPO_ROOT, which comes from __file__.
+        ("repository_copy.py", "repository_copy", "repo_root.resolve()"),
+        # Objects the linker read in a link that passed: PGSO built them, or
+        # the link would have failed on a loop.
+        ("macos.py", "validate_temporal_link_map", "pathlib.Path(path).resolve()"),
+        ("macos.py", "validate_temporal_link_map", "object_path.resolve()"),
+    }
+
+    @staticmethod
+    def bare_resolves() -> set[tuple[str, str, str]]:
+        """Each Path.resolve() call in scripts/pgso outside the tests, as
+        (file, enclosing function, call), but those of __file__."""
+        import ast
+
+        found = set()
+        for module in sorted(pathlib.Path(pgso_main.__file__).parent.glob("*.py")):
+            tree = ast.parse(module.read_text(encoding="utf-8"))
+            for function in [None, *[node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]]:
+                body = tree if function is None else function
+                for node in ast.walk(body):
+                    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "resolve" and not node.args):
+                        continue
+                    receiver = ast.unparse(node.func.value)
+                    if receiver == "pathlib.Path(__file__)":
+                        continue
+                    found.add((module.name, "<module>" if function is None else function.name, ast.unparse(node)))
+        # A call inside a function is also seen at module level; keep the
+        # innermost name.
+        inner = {(module, call) for module, function, call in found if function != "<module>"}
+        return {item for item in found if item[1] != "<module>" or (item[0], item[2]) not in inner}
+
+    def test_every_resolve_of_a_user_path_names_a_symlink_loop(self) -> None:
+        self.assertEqual(set(), self.bare_resolves() - self.KEPT_RESOLVES)
+
+    def test_a_symlink_loop_at_each_entry_point_is_a_named_error(self) -> None:
+        import shutil
+
+        from scripts.pgso import addon, model
+
+        loop = self.root / "loop"
+        loop.symlink_to(loop)
+        real_resolve = pathlib.Path.resolve
+
+        def looping_at(target: pathlib.Path):
+            def resolve(path, *args, **kwargs):
+                if path == target:
+                    raise RuntimeError(f"Symlink loop from {str(path)!r}")
+                return real_resolve(path, *args, **kwargs)
+
+            return resolve
+
+        looping = looping_at(loop)
+        manifest = self.corpus_repo()
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        loaded = corpus.load_corpus(manifest, repo_root=self.root)
+        cases = (
+            ("output directory", lambda: pgso_main.ensure_fresh_output(loop)),
+            ("PGSO output directory", lambda: pgso_main.load_read_only_manifest(loop)),
+            ("corpus manifest", lambda: corpus.load_corpus(loop)),
+            ("repository root", lambda: corpus.load_corpus(manifest, repo_root=loop)),
+            ("output directory", lambda: distributed._fresh_directory(loop)),
+            ("pipeline output directory", lambda: pipeline.PipelinePaths.open(loop)),
+            ("pipeline output directory", lambda: pipeline.PipelinePaths.create(loop)),
+            ("LLVM bin folder", lambda: addon.Tools.discover("zig", str(loop))),
+        )
+        for what, run in cases:
+            with self.subTest(what=what, case="3.12"):
+                with mock.patch.object(pathlib.Path, "resolve", looping), self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertEqual(f"could not read {what}: {loop}: symlink loop", str(raised.exception))
+        with self.subTest(what="training binary", case="3.12"):
+            with mock.patch.object(pathlib.Path, "resolve", looping_at(binary)), self.assertRaises(PgsoError) as raised:
+                with corpus._installed_training_binary(loaded, binary):
+                    self.fail("the binary must not be installed")
+            self.assertEqual(f"could not read training binary: {binary}: symlink loop", str(raised.exception))
+        with self.subTest(what="an executable that which() found", case="3.12"):
+            with mock.patch.object(model.shutil, "which", return_value=str(loop)), mock.patch.object(pathlib.Path, "resolve", looping):
+                with self.assertRaises(PgsoError) as raised:
+                    model.resolve_executable("clang", "LLVM tool", "clang")
+            self.assertEqual(f"could not read LLVM tool: clang: {loop}: symlink loop", str(raised.exception))
+        # A real loop: Python 3.12 names it here; 3.13 and later return the
+        # path, and the next check of it names the loop.
+        for what, run in cases[:5]:
+            with self.subTest(what=what, case="a real loop"):
+                with self.assertRaises(PgsoError) as raised:
+                    run()
+                self.assertTrue(str(raised.exception).startswith("could not read "), str(raised.exception))
+                self.assertIn(str(loop), str(raised.exception))
+        shutil.rmtree(self.root / "zig-out", ignore_errors=True)
+
+    # The deep review of #4971, FOLLOW-UP 2: the adjacent folders, removals,
+    # hashes, sizes and writes that were a raw OSError.
+
+    ITEM_5_FUNCTIONS = {
+        "corpus.py": ("run_behavior_corpus", "_reset_failed_tmux_e2e_attempt"),
+        "distributed.py": ("run_training_shard",),
+        "pipeline.py": ("validate_candidate_size", "verify_candidate"),
+        "addon.py": ("train", "build_candidate", "measure", "write_manifest", "build"),
+    }
+
+    @staticmethod
+    def bare_file_calls(source: str, names: tuple[str, ...]) -> list[str]:
+        """Each Path mkdir, unlink, write_text, each sha256_file and each
+        stat().st_size in the functions `names` of `source` that no handler
+        of OSError guards. model's make_folder, write_text and read_sha256
+        name their own errors."""
+        import ast
+
+        def catches_os_error(handler: ast.ExceptHandler) -> bool:
+            kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+            return any(isinstance(kind, ast.Name) and kind.id in ("OSError", "Exception", "BaseException") for kind in kinds)
+
+        found: list[str] = []
+
+        def visit(node: ast.AST, guarded: bool) -> None:
+            if isinstance(node, ast.Try):
+                handles = any(catches_os_error(handler) for handler in node.handlers)
+                for child in node.body:
+                    visit(child, guarded or handles)
+                for child in (*node.handlers, *node.orelse, *node.finalbody):
+                    visit(child, guarded)
+                return
+            if not guarded:
+                if isinstance(node, ast.Call):
+                    method = isinstance(node.func, ast.Attribute) and node.func.attr in ("mkdir", "unlink", "write_text")
+                    if method or (isinstance(node.func, ast.Name) and node.func.id == "sha256_file"):
+                        found.append(ast.unparse(node))
+                if isinstance(node, ast.Attribute) and node.attr == "st_size" and isinstance(node.value, ast.Call):
+                    found.append(ast.unparse(node))
+            for child in ast.iter_child_nodes(node):
+                visit(child, guarded)
+
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.FunctionDef) and node.name in names:
+                visit(node, False)
+        return found
+
+    def test_the_adjacent_file_sites_are_named(self) -> None:
+        folder = pathlib.Path(pgso_main.__file__).parent
+        for module, names in self.ITEM_5_FUNCTIONS.items():
+            with self.subTest(module=module):
+                self.assertEqual([], self.bare_file_calls((folder / module).read_text(encoding="utf-8"), names))
+
+    def test_a_behavior_corpus_folder_or_trace_that_cannot_be_made_or_removed(self) -> None:
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"binary")
+        output = self.root / "behavior"
+        for what, name, reason in (
+            ("behavior corpus log folder", "logs", "File exists"),
+            ("behavior trace folder", "traces", "File exists"),
+            ("behavior corpus runtime home", "home", "File exists"),
+        ):
+            with self.subTest(what=what):
+                import shutil
+
+                shutil.rmtree(output, ignore_errors=True)
+                output.mkdir()
+                (output / name).write_text("a file in the way", encoding="utf-8")
+                with self.assertRaises(PgsoError) as raised:
+                    corpus.run_behavior_corpus(loaded, binary, output)
+                self.assertEqual(f"could not create {what}: {output / name}: {reason}", str(raised.exception))
+        import shutil
+
+        shutil.rmtree(output, ignore_errors=True)
+        scenario = loaded.candidate_scenarios[0]
+        trace = output / "traces" / f"{scenario.name}.log"
+        trace.parent.mkdir(parents=True)
+        trace.write_text("old trace", encoding="utf-8")
+        with denied("unlink", trace), self.assertRaises(corpus.CorpusRunError) as raised:
+            corpus.run_behavior_corpus(loaded, binary, output)
+        self.assertEqual(
+            f"behavior corpus scenario failed: {scenario.name}: could not remove scenario trace: {trace}: Permission denied",
+            str(raised.exception),
+        )
+
+    def test_a_candidate_executable_that_cannot_be_read_is_named(self) -> None:
+        from scripts.pgso import model
+
+        paths = pipeline.PipelinePaths.create(self.root / "run")
+        paths.candidate_binary.write_bytes(b"candidate")
+        with mock.patch.object(pipeline, "_require_nonempty_file"), denied("stat", paths.candidate_binary), self.assertRaises(PgsoError) as raised:
+            pipeline.validate_candidate_size(paths.candidate_binary, 100.0)
+        self.assertEqual(f"could not read candidate executable: {paths.candidate_binary}: Permission denied", str(raised.exception))
+        toolchain = mock.Mock()
+        toolchain.platform.SIZE_CEILING_MIB = 100.0
+
+        def run(argv, **_kwargs):
+            from scripts.pgso import runner
+
+            stdout = "0.1\n" if argv[-1] == "--version" else "Usage: fx\n"
+            return runner.CommandResult(argv=tuple(argv), returncode=0, stdout=stdout, stderr="", elapsed_seconds=0.1)
+
+        with mock.patch.object(pipeline, "run_checked", run), denied("open", paths.candidate_binary), self.assertRaises(PgsoError) as raised:
+            pipeline.verify_candidate(toolchain, paths, {})
+        self.assertEqual(f"could not read candidate executable: {paths.candidate_binary}: Permission denied", str(raised.exception))
+        self.assertTrue(model.read_sha256(paths.candidate_binary, "candidate executable"))
+
+    def test_an_addon_manifest_or_home_that_cannot_be_written_is_named(self) -> None:
+        from scripts.pgso import addon
+
+        paths = addon.AddonPaths(self.root / "addon")
+        paths.root.mkdir()
+        staged = paths.manifest.with_name(paths.manifest.name + ".staged")
+        staged.mkdir()
+        with self.assertRaises(PgsoError) as raised:
+            addon.write_manifest(paths, {"command": "build"})
+        self.assertEqual(f"could not write addon manifest: {staged}: Is a directory", str(raised.exception))
+        staged.rmdir()
+        paths.manifest.mkdir()
+        (paths.manifest / "kept").write_text("x", encoding="utf-8")
+        with self.assertRaises(PgsoError) as raised:
+            addon.write_manifest(paths, {"command": "build"})
+        self.assertTrue(str(raised.exception).startswith(f"could not write addon manifest: {paths.manifest}: "), str(raised.exception))
+        paths.home.write_text("a file in the way", encoding="utf-8")
+        with self.assertRaises(PgsoError) as raised:
+            addon.measure(paths, self.root / "control", self.root / "candidate", 1)
+        self.assertEqual(f"could not create addon runtime home: {paths.home}: File exists", str(raised.exception))
 
 
 class CommandSafetyNetTests(unittest.TestCase):
