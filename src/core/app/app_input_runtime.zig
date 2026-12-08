@@ -9079,6 +9079,43 @@ test "app_input_runtime typed fast on an ultrafast-only model takes the ultrafas
     }
 }
 
+test "app_input_runtime typed fast takes fast on a model with both speeds, and typed ultrafast lists nothing on a fast-only model" {
+    const alloc = std.testing.allocator;
+    {
+        // Both speeds: typed fast is the exact row, and Down moves to ultrafast.
+        const model = "openai/both";
+        for ([_]usize{ 0, 1 }) |down| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            app.setGatewayControls(model, &.{}, true);
+            app.gateway_metadata.supports_ultrafast_mode = true;
+            app.model_completion_values = &.{model};
+            try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " default fast");
+            try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+            if (down == 1) try Runtime(RoutingFakeApp).navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
+
+            try feedRoutingBytes(&app, "\t");
+            const expected = if (down == 1) "/model " ++ model ++ " default ultrafast" else "/model " ++ model ++ " default fast";
+            try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+        }
+    }
+    {
+        // Fast only: typed ultrafast names no row, so Enter applies nothing.
+        const model = "provider/fast-only";
+        const text = "/model " ++ model ++ " default ultrafast";
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.setGatewayControls(model, &.{}, true);
+        app.model_completion_values = &.{model};
+        try app.input_runtime.textReplacementState().replace(alloc, text);
+        try std.testing.expectEqual(ModelPickerStage.fast, modelPickerStageForTest(&app));
+
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqualStrings(text, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
 test "app_input_runtime an edit of the effort word in place makes the pick the person's own" {
     const alloc = std.testing.allocator;
     const model = "anthropic/claude-opus-4.7";
