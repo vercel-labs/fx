@@ -831,7 +831,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return text.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
+        // The line wraps where the folder paths are long, as macOS's temp
+        // folders are, so its rows are joined before it is read.
+        const joined = text.replace(/\n +/g, "");
+        return joined.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
       }, TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
