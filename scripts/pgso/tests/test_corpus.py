@@ -25,6 +25,7 @@ from scripts.pgso.corpus import (
 from scripts.pgso import corpus as corpus_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import CommandResult
+from scripts.tests import process_state
 
 
 TRAINING_E2E_TESTS = (
@@ -1867,12 +1868,9 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
         """Whether `pid` still runs. A zombie does not: under a subreaper,
         such as a container's init or a tool that runs this test, a stopped
         tmux server stays a zombie until the test command ends, and
-        os.kill(pid, 0) still succeeds for it (the deep review of #4971)."""
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return PgsoTmuxCleanupTests.process_state(pid) not in (None, "Z")
+        os.kill(pid, 0) still succeeds for it (the deep review of #4971).
+        The rule is scripts/tests/process_state.py's."""
+        return process_state.running(pid)
 
     @staticmethod
     def is_zombie(pid: int) -> bool:
@@ -1881,19 +1879,9 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
     @staticmethod
     def process_state(pid: int) -> str | None:
-        """The state letter of `pid`, from /proc/<pid>/stat on Linux or from
-        `ps` where there is no /proc, or None when the process is gone. It
-        can be reaped between os.kill(pid, 0) and this read, so a missing
-        record means gone, never running."""
-        if pathlib.Path("/proc/self/stat").exists():
-            try:
-                record = pathlib.Path(f"/proc/{pid}/stat").read_text()
-            except (FileNotFoundError, ProcessLookupError):
-                return None
-            # The state follows the last ")", since the name can hold one.
-            return record.rsplit(")", 1)[1].split()[0]
-        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-        return state.stdout.strip()[:1] or None
+        """The state letter of `pid`, or None when it is gone
+        (scripts/tests/process_state.py)."""
+        return process_state.process_state(pid)
 
     def stop_own_server(self, socket_path: pathlib.Path, pid: int) -> None:
         """Stops this test's own server if the cleanup left it, by its own
@@ -1920,6 +1908,29 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
             while not socket_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
         self.own_tmux(socket_path, "kill-server")
+
+    def test_stopping_an_own_server_that_ends_before_its_signal_stops_nothing(self) -> None:
+        # The deep review of #5000: the server can end between the check
+        # that it runs and the SIGUSR1 that makes its socket again. Then the
+        # signal raises ProcessLookupError, the helper returns at once, and
+        # no kill-server runs on the socket that is not there.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        socket_path = tmux_dir / "gone" / "server"
+        pid = 999_999
+        signals: list[tuple[int, int]] = []
+
+        def kill(target: int, signum: int) -> None:
+            signals.append((target, signum))
+            raise ProcessLookupError(3, "No such process")
+
+        with mock.patch.object(self, "alive", return_value=True), mock.patch.object(os, "kill", kill), mock.patch.object(self, "own_tmux") as own_tmux:
+            self.stop_own_server(socket_path, pid)
+        self.assertEqual([(pid, signal.SIGUSR1)], signals)
+        own_tmux.assert_not_called()
+        self.assertFalse(socket_path.exists())
 
     # FXC-3525: when one folder could not be listed, the cleanup stopped no
     # server at all, not even the ones it had found in the other folders.
