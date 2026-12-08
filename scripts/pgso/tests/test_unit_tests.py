@@ -16,6 +16,7 @@ from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
     PipelinePaths,
+    fx_codegen_flags,
     unoptimized_bitcode_argv,
     zig_build_argv,
 )
@@ -75,15 +76,17 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertFalse(any("profile" in item for item in argv[1:3]))
 
     def test_the_object_uses_the_fx_candidate_code_generation(self) -> None:
-        argv = unit_tests.object_argv(self.toolchain(), self.paths)
+        fx_flags = linux.candidate_object_flags(PipelinePaths.create(self.root / "fx"))
+        arm64_toolchain = self.toolchain()
+        argv = unit_tests.object_argv(arm64_toolchain, self.paths)
 
         self.assertEqual(
             (
                 str(self.root / "llc"),
                 "-filetype=obj",
                 "-O=2",
-                *FX_CODEGEN_FLAGS,
-                *linux.candidate_object_flags(PipelinePaths.create(self.root / "fx")),
+                *fx_codegen_flags(linux.ARM64.TARGET),
+                *fx_flags,
                 "-relocation-model=pic",
                 str(self.paths.profile_use_bitcode),
                 "-o",
@@ -91,6 +94,31 @@ class TransformedUnitTestsTests(unittest.TestCase):
             ),
             argv,
         )
+        self.assertIn("-apply-ext-tsp-for-size", argv)
+
+        x86_toolchain = types.SimpleNamespace(
+            opt=self.root / "opt",
+            llc=self.root / "llc",
+            tools=linux.Tools(ld_lld=self.root / "ld.lld", readelf=self.root / "llvm-readelf"),
+            platform=linux.X86_64,
+            target=linux.X86_64.TARGET,
+        )
+        x86_argv = unit_tests.object_argv(x86_toolchain, self.paths)
+        self.assertEqual(
+            (
+                str(self.root / "llc"),
+                "-filetype=obj",
+                "-O=2",
+                *FX_CODEGEN_FLAGS,
+                *linux.X86_64.candidate_object_flags(PipelinePaths.create(self.root / "fx-x86")),
+                "-relocation-model=pic",
+                str(self.paths.profile_use_bitcode),
+                "-o",
+                str(self.paths.profile_use_object),
+            ),
+            x86_argv,
+        )
+        self.assertNotIn("-apply-ext-tsp-for-size", x86_argv)
 
     def test_the_link_reruns_the_recorded_control_link_with_the_transformed_object(self) -> None:
         crt = self.root / "rcrt1.o"

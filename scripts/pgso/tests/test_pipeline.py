@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from scripts.pgso import macos, runner
+from scripts.pgso import linux, macos, runner
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.macos import (
     CandidateMetadata,
@@ -32,8 +32,10 @@ from scripts.pgso.macos import (
     validate_temporal_link_map,
 )
 from scripts.pgso.pipeline import (
+    AARCH64_CODEGEN_FLAGS,
     BENCHMARK_USE_FLAGS,
     FX_CODEGEN_FLAGS,
+    fx_codegen_flags,
     GENERATION_FLAGS,
     IR_OUTLINER_FLAGS,
     IR_OUTLINER_ROUNDS,
@@ -969,10 +971,19 @@ print('{{}}')""",
             (
                 "-machine-outliner-reruns=1",
                 "-homogeneous-prolog-epilog",
-                "-apply-ext-tsp-for-size",
             ),
             FX_CODEGEN_FLAGS,
         )
+        self.assertEqual(("-apply-ext-tsp-for-size",), AARCH64_CODEGEN_FLAGS)
+        self.assertEqual(
+            (*FX_CODEGEN_FLAGS, "-apply-ext-tsp-for-size"),
+            fx_codegen_flags("aarch64-macos"),
+        )
+        self.assertEqual(
+            (*FX_CODEGEN_FLAGS, "-apply-ext-tsp-for-size"),
+            fx_codegen_flags("aarch64-linux"),
+        )
+        self.assertEqual(FX_CODEGEN_FLAGS, fx_codegen_flags("x86_64-linux"))
         self.assertEqual(
             (
                 str(self.toolchain.opt),
@@ -1182,10 +1193,34 @@ print('{{}}')""",
             ),
             candidate,
         )
-        for flag in FX_CODEGEN_FLAGS:
+        for flag in fx_codegen_flags(self.toolchain.target):
             self.assertIn(flag, candidate_object)
             self.assertNotIn(flag, benchmark_object)
             self.assertIn(flag, measured_benchmark_object)
+        arm64_linux_toolchain = self.replace_toolchain(
+            target="aarch64-linux",
+            platform=linux.ARM64,
+        )
+        x86_linux_toolchain = self.replace_toolchain(
+            target="x86_64-linux",
+            platform=linux.X86_64,
+        )
+        self.assertIn(
+            "-apply-ext-tsp-for-size",
+            candidate_object_argv(arm64_linux_toolchain, self.paths),
+        )
+        self.assertNotIn(
+            "-apply-ext-tsp-for-size",
+            candidate_object_argv(x86_linux_toolchain, self.paths),
+        )
+        self.assertNotIn(
+            "-apply-ext-tsp-for-size",
+            candidate_object_argv(
+                x86_linux_toolchain,
+                benchmark_paths,
+                production_flags=True,
+            ),
+        )
 
     def test_candidate_object_and_signing_contract(self) -> None:
         actions = self.root / "candidate-actions.txt"
@@ -1375,7 +1410,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'artifact')""",
     def test_measured_benchmark_candidate_builds_with_the_production_flags(self) -> None:
         for production_flags, use_flags, codegen_flags in (
             (False, BENCHMARK_USE_FLAGS, ()),
-            (True, USE_FLAGS, FX_CODEGEN_FLAGS),
+            (True, USE_FLAGS, fx_codegen_flags(self.toolchain.target)),
         ):
             with self.subTest(production_flags=production_flags):
                 actions = self.root / f"measured-actions-{production_flags}"

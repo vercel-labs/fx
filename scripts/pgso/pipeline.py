@@ -132,8 +132,17 @@ BENCHMARK_USE_FLAGS = (
 FX_CODEGEN_FLAGS = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
+)
+
+AARCH64_CODEGEN_FLAGS = (
     "-apply-ext-tsp-for-size",
 )
+
+
+def fx_codegen_flags(target: str) -> tuple[str, ...]:
+    if target.startswith("aarch64-"):
+        return (*FX_CODEGEN_FLAGS, *AARCH64_CODEGEN_FLAGS)
+    return FX_CODEGEN_FLAGS
 
 
 ARTIFACT_LAYOUTS = {
@@ -627,7 +636,7 @@ def candidate_object_argv(
     # gates measure the code generation fx ships. A benchmark trained on its
     # own workload keeps the default code generation.
     production = production_flags or paths.selector == "fx"
-    codegen_flags = FX_CODEGEN_FLAGS if production else ()
+    codegen_flags = fx_codegen_flags(toolchain.target) if production else ()
     return (
         str(toolchain.llc),
         "-filetype=obj",
