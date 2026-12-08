@@ -68,6 +68,50 @@ def read_exactly(fd: int, count: int, seconds: float) -> bytes:
     return data
 
 
+class SteppedClock:
+    """A monotonic clock that moves only when a test moves it: by setting
+    `now`, or by `stall_after_next_read`, which moves it right after the next
+    read, as a SIGSTOP between that read and the one after it would."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+        self._stall_seconds = 0.0
+
+    def monotonic(self) -> float:
+        value = self.now
+        self.now += self._stall_seconds
+        self._stall_seconds = 0.0
+        return value
+
+    def stall_after_next_read(self, seconds: float) -> None:
+        self._stall_seconds = seconds
+
+
+# A wait loop that never ends fails the test instead of hanging it.
+MAX_RECORDED_WAITS = 100
+
+
+class RecordedChild:
+    """A command for `runner._wait_for_command`: each wait moves `clock` by its
+    seconds and is kept in `waits`, and the command ends at wait number
+    `waits_until_end` (None: never). A wait below zero raises ValueError, as
+    `child_process.Child.wait` does."""
+
+    def __init__(self, clock: SteppedClock, waits_until_end: int | None) -> None:
+        self.clock = clock
+        self.waits_until_end = waits_until_end
+        self.waits: list[float] = []
+
+    def wait(self, seconds: float) -> bool:
+        if seconds < 0:
+            raise ValueError(f"a wait takes some seconds or none, not {seconds!r}")
+        self.waits.append(seconds)
+        if len(self.waits) > MAX_RECORDED_WAITS:
+            raise AssertionError(f"more than {MAX_RECORDED_WAITS} waits")
+        self.clock.now += seconds
+        return self.waits_until_end is not None and len(self.waits) >= self.waits_until_end
+
+
 class PgsoRunnerTests(unittest.TestCase):
     def test_explicit_capture_bound_keeps_complete_tool_output(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
@@ -339,6 +383,55 @@ class PgsoRunnerTests(unittest.TestCase):
         with mock.patch.object(runner.time, "monotonic", lambda: clock[0]):
             self.assertTrue(runner._wait_for_command(Child(), 0.0, period * 2, slow_heartbeat))
         self.assertEqual([period, period / 2], waits)
+
+    def test_a_stall_after_a_heartbeat_leaves_one_look_then_a_whole_period(self) -> None:
+        # The deep review of #4871 (follow-up 1): the script can be stopped,
+        # such as by SIGSTOP, after a heartbeat set the next one and before
+        # the loop reads the clock again. The next heartbeat is then already
+        # due, and the wait for it is below zero, which `Child.wait` refuses.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        clock = SteppedClock(0.0)
+        child = RecordedChild(clock, waits_until_end=4)
+        heartbeats: list[float] = []
+
+        def heartbeat(seconds: float) -> None:
+            heartbeats.append(seconds)
+            if len(heartbeats) == 1:
+                clock.stall_after_next_read(period * 1.5)
+
+        with mock.patch.object(runner.time, "monotonic", clock.monotonic):
+            self.assertFalse(runner._wait_for_command(child, 0.0, 10_000, heartbeat))
+        self.assertEqual([period, 0.0, period, period], child.waits)
+        self.assertEqual([period, period * 2.5, period * 3.5], heartbeats)
+
+    def test_a_stall_before_the_first_wait_leaves_one_look_then_a_whole_period(self) -> None:
+        # The deep review of #4871 (follow-up 1): a stall between the
+        # command's start and the first wait leaves the first heartbeat due.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        clock = SteppedClock(period * 1.5)
+        child = RecordedChild(clock, waits_until_end=3)
+        heartbeats: list[float] = []
+        with mock.patch.object(runner.time, "monotonic", clock.monotonic):
+            self.assertFalse(runner._wait_for_command(child, 0.0, 10_000, heartbeats.append))
+        self.assertEqual([0.0, period, period], child.waits)
+        self.assertEqual([period * 1.5, period * 2.5], heartbeats)
+
+    def test_a_heartbeat_that_runs_past_the_deadline_ends_the_wait_at_once(self) -> None:
+        # The deep review of #4871 (follow-up 1): no test let a heartbeat
+        # cross the deadline.
+        period = runner.COMMAND_HEARTBEAT_SECONDS
+        clock = SteppedClock(0.0)
+        child = RecordedChild(clock, waits_until_end=None)
+        heartbeats: list[float] = []
+
+        def heartbeat(seconds: float) -> None:
+            heartbeats.append(seconds)
+            clock.now += period * 1.5
+
+        with mock.patch.object(runner.time, "monotonic", clock.monotonic):
+            self.assertTrue(runner._wait_for_command(child, 0.0, period * 2, heartbeat))
+        self.assertEqual([period], child.waits)
+        self.assertEqual([period], heartbeats)
 
     def test_a_command_that_writes_much_ends_in_time_while_heartbeats_wait_on_a_full_stdout(self) -> None:
         # The deep review of #4595 (B1): with each heartbeat waiting
