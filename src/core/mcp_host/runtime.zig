@@ -3794,6 +3794,52 @@ test "a login the host ended at its browser deadline has that one end, whatever 
     try testing.expectEqual(@as(usize, 1), counts.failed);
 }
 
+test "one server's read of the store that works leaves another server's login unread, which that server's refusal then reads and takes" {
+    const b_key: credentials.Key = .{ .name = "b", .url = "https://b.example.invalid/mcp" };
+    const b_login = "{\"access\":\"b1\",\"refresh\":\"rb1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://b.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://b.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" },
+        .{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" },
+    };
+    // `a` reads its own key either as a pick-up does (`takeSaved`) or as a reload does (`adoptSaved`).
+    for ([_]bool{ false, true }) |by_reload| {
+        sign_in_events.reset();
+        defer sign_in_events.reset();
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // Neither server could read its login, and each got a refusal meanwhile, so each is down for the store.
+        for (r.flags[0..2]) |*flags| flags.* = .{ .needs_login = true, .unread = true };
+        r.store_unread = error.CredentialStoreUnreadable;
+        try testing.expect(try r.unreadText(a, 1) != null);
+        // The store reads again, and holds a login for `b`. Only `a` reads its own key: it holds none.
+        const store: credentials.Store = .{ .home = f.home, .backend = .file };
+        try store.put(testing.allocator, b_key, b_login);
+        if (by_reload) r.adoptSaved(0) else try testing.expect(!try r.pickUpLogin(0));
+        try testing.expect(!r.flags[0].unread);
+        try testing.expect(try r.unreadText(a, 0) == null);
+        // `b` hasn't read its login: it still may hold one, and its words still say the store can't be read.
+        try testing.expect(r.flags[1].unread);
+        const why = (try r.unreadText(a, 1)) orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, why, "read") != null);
+        // `b`'s refusal reads the store again first, and takes the login saved for it: no login is asked for.
+        try r.onServer(1, "b", .{ .auth_required = .{ .step_up = false } });
+        try testing.expect(r.flags[1].signed_in and !r.flags[1].needs_login and !r.flags[1].unread);
+        try testing.expect(try r.unreadText(a, 1) == null);
+        const snap = try sign_in_events.snapshot(a);
+        for (snap.events) |event| try testing.expect(event.kind != .needs_login);
+        try testing.expectEqual(sign_in_events.Kind.signed_in, snap.events[snap.events.len - 1].kind);
+        try testing.expectEqualStrings("b", snap.events[snap.events.len - 1].server());
+    }
+}
+
 test "a server's own refused refresh is its own drop, said once, while another server's saved login went unread" {
     sign_in_events.reset();
     defer sign_in_events.reset();
