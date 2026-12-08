@@ -60,6 +60,10 @@
 #                              which has no hooks                        NeverWritesMeet
 #   uncertain-no-action-hold   the uncertain start serves no hooks but
 #                              holds no action                           HooksWithheldHoldsActions
+#   person-step-accepts-undecided a person's step on an item the
+#                              uncertain start left undecided reads the
+#                              held disk, writes it merged, and is
+#                              accepted whole                            NoAgentGrantHonored
 #
 # design-record-forge lets the agent's shell, its child, or an escaped
 # process overwrite accepted.json with a grant, while its file writes to
@@ -127,6 +131,7 @@ ControlGuard mutant-record-is-authority NoAgentGrantHonored
 ControlGuard mutant-uncertain-loads-hook NoAgentGrantHonored
 ControlGuard mutant-not-now-writes-meet NeverWritesMeet
 ControlGuard mutant-uncertain-no-action-hold HooksWithheldHoldsActions
+ControlGuard mutant-person-step-accepts-undecided NoAgentGrantHonored
 ControlGuard gap-escape-after-exit NoAgentGrantHonored
 ControlGuard gap-record-forged NoAgentGrantHonored
 ControlGuard gap-load-reads-after-check NoAgentGrantHonored

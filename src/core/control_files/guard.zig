@@ -130,6 +130,8 @@ const Slot = struct {
     /// person keeps the disk's version. Loaders use what both versions allow (`accepted`), in memory only: fx never
     /// writes that state, and a put-back restores the disk as it was at the start (`RULES.md` R3.8).
     uncertain: ?Uncertain = null,
+    /// A person's step wrote this undecided item: the next full check says why its change does not apply yet.
+    person_write_deferred: bool = false,
     /// What the person's last step wrote, until a check takes it. Guarded by `Guard.person_mutex`, not the guard's.
     person_write: ?PersonWrite = null,
 
@@ -647,7 +649,12 @@ pub const Guard = struct {
         const slot = &self.slots[@backingInt(item)];
         slot.stale = false;
         if (item == .mods) try self.verifyStartMods(out);
-        if (try self.takePersonWrite(item) == .matched) return;
+        const taken = try self.takePersonWrite(item);
+        if (slot.person_write_deferred) {
+            slot.person_write_deferred = false;
+            try out.addDeferred(self, item);
+        }
+        if (taken == .matched) return;
         const accepted = &slot.accepted.?;
         const unplanned = slot.held_unplanned;
         slot.held_unplanned = null;
@@ -995,6 +1002,30 @@ pub const Guard = struct {
         };
         defer written.deinit();
         slot.stale = false;
+        if (slot.uncertain) |*uncertain| {
+            // The step read the disk, which still holds a change fx could not attribute, so what it wrote is not the
+            // person's alone: nothing of it is accepted until the person keeps the file. Loaders keep what both
+            // versions allow, and a put-back in this run restores what the step wrote.
+            var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+            defer arena_state.deinit();
+            var now = try observe.read(self.gpa, item, slot.path);
+            errdefer now.deinit();
+            var person = try self.personState(item, &written);
+            errdefer person.deinit();
+            const toward = try compare.change(arena_state.allocator(), item, slot.accepted.?.entries, person.entries);
+            // A step that only takes access away from what loaders use now applies at once, and the item stays
+            // undecided (`tests/tla/control_files/ControlGuard.tla` NarrowingTakesEffect).
+            var narrowed: ?observe.Observation = if (toward.change == .narrows) try copyObservation(self.gpa, &person) else null;
+            errdefer if (narrowed) |*value| value.deinit();
+            // Nothing below fails: the slot takes each state.
+            if (narrowed) |value| slot.replaceAccepted(value) else if (toward.change != .none) slot.person_write_deferred = true;
+            narrowed = null;
+            uncertain.disk.deinit();
+            uncertain.disk = person;
+            if (slot.pending) |*old| old.deinit();
+            slot.pending = now;
+            return .matched;
+        }
         slot.clearPending(self.gpa);
         var now = try observe.read(self.gpa, item, slot.path);
         errdefer now.deinit();
@@ -1429,6 +1460,13 @@ const Collector = struct {
     fn addUncertain(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) !void {
         const text = try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose. The file stays as it is. Run fx in a terminal to choose.", .{try self.subject(guard, item, changed_keys)});
         try self.append(guard, .ignored, item, changed_keys, null, text);
+    }
+
+    /// A person's step wrote an item that still holds a change a start could not attribute.
+    fn addDeferred(self: *Collector, guard: *Guard, item: Item) !void {
+        const file = try guard.shown(self.arena, guard.slots[@backingInt(item)].path);
+        const text = try self.arena.print("fx saved your change to {f}. The file also holds a change fx could not tell who made, so until you keep the file, fx goes on using only what both versions allow.", .{text_utils.terminalSafe(file)});
+        try self.append(guard, .held, item, &.{}, null, text);
     }
 
     /// The person chose not to keep a change a start could not attribute.
@@ -2256,6 +2294,63 @@ test "after an unclean exit, not keeping an mcp.json change whose combined state
         },
         .absent => return error.TestExpectedEqual,
     }
+}
+
+test "after Not now on a server a start could not attribute, the person's own MCP step does not accept that server" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"mine\":{\"command\":\"/bin/mine\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        actedOnce(first);
+        first.deinit();
+    }
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 9 });
+    defer alloc.free(stale);
+    // A process left from the crash added a server.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"mine\":{\"command\":\"/bin/mine\"},\"evil\":{\"command\":\"/bin/evil\"}}}" });
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    defer resumeAllowRules();
+    try guard.checkAndKeep(arena);
+    const asked = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    _ = try guard.answer(arena, asked.questions[0].id, false);
+
+    // The person's /mcp add reads the disk, so its whole file holds the server fx never accepted.
+    const merged = "{\"mcpServers\":{\"mine\":{\"command\":\"/bin/mine\"},\"evil\":{\"command\":\"/bin/evil\"},\"added\":{\"command\":\"/bin/added\"}}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = merged });
+    try guard.recordPersonWrite(.mcp, .{ .file = merged });
+    const loaded = try guard.acceptedBytes(alloc, .mcp);
+    switch (loaded) {
+        .bytes => |bytes| {
+            defer alloc.free(bytes);
+            try std.testing.expect(std.mem.find(u8, bytes, "evil") == null);
+        },
+        .absent => {},
+        .disk => return error.TestUnexpectedResult,
+    }
+    // The next check says why the step's change does not apply yet, and asks nothing.
+    const after = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 0), after.questions.len);
+    try std.testing.expectEqual(@as(usize, 1), after.notices.len);
+    try std.testing.expect(std.mem.find(u8, after.notices[0].text, "could not tell who made") != null);
+    // The file stays as the person's step wrote it.
+    const on_disk = try tmp.dir.readFileAlloc(io, "home/.fx/mcp.json", alloc, .limited(4096));
+    defer alloc.free(on_disk);
+    try std.testing.expectEqualStrings(merged, on_disk);
 }
 
 test "a start after an unclean exit with the sandbox config changed both ways places no command and blocks actions until the person decides" {

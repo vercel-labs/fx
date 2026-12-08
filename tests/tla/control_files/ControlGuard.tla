@@ -117,7 +117,11 @@
      now" writes nothing: the item stays held, and so do the actions. A
      put-back the run needs later (an agent step wrote the file again)
      restores the disk as the start found it (startDisk), never the served
-     state (putBack). design-record-forge lets the agent overwrite the
+     state (putBack). A person's step in this fx on the undecided item reads
+     the held disk and writes the file merged, so it carries the agent's
+     grant along (agent-merge); the guard does not accept it
+     (takePersonWrite): it becomes the served state only when it narrows
+     it, and otherwise it is what a later put-back restores. design-record-forge lets the agent overwrite the
      record with its grant while its file writes to folder trust only
      narrow; gap-record-forged lets it write any value and widen the file
      too: a record made equal to the disk looks accepted, and fx has no
@@ -171,6 +175,9 @@
                                         file
      mutant-uncertain-no-action-hold    the uncertain start serves no hooks but
                                         holds no action
+     mutant-person-step-accepts-undecided a person's step on an undecided item,
+                                        which carries the held disk content
+                                        along, is accepted whole
    The uncertain start's rules are on in every variant but these planted bugs,
    so the configs need not list them.
    Nonideal adds crashes and escaped processes. EscapeOutlives lets an
@@ -254,7 +261,8 @@ checkVars == <<snap, known, record, hint, question, held, pend, heldCopies,
 
 Versions == 1..Len(log)
 Lvl(v) == IF v = Torn THEN 0 ELSE log[v].level
-AgentMade(v) == log[v].origin = "agent"
+\* A version the agent made, or a person's step that carried the agent's held grant along (agent-merge).
+AgentMade(v) == log[v].origin \in {"agent", "agent-merge"}
 \* The state fx serves after an uncertain start: its own, with no hooks.
 MeetMade(v) == log[v].origin = "meet"
 
@@ -443,12 +451,23 @@ AcceptStep(i, v) ==
 \* A step in this fx (/trust, /hook untrust, /mcp approve, /permissions, /mod): write under the writer lock, then hand
 \* the bytes written to the guard (control_files.accept, guard.recordPersonWrite). Today's fx has no guard: the
 \* step's write is simply what it reads next. The step applies what it wrote (a /permissions step sets the mode), so
-\* it comes after the startup read.
+\* it comes after the startup read. The step reads the disk and writes the file merged, so on an item an uncertain
+\* start left undecided it carries the held disk content along: when that is the agent's grant, the step's version
+\* holds the grant too (agent-merge). Such a step applies nothing: the loaders keep the served state.
 PersonStep(i, lvl) ==
     /\ running /\ surface = "tui" /\ applied # 0
     /\ ~pend[i].torn /\ ~reread[i]
-    /\ Write(i, "person", FALSE, lvl)
-    /\ applied' = IF i = "trust" THEN NewVer ELSE applied
+    /\ LET undecided == Guard /\ uncertain[i]
+           merged == undecided /\ disk[i] # Torn /\ AgentMade(disk[i]) /\ log[disk[i]].grant
+           v == IF merged
+                THEN [item |-> i, origin |-> "agent-merge",
+                      level |-> IF lvl >= Lvl(disk[i]) THEN lvl ELSE Lvl(disk[i]),
+                      grant |-> TRUE, narrow |-> FALSE, quiet |-> Quiet, listed |-> FALSE]
+                ELSE NewVersion(i, "person", FALSE, lvl)
+       IN /\ CanWrite
+          /\ log' = Append(log, v)
+          /\ disk' = [disk EXCEPT ![i] = NewVer]
+          /\ applied' = IF i = "trust" /\ ~undecided THEN NewVer ELSE applied
     /\ UNCHANGED reapplyDue
     /\ IF Guard
        THEN /\ personWrite' = [personWrite EXCEPT ![i] = NewVer]
@@ -463,14 +482,24 @@ PersonStep(i, lvl) ==
 \* disk holds now. When the disk holds something else (an agent's process wrote after the step), the next check
 \* plans that difference as it plans any change. The planted bug accepts the disk as it is at the take. A step
 \* whose bytes someone else replaced and that is neither accepted nor kept as a held copy is lost
-\* (PersonChangeNeverLost); the person's own later write replacing it is not.
+\* (PersonChangeNeverLost); the person's own later write replacing it is not. On an item an uncertain start left
+\* undecided, the step is not accepted: the loaders keep the served state, a step that only narrows it becomes the
+\* served state (T5), and otherwise the step's version is what a later put-back restores (startDisk) and stays held;
+\* the item stays undecided either way. The planted bug takes the step whole, as before.
 TakePersonWrite(i) ==
     /\ Guard /\ running /\ personWrite[i] # 0
     /\ LET w == personWrite[i]
            a == IF Mut("mutant-accept-rereads") /\ disk[i] # Torn THEN disk[i] ELSE w
-       IN /\ AcceptStep(i, a)
-          /\ droppedPerson' = (droppedPerson \/ (a # w /\ disk[i] # w /\ w \notin heldCopies
-                                                  /\ (disk[i] = Torn \/ log[disk[i]].origin # "person")))
+       IN IF uncertain[i] /\ ~Mut("mutant-person-step-accepts-undecided")
+          THEN /\ snap' = IF Lvl(w) < Lvl(snap[i]) THEN [snap EXCEPT ![i] = w] ELSE snap
+               /\ startDisk' = [startDisk EXCEPT ![i] = w]
+               /\ held' = [held EXCEPT ![i] = IF Lvl(w) < Lvl(snap[i]) THEN 0 ELSE w]
+               /\ question' = [question EXCEPT ![i] = 0]
+               /\ UNCHANGED <<known, record, droppedPerson, uncertain, actionsHeld>>
+          ELSE /\ AcceptStep(i, a)
+               /\ droppedPerson' = (droppedPerson \/ (a # w /\ disk[i] # w /\ w \notin heldCopies
+                                                       /\ (disk[i] = Torn \/ log[disk[i]].origin # "person")))
+               /\ UNCHANGED startVars
     /\ personWrite' = [personWrite EXCEPT ![i] = 0]
     /\ stale' = [j \in Items |-> IF j = i \/ (i = "links" /\ j = "tree") THEN FALSE ELSE stale[j]]
     /\ UNCHANGED <<log, disk, hint, cleanExit, running, surface, phase, stepKind, stepsLeft, active, bgAlive,
@@ -965,11 +994,11 @@ Next ==
           \* The reap check waits for the guard lock (checkAndKeep), so it is a full check like the others.
           \/ (TurnStart \/ StepEnd \/ IdleTick \/ BackgroundEnd) /\ NoPersonWrite
              /\ UNCHANGED <<loading, personWrite, readVers>>
-          \/ \E i \in Items : TakePersonWrite(i)
           \/ \E l \in LoadPoints : Load(l)
           \/ LoadRead
           \/ ModVerify
        /\ UNCHANGED <<reread, startVars>>
+    \/ (\E i \in Items : TakePersonWrite(i)) /\ UNCHANGED reread
     \/ (\E i \in Items : ApplyPutBack(i)) /\ UNCHANGED <<stale, loading, personWrite, readVers, startVars>>
     \/ (\E i \in Items : PostWriteRead(i)) /\ UNCHANGED startVars
     \/ Restarts
