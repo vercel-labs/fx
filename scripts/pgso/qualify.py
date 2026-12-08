@@ -30,7 +30,7 @@ from scripts.pgso.profile_supplement import (
     merge_profile_supplement,
     verify_supplement_functions,
 )
-from scripts.pgso.runner import emit_progress, error_with_notes, hermetic_environment, run_checked
+from scripts.pgso.runner import display_line, emit_progress, error_with_notes, hermetic_environment, run_checked
 from scripts.pgso.toolchain import Toolchain
 
 
@@ -243,7 +243,7 @@ class Comparison:
 
 @dataclasses.dataclass(frozen=True)
 class MeasurementDiagnostics:
-    control_cv: float
+    control_cv: float | None = None
     control_user_median: float | None = None
     control_sys_median: float | None = None
     candidate_user_median: float | None = None
@@ -465,13 +465,61 @@ def _round_runs(samples: int) -> tuple[int, ...]:
     return tuple(per_round + (index < extra) for index in range(rounds))
 
 
-def _control_cv(control_samples: Sequence[float]) -> float:
+RUNNER_PROBE_TIMEOUT_S = 5.0
+
+
+def _control_cv(control_samples: Sequence[float]) -> float | None:
+    if not control_samples or not all(
+        not isinstance(sample, bool)
+        and isinstance(sample, (int, float))
+        and math.isfinite(sample)
+        for sample in control_samples
+    ):
+        emit_progress("warning: could not compute control cv: samples are empty or non-finite")
+        return None
     mean = statistics.fmean(control_samples)
     if not math.isfinite(mean) or mean <= 0:
-        raise PgsoError("control samples must have a positive mean")
+        emit_progress("warning: could not compute control cv: mean is non-positive")
+        return None
     if len(control_samples) < 2:
         return 0.0
-    return statistics.stdev(control_samples) / mean
+    cv = statistics.stdev(control_samples) / mean
+    if not math.isfinite(cv):
+        emit_progress("warning: could not compute control cv: value is non-finite")
+        return None
+    return cv
+
+
+def _measure_runner_probe(
+    hyperfine_binary: pathlib.Path,
+    *,
+    repo_root: pathlib.Path,
+    env: Mapping[str, str],
+    timeout_s: float,
+    log_path: pathlib.Path,
+) -> float | None:
+    try:
+        probe = run_checked(
+            (str(hyperfine_binary), "--version"),
+            cwd=repo_root,
+            env=dict(env),
+            timeout_s=min(timeout_s, RUNNER_PROBE_TIMEOUT_S),
+            log_path=log_path,
+            require_empty_stderr=True,
+        )
+    except (PgsoError, OSError) as error:
+        emit_progress(f"warning: runner probe failed: {display_line(error_with_notes(error))}")
+        return None
+    elapsed = probe.elapsed_seconds
+    if (
+        isinstance(elapsed, bool)
+        or not isinstance(elapsed, (int, float))
+        or not math.isfinite(elapsed)
+        or elapsed < 0
+    ):
+        emit_progress(f"warning: runner probe failed: non-finite duration {elapsed!r}")
+        return None
+    return float(elapsed) * 1000.0
 
 
 def _parse_optional_nonnegative_seconds(
@@ -488,9 +536,10 @@ def _parse_optional_nonnegative_seconds(
         or not math.isfinite(raw)
         or raw < 0
     ):
-        raise PgsoError(
-            f"Hyperfine {label} {field} time must be finite and nonnegative"
+        emit_progress(
+            f"warning: ignoring malformed Hyperfine {label} {field} time: {display_line(repr(raw))}"
         )
+        return None
     return float(raw)
 
 
@@ -1022,15 +1071,13 @@ def measure_startup(
     logs.mkdir(parents=True, exist_ok=True)
     control_binary = _fresh_copy(control_binary, output_dir / "binaries" / "control")
     candidate_binary = _fresh_copy(candidate_binary, output_dir / "binaries" / "candidate")
-    runner_probe = run_checked(
-        (str(hyperfine_binary), "--version"),
-        cwd=repo_root,
+    hyperfine_version_ms = _measure_runner_probe(
+        hyperfine_binary,
+        repo_root=repo_root,
         env=_measurement_environment(home),
-        timeout_s=min(timeout_s, 30.0),
+        timeout_s=timeout_s,
         log_path=logs / "runner-probe.json",
-        require_empty_stderr=True,
     )
-    hyperfine_version_ms = runner_probe.elapsed_seconds * 1000.0
     results: list[MeasurementResult] = []
     startup_samples = max(samples, TAIL_SAMPLES)
     round_samples = _round_runs(startup_samples)
@@ -1200,7 +1247,7 @@ def _fresh_copy(binary: pathlib.Path, directory: pathlib.Path) -> pathlib.Path:
         with copy.open("rb") as stream:
             os.fsync(stream.fileno())
     except OSError as error:
-        raise PgsoError(f"could not flush startup copy: {path_error(copy, error)}") from error
+        emit_progress(f"warning: could not flush startup copy: {path_error(copy, error)}")
     return copy
 
 
@@ -1421,7 +1468,8 @@ def _format_failed_measurement(result: MeasurementResult) -> str:
             parts.append(
                 f"candidate user/sys={diag.candidate_user_median * 1000.0:.3f}/{diag.candidate_sys_median * 1000.0:.3f}ms"
             )
-        parts.append(f"control cv={diag.control_cv:.3f}")
+        if diag.control_cv is not None:
+            parts.append(f"control cv={diag.control_cv:.3f}")
         if diag.hyperfine_version_ms is not None:
             parts.append(f"hyperfine --version={diag.hyperfine_version_ms:.2f}ms")
     if not parts:
