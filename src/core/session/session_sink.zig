@@ -1293,9 +1293,9 @@ pub const SessionSink = union(enum) {
         };
     }
 
-    /// The newest line, where a paged load's pages end; null when it can't
-    /// be read.
-    pub fn historyEnd(self: SessionSink, alloc: Allocator) !?session_adapter.LogCursor {
+    /// The newest line, where a paged load's pages end: none yet for a new
+    /// session no turn has written, or damaged when it can't be read.
+    pub fn historyEnd(self: SessionSink, alloc: Allocator) !Session.HistoryEnd {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
             .v2 => |log| try log.historyEnd(alloc),

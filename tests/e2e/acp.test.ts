@@ -25982,3 +25982,92 @@ test(
   },
   LIVE_TIMEOUT,
 );
+
+test(
+  "ACP history pages: a paged load of a new session no turn has written ends its newest page and says nothing is damaged",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-history-empty-");
+    const gateway = startDynamicFakeGateway(() => finalText("unused"));
+    const env = { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } as Record<string, string>;
+    const client = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+      const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+      const sessionId = created.result.sessionId as string;
+      const start = client.rawLines.length;
+      const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [], _meta: { fx: { historyPages: true } } }, 3) as any;
+      expect(loaded.error).toBeUndefined();
+      // Nothing above the newest page, and nothing damaged: fx holds a new
+      // session in memory until its first turn.
+      expect(loaded.result._meta?.fx?.historyDamaged ?? false).toBe(false);
+      expect(loaded.result._meta?.fx?.historyCursor).toBeUndefined();
+      const sent = client.rawLines.slice(start).map((line) => JSON.parse(line)).filter((message) => message.method === "session/update").map((message) => message.params);
+      expect(sent.filter((params) => params._meta?.fx?.historyNewestEnd === true).length).toBe(1);
+      expect(client.stderr).toBe("");
+    } finally {
+      await client.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "ACP history pages: an older page is answered while a session/prompt runs",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-history-in-flight-");
+    const writerGateway = startDynamicFakeGateway(() => finalText("answer"), { titleResponses: [() => finalText("Busy chat")] });
+    // The reader's model answer waits until the test lets it go.
+    const held: { release?: () => void } = {};
+    const heldGateway = startDynamicFakeGateway(async () => {
+      await new Promise<void>((resolve) => { held.release = resolve; });
+      return finalText("after the page");
+    });
+    try {
+      const writer = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, writerGateway), FX_SOUND: "0" } });
+      let sessionId = "";
+      try {
+        await writer.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const created = await writer.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        sessionId = created.result.sessionId;
+        for (const text of ["first", "second", "third"]) {
+          expect((await runPrompt(writer, text, TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        }
+      } finally {
+        await writer.close();
+      }
+      repeatChatTurns(root.home, sessionId, 150);
+
+      const reader = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, heldGateway), FX_SOUND: "0" } });
+      try {
+        await reader.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const loaded = await reader.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [], _meta: { fx: { historyPages: true } } }, 2) as any;
+        expect(loaded.error).toBeUndefined();
+        const cursor = loaded.result._meta?.fx?.historyCursor;
+        expect(cursor).toBeDefined();
+        sendPrompt(reader, 3, "one more");
+        await waitForCondition("the prompt's model request to wait", () => held.release !== undefined, TIMEOUT);
+        const page = await reader.request("_fx/session/history", { sessionId, cursor }, 4, TIMEOUT) as any;
+        expect(page.error).toBeUndefined();
+        expect(page.result.damaged).toBe(false);
+        expect(page.result.updates.length).toBeGreaterThan(0);
+        for (const params of page.result.updates) expect(params.sessionId).toBe(sessionId);
+        // The page came while the prompt still waited for its model answer.
+        const prompted = () => reader.rawLines.some((line) => { const message = JSON.parse(line); return message.id === 3 && message.result !== undefined; });
+        expect(prompted()).toBe(false);
+        held.release!();
+        expect((await readResponse(reader, 3, TIMEOUT)).result.stopReason).toBe("end_turn");
+        expect(reader.stderr).toBe("");
+      } finally {
+        held.release?.();
+        await reader.close();
+      }
+    } finally {
+      writerGateway.stop();
+      heldGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  LIVE_TIMEOUT,
+);
