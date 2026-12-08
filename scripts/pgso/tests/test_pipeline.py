@@ -2075,38 +2075,6 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.assertTrue((self.paths.logs / "public-symbols-before.json").is_file())
         self.assertTrue((self.paths.logs / "public-symbols-after.json").is_file())
 
-    def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
-        from scripts.pgso import linux
-        from scripts.pgso.pipeline import rewrite_sparse_constants
-
-        cases = (
-            ("aarch64-linux", linux.ARM64, "fx", True),
-            ("aarch64-linux", linux.ARM64, "unit_tests", True),
-            ("aarch64-linux", linux.ARM64, "ui_activity", False),
-            ("x86_64-linux", linux.X86_64, "fx", False),
-            ("aarch64-macos", macos, "fx", False),
-        )
-        for target, plat, selector, expected in cases:
-            with self.subTest(target=target, selector=selector):
-                actions = self.root / f"sched-actions-{target}-{selector}"
-                paths = PipelinePaths.create(self.root / f"sched-{target}-{selector}", selector=selector)
-                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
-                toolchain = dataclasses.replace(
-                    self.profile_use_toolchain(actions),
-                    target=target,
-                    platform=plat,
-                )
-                rewrite_sparse_constants(toolchain, paths)
-                lines = actions.read_text().splitlines()
-                ran = any("cold-arm64-scheduling " in line for line in lines)
-                self.assertEqual(expected, ran, lines)
-                self.assertEqual(expected, (paths.logs / "cold-arm64-scheduling.json").is_file())
-                self.assertFalse(
-                    paths.profile_use_bitcode.with_name(
-                        paths.profile_use_bitcode.name + ".cold-sched"
-                    ).exists()
-                )
-
     def test_no_merge_functions_collects_benchmark_and_startup_profiles_and_forwards_flag(self) -> None:
         from scripts.pgso.pipeline import collect_no_merge_functions
 

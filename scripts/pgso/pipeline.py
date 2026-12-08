@@ -942,21 +942,6 @@ def rewrite_sparse_constants(
         _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
         cleanup_input.unlink()
         cleanup_input = merged_similar
-    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
-        cold_sched = paths.profile_use_bitcode.with_name(
-            paths.profile_use_bitcode.name + ".cold-sched"
-        )
-        run_checked(
-            ir_size_argv(toolchain, "cold-arm64-scheduling", cleanup_input, cold_sched),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "cold-arm64-scheduling.json",
-            require_empty_stderr=True,
-        )
-        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
-        cleanup_input.unlink()
-        cleanup_input = cold_sched
     run_checked(
         (
             str(toolchain.opt),
