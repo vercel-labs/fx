@@ -197,6 +197,9 @@ pub const LaunchModifiers = struct {
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
+    /// `--control-dir <path>`: opt-in external control directory for an
+    /// interactive session. Owned.
+    control_dir: ?[]u8 = null,
     /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
     /// order given, for the restart in a session's folder (D112), which must
     /// keep every choice of this launch. A relative `--add-dir` is made
@@ -213,6 +216,7 @@ pub const LaunchModifiers = struct {
         if (self.model_override) |model| alloc.free(model);
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
+        if (self.control_dir) |dir| alloc.free(dir);
         self.* = .{};
     }
 
@@ -699,6 +703,7 @@ const LaunchFlag = enum {
     yolo,
     profile,
     instances,
+    control_dir,
 };
 
 const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
@@ -736,6 +741,7 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         if (modifiers.model_override) |model| alloc.free(model);
         if (modifiers.provider_order_override) |order| provider_order.free(alloc, order);
         if (modifiers.profile_name) |name| alloc.free(name);
+        if (modifiers.control_dir) |dir| alloc.free(dir);
     }
 
     var relaunch_words: std.ArrayList([]u8) = .empty;
@@ -764,12 +770,12 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         const value = match.value orelse "";
         const flag_id = launch_flag_ids[match.index].?;
         if (flag_id != .instances) {
-            const add_dir = flag_id == .add_dir;
-            if (add_dir and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
+            const path_flag = flag_id == .add_dir or flag_id == .control_dir;
+            if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
                 launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
             }
             const name = cli_flags.flagName(builtin_commands.launch_options.flag(match.index));
-            const word = try relaunchWord(alloc, name, match.value, add_dir, launch_folder);
+            const word = try relaunchWord(alloc, name, match.value, path_flag, launch_folder);
             errdefer alloc.free(word);
             try relaunch_words.append(alloc, word);
         }
@@ -821,6 +827,13 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
                 const count = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidInstancesValue;
                 if (count == 0) return error.InvalidInstancesValue;
                 modifiers.instances = count;
+            },
+            .control_dir => {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len == 0) return error.MissingControlDirValue;
+                const owned = try alloc.dupe(u8, trimmed);
+                if (modifiers.control_dir) |old| alloc.free(old);
+                modifiers.control_dir = owned;
             },
         }
     }
@@ -2314,6 +2327,10 @@ fn runNonInteractiveWithDeps(
     }
     if (global_args.modifiers.instances != null) {
         try writeStderr(deps, "fx: --instances applies to interactive sessions\n");
+        return usage_failure;
+    }
+    if (global_args.modifiers.control_dir != null) {
+        try writeStderr(deps, "fx: --control-dir applies to interactive sessions\n");
         return usage_failure;
     }
 
@@ -6126,6 +6143,7 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
+        error.MissingControlDirValue => "--control-dir requires a directory path",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
         error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
         error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
@@ -7542,6 +7560,24 @@ test "launch flags may follow the resume word and its target" {
     try std.testing.expectError(error.InvalidFlag, parseInteractiveLaunch(alloc, bad, command_catalog));
     try std.testing.expectEqualStrings("--bogus", launchFlagFailure(bad).?.unknown.flag);
     try std.testing.expectError(error.InvalidResumeArgs, parseInteractiveLaunch(alloc, &.{ "session", "resume", "last", "hello" }, command_catalog));
+}
+
+test "control-dir launch flag parses, stays in relaunch_args, and rejects empty values" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    try std.testing.expectEqualStrings("/tmp/fx-ctrl", launch.modifiers.control_dir.?);
+    try std.testing.expectEqual(@as(usize, 1), launch.modifiers.relaunch_args.len);
+    try std.testing.expectEqualStrings("--control-dir=/tmp/fx-ctrl", launch.modifiers.relaunch_args[0]);
+    try std.testing.expectError(error.MissingControlDirValue, parseInteractiveLaunch(alloc, &.{"--control-dir="}, command_catalog));
 }
 
 test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {

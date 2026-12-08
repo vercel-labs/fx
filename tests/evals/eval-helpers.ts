@@ -642,6 +642,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_DEBUG_REVIEW_RECORD",
   "FX_RECORD",
   "FX_RECORD_INPUT",
+  "FX_CONTROL_DIR",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
   // The fx session that started a developer's tmux server, the subagent in
