@@ -34,8 +34,10 @@
 (* waits after it (a hook check, Token Pass, the skill refresh). While     *)
 (* this agent is hidden, another agent's check can choose a credential for *)
 (* another provider, and the worker gets the app's credential when the     *)
-(* prompt is queued. A configured connection's credential does not say     *)
-(* which connection it is for, so its passed check holds only on screen.   *)
+(* prompt is queued. On its own screen a source choice or an adoption can  *)
+(* replace that credential too. Every configured connection's credential   *)
+(* has the same source, so the app records whose it is, and a configured   *)
+(* check holds only on screen and only while the credential is its own.    *)
 (*                                                                         *)
 (* Each prompt gets the number of its Enter, so the order the worker gets  *)
 (* them in can be checked against the order the person sent them.         *)
@@ -94,7 +96,8 @@ Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "drop_held_on_cancel", "no_cap", "close_silently",
             "promote_on_sign_in_cancel", "switch_misses_child_prompts", "no_clear",
             "clear_after_hook_return",
-            "clear_only_on_tick", "misses_queued_prompts"}
+            "clear_only_on_tick", "misses_queued_prompts",
+            "configured_holds_on_screen"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -193,10 +196,22 @@ Queue ==
      ELSE /\ arrived' = Append(arrived, pendingId) \o heldPrompts
           /\ heldPrompts' = <<>>
 
-(* Whether a passed check holds: a configured connection's only on screen, *)
-(* any other while the app's credential serves the prompt's provider       *)
-(* (src/core/app/app_auth_runtime.zig `credentialCheckHolds`).             *)
-HoldsIn(onScreen) == IF configured THEN onScreen ELSE credServes
+(* Whether a passed check holds: while the app's credential serves the     *)
+(* prompt's provider, and a configured connection's only on screen too     *)
+(* (src/core/app/app_auth_runtime.zig `credentialCheckHolds`). For a       *)
+(* configured prompt, credServes means the credential is the one resolved  *)
+(* for its own connection (`AuthRuntime.configuredCredentialFor`). The     *)
+(* planted bug holds a configured check on screen whatever the credential, *)
+(* the code before this fix. With the record, the clears on leaving the    *)
+(* screen and before a hook check are a second defense: the planted bugs   *)
+(* that leave one out keep that old rule too, so each shows that its clear *)
+(* alone closes the hole.                                                  *)
+HoldsIn(onScreen) ==
+  IF configured
+    THEN onScreen /\ (credServes \/ Mutant \in {"configured_holds_on_screen",
+                                                "clear_after_hook_return",
+                                                "clear_only_on_tick"})
+    ELSE credServes
 
 (* The passed check after the clear that opens a tick. Before the change   *)
 (* there is no clear; the planted bugs leave it out, or put it after the   *)
@@ -497,6 +512,17 @@ OtherAgentCheck ==
   /\ UNCHANGED <<promptVars, shown, admitted, foreign, hookPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
+(* On this agent's own screen the app's credential changes while the       *)
+(* prompt waits: a source choice or `/auth` Automatic before fx refused    *)
+(* them for a waiting prompt (`rejectCredentialChangeForWaitingPrompt`),   *)
+(* or a credential the app adopts on its own, such as the one found at     *)
+(* launch. The credential may or may not serve this prompt.               *)
+ScreenCredentialChange ==
+  /\ shown
+  /\ credServes' = ~credServes
+  /\ UNCHANGED <<promptVars, shown, admitted, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED childVars
+
 (* A setting change starts or ends its hook check.                         *)
 HookGate ==
   /\ hookPending' = ~hookPending
@@ -522,6 +548,7 @@ Next ==
   \/ Hide
   \/ Show
   \/ OtherAgentCheck
+  \/ ScreenCredentialChange
   \/ HookGate
 
 Spec == Init /\ [][Next]_vars
