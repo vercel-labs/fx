@@ -538,6 +538,33 @@ pub fn activate(theme: Theme) void {
     active_theme = theme;
 }
 
+/// The terminal's own light or dark mode, as the ui last detected it at
+/// startup or heard it from a terminal theme notification: 0 when it never
+/// did, 1 for dark, 2 for light. The ui writes it, and an agent's thread
+/// reads it for the programs that agent starts, so it is atomic.
+var terminal_mode: std.atomic.Value(u8) = .init(0);
+
+pub fn noteTerminalMode(light: bool) void {
+    terminal_mode.store(if (light) 2 else 1, .release);
+}
+
+/// The terminal's mode, or null when fx never detected it: with no terminal,
+/// as in ACP and libfx, or with the theme pinned to light or dark.
+pub fn terminalLight() ?bool {
+    return switch (terminal_mode.load(.acquire)) {
+        1 => false,
+        2 => true,
+        else => null,
+    };
+}
+
+/// Test-only: forgets the detected mode, as a process that never asked the
+/// terminal has none.
+pub fn resetTerminalModeForTest() void {
+    if (comptime !@import("builtin").is_test) @compileError("resetTerminalModeForTest is test-only");
+    terminal_mode.store(0, .release);
+}
+
 /// A theme the configuration fixes, which terminal light/dark flips leave
 /// alone: fx's own light or dark colors, or `off`.
 pub const Pin = enum { none, light, dark, off };
@@ -850,7 +877,7 @@ pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "com
 pub const color_slot_names: []const []const u8 = &colorSlotNames();
 
 /// The `colors` slots that take one color and no style.
-const single_color_slots = [_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" };
+pub const single_color_slots = [_][]const u8{ "diff_added_marker", "diff_removed_marker", "foreground" };
 
 fn colorSlotNames() [colorSlotCount()][]const u8 {
     var names: [colorSlotCount()][]const u8 = undefined;

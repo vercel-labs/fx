@@ -13748,3 +13748,116 @@ test "the resumed fill's busy-frame law catches a recovery that only moves its s
     }
     try std.testing.expect(busy > 0);
 }
+
+fn expectHistoryFillCompletesOnSmallWriteTty(per_write: usize, lines: usize) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 40, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(100, 40);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try installNumberedHistoryForTest(&h, lines);
+
+    var tty = transcript_io.TestTty{ .file = h.file, .budget = per_write };
+    h.shell.test_tty = &tty;
+    defer h.shell.test_tty = null;
+
+    // Upper bound well above total bytes / per_write, small enough to catch a livelock quickly.
+    const max_steps = lines * 160 / per_write + 200;
+    var steps: usize = 0;
+    while (true) {
+        tty.budget = per_write;
+        try h.shell.drainOwedBytes(&h.metrics);
+        const drained_all_owed = !h.shell.hasOwedBytes();
+        const done = try fillWritten(&h);
+        if (done and drained_all_owed) break;
+        if (steps >= max_steps) {
+            const diag = h.shell.transcriptCommitDiagnostic();
+            std.debug.print(
+                "livelock with per_write={d} after {d} steps: state={s} visual_offset={d} history_visual_offset={d} owed={d}\n",
+                .{ per_write, steps, @tagName(diag.state), diag.visual_offset, diag.history_visual_offset, h.shell.terminal_owed.totalOwed() },
+            );
+            return error.TestBusyTtyLivelocked;
+        }
+        steps += 1;
+        if (drained_all_owed and !done) {
+            try fillFrame(&h, &screen, &input, &approval);
+        } else {
+            try capturePhysicalFrameInto(&h, &screen);
+        }
+    }
+    try capturePhysicalFrameInto(&h, &screen);
+    try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+    try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(screen.grid));
+}
+
+test "a busy terminal that takes at most 1024, 7, or 1 bytes per write finishes a large history fill once, in order" {
+    try expectHistoryFillCompletesOnSmallWriteTty(1024, 120);
+    try expectHistoryFillCompletesOnSmallWriteTty(7, 60);
+    try expectHistoryFillCompletesOnSmallWriteTty(1, 60);
+}
+
+test "a busy terminal that takes at most 1024, 7, or 1 bytes per write finishes a resize reset frame and keeps control writes in order" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1024, 7, 1 }) |per_write| {
+        var h = try Harness.init(alloc, 100, 40, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(100, 40);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        for (0..50) |row| {
+            var line_buf: [64]u8 = undefined;
+            _ = try h.shell.appendRawTranscriptEntryClassified(
+                alloc,
+                try std.mem.print(&line_buf, "history row {d:0>5} with some words\n", .{row}),
+                .unknown_raw,
+            );
+        }
+        try fillFrame(&h, &screen, &input, &approval);
+        try std.testing.expect(try fillWritten(&h));
+
+        // Now resize while the terminal takes at most `per_write` bytes per write.
+        var tty = transcript_io.TestTty{ .file = h.file, .budget = per_write };
+        h.shell.test_tty = &tty;
+        defer h.shell.test_tty = null;
+
+        try screen.grid.resize(70, 30);
+        try h.vt.resize(70, 30);
+        try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(70, 30, 4), true);
+        try std.testing.expect(h.shell.terminal_reset_pending);
+
+        // First write starts the reset frame and owes its unsent tail.
+        try fillFrame(&h, &screen, &input, &approval);
+        try std.testing.expect(h.shell.hasOwedFrameBytes());
+        try std.testing.expect(!h.shell.terminalHoldsCommittedFrame());
+        // A control write arriving while the frame tail is owed waits behind it.
+        h.shell.writeTerminalTitle(&h.metrics, "\x1b]0;Resized Title\x1b\\");
+        try std.testing.expect(h.shell.terminal_owed.len > 0);
+
+        const max_steps = 40_000 / per_write + 200;
+        var steps: usize = 0;
+        while (h.shell.hasOwedBytes() or !try fillWritten(&h)) : (steps += 1) {
+            try std.testing.expect(steps < max_steps);
+            tty.budget = per_write;
+            try h.shell.drainOwedBytes(&h.metrics);
+            if (!h.shell.hasOwedBytes() and !try fillWritten(&h)) {
+                try fillFrame(&h, &screen, &input, &approval);
+            } else {
+                try capturePhysicalFrameInto(&h, &screen);
+            }
+        }
+        try capturePhysicalFrameInto(&h, &screen);
+        try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
+        try std.testing.expect(!h.shell.terminal_reset_pending);
+        try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(screen.grid));
+    }
+}

@@ -6112,6 +6112,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
+        self.terminal_owed.deinit();
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -13580,7 +13581,12 @@ pub const TranscriptRuntime = struct {
         if (comptime @import("builtin").is_test) {
             if (self.test_frame_sink) |sink| return sink;
         }
-        return transcript_io.frameSinkFrom(@ptrCast(self), writeFrameSink, oweFrameSink);
+        return .{
+            .ctx = @ptrCast(self),
+            .write_frame = writeFrameSink,
+            .owe_bytes = oweFrameSink,
+            .owe_frame_bytes = oweFrameTailSink,
+        };
     }
 
     /// Writes a whole control sequence to the terminal after the bytes it
@@ -13681,8 +13687,16 @@ pub const TranscriptRuntime = struct {
 
     /// Writes what a busy terminal is owed once it takes bytes again, with or
     /// without a frame (`transcript_io.drainOwedBytes`).
-    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) void {
-        transcript_io.drainOwedBytes(self, metrics);
+    pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) !void {
+        try transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    pub fn hasOwedBytes(self: *const TranscriptRuntime) bool {
+        return transcript_io.hasOwedBytes(self);
+    }
+
+    pub fn hasOwedFrameBytes(self: *const TranscriptRuntime) bool {
+        return transcript_io.hasOwedFrameBytes(self);
     }
 
     /// The terminal the loop watches for room while it holds back owed bytes
@@ -13702,12 +13716,17 @@ pub const TranscriptRuntime = struct {
     /// then does its cursor stand where the committed footer says, so only
     /// then can a cursor report tell that the screen was cleared outside fx.
     pub fn terminalHoldsCommittedFrame(self: *const TranscriptRuntime) bool {
-        return self.transcript_commit_state != .recovering and self.terminal_owed.len == 0;
+        return self.transcript_commit_state != .recovering and !self.terminal_owed.hasOwed();
     }
 
     fn oweFrameSink(ctx: *anyopaque, bytes: []const u8) bool {
         const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
         return transcript_io.oweFrameBytes(self, bytes);
+    }
+
+    fn oweFrameTailSink(ctx: *anyopaque, alloc: Allocator, bytes: []const u8) bool {
+        const self: *TranscriptRuntime = @ptrCast(@alignCast(ctx));
+        return transcript_io.oweFrameTail(self, self.shadow_vt_alloc orelse alloc, bytes);
     }
 
     pub fn writeNotificationBell(

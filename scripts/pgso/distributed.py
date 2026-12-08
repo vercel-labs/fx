@@ -9,7 +9,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import sys
 import uuid
 from collections.abc import Mapping, Sequence
@@ -28,8 +27,10 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    copy_executable,
     copy_file,
     path_error,
+    resolve_executable,
     sha256_file,
     verify_identity,
 )
@@ -57,7 +58,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -573,7 +574,7 @@ def collect_startup_profiles(
         raise PgsoError("missing startup profile: " + ", ".join(missing))
     destination.mkdir(parents=True, exist_ok=True)
     for name, (profile, _digest) in found.items():
-        shutil.copy2(profile, destination / f"{name}.profdata")
+        copy_file(profile, destination / f"{name}.profdata", f"{name} startup profile", f"{name} startup profile copy")
     return {name: found[name][1] for name in expected_names}
 
 
@@ -583,10 +584,7 @@ def _require_version(
     label: str,
     log: pathlib.Path,
 ) -> pathlib.Path:
-    resolved = shutil.which(command)
-    if resolved is None:
-        raise PgsoError(f"missing runtime executable: {label}")
-    executable = pathlib.Path(resolved).resolve()
+    executable = resolve_executable(command, "runtime executable", label)
     result = run_checked(
         (str(executable), "--version") if label != "tmux" else (str(executable), "-V"),
         cwd=REPO_ROOT,
@@ -1002,8 +1000,8 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     )
 
     paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(seed_paths.control_binary, paths.control_binary)
-    shutil.copy2(seed_paths.merged_profile, paths.merged_profile)
+    copy_executable(seed_paths.control_binary, paths.control_binary, "seed control binary", "candidate control binary")
+    copy_file(seed_paths.merged_profile, paths.merged_profile, "seed merged profile", "candidate merged profile")
     shard_profiles: list[pathlib.Path] = []
     for manifest_path, document in zip(manifest_paths, documents, strict=True):
         profile = manifest_path.parent / "profile.profdata"
@@ -1036,7 +1034,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     # Zig 0.17 can number anonymous symbols differently on another runner, so
     # rebuilding the same commit is not byte-identical. Profile the seed's
     # verified bitcode, which the training profiles were collected from.
-    shutil.copy2(seed_paths.bitcode, paths.bitcode)
+    copy_file(seed_paths.bitcode, paths.bitcode, "seed bitcode", "candidate bitcode")
     _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
     startup_exemption = None
     benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
@@ -1354,7 +1352,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         raise PgsoError("candidate manifest is missing aggregated training evidence")
     destination = output / "candidate" / "fx"
     destination.parent.mkdir(parents=True)
-    shutil.copy2(candidate_paths.candidate_binary, destination)
+    copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
     if sha256_file(destination) != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
     payload = {
@@ -1490,13 +1488,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "status": "failed",
                         "eligible": False,
                         "command": arguments.command,
-                        "error": str(error),
+                        "error": error_with_notes(error),
                     },
                 )
             except OSError as write_error:
                 # The error still prints when its record cannot be written.
                 show(sys.stderr, f"Distributed PGSO could not write failure.json: {entry_text(str(write_error))}\n")
-        show(sys.stderr, f"Distributed PGSO failed: {entry_text(str(error))}\n")
+        show(sys.stderr, f"Distributed PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 

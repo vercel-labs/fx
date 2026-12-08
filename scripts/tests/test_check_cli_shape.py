@@ -531,6 +531,29 @@ class CheckCliShapeTests(unittest.TestCase):
         problems = self.run_check()
         self.assertEqual([("doctor", line) for line in (8, 9, 10, 11)], [(p.check, p.number) for p in problems], [p.render() for p in problems])
 
+    def test_doctor_area_names_are_the_enum_fields_only(self) -> None:
+        source = "\n".join([
+            "pub const Area = enum {",
+            "    /// This fx, and any other fx on PATH.",
+            "    install,",
+            "    sessions, // the saved sessions",
+            "",
+            "    pub fn heading(area: Area) []const u8 {",
+            "        return switch (area) {",
+            '            .install => "Install",',
+            '            .sessions => "Sessions",',
+            "        };",
+            "    }",
+            "};",
+            "",
+        ])
+        self.assertEqual(["install", "sessions"], check_cli_shape.doctor_area_names(source))
+        real = check_cli_shape.zig_text.read(REPO_ROOT / check_cli_shape.DOCTOR_AREAS)
+        self.assertEqual(
+            ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"],
+            check_cli_shape.doctor_area_names(real),
+        )
+
     def test_doctor_areas_without_their_enum_is_a_source_error(self) -> None:
         self.files[check_cli_shape.DOCTOR_AREAS] = "pub const Area = u8;\n"
         with self.assertRaises(check_cli_shape.ShapeSourceError):
