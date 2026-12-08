@@ -5,6 +5,7 @@ import hashlib
 import os
 import pathlib
 import shutil
+import stat
 
 from scripts.zig_imports import display
 
@@ -105,15 +106,25 @@ def resolve_executable(command: str, kind: str, label: str) -> pathlib.Path:
 COPY_CHUNK_BYTES = 1 << 20
 
 
-def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, write_what: str) -> None:
+def copy_file(
+    source: pathlib.Path,
+    destination: pathlib.Path,
+    read_what: str,
+    write_what: str,
+    *,
+    keep_mode: bool = False,
+) -> None:
     """Copies the bytes of `source` to `destination`, with each read and write
     in its own step, so a failure names its own side: `could not read
     <read_what>: <source>: ...` or `could not write <write_what>:
     <destination>: ...`. shutil's copies cannot say this: their fast paths
     give one error with both file names, also for a full disk. A
     `destination` that is `source` itself, by another name or a link, is an
-    error, since opening it for writing would empty it. A partial copy is
-    removed, and when it cannot be, the error says so."""
+    error, since opening it for writing would empty it. With `keep_mode`, the
+    copy gets the mode of the source it read, from the open source, so it is
+    the mode of the bytes copied even when the source is gone by then. A
+    partial copy, or a copy whose mode could not be set, is removed, and when
+    it cannot be, the error says so."""
 
     def read_failed(error: OSError) -> PgsoError:
         return PgsoError(f"could not read {read_what}: {path_error(source, error)}")
@@ -126,6 +137,7 @@ def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, w
     except OSError as error:
         raise read_failed(error) from error
     try:
+        mode = _open_file_mode(reader, read_failed) if keep_mode else None
         try:
             same = present(destination) and os.path.samefile(source, destination)
         except OSError as error:
@@ -138,6 +150,11 @@ def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, w
             raise write_failed(error) from error
         try:
             _copy_chunks(reader, writer, read_failed, write_failed)
+            if mode is not None:
+                try:
+                    os.chmod(destination, mode)
+                except OSError as error:
+                    raise write_failed(error) from error
         except BaseException as error:
             # An interrupt stays as it is; only a copy error gets the note.
             if _remove_partial_copy(writer, destination) or not isinstance(error, PgsoError):
@@ -150,14 +167,16 @@ def copy_file(source: pathlib.Path, destination: pathlib.Path, read_what: str, w
 
 
 def copy_executable(source: pathlib.Path, destination: pathlib.Path, read_what: str, write_what: str) -> None:
-    """copy_file, and then `source`'s mode on `destination`, so a program
-    stays one: a failure to set the mode is `could not write <write_what>:
-    <destination>: ...`."""
-    copy_file(source, destination, read_what, write_what)
+    """copy_file with the source's mode on the copy, so a program stays one."""
+    copy_file(source, destination, read_what, write_what, keep_mode=True)
+
+
+def _open_file_mode(reader, read_failed) -> int:
+    """The permission bits of the file `reader` has open."""
     try:
-        shutil.copymode(source, destination)
+        return stat.S_IMODE(os.fstat(reader.fileno()).st_mode)
     except OSError as error:
-        raise PgsoError(f"could not write {write_what}: {path_error(destination, error)}") from error
+        raise read_failed(error) from error
 
 
 def _copy_chunks(reader, writer, read_failed, write_failed) -> None:

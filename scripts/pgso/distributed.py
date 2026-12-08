@@ -30,6 +30,7 @@ from scripts.pgso.model import (
     copy_executable,
     copy_file,
     path_error,
+    present,
     resolve_executable,
     sha256_file,
     verify_identity,
@@ -424,7 +425,12 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
 def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
     path = path.resolve()
     try:
-        if path.exists():
+        # exists() is False on Python 3.14 for a path it cannot check.
+        found = present(path)
+    except OSError as error:
+        raise PgsoError(f"could not read output directory: {path_error(path, error)}") from error
+    try:
+        if found:
             if not path.is_dir():
                 raise PgsoError(f"output is not a directory: {path}")
             if any(path.iterdir()):
