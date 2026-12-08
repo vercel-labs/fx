@@ -605,7 +605,10 @@ describe("a theme's background", () => {
     writeFileSync(join(r.themes, "xmas.json"), JSON.stringify({ type: "dark", background: "#0B3D0B" }));
     const show = JSON.parse(fx(r, ["theme", "show", "--json"], { COLORFGBG: "15;0" }).stdout);
     expect(show).toMatchObject({ shown: "xmas", mode: "dark", background: "#0b3d0b" });
-    expect(fx(r, ["theme", "show"], { COLORFGBG: "15;0" }).stdout).toContain("\nbackground #0b3d0b\n");
+    // The background shares the mode's line, so every value starts in the same column.
+    expect(fx(r, ["theme", "show"], { COLORFGBG: "15;0" }).stdout).toBe(
+      "theme     xmas, from settings.json\nshows     xmas, ~/.fx/themes/xmas.json\nmode      dark, with background #0b3d0b\nterminal  dark, from COLORFGBG\n",
+    );
 
     for (const theme of ["fx", "geist", "light"]) {
       const plain = JSON.parse(fx(r, ["theme", "show", "--json"], { FX_THEME: theme, COLORFGBG: "15;0" }).stdout);

@@ -2056,7 +2056,7 @@ pub const ThemeShowSnapshot = struct {
         try w.writeAll("\nmode      ");
         try w.writeAll(self.mode);
         if (self.background) |background| {
-            try w.writeAll("\nbackground ");
+            try w.writeAll(", with background ");
             try w.writeAll(background);
         }
         try w.writeAll("\nterminal  ");

@@ -873,7 +873,7 @@ fn composeWireFrame(
 
 /// The default text color the active theme gives the terminal. A terminal
 /// without colors, as under NO_COLOR, keeps its own.
-fn themeForeground() ?u24 {
+pub fn themeForeground() ?u24 {
     if (!vt_emulator.colors_enabled) return null;
     const rgb = shared_theme.current().foreground orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
@@ -881,7 +881,7 @@ fn themeForeground() ?u24 {
 
 /// The background the active theme gives the terminal, which a terminal
 /// without colors keeps as its own.
-fn themeBackground() ?u24 {
+pub fn themeBackground() ?u24 {
     if (!vt_emulator.colors_enabled) return null;
     const rgb = shared_theme.current().background orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;

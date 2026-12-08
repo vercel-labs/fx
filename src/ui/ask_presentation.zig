@@ -29,6 +29,78 @@ const thinking_activity_label = "• Thinking";
 /// Autowrap is on only while an outside prompt prints; see `beginOutsidePrompt`.
 const outside_prompt_terminal_sequence = "\x1b[?7h";
 
+/// What fx ask gives the terminal back when a signal ends or stops it, as
+/// its normal end does: read in signal context, so atomic. The presentation
+/// publishes it after each write, from what the shadow says the terminal
+/// holds, and widens it to the theme's colors while a frame goes out
+/// (`tests/tla/theme/TerminalColors.tla` GivesBack).
+const giveback = struct {
+    var prepared = std.atomic.Value(bool).init(false);
+    var colors = std.atomic.Value(u8).init(0);
+    /// A SIGCONT ended a suspend; the next push starts a new live area.
+    var resumed = std.atomic.Value(bool).init(false);
+    var suspend_installed = false;
+    var old_suspend_action: std.posix.Sigaction = undefined;
+
+    const foreground_bit: u8 = 1;
+    const background_bit: u8 = 2;
+    const handles_suspend = shell_runtime.supports_resize_signal;
+    fn actionOf(handler: ?std.posix.Sigaction.handler_fn) std.posix.Sigaction {
+        return .{ .handler = .{ .handler = handler }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    }
+
+    fn bits(foreground: bool, background: bool) u8 {
+        return (if (foreground) foreground_bit else 0) | (if (background) background_bit else 0);
+    }
+
+    fn sequence(held: u8) []const u8 {
+        return switch (@as(u2, @truncate(held))) {
+            inline else => |b| comptime ui_terminal.themeColorsResetSequence(b & foreground_bit != 0, b & background_bit != 0) ++ restore_terminal_sequence,
+        };
+    }
+
+    fn installSuspend() void {
+        if (comptime !handles_suspend) return;
+        if (suspend_installed) return;
+        const action = actionOf(suspendHandler);
+        std.posix.sigaction(std.posix.SIG.TSTP, &action, &old_suspend_action);
+        suspend_installed = true;
+    }
+
+    fn uninstallSuspend() void {
+        if (comptime !handles_suspend) return;
+        if (!suspend_installed) return;
+        std.posix.sigaction(std.posix.SIG.TSTP, &old_suspend_action, null);
+        suspend_installed = false;
+    }
+
+    /// Gives the terminal back, stops fx as SIGTSTP does, and after SIGCONT
+    /// takes the next suspend again. Async-signal-safe: atomics, write(2),
+    /// sigaction(2), sigprocmask(2), and raise(3).
+    fn suspendHandler(_: std.posix.SIG) callconv(.c) void {
+        giveBackTerminal();
+        const default_action = actionOf(std.posix.SIG.DFL);
+        std.posix.sigaction(std.posix.SIG.TSTP, &default_action, null);
+        var unblock = std.posix.sigemptyset();
+        std.posix.sigaddset(&unblock, std.posix.SIG.TSTP);
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
+        _ = std.c.raise(std.posix.SIG.TSTP);
+        const action = actionOf(suspendHandler);
+        std.posix.sigaction(std.posix.SIG.TSTP, &action, null);
+        resumed.store(true, .release);
+    }
+};
+
+/// Gives the terminal back what fx ask's presentation set: its text color
+/// and background, autowrap, and the cursor. A close signal's last step and
+/// the suspend call it. Async-signal-safe: atomic loads and one write(2).
+pub fn giveBackTerminal() void {
+    if (!giveback.prepared.load(.acquire)) return;
+    const bytes = giveback.sequence(giveback.colors.load(.acquire));
+    // Signal context cannot recover from a failed write.
+    _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+}
+
 /// The tools and workspace a started command's row is read against
 /// (`TranscriptRuntime.nameStartedCommand`). Borrowed from `fx ask`'s run.
 pub const CommandRows = struct {
@@ -167,6 +239,10 @@ pub const Runtime = struct {
 
         self.terminal_prepared = true;
         try self.writeTerminalBytes(prepare_terminal_sequence);
+        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+            giveback.prepared.store(true, .release);
+            giveback.installSuspend();
+        }
         try self.shell.initViewport(&self.metrics, start.row);
         return self;
     }
@@ -330,6 +406,39 @@ pub const Runtime = struct {
 
     fn lock(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
+        if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
+    }
+
+    /// After a suspend the shell wrote below fx's rows and the terminal has
+    /// its own colors, so fx starts a new live area below the cursor, as
+    /// after an outside prompt, whose next frame sets the theme's colors
+    /// again (`tests/tla/theme/TerminalColors.tla` Shows).
+    fn restartAfterResume(self: *Runtime) void {
+        if (self.finished or !self.terminal_prepared) return;
+        const layout = self.shell.layout;
+        var terminal = shell_runtime.TerminalState{};
+        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
+        debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
+        self.restartBelow(layout, cursor) catch |err| return self.rememberFailure(err);
+        if (self.shell.shadow_vt) |shadow| {
+            shadow.default_foreground = null;
+            shadow.default_background = null;
+        }
+        self.publishColors(false);
+    }
+
+    /// Records for the signal paths what the terminal may hold: what the
+    /// shadow says, and with `writing` the theme's colors too, since a frame
+    /// that goes out now can set them before the shadow knows.
+    fn publishColors(self: *const Runtime, writing: bool) void {
+        if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return;
+        const shadow = self.shell.shadow_vt orelse return;
+        var held = giveback.bits(shadow.default_foreground != null, shadow.default_background != null);
+        if (writing) held |= giveback.bits(
+            render_engine.terminal_diff.themeForeground() != null,
+            render_engine.terminal_diff.themeBackground() != null,
+        );
+        giveback.colors.store(held, .release);
     }
 
     fn unlock(self: *Runtime) void {
@@ -445,6 +554,8 @@ pub const Runtime = struct {
             .paint => .paint,
             .retain_committed => |retained| .{ .retain = retained },
         };
+        self.publishColors(true);
+        defer self.publishColors(false);
         const result = try render_engine.frame_builder.buildAndFlushFrame(
             self.alloc,
             &self.shell,
@@ -481,6 +592,7 @@ pub const Runtime = struct {
         };
         self.metrics.ansi_bytes += bytes.len;
         if (self.shell.shadow_vt) |shadow| try shadow.feed(bytes);
+        self.publishColors(false);
     }
 
     fn restoreTerminal(self: *Runtime) !void {
@@ -489,10 +601,13 @@ pub const Runtime = struct {
         // A theme's default text color and background go back to the
         // terminal's own; the shadow records what the frames gave it.
         if (self.shell.shadow_vt) |shadow| {
-            if (shadow.default_foreground != null) try self.writeTerminalBytes(ui_terminal.foreground_reset_sequence);
-            if (shadow.default_background != null) try self.writeTerminalBytes(ui_terminal.background_reset_sequence);
+            try self.writeTerminalBytes(ui_terminal.themeColorsResetSequence(shadow.default_foreground != null, shadow.default_background != null));
         }
         try self.writeTerminalBytes(restore_terminal_sequence);
+        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+            giveback.prepared.store(false, .release);
+            giveback.uninstallSuspend();
+        }
     }
 
     /// Called before a prompt writes below the presentation. Pending rows are
@@ -848,6 +963,20 @@ test "ask presentation gives the terminal its own text color back after a theme 
         } else {
             try std.testing.expect(set != null and reset != null and reset.? > set.?);
         }
+    }
+}
+
+test "a close signal or a suspend gives back what the presentation's normal end does" {
+    for ([_]struct { foreground: bool, background: bool }{
+        .{ .foreground = false, .background = false },
+        .{ .foreground = true, .background = false },
+        .{ .foreground = false, .background = true },
+        .{ .foreground = true, .background = true },
+    }) |held| {
+        const bytes = giveback.sequence(giveback.bits(held.foreground, held.background));
+        try std.testing.expect(std.mem.endsWith(u8, bytes, restore_terminal_sequence));
+        try std.testing.expectEqual(held.foreground, std.mem.find(u8, bytes, ui_terminal.foreground_reset_sequence) != null);
+        try std.testing.expectEqual(held.background, std.mem.find(u8, bytes, ui_terminal.background_reset_sequence) != null);
     }
 }
 

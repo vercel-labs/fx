@@ -24,6 +24,15 @@ pub const foreground_reset_sequence = "\x1b]110\x1b\\";
 /// Returns the terminal's background to its own, after a theme set one with
 /// `writeBackground`.
 pub const background_reset_sequence = "\x1b]111\x1b\\";
+
+/// What gives the terminal its own text color and background back, for the
+/// ones a theme gave it.
+pub fn themeColorsResetSequence(foreground: bool, background: bool) []const u8 {
+    if (foreground and background) return foreground_reset_sequence ++ background_reset_sequence;
+    if (foreground) return foreground_reset_sequence;
+    if (background) return background_reset_sequence;
+    return "";
+}
 pub const alternate_screen_leave_sequence = "\x1b[?1049l";
 
 /// Sets the terminal's default text color with OSC 10, or returns it to the
@@ -149,6 +158,13 @@ test "background sets the terminal's background or returns it" {
     writer = .fixed(&buf);
     try writeBackground(&writer, null);
     try std.testing.expectEqualStrings(background_reset_sequence, writer.buffered());
+}
+
+test "the theme colors reset names only the colors a theme set" {
+    try std.testing.expectEqualStrings("", themeColorsResetSequence(false, false));
+    try std.testing.expectEqualStrings(foreground_reset_sequence, themeColorsResetSequence(true, false));
+    try std.testing.expectEqualStrings(background_reset_sequence, themeColorsResetSequence(false, true));
+    try std.testing.expectEqualStrings(foreground_reset_sequence ++ background_reset_sequence, themeColorsResetSequence(true, true));
 }
 
 test "foreground sets the terminal's default text color or returns it" {
