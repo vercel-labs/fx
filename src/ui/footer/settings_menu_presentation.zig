@@ -222,6 +222,9 @@ fn composeModelListHeader(alloc: Allocator, projection: SettingsMenuProjection, 
     try row.appendSlice(alloc, "  ");
     try appendCategoryTab(alloc, &row, projection.category, true);
     try row.appendSlice(alloc, "  ");
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, "models  ");
+    try row.appendSlice(alloc, ui_render.reset_style);
     try row.appendSlice(alloc, ui_render.selected_completion_style);
     try row.appendSlice(alloc, "< ");
     try row.appendSlice(alloc, model_menu_presentation.activeProviderLabel(projection.models));
@@ -382,6 +385,28 @@ const test_snapshot: settings_catalog.Snapshot = .{
     .prompt_history = true,
     .sound_level = "on",
 };
+
+test "the settings header names the model list's provider tab while the list is open" {
+    const alloc = std.testing.allocator;
+    const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
+    const models = [_]model_cache_runtime.ModelMenuItem{
+        .{ .id = @constCast("anthropic/one"), .provider = "anthropic", .capabilities = .{} },
+    };
+    const projection: render_input.SettingsMenuProjection = .{
+        .active = true,
+        .snapshot = test_snapshot,
+        .models = .{ .active = true, .load_state = .ready, .items = &models },
+    };
+    var header = try composeSettingsMenuRow(alloc, projection, 0, 100, menuRowCount(projection, 100, 40));
+    defer header.deinit(alloc);
+    var grid = try vt_emulator.Grid.init(alloc, 100, 1);
+    defer grid.deinit();
+    try grid.feed(header.items);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try grid.rowTextTrimmed(1, &text);
+    try std.testing.expect(std.mem.find(u8, text.items, "[All]  models  < All >") != null);
+}
 
 test "settings menu renders each setting on one row at wide and narrow widths" {
     const alloc = std.testing.allocator;

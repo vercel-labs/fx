@@ -313,16 +313,36 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// What Ctrl+V says when the clipboard gives no text.
+        const ClipboardTextMiss = enum {
+            /// The image read found no image first.
+            no_image_or_text,
+            /// A menu's search holds the composer, so no image was read: the
+            /// clipboard can still hold one.
+            search_takes_text,
+
+            fn notice(self: ClipboardTextMiss) types.SemanticNotice {
+                return switch (self) {
+                    .no_image_or_text => .{ .topic = "images", .tone = .neutral, .body = "no image or text found on clipboard" },
+                    .search_takes_text => .{ .topic = "input", .tone = .neutral, .body = "the search takes only text, and the clipboard holds no text" },
+                };
+            }
+        };
+
         /// Ctrl+V found no image: paste the clipboard text, or say why it could not.
         fn pasteClipboardTextOrNotice(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            if (!try pasteClipboardText(app, agent, max_input_len)) return;
+            return pasteClipboardTextOr(app, agent, max_input_len, .no_image_or_text);
+        }
+
+        fn pasteClipboardTextOr(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !void {
+            if (!try pasteClipboardText(app, agent, max_input_len, miss)) return;
             syncCatalogMenus(app, agent);
             settleModelPickerDraft(app);
         }
 
         /// Reads the clipboard text and pastes it into the composer, or shows
         /// why it could not. Returns whether it reached the paste.
-        fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize) !bool {
+        fn pasteClipboardText(app: *App, agent: *AppAgent, max_input_len: usize, miss: ClipboardTextMiss) !bool {
             const maybe_text = readClipboardText(app) catch |err| {
                 debug_trace.logf("input", "ctrl+v clipboard read failed err={s}", .{@errorName(err)});
                 try app.writeDomainNotice(.{
@@ -335,8 +355,8 @@ pub fn Runtime(comptime App: type) type {
             defer if (maybe_text) |owned| app.alloc.free(owned);
             const text: []const u8 = maybe_text orelse "";
             if (text.len == 0) {
-                debug_trace.logf("input", "ctrl+v clipboard empty", .{});
-                try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "no image or text found on clipboard" }, true);
+                debug_trace.logf("input", "ctrl+v clipboard empty miss={t}", .{miss});
+                try app.writeDomainNotice(miss.notice(), true);
                 return false;
             }
             debug_trace.logf("input", "ctrl+v clipboard text bytes={d}", .{text.len});
@@ -1189,7 +1209,7 @@ pub fn Runtime(comptime App: type) type {
                 scratch.swap(app);
                 scratch.deinit(app.alloc);
             }
-            _ = try pasteClipboardText(app, agent, max_input_len);
+            _ = try pasteClipboardText(app, agent, max_input_len, .no_image_or_text);
         }
 
         pub const prepareFilePicker = completion_rt.prepareFilePicker;
@@ -1995,7 +2015,7 @@ pub fn Runtime(comptime App: type) type {
                     // terminal paste does there; an image would outlive it.
                     if (paste_rt.composerBorrowedAsQuery(app)) {
                         debug_trace.logf("input", "image attach skipped reason=menu_borrows_composer", .{});
-                        return pasteClipboardTextOrNotice(app, agent, max_input_len);
+                        return pasteClipboardTextOr(app, agent, max_input_len, .search_takes_text);
                     }
                     // The image request never waits here: the terminal answers later, or
                     // fx's own read runs off the loop and pastes the text when it finds no
@@ -7452,6 +7472,27 @@ test "app_input_runtime Ctrl+V pastes clipboard text into the model catalog sear
     try std.testing.expectEqualStrings("two", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.menu.filteredItemCount(app.input_runtime.edit_state.input.items));
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime ctrl+v in a menu search with no clipboard text says the search takes only text" {
+    const alloc = std.testing.allocator;
+    // The host reads no text both from an empty clipboard and from one that
+    // holds only an image.
+    for ([_]?[]const u8{ null, "" }) |clipboard| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openRoutingModelMenu(&app, &.{"alpha/one"});
+        app.clipboard_text = clipboard;
+        const notices_before = app.notice_write_count;
+
+        try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+
+        try std.testing.expect(app.model_cache.menu.active);
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
+        try std.testing.expectEqualStrings("the search takes only text, and the clipboard holds no text", app.notice_body.items);
+        try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+    }
 }
 
 test "app_input_runtime the /settings model list opens on an empty composer and owns the search" {
@@ -13330,7 +13371,7 @@ test "app_input_runtime ctrl+v text pasted into a hidden agent's draft leaves th
     try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
 }
 
-test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borrow the composer, and says the clipboard is empty" {
+test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borrow the composer, and says the search takes only text" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -13341,10 +13382,11 @@ test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borr
 
     try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
-    // Only the clipboard text is read, and an empty clipboard says so (R3.8).
+    // Only the clipboard text is read, and a clipboard with no text says
+    // so without claiming it holds no image (R3.8).
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
-    try std.testing.expectEqualStrings("no image or text found on clipboard", app.notice_body.items);
+    try std.testing.expectEqualStrings("the search takes only text, and the clipboard holds no text", app.notice_body.items);
     try std.testing.expectEqualStrings("/model " ++ routing_staged_model ++ " ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(picker_state.ModelPickerStage.effort, modelPickerStageForTest(&app));
     try std.testing.expect(app.input_runtime.model_picker_draft != null);

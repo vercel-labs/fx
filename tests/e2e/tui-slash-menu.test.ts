@@ -7554,7 +7554,7 @@ describe.skipIf(SKIP)("tui: every menu search is the composer text", () => {
         (pane) => nestedModelRow(pane, "anthropic/claude-beta") && !nestedModelRow(pane, "openai/gpt-alpha"),
         5_000,
       );
-      expect(anthropic).toContain("< Anthropic >");
+      expect(anthropic).toContain("models  < Anthropic >");
       expect(anthropic).toContain("tab provider");
       await open.sendKeys("BTab");
       await open.waitForPane((pane) => nestedModelRow(pane, "openai/gpt-alpha") && nestedModelRow(pane, "anthropic/claude-beta"), 5_000);
