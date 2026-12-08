@@ -59,8 +59,10 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
     if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
-    // An MCP tool the session's catalog does not know still never shows its alias.
-    if (types.isMcpToolName(call.name)) return mcp_tool_words.words(arena, call.name, null, "");
+    // A name the session's catalog does not know is only what the model
+    // sent: it reads in words when its alias does, and as typed otherwise,
+    // since it may be no tool fx has.
+    if (types.isMcpToolName(call.name)) if (try mcp_tool_words.guess(arena, call.name, "")) |words| return words;
     return arena.print("{s}", .{call.name});
 }
 

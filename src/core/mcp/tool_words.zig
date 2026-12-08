@@ -4,6 +4,13 @@
 //! for linear's getIssue. Never the alias `mcp_<server>_<tool>` the model
 //! calls it by. The words come from the server and tool names when a caller
 //! knows them, else from a guess at the alias, else "an MCP tool".
+//!
+//! fx hides a name it made and keeps a name it does not know. A caller that
+//! knows the call runs an MCP tool, because the call carries its names, the
+//! catalog or the session's record names it, or it is a toolbox run or open
+//! target, takes `words`, which is never empty. A caller with only a name
+//! the model sent, which may be a tool fx never had, takes `guess`, and
+//! shows the name as the model typed it when the guess is null.
 
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
@@ -15,18 +22,14 @@ const Allocator = std.mem.Allocator;
 /// What a line says for a tool whose server or name it cannot be sure of.
 pub const unnamed = "an MCP tool";
 
-/// The words for a call of MCP tool `alias`, never empty: from `name`, its
-/// server and tool, when a caller knows them, else from the alias, with
-/// `server_hint` the server a call's result names or "" when none does,
-/// else "an MCP tool". "an MCP tool" too when the alias could be another
-/// server's tool or lost the end of its name, so a line never names the
-/// wrong one, and for an alias that spells no server, such as a unicode
-/// server's "mcp___n___echo". A caller whose name may be no MCP alias, such
-/// as a built-in tool's, checks `types.isMcpToolName` first. Terminal-safe;
-/// lives in `scratch`.
+/// The words for a call fx knows runs MCP tool `alias`, never empty: from
+/// `name`, its server and tool, when a caller knows them, else from the
+/// alias (`guess`), else "an MCP tool", as for a unicode server's
+/// "mcp___n___echo", whose alias spells no server. Terminal-safe; lives in
+/// `scratch`.
 pub fn words(scratch: Allocator, alias: []const u8, name: ?types.McpToolName, server_hint: []const u8) Allocator.Error![]const u8 {
     if (name) |known| if (try named(scratch, known)) |shown| return shown;
-    return try fromAlias(scratch, alias, server_hint) orelse unnamed;
+    return try guess(scratch, alias, server_hint) orelse unnamed;
 }
 
 /// What a person reads when fx has no MCP tool by `alias`, such as "fx
@@ -47,10 +50,14 @@ fn named(scratch: Allocator, name: types.McpToolName) Allocator.Error!?[]const u
     return phrase(scratch, name.server, withoutServerName(name.tool, name.server));
 }
 
-/// The words guessed from an alias `mcp_<server>_<tool>`, with `server_hint`
-/// as `words` takes it: `unnamed` when the guess is unsure, null when the
-/// alias spells no server and tool. Terminal-safe; lives in `scratch`.
-fn fromAlias(scratch: Allocator, alias: []const u8, server_hint: []const u8) Allocator.Error!?[]const u8 {
+/// The words guessed from a name the model sent, which fx may not know,
+/// such as "Fixture to nosuch" for mcp_fixture_nosuch, with `server_hint`
+/// the server a call's result names or "" when none does. "an MCP tool" when
+/// the alias could be another server's tool or lost the end of its name, so
+/// a line never names the wrong one. Null when the name spells no server and
+/// tool, as another program's "mcp__server__tool" does: the caller shows the
+/// name as typed. Terminal-safe; lives in `scratch`.
+pub fn guess(scratch: Allocator, alias: []const u8, server_hint: []const u8) Allocator.Error!?[]const u8 {
     const parts = try aliasParts(scratch, alias, server_hint) orelse return null;
     if (!parts.certain) return unnamed;
     return phrase(scratch, parts.server, parts.tool);
@@ -227,6 +234,20 @@ test "with no names, the alias names a tool only when it can be no other" {
     }
 }
 
+test "a name fx may not know is guessed only when it reads, and kept as typed otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("Fixture to nosuch", (try guess(a, "mcp_fixture_nosuch", "")).?);
+    try std.testing.expectEqualStrings(unnamed, (try guess(a, "mcp_my_srv_echo", "")).?);
+    // A name that spells no server and tool, as another program's does,
+    // gives no guess, so its caller shows it as the model typed it.
+    for ([_][]const u8{ "mcp__filesystem__read_text_file", "mcp__x__y", "mcp_custom", "mcp___n___echo", "mcp_" }) |name| {
+        errdefer std.debug.print("name: {s}\n", .{name});
+        try std.testing.expect(try guess(a, name, "") == null);
+    }
+}
+
 test "an alias a model sent with a control byte shows it escaped" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -252,11 +273,12 @@ test "a missing MCP tool reads in words, or as an MCP tool" {
 /// The most bytes of an alias the `mcp_tool_words` fuzz target reads first.
 const fuzz_alias_bytes = 512;
 
-/// `words`, the alias guess, and `missingText` on fuzzed bytes: an alias,
-/// then a server hint, a server name, and a tool name. Every line is
-/// terminal-safe text (R4.6). For an MCP alias the words are never empty and
-/// never hold the alias, with or without a hint; with names a host gave they
-/// are never empty either.
+/// `words`, `guess`, and `missingText` on fuzzed bytes: an alias, then a
+/// server hint, a server name, and a tool name. Every line is terminal-safe
+/// text (R4.6). The words for a known MCP call are never empty and never hold
+/// its alias, with or without a hint; with names a host gave they are never
+/// empty either. A guess that reads holds no alias either, and with no names
+/// the words are the guess, or "an MCP tool" when there is none.
 fn fuzzWords(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -272,9 +294,12 @@ fn fuzzWords(_: void, smith: *std.testing.Smith) !void {
 
     const is_alias = types.isMcpToolName(alias);
     for ([_][]const u8{ "", hint }) |server_hint| {
-        const guessed = try words(a, alias, null, server_hint);
-        try expectShownWords(guessed, alias, is_alias);
-        if (try fromAlias(a, alias, server_hint)) |guess| try expectShownWords(guess, alias, is_alias);
+        const known = try words(a, alias, null, server_hint);
+        try expectShownWords(known, alias, is_alias);
+        if (try guess(a, alias, server_hint)) |guessed| {
+            try expectShownWords(guessed, alias, is_alias);
+            try std.testing.expectEqualStrings(guessed, known);
+        } else try std.testing.expectEqualStrings(unnamed, known);
     }
     try expectShownWords(try missingText(a, alias, null), alias, is_alias);
     try expectShownWords(try words(a, alias, .{ .server = server, .tool = tool }, hint), alias, false);

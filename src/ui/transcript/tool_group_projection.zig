@@ -6074,8 +6074,7 @@ fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, 
     for (details) |*other| {
         if (other == record or other.activity_kind != .mcp) continue;
         const alias = storyArgString(scratch, other, "run") orelse other.tool_name;
-        if (!types.isMcpToolName(alias)) continue;
-        const guessed = try mcp_tool_words.words(scratch, alias, null, "");
+        const guessed = try mcp_tool_words.guess(scratch, alias, "") orelse continue;
         if (std.mem.eql(u8, guessed, words)) return .{ .kind = .mcp, .key = alias };
     }
     return identity;
@@ -6153,7 +6152,10 @@ pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolD
 fn mcpRowWords(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const alias = rowMcpAlias(scratch, row) orelse return null;
     if (!types.isMcpToolName(alias)) return null;
-    return try mcp_tool_words.words(scratch, alias, row.mcp_tool, row.mcp_server);
+    if (row.mcp_tool != null) return try mcp_tool_words.words(scratch, alias, row.mcp_tool, row.mcp_server);
+    // With no names the alias is only what the model sent; core's line, which
+    // knows whether the call ran an MCP tool, names one that reads as none.
+    return mcp_tool_words.guess(scratch, alias, row.mcp_server);
 }
 
 /// The alias of the MCP tool an MCP row's calls run, which core's lines name

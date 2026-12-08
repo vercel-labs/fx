@@ -76,9 +76,10 @@ fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Err
     return if (try std.json.validate(scratch, json)) json else null;
 }
 
-/// What a row names a call by when nothing better is known: an MCP tool in
-/// words (`src/core/mcp/tool_words.zig`), never its alias. Lives in `arena`
-/// or is static.
+/// What a row names a call by when nothing better is known: a name the model
+/// sent that reads as an MCP tool, in words (`tool_words.guess`), else the
+/// name as typed, since it may be no tool fx has. Lives in `arena` or is
+/// static.
 fn fallbackToolDisplay(
     arena: Allocator,
     registry: tool_dispatch.Registry,
@@ -87,7 +88,7 @@ fn fallbackToolDisplay(
     // Provider-executed search backends are never registered locally; their
     // stream names (exa_search, ...) are internal identifiers, not display copy.
     if (tooling_presentation.isProviderSearchAlias(tool_name)) return "web search";
-    if (types.isMcpToolName(tool_name)) return mcp_tool_words.words(arena, tool_name, null, "");
+    if (types.isMcpToolName(tool_name)) if (try mcp_tool_words.guess(arena, tool_name, "")) |words| return words;
     const lookup_name = if (std.mem.eql(u8, tool_name, "run_command"))
         "shell"
     else
@@ -2669,8 +2670,10 @@ test "fallback tool display never exposes provider search backend names or MCP a
     try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "read_file"));
     try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "run_command"));
     try std.testing.expectEqualStrings("Fixture to echo", try fallbackToolDisplay(arena, test_tool_registry, "mcp_fixture_echo"));
-    try std.testing.expectEqualStrings("an MCP tool", try fallbackToolDisplay(arena, test_tool_registry, "mcp_custom"));
-    try std.testing.expectEqualStrings("an MCP tool", try fallbackToolDisplay(arena, test_tool_registry, "mcp___n___echo"));
+    // A name the model sent that reads as no alias may be no tool fx has, so
+    // it shows as typed.
+    try std.testing.expectEqualStrings("mcp_custom", try fallbackToolDisplay(arena, test_tool_registry, "mcp_custom"));
+    try std.testing.expectEqualStrings("mcp__filesystem__read_text_file", try fallbackToolDisplay(arena, test_tool_registry, "mcp__filesystem__read_text_file"));
     try std.testing.expectEqualStrings("other_tool", try fallbackToolDisplay(arena, test_tool_registry, "other_tool"));
 }
 
@@ -3026,6 +3029,32 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         if (std.mem.eql(u8, case.label, tooling_presentation.mcp_using_label)) {
             try std.testing.expectEqualStrings("Cancelled using Fixture to echo", capture.events.items[0].provisional.cancelled_summary.?);
         }
+    }
+}
+
+test "a streaming toolbox run or open of a unicode server's tool never shows its alias" {
+    // A toolbox run or open names a tool fx gave the model, so its row reads
+    // in words even when the alias spells no server, as a unicode server's
+    // "mcp___n___echo" does, and no host has named it yet.
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_using_label },
+        .{ .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_using_label },
+        .{ .arguments_json = "{\"open\":\"mcp___n___echo\"}", .label = "Opening" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("arguments: {s}\n", .{case.arguments_json});
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), null, case.arguments_json);
+        try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+        var expected_buf: [512]u8 = undefined;
+        const expected = try formatProvisionalProgressLabel(&expected_buf, case.label, mcp_tool_words.unnamed);
+        try std.testing.expectEqualStrings(expected, capture.events.items[1].progress.text);
+        try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "mcp___n___echo") == null);
     }
 }
 
@@ -3615,7 +3644,7 @@ test "provisional lifecycle terminal matching prefers final id then provisional 
         switch (event) {
             .terminal => |terminal| {
                 if (std.mem.eql(u8, terminal.id.call_id, "mcp_invalid")) {
-                    try std.testing.expectEqualStrings("an MCP tool failed: invalid JSON arguments", terminal.outcome.summary);
+                    try std.testing.expectEqualStrings("mcp_lookup failed: invalid JSON arguments", terminal.outcome.summary);
                 } else if (std.mem.eql(u8, terminal.id.call_id, "provider_search_invalid")) {
                     try std.testing.expectEqualStrings("web search failed: invalid JSON arguments", terminal.outcome.summary);
                 } else {
