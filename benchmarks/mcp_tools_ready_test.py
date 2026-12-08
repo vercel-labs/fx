@@ -206,6 +206,19 @@ print('{{"ok": true}}')
 
 
 class McpToolsReadyTests(unittest.TestCase):
+    def test_owner_pids_for_waits_for_ps_with_a_deadline(self) -> None:
+        # The deep review of #5017: ps ran with no timeout, so a ps that hung
+        # hung the benchmark. A timeout is raised, never read as "no owner".
+        from unittest import mock
+
+        listed = subprocess.CompletedProcess(["ps"], 0, stdout="", stderr="")
+        with mock.patch.object(mcp_tools_ready.subprocess, "run", return_value=listed) as run:
+            self.assertEqual([], mcp_tools_ready.owner_pids_for(b"/tmp/home/.fx"))
+        self.assertEqual(mcp_tools_ready.PS_TIMEOUT_SECONDS, run.call_args.kwargs.get("timeout"))
+        hung = subprocess.TimeoutExpired(["ps"], mcp_tools_ready.PS_TIMEOUT_SECONDS)
+        with mock.patch.object(mcp_tools_ready.subprocess, "run", side_effect=hung), self.assertRaises(subprocess.TimeoutExpired):
+            mcp_tools_ready.owner_pids_for(b"/tmp/home/.fx")
+
     def test_owner_pids_for_finds_long_cmdline_under_columns_80_and_ignores_other_fx_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
