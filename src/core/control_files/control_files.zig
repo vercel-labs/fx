@@ -153,6 +153,12 @@ pub fn startLookingForTest(gpa: std.mem.Allocator, home: []const u8) void {
     start(gpa, .ask, .{}, home);
 }
 
+/// For a loader's unit test: holds the running guard as a check on another thread does, or lets it go.
+pub fn holdChecksForTest(held: bool) void {
+    if (!@import("builtin").is_test) @compileError("holdChecksForTest is for unit tests");
+    current.load(.acquire).?.holdForTest(held);
+}
+
 /// Ends this process's guard at fx's exit: a run whose agent processes are gone is recorded as a clean exit.
 pub fn stop() void {
     if (comptime is_wasm) return;

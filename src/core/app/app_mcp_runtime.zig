@@ -194,10 +194,10 @@ pub const State = struct {
         self.forgetStampWhileHeld();
     }
 
-    /// A load the control-file guard held read nothing, so the stamp it took must not stop the next refresh: it loads
-    /// again once the person kept the change or fx put it back.
+    /// A load the control-file guard held, or that met a check on another thread, read nothing, so the stamp it took
+    /// must not stop the next refresh: it loads again then.
     fn forgetStampWhileHeld(self: *State) void {
-        if (!mcp_host.configHeld()) return;
+        if (!mcp_host.lastLoadRefused()) return;
         debug_trace.logf("mcp", "MCP config held reason=control_file_changed next_refresh=loads", .{});
         self.host_config_stamp = no_config_stamp;
     }

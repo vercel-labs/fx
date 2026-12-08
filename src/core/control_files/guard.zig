@@ -306,6 +306,12 @@ pub const Guard = struct {
         self.mutex.unlock(io_mod.getIo());
     }
 
+    /// Tests only: holds the guard as a running check does, so a loader on the UI thread hears "not now".
+    pub fn holdForTest(self: *Guard, held: bool) void {
+        if (!@import("builtin").is_test) @compileError("tests only");
+        if (held) self.lock() else self.unlock();
+    }
+
     /// Compares every control file with its accepted state and carries out the plan for each change. Notices and
     /// questions are copied into `arena`.
     pub fn check(self: *Guard, arena: Allocator) !Outcome {

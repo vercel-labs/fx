@@ -1822,6 +1822,31 @@ test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
     try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
 }
 
+test "a load that meets a running control-file check reads nothing, and says so after the check ends" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/mcp.json", .data = "{\"mcpServers\":{\"kept\":{\"command\":\"/bin/kept\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    // A check on another thread holds the guard: the UI thread's load may not read, and reads nothing.
+    control_files.holdChecksForTest(true);
+    try std.testing.expect(!mcp_host.configMayLoad());
+    control_files.holdChecksForTest(false);
+    // The check has ended, but the load still read nothing, so its owner loads again at the next refresh.
+    try std.testing.expect(mcp_host.lastLoadRefused());
+    try std.testing.expect(mcp_host.configMayLoad());
+    try std.testing.expect(!mcp_host.lastLoadRefused());
+}
+
 test "a server written to ~/.fx/mcp.json after the control-file guard's check never loads" {
     if (comptime build_options.libfx) return error.SkipZigTest;
     const alloc = std.testing.allocator;

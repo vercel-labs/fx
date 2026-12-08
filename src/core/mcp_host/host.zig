@@ -47,12 +47,22 @@ pub const Extras = struct {
 /// may not read keeps the servers that run now.
 pub fn configMayLoad() bool {
     control_files.checkBeforeLoad();
-    return !configHeld();
+    const may = !configHeld();
+    last_load_refused.store(!may, .release);
+    return may;
 }
 
-/// Whether the last `configMayLoad` refusal still stands, without a new check: an owner that keeps a config stamp
-/// forgets it then, so its next refresh loads again once the person answered.
-pub fn configHeld() bool {
+/// Whether the last `configMayLoad` read nothing: its config was held, or a check ran on another thread right then. An
+/// owner that keeps a config stamp forgets it, so its next refresh loads again. Asking `configHeld` again instead would
+/// miss a refusal by a check that has ended since, and the servers would never load.
+pub fn lastLoadRefused() bool {
+    return last_load_refused.load(.acquire);
+}
+
+var last_load_refused = std.atomic.Value(bool).init(false);
+
+/// Whether a change to the MCP config is held now, or a check runs right now, without waiting.
+fn configHeld() bool {
     // The TUI refreshes MCP on the UI thread, so this never waits on a running check (`RULES.md` R2.1).
     return !control_files.mayLoadNow(.mcp) or !control_files.mayLoadNow(.settings);
 }
