@@ -4273,6 +4273,53 @@ describe("MCP login", () => {
     expect(auth.authorizationRequests).toBe(0);
   }, 60_000);
 
+  // Only the server whose saved login couldn't be read reads the store again before it asks for a login. Here a
+  // reload adds `web` while the store can't be read; the store then reads again, and the fixture's own refresh is
+  // refused. That is the fixture's own drop, said once with its notice, not a record another fx left; and `web`
+  // still takes the login saved for it when it reads the store.
+  test.skipIf(!tmuxAvailable())("a server's own refused refresh says so once while another server's saved login went unread, and that one takes its login later", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const storePath = join(root.home, ".fx", "mcp-credentials", "credentials-v3.json");
+    let notices = -1;
+    const report = await traceOfSignIn(root, async (session) => {
+      await callNumber(1);
+      // A newer fx saves the store: the reload that adds `web` can't read it, and `web` is down for that.
+      const saved = JSON.parse(readFileSync(storePath, "utf8"));
+      writeFileSync(storePath, JSON.stringify({ ...saved, version: 3 }), { mode: 0o600 });
+      await session.waitForComposer(5_000);
+      await session.sendText(`/mcp add --no-login web ${auth!.url}`);
+      await session.waitForText("Added web to ~/.fx/mcp.json.", 10_000);
+      await session.waitForText("web failed · /mcp", 15_000);
+      // The store reads again, and holds a login for `web` too, with a token the server takes.
+      const own = JSON.parse(saved.servers[0].credential);
+      const webCredential = { ...own, access: own.access === ACCESS_INITIAL ? ACCESS_REFRESHED : ACCESS_INITIAL };
+      saved.servers.push({ name: "web", url: auth!.url, credential: JSON.stringify(webCredential) });
+      writeFileSync(storePath, JSON.stringify(saved), { mode: 0o600 });
+      // The fixture's own token stops working, and its refresh is refused.
+      auth!.validTokens.delete(own.access);
+      options.rejectRefresh = true;
+      await callNumber(2);
+      // `web` reads the store now, and takes its login.
+      await session.waitForComposer(5_000);
+      await session.sendText("/mcp list");
+      await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+      await session.waitForText(/web +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
+      await session.waitForComposer(10_000);
+      notices = await noticesIn(session);
+    }, callScript(2), 200);
+    expect(auth.refreshes).toBe(1);
+    expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
+    // The login worked until its refresh was refused: one drop notice.
+    expect(notices).toBe(1);
+    expect(problemOf(report)?.reason).toBe("refresh_refused");
+    expect(signInEvents(report).filter((event) => event.server === "web").at(-1)).toEqual({ server: "web", kind: "signed_in", reason: "none" });
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a login made by another fx process reaches a running shell", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
@@ -4692,6 +4739,66 @@ describe("MCP login", () => {
     await tui!.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login/, 10_000);
     expect(await tui!.capturePane()).not.toMatch(/fixture +~\/\.fx\/mcp\.json +http +ready/);
     expect(await noticesIn(tui!)).toBe(1);
+  }, 120_000);
+
+  // The next call after another fx drops a stepped-up login finds it gone (`Runtime.pickUpLogin`), and goes out
+  // with no login. The refusal it gets names no reason of its own, so `/trace` still names the drop once,
+  // whether `/mcp list` found the drop first or the call did.
+  for (const [how, listFirst] of [["a call", false], ["/mcp list and then a call", true]] as const) {
+    test.skipIf(!tmuxAvailable())(`a login that asked for more access, then another fx dropped it, names the drop once in /trace after ${how}`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      const options: { rejectRefresh?: boolean } = {};
+      auth = startAuthFixture(upstream.url, options);
+      const root = createRoot(auth);
+      const env = v2Env(root);
+      expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+      const report = await traceOfSignIn(root, async (session) => {
+        await callNumber(1);
+        auth!.askForMoreScopes("tools.write");
+        await callNumber(2);
+        await session.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+        // Another fx's refresh is refused, and it drops the login both hold, with the record of why.
+        auth!.validTokens.clear();
+        options.rejectRefresh = true;
+        const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+        expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+        if (listFirst) {
+          await session.waitForComposer(5_000);
+          await session.sendText("/mcp list");
+          await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+        }
+        await callNumber(3);
+        await session.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+        await session.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+        expect(await noticesIn(session)).toBe(1);
+        await session.waitForComposer(5_000);
+      }, callScript(3), 200);
+      // The shell sent no refresh of its own: the other fx's refusal dropped the login.
+      expect(auth.refreshes).toBe(1);
+      expectDropNamedOnce(report);
+    }, 120_000);
+  }
+
+  // Another fx logs out of a login that asked for more access. The shell signs out too, and needs no login it
+  // knows of yet, so `/mcp show` shows the server ready with its tools, as its status says
+  // (`Runtime.needsLoginAfterPickUp`), not an empty list for a login it doesn't need.
+  test.skipIf(!tmuxAvailable())("a login that asked for more access, then another fx logged out of it, still shows the server's tools in /mcp show", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    const call = await shellWithCalls(root, env, 2);
+    await call(1);
+    auth.askForMoreScopes("tools.write");
+    await call(2);
+    await tui!.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    await tui!.waitForComposer(5_000);
+    await tui!.sendText("/mcp show fixture");
+    const shown = await tui!.waitForText(/tools +1\n/, 15_000);
+    expect(shown).toMatch(/status +ready/);
+    expect(shown).toMatch(/\becho\b/);
   }, 120_000);
 
   // A login that drops while the shell runs: one notice in the transcript, a status line hint that

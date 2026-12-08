@@ -74,7 +74,7 @@ pub const OwedBytes = struct {
     /// stall never leaves the terminal inside a sequence and never ends fx;
     /// only a cleanup that does not fit ends fx. Frames, the approval screen
     /// included, never wait in the queue.
-    pub const capacity = 16 * 1024;
+    const capacity = 16 * 1024;
     const max_segments = 64;
 
     const Segment = struct {
@@ -114,7 +114,7 @@ pub const OwedBytes = struct {
 
     /// Marks whether the last write stopped because the terminal would
     /// block: the one way `would_block` changes.
-    pub fn setWouldBlock(self: *OwedBytes, blocked: bool) void {
+    fn setWouldBlock(self: *OwedBytes, blocked: bool) void {
         self.would_block = blocked;
         self.noteState();
     }
@@ -133,12 +133,12 @@ pub const OwedBytes = struct {
         debug_trace.logf("terminal", "terminal_state owed_bytes={d} blocked={s}", .{ owed, if (self.would_block) "true" else "false" });
     }
 
-    pub fn framePending(self: *const OwedBytes) []const u8 {
+    fn framePending(self: *const OwedBytes) []const u8 {
         const frame = self.frame_buf orelse return &.{};
         return frame[self.frame_offset..];
     }
 
-    pub fn hasOwedFrame(self: *const OwedBytes) bool {
+    fn hasOwedFrame(self: *const OwedBytes) bool {
         return self.framePending().len > 0;
     }
 
@@ -154,7 +154,7 @@ pub const OwedBytes = struct {
     /// bytes already went out. Precondition: nothing else is owed yet (at most
     /// one frame in flight, and any prior owed bytes drained before this frame
     /// wrote byte 0). Returns false if that does not hold or allocation fails.
-    pub fn oweFrameTail(self: *OwedBytes, alloc: Allocator, bytes: []const u8) bool {
+    fn oweFrameTail(self: *OwedBytes, alloc: Allocator, bytes: []const u8) bool {
         if (bytes.len == 0) return true;
         if (self.hasOwed()) return false;
         const copy = alloc.dupe(u8, bytes) catch return false;
@@ -175,7 +175,7 @@ pub const OwedBytes = struct {
         self.noteState();
     }
 
-    pub fn clearFrame(self: *OwedBytes) void {
+    fn clearFrame(self: *OwedBytes) void {
         if (self.frame_buf) |frame| {
             if (self.frame_alloc) |alloc| alloc.free(frame);
         }
@@ -536,14 +536,6 @@ fn recordCompleteFrame(metrics: *Metrics, bytes: []const u8) terminal_diff.Frame
     record_tape.recordStdout(bytes);
     metrics.ansi_bytes += bytes.len;
     return .complete;
-}
-
-pub fn frameSinkFrom(
-    ctx: *anyopaque,
-    write_frame: *const fn (*anyopaque, *Metrics, []const u8) terminal_diff.FrameSinkWriteResult,
-    owe_bytes: *const fn (*anyopaque, []const u8) bool,
-) terminal_diff.FrameSink {
-    return .{ .ctx = ctx, .write_frame = write_frame, .owe_bytes = owe_bytes };
 }
 
 test "writeFrameBytes writes the frame without feeding shadow" {

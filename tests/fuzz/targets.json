@@ -23,6 +23,7 @@
     {"name": "checksum_hex", "module": "fx", "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes", "iterations": 3000000},
     {"name": "token_pass_memory", "module": "fx", "test": "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes", "iterations": 1000000},
     {"name": "host_record_decode", "module": "fx", "test": "a host record file decodes or is refused on fuzzed bytes", "iterations": 1500000},
+    {"name": "control_dir_command", "module": "fx", "test": "control dir command decoder parses or rejects fuzzed bytes", "iterations": 1000000},
     {"name": "mcp_add_reader_agree", "module": "fx", "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files", "iterations": 300000},
     {"name": "fx_login_replace_rejected", "module": "fx", "test": "a forced fx login refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},
     {"name": "subscription_replace_rejected", "module": "fx", "test": "a forced Codex or Grok refresh rotates only a rejected or expired saved login on fuzzed tokens and deadlines", "iterations": 20000},

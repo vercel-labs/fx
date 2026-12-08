@@ -20,6 +20,10 @@ import weakref
 
 
 DEFAULT_MODULE_PATH = pathlib.Path(__file__).with_name("mcp_tools_ready.py")
+PROCESS_STATE_SPEC = importlib.util.spec_from_file_location("process_state", pathlib.Path(__file__).with_name("process_state.py"))
+assert PROCESS_STATE_SPEC is not None and PROCESS_STATE_SPEC.loader is not None
+process_state = importlib.util.module_from_spec(PROCESS_STATE_SPEC)
+PROCESS_STATE_SPEC.loader.exec_module(process_state)
 CHILD_DEATH_POLL_INTERVAL_S = 0.02
 CHILD_DEATH_DEADLINE_S = 1.0
 OWNER_READY_DEADLINE_S = 5.0
@@ -142,13 +146,12 @@ def poll_process_gone(pid: int, deadline_s: float = CHILD_DEATH_DEADLINE_S) -> b
     signaled = wait_for_exit_signal(pid, deadline)
     if signaled is False:
         return False
-    # Exit signals (socket EOF, pidfd, kqueue NOTE_EXIT) fire before PID 1 reaps a
-    # reparented non-child zombie, and POSIX provides no reap signal for non-children;
-    # bound the post-exit zombie-reap check against `deadline`.
+    # Exit signals (socket EOF, pidfd, kqueue NOTE_EXIT) fire before a reparented
+    # non-child zombie is reaped, and POSIX provides no reap signal for non-children.
+    # A zombie counts as gone (process_state.running): a subreaper that reaps late can
+    # keep it one until the test command ends.
     while True:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not process_state.running(pid):
             return True
         if time.monotonic() >= deadline:
             return False
@@ -661,6 +664,57 @@ class McpToolsReadyTests(unittest.TestCase):
                 self.assertFalse((root / "None").exists())
             finally:
                 os.chdir(prev_cwd)
+
+
+def exited_unreaped_child() -> subprocess.Popen:
+    """A child that has exited and is not reaped yet: a zombie."""
+    child = subprocess.Popen(["true"])
+    deadline = time.monotonic() + 10
+    while process_state.process_state(child.pid) != "Z" and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert process_state.process_state(child.pid) == "Z", "the child did not become a zombie"
+    return child
+
+
+def first_signal_check_passes():
+    """os.kill passes on its first call, as for a process reaped just after
+    that check; later calls are the real os.kill."""
+    from unittest import mock
+
+    real_kill = os.kill
+    calls = 0
+
+    def kill(pid: int, signum: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            real_kill(pid, signum)
+
+    return mock.patch.object(os, "kill", kill)
+
+
+class PollProcessGoneTests(unittest.TestCase):
+    # The deep review of #5000: os.kill(pid, 0) alone took a zombie for a
+    # running process, so under a subreaper that reaps late the poll waited
+    # out its deadline for a grandchild that had exited.
+
+    def test_a_child_that_exited_and_is_not_reaped_is_gone(self) -> None:
+        child = exited_unreaped_child()
+        try:
+            self.assertTrue(poll_process_gone(child.pid, deadline_s=0.5))
+        finally:
+            child.wait()
+
+    def test_a_reaped_process_is_gone_even_if_the_signal_check_passes(self) -> None:
+        from unittest import mock
+
+        child = subprocess.Popen(["true"])
+        child.wait()
+        with first_signal_check_passes():
+            self.assertTrue(poll_process_gone(child.pid, deadline_s=0.5))
+
+    def test_this_process_is_not_gone(self) -> None:
+        self.assertFalse(poll_process_gone(os.getpid(), deadline_s=0.2))
 
 
 if __name__ == "__main__":

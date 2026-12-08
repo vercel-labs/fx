@@ -21,12 +21,14 @@ from scripts.pgso.model import (
     checked_is_dir,
     checked_is_file,
     copy_executable,
+    copy_notes,
     make_folder,
     matching_names,
     missing_or_empty,
     path_error,
     present,
     raw_profiles,
+    read_sha256,
     resolved,
     sha256_file,
 )
@@ -170,7 +172,7 @@ def _string_sequence(
 
 
 def _resolve_cwd(repo_root: pathlib.Path, cwd: str) -> pathlib.Path:
-    repo_root = repo_root.resolve()
+    repo_root = resolved(repo_root, "repository root")
     # A symlink loop is RuntimeError on Python 3.12 (`resolved`).
     resolved_cwd = resolved(repo_root / cwd, "scenario cwd")
     try:
@@ -339,7 +341,7 @@ def load_corpus(
     *,
     repo_root: pathlib.Path | None = None,
 ) -> Corpus:
-    path = path.resolve()
+    path = resolved(path, "corpus manifest")
     try:
         # A manifest in a folder without search permission is an error that
         # names it, not a missing one (`checked_is_file`).
@@ -348,7 +350,7 @@ def load_corpus(
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error
-    root = path.parents[2] if repo_root is None else repo_root.resolve()
+    root = path.parents[2] if repo_root is None else resolved(repo_root, "repository root")
     document = _mapping(payload, "corpus manifest")
     if document.get("version") != 1:
         raise PgsoError("unsupported corpus manifest version")
@@ -430,7 +432,7 @@ def load_corpus(
     return Corpus(
         repo_root=root,
         manifest_path=path,
-        manifest_sha256=sha256_file(path),
+        manifest_sha256=read_sha256(path, "corpus manifest"),
         scenarios=scenarios,
         intentional_exclusions=tuple(sorted(exclusions.items())),
         verification_scenarios=verification_scenarios,
@@ -459,7 +461,7 @@ def _installed_training_binary(
         raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
     if linked:
         raise PgsoError(f"canonical training binary cannot be a symlink: {canonical}")
-    if binary.resolve() == canonical.resolve():
+    if resolved(binary, "training binary") == resolved(canonical, "canonical training binary"):
         yield canonical
         return
 
@@ -495,6 +497,7 @@ def _installed_training_binary(
             if isinstance(error, GeneratorExit):
                 raise
             error.add_note(str(restore_error))
+            copy_notes(restore_error, error)
         raise
     _restore_canonical_binary(canonical, backup, original_hash)
 
@@ -586,17 +589,36 @@ def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
     target that cannot be read is skipped too. A folder that cannot be
     listed or searched is an error that names it. A folder that is not
     there, or is gone before it is listed, has no servers."""
+    sockets, failure = _found_tmux_sockets(tmux_dir)
+    if failure is not None:
+        raise failure
+    return sockets
+
+
+def _found_tmux_sockets(tmux_dir: pathlib.Path) -> tuple[list[pathlib.Path], PgsoError | None]:
+    """The sockets `_tmux_sockets` gives, and its error for the first entry
+    that cannot be listed or searched, or None. Every other entry is still
+    listed, so the servers there can be stopped before the error is raised."""
     sockets: list[pathlib.Path] = []
+    first: OSError | None = None
     try:
-        for entry in _entries(tmux_dir):
+        entries = _entries(tmux_dir)
+    except OSError as error:
+        entries, first = [], error
+    for entry in entries:
+        try:
             mode = _entry_mode(entry)
             if mode is not None and stat.S_ISSOCK(mode):
                 sockets.append(entry)
             elif mode is not None and stat.S_ISDIR(mode):
                 sockets += [path for path in _entries(entry) if _is_socket(path)]
-    except OSError as error:
-        raise PgsoError(f"could not read tmux directory: {path_error(tmux_dir, error)}") from error
-    return sorted(sockets)
+        except OSError as error:
+            first = first or error
+    if first is None:
+        return sorted(sockets), None
+    failure = PgsoError(f"could not read tmux directory: {path_error(tmux_dir, first)}")
+    failure.__cause__ = first
+    return sorted(sockets), failure
 
 
 def _entry_mode(path: pathlib.Path) -> int | None:
@@ -661,12 +683,10 @@ def _cleanup_tmux(
     # would follow a linked tmux-<uid>/default to a server outside it.
     cleanup_failure: tuple[str, BaseException] | None = None
     _restore_owner_access(tmux_dir)
-    try:
-        sockets = _tmux_sockets(tmux_dir)
-    except PgsoError as error:
-        # The folder is still removed below, and the error is raised then.
-        sockets = []
-        cleanup_failure = (str(error), error)
+    # A folder that cannot be listed hides its own servers only: the servers
+    # found in every other folder are still stopped, and the folder is still
+    # removed below. Its error is raised then.
+    sockets, listing_failure = _found_tmux_sockets(tmux_dir)
     commands = [("tmux", "-S", str(socket), "kill-server") for socket in sockets]
     for command in commands:
         try:
@@ -694,13 +714,19 @@ def _cleanup_tmux(
     except OSError as error:
         removal_failure = error
 
+    failure = listing_failure
     if cleanup_failure is not None:
         message, error = cleanup_failure
-        raised = PgsoError(message)
+        if failure is None:
+            failure = PgsoError(message)
+            failure.__cause__ = error
+        else:
+            failure.add_note(f"the tmux cleanup also failed: {message}")
+    if failure is not None:
         if removal_failure is not None:
             # The first error stays the one raised; the folder left is noted.
-            raised.add_note(f"the tmux directory {display(str(tmux_dir))} could not be removed")
-        raise raised from error
+            failure.add_note(f"the tmux directory {display(str(tmux_dir))} could not be removed")
+        raise failure
     if removal_failure is not None:
         raise PgsoError(
             f"could not remove tmux directory: {tmux_dir}"
@@ -847,8 +873,7 @@ def _execute_scenario(
                 # that failed too, such as a tmux server it could not stop,
                 # is noted on it instead of being dropped.
                 primary_error.add_note(f"the tmux cleanup also failed: {cleanup_error}")
-                for note in getattr(cleanup_error, "__notes__", ()):
-                    primary_error.add_note(note)
+                copy_notes(cleanup_error, primary_error)
 
 
 def _reset_failed_tmux_e2e_attempt(
@@ -880,7 +905,23 @@ def _reset_failed_tmux_e2e_attempt(
 
     trace_path = environment.get("FX_TRACE_LOG")
     if trace_path is not None:
-        pathlib.Path(trace_path).unlink(missing_ok=True)
+        _remove(pathlib.Path(trace_path), "scenario trace")
+
+
+def _remove(path: pathlib.Path, what: str) -> None:
+    """Removes `path` if it is there; one that cannot be removed is
+    PgsoError `could not remove <what>: <path>: ...`."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not remove {what}: {path_error(path, error)}") from error
+
+
+def _note_first_attempt(error: BaseException, first_failure: BaseException) -> None:
+    """Notes on `error`, the retry's, that the first attempt failed too, with
+    that attempt's own notes."""
+    error.add_note(f"the first attempt also failed: {first_failure}")
+    copy_notes(first_failure, error)
 
 
 def _run_scenarios(
@@ -913,6 +954,7 @@ def _run_scenarios(
                         scenario.requires_tmux and
                         run_count == 1
                     ) else 1
+                    first_failure: Exception | None = None
                     for attempt_index in range(attempts):
                         try:
                             command_result = _execute_scenario(
@@ -929,17 +971,31 @@ def _run_scenarios(
                                 attempt_index,
                             )
                             break
-                        except Exception:
+                        except Exception as error:
+                            # An interrupt is not an Exception: it is never
+                            # retried. The first attempt's error, with its
+                            # notes such as a tmux cleanup that failed, is
+                            # shown when the retry starts, and kept on the
+                            # error of a retry or a reset that fails. A
+                            # failed reset runs no retry, so it prints no
+                            # retry line.
+                            if first_failure is not None:
+                                _note_first_attempt(error, first_failure)
                             if attempt_index + 1 >= attempts:
                                 raise
-                            _reset_failed_tmux_e2e_attempt(
-                                runtime_home,
-                                scenario,
-                                environment,
-                                state,
-                            )
+                            first_failure = error
+                            try:
+                                _reset_failed_tmux_e2e_attempt(
+                                    runtime_home,
+                                    scenario,
+                                    environment,
+                                    state,
+                                )
+                            except Exception as reset_error:
+                                _note_first_attempt(reset_error, error)
+                                raise
                             emit_progress(
-                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}",
+                                f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
                                 sink=sys.stderr,
                             )
                     elapsed_seconds += command_result.elapsed_seconds
@@ -966,9 +1022,7 @@ def _run_scenarios(
                 # The scenario error's notes, such as a tmux folder that could
                 # not be removed, go with it: error_with_notes reads only this
                 # error's own notes.
-                for note in getattr(error, "__notes__", ()):
-                    corpus_error.add_note(note)
-                raise corpus_error from error
+                raise copy_notes(error, corpus_error) from error
 
             results.append(
                 ScenarioResult(
@@ -1043,7 +1097,7 @@ def run_corpus(
                 log_dir / f"{scenario.name}-merge.json",
             )
         except Exception as error:
-            raise PgsoError(f"profile merge failed: {error}") from error
+            raise copy_notes(error, PgsoError(f"profile merge failed: {error}")) from error
 
     return _run_scenarios(
         corpus,
@@ -1069,14 +1123,14 @@ def run_behavior_corpus(
     command_runner: Callable[..., CommandResult] = run_checked,
 ) -> CorpusResult:
     log_dir = output_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(log_dir, "behavior corpus log folder")
     trace_dir = output_dir / "traces"
-    trace_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(trace_dir, "behavior trace folder")
     runtime_home = output_dir / "home"
-    runtime_home.mkdir(parents=True, exist_ok=True)
+    make_folder(runtime_home, "behavior corpus runtime home")
     def prepare(scenario: Scenario, environment: dict[str, str]) -> object:
         trace_path = trace_dir / f"{scenario.name}.log"
-        trace_path.unlink(missing_ok=True)
+        _remove(trace_path, "scenario trace")
         environment["FX_TRACE_LOG"] = str(trace_path)
         return None
 

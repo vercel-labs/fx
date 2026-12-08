@@ -25,6 +25,7 @@ from scripts.pgso.corpus import (
 from scripts.pgso import corpus as corpus_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.runner import CommandResult
+from scripts.tests import process_state
 
 
 TRAINING_E2E_TESTS = (
@@ -86,6 +87,7 @@ VERIFICATION_E2E_TESTS = (
     "tui-effort-menu.test.ts",
     "tui-usage.test.ts",
     "tui-decision-prompts.test.ts",
+    "tui-control-dir.test.ts",
     "poisoned-repository.test.ts",
     "tui-file-picker.test.ts",
     "tui-host-instances.test.ts",
@@ -454,7 +456,7 @@ class PgsoCorpusTests(unittest.TestCase):
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(37, len(corpus.scenarios))
-        self.assertEqual(93, len(corpus.candidate_scenarios))
+        self.assertEqual(94, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,
@@ -973,7 +975,7 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertEqual(["tui-retry-module-2-.profraw"], merged_profiles)
         # The deep review of #4730: the retry line goes to stderr through
         # emit_progress, with its prefix, and nothing else does.
-        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-retry\n", stderr.getvalue())
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-retry: transient tmux failure\n", stderr.getvalue())
 
     def test_tmux_e2e_second_failure_remains_fatal(self) -> None:
         scenario = dataclasses_replace_test_file(
@@ -1010,7 +1012,155 @@ class PgsoCorpusTests(unittest.TestCase):
         # The deep review of #4790: the behavior corpus path writes the same
         # one retry line as the profile path, and the test kept it off the
         # test run's own stderr.
-        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails\n", stderr.getvalue())
+        self.assertEqual("[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-fails: persistent tmux failure\n", stderr.getvalue())
+
+    def retried_tmux_scenario(
+        self,
+        name: str,
+        outcomes: list[BaseException | None],
+        cleanups: list[BaseException | None],
+        reset_error: BaseException | None = None,
+    ):
+        """run_behavior_corpus on one tmux E2E scenario whose attempts end as
+        `outcomes` say (an error to raise, or None for a pass) and whose tmux
+        cleanups after them as `cleanups` say. A `reset_error` makes the
+        reset before the retry raise it. Returns the result or the error, the
+        stderr, and the number of attempts run."""
+        scenario = dataclasses_replace_test_file(self.make_scenario(name, requires_tmux=True), f"{name}.test.ts")
+        binary = self.root / f"{name}-candidate-fx"
+        binary.write_bytes(b"candidate")
+        attempts = iter(outcomes)
+        cleanup_errors = iter(cleanups)
+        ran = 0
+
+        def command_runner(argv, **_kwargs):
+            nonlocal ran
+            ran += 1
+            error = next(attempts)
+            if error is not None:
+                raise error
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="ok\n", stderr="", elapsed_seconds=0.25)
+
+        def cleanup_tmux(_environment, tmux_dir):
+            tmux_dir.rmdir()
+            error = next(cleanup_errors)
+            if error is not None:
+                raise error
+
+        stderr = io.StringIO()
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch("scripts.pgso.corpus._cleanup_tmux", cleanup_tmux))
+            if reset_error is not None:
+                patches.enter_context(mock.patch("scripts.pgso.corpus._reset_failed_tmux_e2e_attempt", side_effect=reset_error))
+            patches.enter_context(contextlib.redirect_stderr(stderr))
+            try:
+                outcome = run_behavior_corpus(self.make_corpus(scenario), binary, self.root / f"{name}-output", command_runner=command_runner)
+            except BaseException as error:
+                outcome = error
+        return outcome, stderr.getvalue(), ran
+
+    @staticmethod
+    def noted(message: str, *notes: str) -> PgsoError:
+        error = PgsoError(message)
+        for note in notes:
+            error.add_note(note)
+        return error
+
+    def test_a_profile_merge_error_keeps_its_notes(self) -> None:
+        # The deep review of #4976 and FXC-3525: the "profile merge failed"
+        # error was made from str(error), so its notes were dropped.
+        corpus = self.make_corpus(self.make_scenario("first"))
+        output = self.root / "merge-output"
+        profile_dir = output / "profiles" / "raw"
+        binary = self.root / "merge-fx"
+        binary.write_bytes(b"instrumented")
+
+        def command_runner(argv, **kwargs):
+            raw = pathlib.Path(kwargs["env"]["LLVM_PROFILE_FILE"].replace("%m", "m").replace("%p", "1").replace("%c", ""))
+            raw.write_bytes(b"profile")
+            return CommandResult(argv=tuple(argv), returncode=0, stdout="", stderr="", elapsed_seconds=0.1)
+
+        def profile_merger(*_args):
+            raise self.noted("llvm-profdata merge failed", "the staged merge /tmp/x could not be removed")
+
+        with self.assertRaises(CorpusRunError) as raised:
+            run_corpus(corpus, binary, profile_dir, output / "merged.profdata", toolchain=object(), command_runner=command_runner, profile_merger=profile_merger)
+        self.assertEqual("training corpus scenario failed: first: profile merge failed: llvm-profdata merge failed", str(raised.exception))
+        self.assertEqual(["the staged merge /tmp/x could not be removed"], raised.exception.__notes__)
+        self.assertEqual(
+            "profile merge failed: llvm-profdata merge failed\nthe staged merge /tmp/x could not be removed",
+            raised.exception.result.results[-1].error,
+        )
+
+    def test_a_failed_restore_keeps_its_notes_on_the_first_error(self) -> None:
+        # FXC-3525: a restore that failed was noted by its message only.
+        corpus = self.make_corpus(self.make_scenario("first"))
+        binary = self.root / "restore-fx"
+        binary.write_bytes(b"candidate")
+        restore = self.noted("could not restore canonical training binary", "the old binary is at /b/.fx.pgso-backup-1")
+        with mock.patch.object(corpus_module, "_restore_canonical_binary", side_effect=restore), self.assertRaises(PgsoError) as raised:
+            with corpus_module._installed_training_binary(corpus, binary):
+                raise PgsoError("the scenario failed")
+        self.assertEqual("the scenario failed", str(raised.exception))
+        self.assertEqual(["could not restore canonical training binary", "the old binary is at /b/.fx.pgso-backup-1"], raised.exception.__notes__)
+
+    def test_a_retried_tmux_scenario_keeps_the_first_attempts_error(self) -> None:
+        # The deep review of #4976: the retry dropped attempt 0's error and
+        # its notes, such as a tmux folder that could not be removed.
+        from scripts.pgso.runner import error_with_notes
+
+        cleanup = self.noted("could not read tmux directory: /tmp/fxp-tmux-a: Permission denied", "the tmux directory /tmp/fxp-tmux-a could not be removed")
+        retry_line = (
+            "[pgso] retrying failed tmux E2E scenario after isolated state reset: tui-twice: first \\x1b[2J failure\n"
+            "     | the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied\n"
+            "     | the tmux directory /tmp/fxp-tmux-a could not be removed\n"
+        )
+        with self.subTest(case="a retry that fails too"):
+            outcome, stderr, ran = self.retried_tmux_scenario(
+                "tui-twice", [PgsoError("first \x1b[2J failure"), PgsoError("second failure")], [cleanup, None]
+            )
+            self.assertEqual(2, ran)
+            self.assertEqual(retry_line, stderr)
+            self.assertIsInstance(outcome, CorpusRunError)
+            self.assertEqual("behavior corpus scenario failed: tui-twice: second failure", str(outcome))
+            notes = [
+                "the first attempt also failed: first \x1b[2J failure",
+                "the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied",
+                "the tmux directory /tmp/fxp-tmux-a could not be removed",
+            ]
+            self.assertEqual(notes, outcome.__notes__)
+            self.assertEqual("\n".join(["second failure", *notes]), outcome.result.results[-1].error)
+            self.assertEqual("\n".join([str(outcome), *notes]), error_with_notes(outcome))
+        with self.subTest(case="a retry that passes"):
+            outcome, stderr, ran = self.retried_tmux_scenario("tui-twice", [PgsoError("first \x1b[2J failure"), None], [cleanup, None])
+            self.assertEqual(2, ran)
+            self.assertEqual(retry_line, stderr)
+            self.assertEqual(1, outcome.passed)
+            self.assertEqual(0, outcome.failed)
+        with self.subTest(case="a reset that fails"):
+            # The deep review of #5012: the reset runs no retry, so no retry
+            # line is printed, and its error keeps attempt 0's error and notes.
+            reset = PgsoError("could not remove scenario trace: /tmp/t/first.log: Permission denied")
+            outcome, stderr, ran = self.retried_tmux_scenario(
+                "tui-reset", [PgsoError("first \x1b[2J failure"), None], [cleanup, None], reset_error=reset
+            )
+            self.assertEqual(1, ran)
+            self.assertEqual("", stderr)
+            self.assertIsInstance(outcome, CorpusRunError)
+            self.assertEqual("behavior corpus scenario failed: tui-reset: could not remove scenario trace: /tmp/t/first.log: Permission denied", str(outcome))
+            notes = [
+                "the first attempt also failed: first \x1b[2J failure",
+                "the tmux cleanup also failed: could not read tmux directory: /tmp/fxp-tmux-a: Permission denied",
+                "the tmux directory /tmp/fxp-tmux-a could not be removed",
+            ]
+            self.assertEqual(notes, outcome.__notes__)
+            self.assertEqual("\n".join([str(reset), *notes]), outcome.result.results[-1].error)
+        for interrupt in (KeyboardInterrupt(), SystemExit(3)):
+            with self.subTest(case=type(interrupt).__name__):
+                outcome, stderr, ran = self.retried_tmux_scenario("tui-stop", [interrupt, None], [None, None])
+                self.assertIs(interrupt, outcome)
+                self.assertEqual(1, ran)
+                self.assertEqual("", stderr)
 
     def test_a_tmux_cleanup_note_reaches_the_corpus_error(self) -> None:
         # The deep review of #4968: _cleanup_tmux noted that the tmux folder
@@ -1748,12 +1898,9 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
         """Whether `pid` still runs. A zombie does not: under a subreaper,
         such as a container's init or a tool that runs this test, a stopped
         tmux server stays a zombie until the test command ends, and
-        os.kill(pid, 0) still succeeds for it (the deep review of #4971)."""
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return PgsoTmuxCleanupTests.process_state(pid) not in (None, "Z")
+        os.kill(pid, 0) still succeeds for it (the deep review of #4971).
+        The rule is scripts/tests/process_state.py's."""
+        return process_state.running(pid)
 
     @staticmethod
     def is_zombie(pid: int) -> bool:
@@ -1762,19 +1909,9 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
 
     @staticmethod
     def process_state(pid: int) -> str | None:
-        """The state letter of `pid`, from /proc/<pid>/stat on Linux or from
-        `ps` where there is no /proc, or None when the process is gone. It
-        can be reaped between os.kill(pid, 0) and this read, so a missing
-        record means gone, never running."""
-        if pathlib.Path("/proc/self/stat").exists():
-            try:
-                record = pathlib.Path(f"/proc/{pid}/stat").read_text()
-            except (FileNotFoundError, ProcessLookupError):
-                return None
-            # The state follows the last ")", since the name can hold one.
-            return record.rsplit(")", 1)[1].split()[0]
-        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-        return state.stdout.strip()[:1] or None
+        """The state letter of `pid`, or None when it is gone
+        (scripts/tests/process_state.py)."""
+        return process_state.process_state(pid)
 
     def stop_own_server(self, socket_path: pathlib.Path, pid: int) -> None:
         """Stops this test's own server if the cleanup left it, by its own
@@ -1802,6 +1939,124 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
                 time.sleep(0.05)
         self.own_tmux(socket_path, "kill-server")
 
+    def test_stopping_an_own_server_that_ends_before_its_signal_stops_nothing(self) -> None:
+        # The deep review of #5000: the server can end between the check
+        # that it runs and the SIGUSR1 that makes its socket again. Then the
+        # signal raises ProcessLookupError, the helper returns at once, and
+        # no kill-server runs on the socket that is not there.
+        from scripts.pgso import corpus
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        socket_path = tmux_dir / "gone" / "server"
+        pid = 999_999
+        signals: list[tuple[int, int]] = []
+
+        def kill(target: int, signum: int) -> None:
+            signals.append((target, signum))
+            raise ProcessLookupError(3, "No such process")
+
+        with mock.patch.object(self, "alive", return_value=True), mock.patch.object(os, "kill", kill), mock.patch.object(self, "own_tmux") as own_tmux:
+            self.stop_own_server(socket_path, pid)
+        self.assertEqual([(pid, signal.SIGUSR1)], signals)
+        own_tmux.assert_not_called()
+        self.assertFalse(socket_path.exists())
+
+    # FXC-3525: when one folder could not be listed, the cleanup stopped no
+    # server at all, not even the ones it had found in the other folders.
+
+    @staticmethod
+    def unlistable_entries(folder: pathlib.Path):
+        """corpus._entries cannot list `folder`, as for one that stays at
+        mode 000 after _restore_owner_access."""
+        from scripts.pgso import corpus
+
+        real_entries = corpus._entries
+
+        def entries(path):
+            if path == folder:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_entries(path)
+
+        return mock.patch.object(corpus, "_entries", entries)
+
+    def test_the_servers_found_are_stopped_when_one_folder_cannot_be_listed(self) -> None:
+        from scripts.pgso import corpus
+
+        log = pathlib.Path(tempfile.mkdtemp(prefix="fxp-log-", dir="/tmp")) / "tmux-calls"
+        self.addCleanup(shutil.rmtree, log.parent, True)
+        fake_bin = log.parent / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "tmux").write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PGSO_TMUX_LOG\"\n")
+        (fake_bin / "tmux").chmod(0o755)
+        environment = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}", "PGSO_TMUX_LOG": str(log)}
+        for case in ("the folder is removed", "the folder cannot be removed"):
+            with self.subTest(case=case):
+                log.unlink(missing_ok=True)
+                tmux_dir, default = self.tmux_dir_with_a_server()
+                locked = tmux_dir / "locked"
+                locked.mkdir()
+                message = f"could not read tmux directory: {tmux_dir}: {locked}: Permission denied"
+                patches = contextlib.ExitStack()
+                patches.enter_context(self.unlistable_entries(locked))
+                notes = []
+                if case == "the folder cannot be removed":
+                    patches.enter_context(mock.patch.object(corpus.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied", str(locked))))
+                    notes = [f"the tmux directory {tmux_dir} could not be removed"]
+                with patches, self.assertRaises(PgsoError) as raised:
+                    corpus._cleanup_tmux(environment, tmux_dir)
+                self.assertEqual(message, str(raised.exception))
+                self.assertEqual(notes, getattr(raised.exception, "__notes__", []))
+                self.assertEqual([f"-S {default} kill-server"], log.read_text().splitlines())
+
+    @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+    def test_a_real_server_found_is_stopped_when_another_folder_stays_locked(self) -> None:
+        import time
+
+        from scripts.pgso import corpus
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
+        tmux_dir = corpus._new_tmux_dir()
+        self.addCleanup(shutil.rmtree, tmux_dir, True)
+        servers: dict[str, tuple[pathlib.Path, int]] = {}
+        for name in ("open", "locked"):
+            (tmux_dir / name).mkdir(mode=0o700)
+            socket_path = tmux_dir / name / "server"
+            started = self.own_tmux(socket_path, "new-session", "-d", "-s", "partial-test")
+            self.assertEqual(0, started.returncode, started.stderr)
+            servers[name] = (socket_path, int(self.own_tmux(socket_path, "display-message", "-p", "#{pid}").stdout))
+            self.addCleanup(self.stop_own_server, *servers[name])
+        locked = tmux_dir / "locked"
+        # macOS: mode 000 and the user immutable flag, so the cleanup cannot
+        # give the mode back. Elsewhere, or for a user that reads any file,
+        # the listing of that folder is made to fail.
+        really_locked = False
+        if hasattr(os, "chflags") and hasattr(stat, "UF_IMMUTABLE"):
+            locked.chmod(0)
+            os.chflags(locked, stat.UF_IMMUTABLE)
+
+            def unlock() -> None:
+                os.chflags(locked, 0)
+                locked.chmod(0o700)
+
+            self.addCleanup(unlock)
+            really_locked = mode_holds(lambda: os.listdir(locked))
+        if not really_locked:
+            patch = self.unlistable_entries(locked)
+            patch.start()
+            self.addCleanup(patch.stop)
+        environment = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
+        with self.assertRaises(PgsoError) as raised:
+            corpus._cleanup_tmux({**environment, "TMUX_TMPDIR": str(tmux_dir)}, tmux_dir)
+        self.assertEqual(f"could not read tmux directory: {tmux_dir}: {locked}: Permission denied", str(raised.exception))
+        if really_locked:
+            self.assertEqual([f"the tmux directory {tmux_dir} could not be removed"], raised.exception.__notes__)
+        deadline = time.monotonic() + 5
+        while self.alive(servers["open"][1]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(self.alive(servers["open"][1]))
+        self.assertTrue(self.alive(servers["locked"][1]))
+
     def test_an_exited_process_that_is_not_reaped_is_not_alive(self) -> None:
         # The deep review of #4971: alive() took a zombie for a running
         # server, so the cleanup test failed under a Linux subreaper.
@@ -1821,12 +2076,22 @@ class PgsoTmuxCleanupTests(unittest.TestCase):
     def test_a_process_reaped_after_the_signal_check_is_not_alive(self) -> None:
         # The ship gate of #5000: the process can be reaped between
         # os.kill(pid, 0) and the state read. Then the state cannot be read,
-        # and the process is gone, not running.
+        # the second signal check finds no process (the #5017 gate), and
+        # the process is gone, not running.
         child = subprocess.Popen(["true"])
         child.wait()
-        with mock.patch.object(os, "kill"):
-            self.assertIsNone(self.process_state(child.pid))
+        real_kill = os.kill
+        checks: list[int] = []
+
+        def first_check_passes(pid: int, signum: int) -> None:
+            checks.append(pid)
+            if len(checks) > 1:
+                real_kill(pid, signum)
+
+        self.assertIsNone(self.process_state(child.pid))
+        with mock.patch.object(os, "kill", first_check_passes):
             self.assertFalse(self.alive(child.pid))
+        self.assertEqual([child.pid, child.pid], checks)
         self.assertNotIn(self.process_state(os.getpid()), (None, "Z"))
         self.assertTrue(self.alive(os.getpid()))
 

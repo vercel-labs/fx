@@ -20,7 +20,7 @@ from collections.abc import Sequence
 
 from scripts import unit_test_shards
 from scripts.pgso import linux
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, copy_notes
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -35,7 +35,7 @@ from scripts.pgso.pipeline import (
     emit_bitcode,
     rewrite_sparse_constants,
 )
-from scripts.pgso.runner import display_line, run_checked, show
+from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
 
 SELECTOR = "unit_tests"
@@ -322,20 +322,26 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     try:
         return {**_run_once(binary, repo_root, log_path), "retried": False}
     except PgsoError as error:
-        first = {"error": str(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
+        first_error = error
+        first = {"error": error_with_notes(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
     retry_log = log_path.with_name(f"{log_path.stem}-retry{log_path.suffix}")
     try:
         summary = _run_once(binary, repo_root, retry_log)
     except PgsoError as error:
-        raise PgsoError(
-            f"unit tests failed twice: {first['error']}, failed {first['failed_tests']}; "
+        # Both runs' notes go with the error, which is made from their text.
+        failed_twice = PgsoError(
+            f"unit tests failed twice: {first_error}, failed {first['failed_tests']}; "
             f"retry: {error}, failed {failed_tests(_logged_stderr(retry_log))}; "
             f"logs: {log_path} and {retry_log}"
-        ) from error
+        )
+        raise copy_notes(error, copy_notes(first_error, failed_twice)) from error
     # The test names come from the run's stderr and the error from a child,
     # so both are outside text; display_line() keeps the annotation one line
     # and starts no "##[" command in it.
-    detail = ", ".join(first["failed_tests"]) or first["error"]
+    # The first run's notes follow the test names, or its error when no name
+    # was read, so a note such as a log that stayed is not lost.
+    names = ", ".join(first["failed_tests"])
+    detail = "\n".join([names, *getattr(first_error, "__notes__", ())]) if names else first["error"]
     show(sys.stdout, f"::warning title=Unit tests passed only on retry::{display_line(detail)}\n")
     return {**summary, "retried": True, "first_attempt": first}
 

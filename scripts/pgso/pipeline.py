@@ -19,11 +19,18 @@ from scripts.pgso.model import (
     checked_is_dir,
     checked_is_file,
     copy_file,
+    make_folder,
     path_error,
     present,
     raw_profiles,
+    read_sha256,
+    read_size,
+    read_text,
+    remove_file,
+    resolved,
     sha256_file,
     size_gate,
+    write_text,
 )
 from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
 
@@ -237,7 +244,7 @@ class PipelinePaths:
         *,
         selector: str = "fx",
     ) -> "PipelinePaths":
-        root = root.resolve()
+        root = resolved(root, "pipeline output directory")
         try:
             found = checked_is_dir(root)
         except OSError as error:
@@ -257,7 +264,7 @@ class PipelinePaths:
         if selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {selector}")
         _, binary_name, bitcode_name = ARTIFACT_LAYOUTS[selector]
-        root = root.resolve()
+        root = resolved(root, "pipeline output directory")
         control_prefix = root / "control"
         ir_prefix = root / "ir"
         instrumented = root / "instrumented"
@@ -727,9 +734,9 @@ def emit_bitcode(
     # so the module is kept under the hash of the optimized one `pgso-ir`
     # installed, which a `zig build` cache hit installs again unchanged.
     _require_nonempty_file(paths.bitcode, "pgso-ir bitcode")
-    kept = paths.ir_cache / "pgso-unoptimized" / f"{sha256_file(paths.bitcode)}.bc"
+    kept = paths.ir_cache / "pgso-unoptimized" / f"{read_sha256(paths.bitcode, 'pgso-ir bitcode')}.bc"
     # `pgso-ir` installed the optimized module here; it must not survive.
-    paths.bitcode.unlink()
+    remove_file(paths.bitcode, "pgso-ir bitcode")
     try:
         # is_file() is False on Python 3.14 for a module it cannot check,
         # which would compile again and keep that compile instead.
@@ -752,7 +759,7 @@ def emit_bitcode(
         if stream.read(4) != BITCODE_MAGICS[0]:
             raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
     if not kept_found:
-        kept.parent.mkdir(parents=True, exist_ok=True)
+        make_folder(kept.parent, "unoptimized bitcode cache")
         staged = kept.with_name(kept.name + ".staged")
         copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
         os.replace(staged, kept)
@@ -770,7 +777,7 @@ def emit_bitcode(
     _require_nonempty_file(staged, "outlined-helper bitcode")
     _require_bitcode_header(staged)
     os.replace(staged, paths.bitcode)
-    digest = sha256_file(paths.bitcode)
+    digest = read_sha256(paths.bitcode, "ReleaseSafe LLVM bitcode")
     if expected_sha256 is not None:
         validate_bitcode_hash(paths.bitcode, expected_sha256)
     return digest
@@ -869,7 +876,7 @@ def rewrite_sparse_constants(
         require_empty_stderr=True,
     )
     _require_nonempty_file(overlaid, "overlaid-constant bitcode")
-    rewritten.unlink()
+    remove_file(rewritten, "intermediate bitcode")
     zero_fill_result = run_checked(
         ir_size_argv(toolchain, "zero-fill-globals", overlaid, zero_filled),
         cwd=paths.root,
@@ -885,7 +892,7 @@ def rewrite_sparse_constants(
         selector=paths.selector,
         allowed_reasons=() if paths.selector == "fx" else ("no main",),
     )
-    overlaid.unlink()
+    remove_file(overlaid, "intermediate bitcode")
     compact_result = run_checked(
         ir_size_argv(toolchain, "compact-error-names", zero_filled, compacted),
         cwd=paths.root,
@@ -901,7 +908,7 @@ def rewrite_sparse_constants(
         selector=paths.selector,
         allowed_reasons=("no error name table",),
     )
-    zero_filled.unlink()
+    remove_file(zero_filled, "intermediate bitcode")
     cleanup_input = compacted
     if paths.selector in ("fx", "unit_tests"):
         tail_merged = paths.profile_use_bitcode.with_name(
@@ -916,7 +923,7 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
-        compacted.unlink()
+        remove_file(compacted, "intermediate bitcode")
         memops = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".memops"
         )
@@ -929,7 +936,7 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(memops, "cold-memops bitcode")
-        tail_merged.unlink()
+        remove_file(tail_merged, "intermediate bitcode")
         cleanup_input = memops
     if paths.selector in ("fx", "unit_tests"):
         merged_similar = paths.profile_use_bitcode.with_name(
@@ -964,7 +971,7 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
-        cleanup_input.unlink()
+        remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = merged_similar
         compressed_rodata = paths.profile_use_bitcode.with_name(
             paths.profile_use_bitcode.name + ".cold-rodata"
@@ -1015,7 +1022,7 @@ def rewrite_sparse_constants(
             selector=paths.selector,
             allowed_reasons=(),
         )
-        cleanup_input.unlink()
+        remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = compressed_rodata
     if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
         cold_sched = paths.profile_use_bitcode.with_name(
@@ -1043,7 +1050,7 @@ def rewrite_sparse_constants(
             require_empty_stderr=True,
         )
         _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
-        cleanup_input.unlink()
+        remove_file(cleanup_input, "intermediate bitcode")
         cleanup_input = cold_sched
     run_checked(
         (
@@ -1060,11 +1067,11 @@ def rewrite_sparse_constants(
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    cleanup_input.unlink()
+    remove_file(cleanup_input, "intermediate bitcode")
 
 
 def validate_bitcode_hash(path: pathlib.Path, expected_sha256: str) -> None:
-    actual_sha256 = sha256_file(path)
+    actual_sha256 = read_sha256(path, "bitcode")
     if actual_sha256 != expected_sha256:
         raise PgsoError(
             "bitcode identity mismatch: "
@@ -1101,7 +1108,7 @@ def validate_archive_unchanged(
     archive: pathlib.Path,
     expected_sha256: str,
 ) -> None:
-    actual_sha256 = sha256_file(archive)
+    actual_sha256 = read_sha256(archive, "compiler runtime archive")
     if actual_sha256 != expected_sha256:
         raise PgsoError(
             "compiler runtime archive changed during extraction: "
@@ -1144,13 +1151,17 @@ def _extract_compiler_runtime(
     log_stem: str = "compiler-runtime",
 ) -> pathlib.Path:
     directory = paths.compiler_runtime if destination is None else destination
-    directory.mkdir(parents=True, exist_ok=True)
-    if any(directory.iterdir()):
+    make_folder(directory, "compiler runtime extraction directory")
+    try:
+        occupied = any(directory.iterdir())
+    except OSError as error:
+        raise PgsoError(f"could not read compiler runtime extraction directory: {path_error(directory, error)}") from error
+    if occupied:
         raise PgsoError(
             f"compiler runtime extraction directory is not empty: "
             f"{directory}"
         )
-    archive_sha256 = sha256_file(archive)
+    archive_sha256 = read_sha256(archive, "compiler runtime archive")
     listed = run_checked(
         (str(toolchain.llvm_ar), "t", str(archive)),
         cwd=directory,
@@ -1287,7 +1298,7 @@ def merge_profile_batch(
     inputs.extend(raw_profiles)
     _merge_profiles(toolchain, inputs, merged_profile, log_path)
     for raw_profile in raw_profiles:
-        raw_profile.unlink()
+        remove_file(raw_profile, "raw profile")
     return len(raw_profiles)
 
 
@@ -1297,7 +1308,7 @@ def _merge_profiles(
     output: pathlib.Path,
     log_path: pathlib.Path,
 ) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(output.parent, "merged profile folder")
     temporary = output.with_name(f".{output.name}.{uuid.uuid4().hex}.tmp")
     run_checked(
         (
@@ -1435,7 +1446,7 @@ def exempt_cold_startup_functions(
     shown = paths.logs / "startup-functions.txt"
     profdata("show", "--all-functions", "--counts", str(startup_profile), "-o", str(shown),
              log_name="startup-functions.json")
-    startup = executed_functions(shown.read_text(encoding="utf-8"))
+    startup = executed_functions(read_text(shown, "startup function listing"))
     if not startup:
         raise PgsoError("startup profiles executed no functions")
 
@@ -1458,7 +1469,7 @@ def exempt_cold_startup_functions(
         log_path=paths.logs / "startup-probe-minsize.json",
         require_empty_stderr=True,
     )
-    attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
+    attributes = json.loads(read_text(attributes_path, "startup probe attributes"))
     if not isinstance(attributes, dict):
         raise PgsoError(
             f"minsize-functions wrote a non-object JSON summary: {attributes!r}"
@@ -1471,19 +1482,19 @@ def exempt_cold_startup_functions(
         listing = paths.logs / f"startup-benchmark-functions-{index}.txt"
         profdata("show", "--all-functions", "--counts", str(benchmark_profile), "-o", str(listing),
                  log_name=f"startup-benchmark-functions-{index}.json")
-        benchmark_functions |= executed_functions(listing.read_text(encoding="utf-8"))
+        benchmark_functions |= executed_functions(read_text(listing, "benchmark function listing"))
     exempt = (startup & cold) - benchmark_functions
 
     text_profile = paths.logs / "production.proftext"
     profdata("merge", "--text", str(paths.merged_profile), "-o", str(text_profile),
              log_name="production-to-text.json")
-    filtered, removed = remove_profile_records(text_profile.read_text(encoding="utf-8"), exempt)
+    filtered, removed = remove_profile_records(read_text(text_profile, "production text profile"), exempt)
     if removed != exempt:
         raise PgsoError(
             f"cold startup functions without a profile record: {sorted(exempt - removed)[:8]}"
         )
     filtered_text = paths.logs / "production-startup-exempt.proftext"
-    filtered_text.write_text(filtered, encoding="utf-8")
+    write_text(filtered_text, filtered, "startup-exempt text profile")
     original = paths.profiles / "merged-before-startup-exemption.profdata"
     copy_file(paths.merged_profile, original, "merged profile", "profile before startup exemption")
     _merge_profiles(toolchain, (filtered_text,), paths.merged_profile, paths.logs / "production-startup-exempt.json")
@@ -1492,26 +1503,26 @@ def exempt_cold_startup_functions(
     profdata("order", str(startup_profile), "-o", str(startup_order), log_name="startup-profile-order.json")
     first_use = [
         line.strip()
-        for line in startup_order.read_text(encoding="utf-8").splitlines()
+        for line in read_text(startup_order, "startup profile order").splitlines()
         if line.strip() and not line.startswith("#")
     ]
     order = first_use + sorted(startup - set(first_use))
-    paths.startup_order.write_text("".join(f"{name}\n" for name in order), encoding="utf-8")
-    paths.startup_exempt.write_text("".join(f"{name}\n" for name in sorted(exempt)), encoding="utf-8")
+    write_text(paths.startup_order, "".join(f"{name}\n" for name in order), "startup order")
+    write_text(paths.startup_exempt, "".join(f"{name}\n" for name in sorted(exempt)), "startup exemption list")
     return {
         "scenarios": list(scenarios),
-        "startup_profile_sha256": sha256_file(startup_profile),
+        "startup_profile_sha256": read_sha256(startup_profile, "startup profile"),
         "startup_functions": len(startup),
         "exempt_functions": len(exempt),
         "kept_for_benchmarks": len(startup & cold & benchmark_functions),
         "kept_hot_functions": len((startup & defined) - cold),
         "not_defined_functions": len(startup - defined),
         "records_removed": len(removed),
-        "profile_before_sha256": sha256_file(original),
-        "profile_sha256": sha256_file(paths.merged_profile),
+        "profile_before_sha256": read_sha256(original, "profile before startup exemption"),
+        "profile_sha256": read_sha256(paths.merged_profile, "merged profile"),
         "startup_order_functions": len(order),
-        "startup_order_sha256": sha256_file(paths.startup_order),
-        "startup_exempt_sha256": sha256_file(paths.startup_exempt),
+        "startup_order_sha256": read_sha256(paths.startup_order, "startup order"),
+        "startup_exempt_sha256": read_sha256(paths.startup_exempt, "startup exemption list"),
     }
 
 
@@ -1553,14 +1564,15 @@ def collect_no_merge_functions(
             log_path=paths.logs / f"no-merge-{tag}.json",
             require_empty_stderr=True,
         )
-        excluded |= executed_functions(listing.read_text(encoding="utf-8", errors="surrogateescape"))
+        excluded |= executed_functions(read_text(listing, "no-merge function listing", errors="surrogateescape"))
     if not excluded:
         if paths.selector == "fx":
             raise PgsoError("benchmark and startup profiles executed no functions")
         return None
-    paths.no_merge_functions.write_text(
+    write_text(
+        paths.no_merge_functions,
         "".join(f"{name}\n" for name in sorted(excluded)),
-        encoding="utf-8",
+        "no-merge function list",
         errors="surrogateescape",
     )
     return paths.no_merge_functions
@@ -1618,7 +1630,7 @@ def collect_cold_rodata_exclude_functions(
             f"cold-rodata TUI probe script is missing: {display(str(first_frame_script))}"
         )
     probe_dir = paths.profiles / "cold-rodata-probes"
-    probe_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(probe_dir, "cold-rodata probe profile folder")
     raw_files: list[pathlib.Path] = []
     with tempfile.TemporaryDirectory(prefix="fx-pgso-rodata-probe-") as tmp_home:
         base_env = hermetic_environment(pathlib.Path(tmp_home))
@@ -1632,7 +1644,7 @@ def collect_cold_rodata_exclude_functions(
         )
         for tag, argv in _COLD_RODATA_CLI_PROBES:
             for stale in probe_dir.glob(f"{tag}-*.profraw"):
-                stale.unlink(missing_ok=True)
+                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
             pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
             run_checked(
                 (str(instrumented_binary), *argv),
@@ -1642,7 +1654,9 @@ def collect_cold_rodata_exclude_functions(
                 log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
             )
             produced = sorted(
-                p for p in probe_dir.glob(f"{tag}-*.profraw") if p.is_file() and p.stat().st_size > 0
+                p
+                for p in probe_dir.glob(f"{tag}-*.profraw")
+                if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
             )
             if not produced:
                 raise PgsoError(
@@ -1651,7 +1665,7 @@ def collect_cold_rodata_exclude_functions(
             raw_files.extend(produced)
         tui_tag = "tui-first-frame"
         for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
-            stale.unlink(missing_ok=True)
+            remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
         tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
         run_checked(
             (
@@ -1679,7 +1693,9 @@ def collect_cold_rodata_exclude_functions(
             log_path=paths.logs / "cold-rodata-probe-tui-first-frame.json",
         )
         tui_produced = sorted(
-            p for p in probe_dir.glob(f"{tui_tag}-*.profraw") if p.is_file() and p.stat().st_size > 0
+            p
+            for p in probe_dir.glob(f"{tui_tag}-*.profraw")
+            if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
         )
         if not tui_produced:
             raise PgsoError(
@@ -1719,7 +1735,7 @@ def collect_cold_rodata_exclude_functions(
         require_empty_stderr=True,
     )
     probe_functions = executed_functions(
-        listing.read_text(encoding="utf-8", errors="surrogateescape")
+        read_text(listing, "cold-rodata probe function listing", errors="surrogateescape")
     )
     added = probe_functions - excluded
     if not added:
@@ -1736,14 +1752,16 @@ def collect_cold_rodata_exclude_functions(
         "total_excluded": len(excluded),
         "raw_profiles": len(raw_files),
     }
-    (paths.logs / "cold-rodata-probes-summary.json").write_text(
+    write_text(
+        paths.logs / "cold-rodata-probes-summary.json",
         json.dumps(summary, sort_keys=True) + "\n",
-        encoding="utf-8",
+        "cold-rodata probe summary",
     )
     output = paths.logs / "cold-rodata-exclude.txt"
-    output.write_text(
+    write_text(
+        output,
         "".join(f"{name}\n" for name in sorted(excluded)),
-        encoding="utf-8",
+        "cold-rodata exclude list",
         errors="surrogateescape",
     )
     return output
@@ -2084,7 +2102,7 @@ def _outline_excluding_dropped_outputs(
         if not summary["instances"] or not added or number == IR_OUTLINER_ROUNDS:
             break
         excluded.extend(added)
-        excluded_list.write_text("".join(f"{caller}\n" for caller in excluded), encoding="utf-8")
+        write_text(excluded_list, "".join(f"{caller}\n" for caller in excluded), "outline exclusion list")
         run_checked(
             ir_size_argv(toolchain, "no-outline", source, marked, ("--functions", str(excluded_list))),
             cwd=paths.root,
@@ -2095,9 +2113,10 @@ def _outline_excluding_dropped_outputs(
         )
         _require_bitcode_header(marked)
         candidate = marked
-    (paths.logs / f"outline-rounds-{name}.json").write_text(
+    write_text(
+        paths.logs / f"outline-rounds-{name}.json",
         json.dumps({"rounds": rounds, "excluded": excluded}, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+        "outline rounds record",
     )
 
 
@@ -2172,7 +2191,7 @@ def link_candidate(
 
 def validate_candidate_size(candidate: pathlib.Path, ceiling_mib: float) -> ArtifactEvidence:
     _require_nonempty_file(candidate, "candidate executable")
-    return size_gate(candidate.stat().st_size, ceiling_mib)
+    return size_gate(read_size(candidate, "candidate executable"), ceiling_mib)
 
 
 def reject_profile_outputs(
@@ -2228,7 +2247,7 @@ def verify_candidate(
 
     return CandidateEvidence(
         artifact=artifact,
-        sha256=sha256_file(paths.candidate_binary),
+        sha256=read_sha256(paths.candidate_binary, "candidate executable"),
         metadata=metadata,
         version_output=version_result.stdout.strip(),
     )

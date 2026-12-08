@@ -2262,23 +2262,16 @@ fn failureStatusDetail(
     if (result.status_detail) |detail| {
         if (!std.mem.eql(u8, detail, "preflight failed")) return detail;
 
-        if (file_mutation_contract.isToolName(call.name) and
-            std.mem.startsWith(u8, safe_result, call.name))
-        {
-            const failure_prefix = " failed: ";
-            const remainder = safe_result[call.name.len..];
-            if (std.mem.startsWith(u8, remainder, failure_prefix)) {
-                // Lines after the first carry detail for the model, such as
-                // the text a failed edit most likely meant.
-                const reason = remainder[failure_prefix.len..];
-                const actionable = reason[0 .. std.mem.findScalar(u8, reason, '\n') orelse reason.len];
-                if (actionable.len > 0 and
-                    std.mem.findScalar(u8, actionable, '\r') == null)
-                {
-                    const masked = try text_utils.maskSecrets(arena, actionable);
-                    const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
-                    return if (encoded.bytes.len == 0) detail else encoded.bytes;
-                }
+        if (file_mutation_contract.failureWithoutLabel(call.name, safe_result)) |reason| {
+            // Lines after the first carry detail for the model, such as the
+            // text a failed edit most likely meant.
+            const actionable = reason[0 .. std.mem.findScalar(u8, reason, '\n') orelse reason.len];
+            if (actionable.len > 0 and
+                std.mem.findScalar(u8, actionable, '\r') == null)
+            {
+                const masked = try text_utils.maskSecrets(arena, actionable);
+                const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
+                return if (encoded.bytes.len == 0) detail else encoded.bytes;
             }
         }
 

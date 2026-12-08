@@ -2031,7 +2031,8 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const settled = await session.waitForReplyAndTurnEnd("edit failure handled", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
-      expect(scrollback).toContain("old_string not found in file");
+      // The row says the edit tool's reason in plain words.
+      expect(scrollback).toContain("Couldn't edit preflight.txt · text not found");
       expect(scrollback).not.toContain("preflight failed");
       expect(settled).not.toContain(APPLY_QUESTION);
       expect(readFileSync(target, "utf8")).toBe("before\n");

@@ -477,6 +477,21 @@ class DetectMacosNeedTests(unittest.TestCase):
         self.commit("drop the driver")
         self.assertIn("tests/tla/drivers/mcp_host/lock-trace.ts", self.assert_needed(sdk_native=True))
 
+    def test_file_the_driver_imports_only_on_the_head_is_read_and_named(self) -> None:
+        self._macos_only_driver()
+        # One commit adds an import to the driver and the new file it imports,
+        # which itself imports another new file.
+        driver = "tests/tla/drivers/mcp_host/store-lock-budget.test.ts"
+        old = (self.root / driver).read_text(encoding="utf-8")
+        self.write(driver, 'import { order } from "./trace-order";\n' + old)
+        self.write("tests/tla/drivers/mcp_host/trace-order.ts", 'import { rank } from "./trace-rank";\n')
+        self.write("tests/tla/drivers/mcp_host/trace-rank.ts", "export const rank = 1;\n")
+        self.commit("new helper")
+        text = self.assert_needed()
+        for path in ("tests/tla/drivers/mcp_host/trace-order.ts", "tests/tla/drivers/mcp_host/trace-rank.ts"):
+            with self.subTest(path=path):
+                self.assertIn(f"{path}: a TLA+ driver that only macOS runs uses it", text)
+
     def test_drivers_and_models_only_linux_runs_skip_macos(self) -> None:
         self._macos_only_driver()
         for path in (

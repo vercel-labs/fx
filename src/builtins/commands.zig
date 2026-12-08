@@ -747,6 +747,8 @@ pub const launch_option_docs = launch_wide_option_docs ++ [_]command_specs.Optio
     .{ .flag = "--yolo", .description = "" },
     .{ .flag = "--profile <name>", .description = "" },
     .{ .flag = "--instances <n>", .description = "" },
+    .{ .flag = "--control-dir <path>", .description = "" },
+    .{ .flag = "--control-key-fd <n>", .description = "" },
 };
 
 /// `usage: fx [--context-limit <spec>] ... <command>`, from `launch_option_docs`,
@@ -813,6 +815,14 @@ const top_level_flags_src = [_]TopLevelFlag{
     .{
         .usage = "--instances <n>",
         .description = "Start n fx instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /agents lists them to switch",
+    },
+    .{
+        .usage = "--control-dir <path>",
+        .description = "Directory for opt-in external control files (wait.json, inbox/, acks/) in an interactive session; needs --control-key-fd",
+    },
+    .{
+        .usage = "--control-key-fd <n>",
+        .description = "Inherited file descriptor fx reads the control dir's signing key from once at startup: 64 hex digits",
     },
     .{
         .usage = "--fast, --no-fast",
