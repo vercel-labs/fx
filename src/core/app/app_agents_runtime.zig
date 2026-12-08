@@ -16,6 +16,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const DroppedPrompts = app_session_runtime.DroppedPrompts;
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
@@ -216,6 +217,10 @@ fn completionOf(outcome: subagent_child_state.Outcome) agents.ChildRunCompletion
         .cancelled, .interrupted, .lost => .cancelled,
     };
 }
+
+/// What a session switch's stop of its subagents ended: how many had work running, and the prompts they dropped
+/// before they started.
+pub const SwitchStop = struct { working: usize = 0, dropped: DroppedPrompts = .{} };
 
 /// A key that arms, and then closes, the highlighted row of the agent list
 /// when the search is empty, and edits the search when it holds text:
@@ -1288,6 +1293,25 @@ pub fn Runtime(comptime App: type) type {
             if (deferred > 0) debug_trace.eventf("host", "hidden_tick_deferred", .{}, "reason=scrollback_handoff_pending agents={d}", .{deferred});
         }
 
+        /// Runs `body` for every hidden agent with a prompt waiting to start, each in its own context, so the
+        /// prompt goes on while another agent is on screen. While a scrollback handoff is pending it waits for a
+        /// later pass, as `tickChildren` does. A closed first instance has no prompt.
+        pub fn visitHiddenWaitingPrompts(
+            app: *App,
+            context: anytype,
+            comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
+        ) !void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+            if (firstOpen(app) and app.agent_on_screen != null and app.main_agent.submission.pending != null) {
+                try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
+            }
+            for (app.child_agents.items) |child| {
+                if (child == app.agent_on_screen or child.agent.submission.pending == null) continue;
+                try visit(app, child, context, body);
+            }
+        }
+
         /// The first instance's worker queue outlives it: every instance's
         /// turn-end and attention cues go there
         /// (`builtins/hooks/notifications.zig` `enqueue`). Once the first
@@ -1388,13 +1412,6 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether `agent`'s approval prompt no longer matches its worker: the
-        /// worker waits on a decision the prompt doesn't show, or the prompt
-        /// shows one the worker stopped waiting on. A waiting worker queues no
-        /// event, so a hidden agent is visited for this too. `lent` counts
-        /// its prompt as shown while main's screen holds it. A
-        /// `/permissions remember` prompt isn't the worker's, so it doesn't
-        /// count.
         /// Whether a command's `fx mcp call` of `agent` waits for the app to
         /// build its context, which a visit does (`serviceMcpCallBuilds`). A
         /// hidden agent whose turns have ended has no other work, and the call
@@ -1404,6 +1421,13 @@ pub fn Runtime(comptime App: type) type {
             return agent.mcp_call.hasPending();
         }
 
+        /// Whether `agent`'s approval prompt no longer matches its worker: the
+        /// worker waits on a decision the prompt doesn't show, or the prompt
+        /// shows one the worker stopped waiting on. A waiting worker queues no
+        /// event, so a hidden agent is visited for this too. `lent` counts
+        /// its prompt as shown while main's screen holds it. A
+        /// `/permissions remember` prompt isn't the worker's, so it doesn't
+        /// count.
         fn approvalOutOfDate(agent: *agents.Agent, lent: bool) bool {
             const prompt = &agent.approval_prompt;
             const shown = lent or (prompt.isActive() and prompt.rule_management == null);
@@ -1508,7 +1532,7 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(child)) {
+                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
@@ -1847,7 +1871,7 @@ pub fn Runtime(comptime App: type) type {
         /// own, or the subagent stops waiting (`keepLentApproval`). A request
         /// main answers is never lent: main's screen does not show it.
         fn lendApproval(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
-            if (parentRoutedApproval(child)) return;
+            if (parentRoutedApproval(app, child)) return;
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
             app.approval_lender = child;
             debug_trace.eventf("host", "approval_lent", .{}, "agent={s}", .{child.id});
@@ -2184,7 +2208,7 @@ pub fn Runtime(comptime App: type) type {
                 if (viewShows(app, child)) continue;
                 // A request main answers is not a wait for the person: the
                 // screen shows no prompt for it and the footer stays quiet.
-                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(child);
+                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(app, child);
                 const asks = child.agent.question_prompt.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
@@ -2329,6 +2353,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn shareRestartPhase(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "restart_phase")) return;
             agent.worker.restart_phase = &app.restart_phase;
+        }
+
+        /// Gives a new agent's worker the app's pulse, on a host whose waits
+        /// run it (`App.installCooperativePulse`).
+        fn installCooperativePulse(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(App, "installCooperativePulse")) return;
+            app.installCooperativePulse(agent);
         }
 
         /// Asks the running turns of main, the other instances, and the
@@ -2626,7 +2657,7 @@ pub fn Runtime(comptime App: type) type {
         /// so the subagent still works rather than waiting on the person
         /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
         fn subagentWaitsOnApproval(app: *App, child: *ChildAgent) bool {
-            return subagentApproval(app, child).isActive() and !parentRoutedApproval(child);
+            return subagentApproval(app, child).isActive() and !parentRoutedApproval(app, child);
         }
 
         fn subagentWorking(app: *App, child: *ChildAgent) bool {
@@ -3112,7 +3143,10 @@ pub fn Runtime(comptime App: type) type {
                 if (anyClosedWaiting(app)) debug_trace.eventf("host", "closed_drop_deferred", .{}, "reason=scrollback_handoff_pending", .{});
                 return false;
             }
-            var dropped = false;
+            var any_dropped = false;
+            // One notice for every branch the hosts closed, said even when a later branch fails (R3.8).
+            var prompts: DroppedPrompts = .{};
+            defer app_session_runtime.Runtime(App).noteDroppedPrompts(app, prompts);
             // Dropping a branch can free hosts, so each pass looks afresh.
             while (try takeAnyClosed(app)) |ids| {
                 defer {
@@ -3120,11 +3154,11 @@ pub fn Runtime(comptime App: type) type {
                     app.alloc.free(ids);
                 }
                 for (ids) |id| if (findChild(app, id)) |child| {
-                    try closeBranch(app, child);
-                    dropped = true;
+                    try closeBranch(app, child, &prompts);
+                    any_dropped = true;
                 };
             }
-            return dropped;
+            return any_dropped;
         }
 
         /// Whether some host closed a child since it was last asked.
@@ -3175,7 +3209,9 @@ pub fn Runtime(comptime App: type) type {
         /// instance (`tests/tla/agents_menu/spec/AgentsMenu.tla`
         /// CloseShowsRowAbove); the agent that started `child` does when
         /// `child` is not listed.
-        fn closeBranch(app: *App, child: *ChildAgent) !void {
+        /// Adds the prompts the branch dropped before they started to `total`, for its caller's one notice, as
+        /// soon as they are dropped, so a later failure does not lose them.
+        fn closeBranch(app: *App, child: *ChildAgent, total: *DroppedPrompts) !void {
             var branch: std.ArrayList(*ChildAgent) = .empty;
             defer branch.deinit(app.alloc);
             try branch.append(app.alloc, child);
@@ -3190,7 +3226,7 @@ pub fn Runtime(comptime App: type) type {
             const menu = &app.instances.agents_menu;
             stopSet(app, branch.items, null);
             debug_trace.eventf("host", "subagent_closed", .{}, "agent={s} subagents={d}", .{ child.id, branch.items.len - 1 });
-            dropSet(app, branch.items);
+            total.add(dropSet(app, branch.items));
             // The list's highlight stays on its agent, not on whichever row
             // took the closed one's place, or moves to the agent on screen
             // when its agent closed.
@@ -3252,14 +3288,16 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Drops `set`, stopped by `stopSet`, each agent before the agent
-        /// that started it.
-        fn dropSet(app: *App, set: []const *ChildAgent) void {
+        /// Drops every agent in `set`, stopped by `stopSet`, each after the subagents it started, and returns the
+        /// prompts they dropped before they started.
+        fn dropSet(app: *App, set: []const *ChildAgent) DroppedPrompts {
+            var dropped: DroppedPrompts = .{};
             var index = set.len;
             while (index > 0) {
                 index -= 1;
-                dropHosted(app, set[index]);
+                dropped.add(dropHosted(app, set[index]));
             }
+            return dropped;
         }
 
         /// The reasoning effort `model` runs at for `agent`, as the status
@@ -3396,11 +3434,11 @@ pub fn Runtime(comptime App: type) type {
         /// answers those, so no instance's screen lends one and the footer and
         /// the agent list never say the child needs the person
         /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
-        fn parentRoutedApproval(child: *const ChildAgent) bool {
+        fn parentRoutedApproval(app: *App, child: *ChildAgent) bool {
             const run = if (child.agent.child_run) |*value| value else return false;
             // A command's `fx mcp call` asks the person on the subagent's
-            // own worker, turn or not, and never main.
-            if (child.agent.approval_prompt.any_time) return false;
+            // own worker, turn or not, and never main. Its prompt may be lent.
+            if (subagentApproval(app, child).any_time) return false;
             return run.turn != null and run.startedByParent();
         }
 
@@ -3499,6 +3537,9 @@ pub fn Runtime(comptime App: type) type {
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
+            // Now, before another agent's check can choose another credential: a check that holds only on screen
+            // goes with the switch, not with a later hidden tick (R4.8).
+            input_submit_runtime.SubmitRuntime(App).noteLeftScreen(app, agents.screenAgentOf(app));
             // The open list's search box lends the composer: each agent keeps
             // its own draft, and the arriving one's is set aside in turn. The
             // search typed in the box, with its cursor and selection, goes on
@@ -3655,7 +3696,7 @@ pub fn Runtime(comptime App: type) type {
                 if (viewShows(app, child)) return .waiting;
                 // A request main answers is main's work, not a wait for the
                 // person, so the list says working, not "needs approval".
-                if (parentRoutedApproval(child) and child.agent.approval_prompt.isActive()) return .working;
+                if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
             const state = instanceState(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker);
@@ -4229,6 +4270,7 @@ pub fn Runtime(comptime App: type) type {
             child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
+            installCooperativePulse(app, &child.agent);
             {
                 // Resolvers on other threads read the list.
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
@@ -4252,6 +4294,7 @@ pub fn Runtime(comptime App: type) type {
             child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
+            installCooperativePulse(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
             try app.child_agents.append(app.alloc, child);
@@ -4276,10 +4319,11 @@ pub fn Runtime(comptime App: type) type {
         /// first, or the next instance when `child` is the first row. The
         /// rest of the host keeps running.
         pub fn closeInstance(app: *App, child: *ChildAgent) !void {
-            try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
+            var dropped = try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
             // Only once the close can no longer fail and leave it open.
             dropResumeHandoffOnClose(&child.agent, child.id);
-            dropHosted(app, child);
+            dropped.add(dropHosted(app, child));
+            app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
 
         /// Closes the first instance and every subagent in its tree, as
@@ -4290,7 +4334,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
-            try closeTree(app, first, null, next, "first");
+            var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
             dropInterruptedTurnHintOnClose(first);
             // A close the user chose leaves no monitors to restart, as a quit
@@ -4298,7 +4342,8 @@ pub fn Runtime(comptime App: type) type {
             // clears the record only once the close can no longer fail and
             // leave this instance open with its monitors running.
             if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
-            dropUnsentPrompts(app, first);
+            first.worker.requestShutdown();
+            dropped.add(dropPrompts(app, first));
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
@@ -4308,6 +4353,7 @@ pub fn Runtime(comptime App: type) type {
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
             forgetAgent(app, first);
+            app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
 
         /// An instance closed while fx keeps running is not the one to resume:
@@ -4374,8 +4420,9 @@ pub fn Runtime(comptime App: type) type {
         /// when it is the first row (`tests/tla/agents_menu/spec/AgentsMenu.tla`
         /// CloseShowsRowAbove). Then stops and drops every subagent in the
         /// tree, each before the agent that started it. The instance's own
-        /// turn is cancelled; its teardown is the caller's.
-        fn closeTree(app: *App, root: *AppAgent, hosted: ?*ChildAgent, next: ?*ChildAgent, label: []const u8) !void {
+        /// turn is cancelled; its teardown is the caller's. Returns the prompts the tree's subagents dropped before
+        /// they started, which the caller counts in its one notice.
+        fn closeTree(app: *App, root: *AppAgent, hosted: ?*ChildAgent, next: ?*ChildAgent, label: []const u8) !DroppedPrompts {
             var tree: std.ArrayList(*ChildAgent) = .empty;
             defer tree.deinit(app.alloc);
             for (app.child_agents.items) |entry| {
@@ -4392,7 +4439,7 @@ pub fn Runtime(comptime App: type) type {
             stopSet(app, tree.items, root_host);
             root.worker.requestCancel();
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
-            dropSet(app, tree.items);
+            return dropSet(app, tree.items);
         }
 
         /// Stops and drops the subagents in `root`'s tree before a session
@@ -4403,8 +4450,9 @@ pub fn Runtime(comptime App: type) type {
         /// so its next open lists them again, and only the work they had
         /// running ends, as cancelled, owing no report. When one of them is
         /// on screen, `root` takes its place. Returns how many had work
-        /// running.
-        pub fn stopSubagentsForSwitch(app: *App, root: *AppAgent) !usize {
+        /// running and how many prompts they waited to send, which the switch
+        /// counts with `root`'s own in the new session's notice.
+        pub fn stopSubagentsForSwitch(app: *App, root: *AppAgent) !SwitchStop {
             var tree: std.ArrayList(*ChildAgent) = .empty;
             defer tree.deinit(app.alloc);
             var working: usize = 0;
@@ -4415,7 +4463,7 @@ pub fn Runtime(comptime App: type) type {
                     if (run.inFlight()) working += 1;
                 }
             }
-            if (tree.items.len == 0) return 0;
+            if (tree.items.len == 0) return .{};
             const hosted = hostedOf(app, root);
             if (inBranch(tree.items, app.agent_on_screen)) try show(app, hosted);
             // The root's host stops first, so no work the switch ends owes
@@ -4423,8 +4471,7 @@ pub fn Runtime(comptime App: type) type {
             const root_host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) root.session_persistence.subagent_host else null;
             stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "switch_stopped_subagents", .{}, "subagents={d} working={d}", .{ tree.items.len, working });
-            dropSet(app, tree.items);
-            return working;
+            return .{ .working = working, .dropped = dropSet(app, tree.items) };
         }
 
         /// The open instance after `child` in launch order, wrapping to the
@@ -4449,12 +4496,16 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Drops the prompts `agent` waited to send, which its worker never had, and says how many on the agent
-        /// that stays on screen (R3.8). It runs outside `agent`'s own screen, so the notice is not written into the
-        /// transcript that closes. At exit, `discardChildSubmissions` counts them for the exit line instead.
-        fn dropUnsentPrompts(app: *App, agent: *AppAgent) void {
-            const dropped = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
-            app_session_runtime.Runtime(App).noteUnsentPrompts(app, dropped);
+        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones its worker
+        /// had queued and not started, which leave with it. Call once its worker was told to stop: a stopped worker
+        /// starts no queued prompt, so none it counts starts after. The close or the switch that drops it says so
+        /// once, for every agent it drops (R3.8). At exit, `discardChildSubmissions` counts the first kind for the
+        /// exit line instead.
+        fn dropPrompts(app: *App, agent: *AppAgent) DroppedPrompts {
+            return .{
+                .unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed"),
+                .queued = agent.worker.countPendingAcceptedUserPrompts(),
+            };
         }
 
         /// What an agent that leaves takes with it, in the one step both
@@ -4484,8 +4535,9 @@ pub fn Runtime(comptime App: type) type {
         /// run's slot thread lets go, and drops it from the list. The slot
         /// thread still reads the agent's worker while it detaches from it, so
         /// the worker is told to stop, the slot lets go, and only then is the
-        /// agent freed. Its session closes either way.
-        pub fn dropHosted(app: *App, child: *ChildAgent) void {
+        /// agent freed. Its session closes either way. Returns the prompts it
+        /// dropped before they started, for its caller's one notice.
+        pub fn dropHosted(app: *App, child: *ChildAgent) DroppedPrompts {
             child.agent.worker.requestShutdown();
             // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
             if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
@@ -4494,7 +4546,7 @@ pub fn Runtime(comptime App: type) type {
             // its worker whole, so it reads no freed memory, rather than
             // freezing the screen.
             const released = child.bound.waitReleased(releaseTimeoutMs());
-            dropUnsentPrompts(app, &child.agent);
+            const dropped = dropPrompts(app, &child.agent);
             const closed = if (released) visit(app, child, {}, shutdownInContext) else visit(app, child, {}, closeInContext);
             closed catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(firstInstance(app) orelse &app.main_agent, err);
@@ -4518,13 +4570,14 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
             forgetAgent(app, &child.agent);
-            if (!released) return;
+            if (!released) return dropped;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);
             if (child.profile.len > 0) app.alloc.free(child.profile);
             if (child.purpose.len > 0) app.alloc.free(child.purpose);
             app.alloc.free(child.id);
             app.alloc.destroy(child);
+            return dropped;
         }
 
         pub fn findChild(app: *App, id: []const u8) ?*ChildAgent {

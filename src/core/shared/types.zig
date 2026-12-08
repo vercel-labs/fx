@@ -1322,6 +1322,11 @@ pub const ToolCall = struct {
     /// Where an admitted shell command runs, when admission placed it.
     /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
     command_placement: ?CommandPlacement = null,
+    /// The server and tool's own name of the MCP tool this call runs or a
+    /// toolbox open opens, when a host knows them, so its lines name it in
+    /// words (`src/core/mcp/tool_words.zig`). Borrowed only for this action.
+    /// Copies and durable/provider encodings omit it.
+    mcp_tool: ?McpToolName = null,
 
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {
@@ -3711,6 +3716,9 @@ pub const FinishedPrompt = struct {
     /// the turn's end capture is taken, so the commit writes only this
     /// turn's captures however late it runs; 0 when it has none.
     capture_turn: u64 = 0,
+    /// The worker's id of the turn this finishes, so the host knows which
+    /// turn's end it saved; 0 when unknown.
+    turn_id: u64 = 0,
 };
 
 pub const PermissionMode = enum {
@@ -4181,6 +4189,7 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
         .terminal_outcome = finished.terminal_outcome,
         .snapshot_file_ownership = finished.snapshot_file_ownership,
         .capture_turn = finished.capture_turn,
+        .turn_id = finished.turn_id,
     };
 }
 
@@ -4797,12 +4806,14 @@ test "dupeToolCall drops action scoped bindings" {
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
         .resolved_display_target = "more output from zig build test",
         .command_placement = .remote,
+        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
     };
     const copy = try dupeToolCall(std.testing.allocator, source);
     defer freeToolCall(std.testing.allocator, copy);
     try std.testing.expect(copy.toolbox_lookup == null);
     try std.testing.expect(copy.resolved_display_target == null);
     try std.testing.expect(copy.command_placement == null);
+    try std.testing.expect(copy.mcp_tool == null);
     try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
 }
 

@@ -58,7 +58,7 @@
     },
     {
       "name": "direct-doctor",
-      "argv": ["{binary}", "doctor", "--json"],
+      "argv": ["{binary}", "doctor", "--all", "--json"],
       "cwd": ".",
       "env_set": {"FX_TEST_SKIP_ONBOARDING": "1"},
       "timeout_seconds": 60,

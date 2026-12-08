@@ -277,22 +277,30 @@ fn signInLinkRow(alloc: Allocator, url: []const u8, width: u16) !Row {
     return row;
 }
 
-/// The list's lines below its title: a line per server, and before the
-/// servers that need attention their heading, set apart by a blank line
-/// when servers that work come first.
+/// The list's lines below its title: a line per server, the heading above
+/// the servers that need attention, and a blank line between them and the
+/// servers that work after them.
 fn listLines(v: menu.View) usize {
-    return v.rows.len + headingLines(v);
+    return v.rows.len + extraLines(v);
 }
 
-fn headingLines(v: menu.View) usize {
-    const start = v.attention_start orelse return 0;
-    return if (start > 0) 2 else 1;
+/// The heading, and the blank line when servers that work follow.
+fn extraLines(v: menu.View) usize {
+    if (v.attention_len == 0) return 0;
+    return if (v.attention_len < v.rows.len) 2 else 1;
 }
 
-/// The list line the `i`th row of `v` is on, after the heading.
+/// The list line the `i`th row of `v` is on.
 fn lineOfRow(v: menu.View, i: usize) usize {
-    const start = v.attention_start orelse return i;
-    return if (i >= start) i + headingLines(v) else i;
+    if (v.attention_len == 0) return i;
+    return if (i < v.attention_len) i + 1 else i + 2;
+}
+
+/// The row on list line `line` of `v`; null on the heading or the blank line.
+fn rowOfLine(v: menu.View, line: usize) ?usize {
+    if (v.attention_len == 0) return line;
+    if (line == 0 or line == v.attention_len + 1) return null;
+    return if (line <= v.attention_len) line - 1 else line - 2;
 }
 
 /// What every row of a frame draws from, prepared once for the frame: a
@@ -390,16 +398,9 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
     const start = if (selected_line < body) 0 else selected_line + 1 - body;
     const line = start + (index - 1);
     if (line >= listLines(view)) return .empty;
-    if (view.attention_start) |first| {
-        const heading = headingLines(view);
-        if (line >= first and line < first + heading) {
-            if (line + 1 < first + heading) return .empty;
-            return listHeading(alloc, "Needs attention", width);
-        }
-        const i = if (line > first) line - heading else line;
-        return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
-    }
-    return serverListRow(alloc, arena, rows[line], line == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
+    const i = rowOfLine(view, line) orelse
+        return if (line == 0) listHeading(alloc, "Needs attention", width) else .empty;
+    return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
 }
 
 /// The width of a row's name column.
@@ -967,16 +968,16 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     menu.open(&p.state);
     const text = try render(p, 88);
     defer testing.allocator.free(text);
-    // The servers that work come first; the ones that need the user follow
-    // under their own heading. A filter keeps the list's height.
+    // The servers that need the user come first, under their own heading;
+    // the ones that work follow. A filter keeps the list's height.
     try testing.expectEqualStrings(
         \\MCP servers
-        \\
-        \\  context7                ready · 2 tools         profile
         \\
         \\  Needs attention
         \\  docs                    waiting for approval    project
         \\  linear                  needs login             profile
+        \\
+        \\  context7                ready · 2 tools         profile
         \\
     , text);
 
@@ -1001,18 +1002,18 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     try testing.expectEqualStrings(
         \\MCP servers
         \\
-        \\  context7      ready · 2 tools
-        \\
         \\  Needs attention
         \\  docs          waiting for approval
         \\  linear        needs login
+        \\
+        \\  context7      ready · 2 tools
         \\  1 config note: /mcp list shows it
         \\
     , narrow);
     try testing.expectEqualStrings("↑↓ navigate     enter open     esc close", hintVariants(p)[0]);
 }
 
-test "a long list scrolls to a selection below the attention heading" {
+test "a long list scrolls to a selection below the servers that need attention" {
     var rows: [14]menu.Row = undefined;
     var names: [14][8]u8 = undefined;
     for (&rows, &names, 0..) |*r, *n, i| {
@@ -1023,13 +1024,18 @@ test "a long list scrolls to a selection below the attention heading" {
     var p: Projection = .{ .rows = &rows };
     menu.open(&p.state);
     var buf: [14]menu.Row = undefined;
+    // It opens on the first that needs attention, under its heading.
+    const first = try render(p, 88);
+    defer testing.allocator.free(first);
+    try testing.expect(std.mem.startsWith(u8, first, "MCP servers\n\n  Needs attention\n  srv08 "));
     for (0..13) |_| _ = menu.press(&p.state, menu.viewOf(&p.state, &rows, "", .loading, &buf), .down);
-    try testing.expectEqualStrings("srv13", p.state.selectedName());
+    try testing.expectEqualStrings("srv07", p.state.selectedName());
     try testing.expectEqual(max_inline_rows, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
     const text = try render(p, 88);
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.find(u8, text, "  Needs attention\n") != null);
-    try testing.expect(std.mem.endsWith(u8, text, "  srv13                   needs login             profile\n"));
+    try testing.expect(std.mem.find(u8, text, "  Needs attention\n") == null);
+    const last = std.mem.trimEnd(u8, text, "\n");
+    try testing.expect(std.mem.startsWith(u8, last[(std.mem.findScalarLast(u8, last, '\n') orelse 0) + 1 ..], "  srv07 "));
 }
 
 test "an idle server's row and screen say its saved login, as fx mcp list does" {
@@ -2399,12 +2405,12 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     try testing.expectEqualStrings(
         \\MCP servers
         \\
+        \\  Needs attention
+        \\  linear                  • needs login           profile
+        \\
         \\  context7                ready · 2 tools         profile
         \\  flaky                   • retrying              profile
         \\  slow                    • connecting            profile
-        \\
-        \\  Needs attention
-        \\  linear                  • needs login           profile
         \\
     , on);
     // Off, the marker leaves its two columns blank, so the words never move.
@@ -2414,12 +2420,12 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     try testing.expectEqualStrings(
         \\MCP servers
         \\
+        \\  Needs attention
+        \\  linear                    needs login           profile
+        \\
         \\  context7                ready · 2 tools         profile
         \\  flaky                     retrying              profile
         \\  slow                      connecting            profile
-        \\
-        \\  Needs attention
-        \\  linear                    needs login           profile
         \\
     , off);
     // It is the `• Thinking` marker, in its color.

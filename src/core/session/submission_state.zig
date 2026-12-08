@@ -7,6 +7,7 @@ const std = @import("std");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
+const Wait = @import("../wait/wait.zig").Wait;
 
 pub const PendingPhase = enum {
     awaiting_frame,
@@ -20,6 +21,9 @@ pub const PendingPhase = enum {
 };
 
 pub const PendingPhaseError = error{InvalidPendingPhase};
+
+/// Where the agent of a waiting prompt is: on screen, or hidden behind another agent.
+pub const PromptView = enum { on_screen, off_screen };
 
 pub const PendingPromptDraft = struct {
     turn_id: u64,
@@ -42,6 +46,10 @@ pub const PendingSubmission = struct {
     /// When the prompt began to wait for its skill refresh, on the awake
     /// clock; null until it waits.
     skill_refresh_wait_started_ms: ?i64 = null,
+    /// What the prompt waits for now, which the activity row names. Cleared
+    /// when it leaves a state that shows itself, so its next wait starts
+    /// then.
+    wait: ?Wait = null,
 
     pub fn init(draft: PendingPromptDraft) PendingSubmission {
         std.debug.assert(draft.turn_id != 0);
@@ -51,6 +59,12 @@ pub const PendingSubmission = struct {
     pub fn deinit(self: *PendingSubmission, alloc: std.mem.Allocator) void {
         self.draft.deinit(alloc);
         self.* = undefined;
+    }
+
+    /// Whether the prompt waits in a state that shows itself: a sign-in, or
+    /// the hook check's working line.
+    pub fn showsOwnState(self: PendingSubmission) bool {
+        return self.phase == .awaiting_auth or self.phase == .awaiting_hook_check;
     }
 
     pub fn ownsTurnStartHold(self: PendingSubmission) bool {
@@ -125,13 +139,14 @@ test "a launch prompt waits for the picker's open, and goes to the composer when
 
 /// What the composer sends when Enter is pressed.
 pub const Composer = enum {
-    /// No text and no images.
+    /// No text but blanks. Each image the composer shows is a placeholder
+    /// in its text, so an image staged without one does not count.
     empty,
     /// A known slash command that needs no prompt credential, so it starts no turn.
     local_command,
     /// A known slash command that needs a prompt credential, such as `/credits`.
     credential_command,
-    /// Text, or images alone.
+    /// Text, or images alone, which show as their placeholders.
     prompt,
 };
 
@@ -194,6 +209,14 @@ pub const State = struct {
     /// Identity only; auth retains its existing pending execution flag.
     compaction_operation: ?compaction_activity.OperationId = null,
 
+    /// What the waiting prompt waits for, or null when no prompt waits or it
+    /// waits in a state that shows itself.
+    pub fn wait(self: *const State) ?Wait {
+        const pending = self.pending orelse return null;
+        if (pending.showsOwnState()) return null;
+        return pending.wait;
+    }
+
     /// Frees the held prompts' memory and leaves their image snapshot files; the caller decides who owns those.
     pub fn freeHeld(self: *State, alloc: std.mem.Allocator) void {
         for (self.held.items) |draft| draft.deinit(alloc);
@@ -227,6 +250,20 @@ pub const State = struct {
         snapshot.waits_for_boundary = true;
     }
 };
+
+test "a prompt that waits for a sign-in or a hook check publishes no wait, since those show their own state" {
+    var state: State = .{ .pending = PendingSubmission.init(.{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }) };
+    const switching: Wait = .{ .name = .switching_provider, .started_ms = 1_000 };
+    state.pending.?.phase = .adopted;
+    state.pending.?.wait = switching;
+    try std.testing.expectEqual(@as(?Wait, switching), state.wait());
+    for ([_]PendingPhase{ .awaiting_auth, .awaiting_hook_check }) |phase| {
+        state.pending.?.phase = phase;
+        try std.testing.expectEqual(@as(?Wait, null), state.wait());
+    }
+    state.pending = null;
+    try std.testing.expectEqual(@as(?Wait, null), state.wait());
+}
 
 test "held prompts show after the worker's steering, as waiting rows" {
     const alloc = std.testing.allocator;

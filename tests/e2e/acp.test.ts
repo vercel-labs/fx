@@ -3004,6 +3004,128 @@ describe("acp: model-independent", () => {
     );
   }
 
+  for (const way of ["session/cancel", "$/cancel_request", "EOF"] as const) {
+    test(
+      `ACP starts no turn for a first session/prompt whose catalog wait ends by ${way} behind queued lines, and sends no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_NEVER_STARTED");
+        const root = createIsolatedRoot("fx-acp-prompt-wait-ended-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          // The end of the wait comes behind lines the reader handles only
+          // after it, so a turn started at the end of the wait would reach
+          // the model before the reader read the cancel.
+          const pad = "[" + Array(5000).fill("1").join(",") + "]";
+          for (let line = 0; line < 180; line++) client.send({ jsonrpc: "2.0", method: "fx/test_padding", params: { pad } });
+          if (way === "session/cancel") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          if (way === "$/cancel_request") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
+          if (way === "EOF") client.endStdin();
+          await waitForCondition("the wait to end", () => trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled"));
+          // The catalog lands while the reader still reads the queued lines.
+          late.held = false;
+          late.release();
+          const answered = await readResponse(client, 3, 8_000);
+          expect([way, answered.error, answered.result?.stopReason]).toEqual([way, undefined, "cancelled"]);
+          if (way === "EOF") {
+            expect([way, await client.waitForExit(8_000)]).toEqual([way, 0]);
+            // fx ended with no turn left open.
+            expect([way, trace().includes("cause=end_of_input")]).toEqual([way, false]);
+          } else {
+            // The session works on; the catalog's update still comes.
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+          }
+          expect([way, late.gateway.requests.length]).toEqual([way, 0]);
+          expect([way, client.stderr]).toEqual([way, ""]);
+        } finally {
+          late.release();
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test(
+      `ACP starts no turn for a first session/prompt whose catalog lands right after its ${way}, and sends no model request`,
+      async () => {
+        const late = startLateCatalogGateway("ACP_PROMPT_NEVER_STARTED");
+        const root = createIsolatedRoot("fx-acp-prompt-cancel-at-release-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        try {
+          late.held = true;
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+          });
+          await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
+          await waitForCondition("the catalog request", () => late.gateway.modelRequests.length === 1);
+          const created = await client.request("session/new", { mcpServers: [] }, 2, 8_000) as any;
+          const sessionId = created.result.sessionId as string;
+          sendPrompt(client, 3, "Wait for the catalog.");
+          await waitForCondition("the prompt to wait for the catalog", () => trace().includes("model catalog first load wait started"));
+          // The catalog lands in the same tick, so the load often ends
+          // before the wait reads the cancel flag again.
+          if (way === "session/cancel") client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+          if (way === "$/cancel_request") client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
+          if (way === "EOF") client.endStdin();
+          late.held = false;
+          late.release();
+          const exitCode = way === "EOF" ? await client.waitForExit(8_000) : undefined;
+          const answered = way === "EOF"
+            ? client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 3)
+            : await readResponse(client, 3, 8_000);
+          const seen = trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled");
+          if (seen) {
+            // The watch read the cancel or EOF during the wait, so the turn
+            // must not start, though the catalog landed.
+            expect([way, answered?.error, answered?.result?.stopReason]).toEqual([way, undefined, "cancelled"]);
+            expect([way, trace().includes("event=prompt_cancelled_before_turn")]).toEqual([way, true]);
+            expect([way, late.gateway.requests.length]).toEqual([way, 0]);
+            if (way === "EOF") expect([way, exitCode, trace().includes("cause=end_of_input")]).toEqual([way, 0, false]);
+          } else if (way === "EOF") {
+            // The load ended first and the turn started; EOF then closes fx
+            // with the turn left open, as for any running turn (D108).
+            expect([way, exitCode, trace().includes("cause=end_of_input")]).toEqual([way, 0, true]);
+          } else {
+            // The load ended first and the turn started; the reader then
+            // reads the cancel, which ends the turn.
+            expect([way, answered?.result?.stopReason]).toEqual([way, "cancelled"]);
+          }
+          if (way !== "EOF") {
+            // The catalog was taken, so its update comes, once.
+            await waitForCondition("the catalog update", () => configOptionUpdates(client!).length === 1, 8_000);
+            expect((await client.request("session/list", { cwd: root.workspace }, 4, 8_000) as any).error).toBeUndefined();
+            expect([way, configOptionUpdates(client).length]).toEqual([way, 1]);
+          }
+          expect([way, client.stderr]).toEqual([way, ""]);
+        } finally {
+          late.release();
+          await client?.close();
+          client = undefined;
+          late.gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   for (const catalog of ["held", "hung"] as const) {
     test(
       `ACP ends the first session/prompt at once on a session/cancel while it waits for a ${catalog} model catalog, with no model request`,
@@ -8160,6 +8282,8 @@ describe("acp: model-independent", () => {
         expect(toolCall("select_http")?._meta.fx.toolCall).toEqual({ internal: true });
         // An editor shows what a search looks through, never the toolbox.
         expect(toolCall("search_http")?.title).toBe("Searching fixture's tools for echo");
+        // An open names the tool by its server and name, never its alias.
+        expect(toolCall("select_http")?.title).toBe("Opening Fixture to echo");
         for (const update of toolCalls) expect(String(update.title).toLowerCase()).not.toContain("toolbox");
         expect(toolCall("call_http")?.name).toBe(MCP_TOOL_NAME);
         expect(toolCall("call_http")?._meta.fx.toolCall).toEqual({
@@ -25532,6 +25656,9 @@ test(
       { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
       { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
       { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
+      // A url that is not a string shows none of it (FXC-3432).
+      { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
+      { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: unreadable },
       // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
       // a `&` never show their secret (FXC-3429).
       { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
@@ -25672,4 +25799,147 @@ test(
     }
   },
   TIMEOUT,
+);
+
+// History pages (src/acp/history_pages.zig): a client that asks for them gets
+// the newest page of a saved chat, then the pages above it on request.
+
+/// Repeats the chat's turns `times` more times after its last turn, numbered
+/// on, as a long chat holds many turns.
+function repeatChatTurns(home: string, sessionId: string, times: number) {
+  const turnKinds = new Set(["turn_started", "item", "turn_committed", "turn_interrupted"]);
+  const lines = endedLogLines(home, sessionId) as any[];
+  // Each copy keeps its keys in order; rebuildLog numbers the lines again.
+  const turnLines = lines.filter((line) => turnKinds.has(line.kind)).map(({ crc: _crc, ...line }) => line);
+  const lastTurn = Math.max(...turnLines.map((line) => line.turn ?? 0));
+  const lastCommit = turnLines.filter((line) => line.kind === "turn_committed").length;
+  let commits = 0;
+  rebuildLog(home, sessionId, (line) => {
+    if (line.kind !== "turn_committed" || ++commits !== lastCommit) return line;
+    const copies = [];
+    for (let copy = 1; copy <= times; copy++) {
+      for (const turnLine of turnLines) copies.push({ ...turnLine, turn: turnLine.turn + copy * lastTurn });
+    }
+    return [line, ...copies];
+  });
+}
+
+/// The updates a `session/load` of `sessionId` sends, from a fresh `fx acp`:
+/// the whole history, or, with `paged`, every page from the newest to the
+/// top joined oldest first, each read row's rename applied and each cut
+/// message joined under its first id, as the client joins them.
+async function loadedHistory(cwd: string, env: Record<string, string>, sessionId: string, paged: boolean) {
+  const client = await AcpClient.create({ cwd, env });
+  try {
+    const init = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1) as any;
+    expect(init.result.agentCapabilities._meta.fx.historyPages).toBe(true);
+    const start = client.rawLines.length;
+    const params: Record<string, unknown> = { sessionId, cwd, mcpServers: [] };
+    if (paged) params._meta = { fx: { historyPages: true } };
+    const loaded = await client.request("session/load", params, 2) as any;
+    expect(loaded.error).toBeUndefined();
+    const sent = client.rawLines.slice(start).map((line) => JSON.parse(line)).filter((message) => message.method === "session/update").map((message) => message.params);
+    const tail = new Set(["session_info_update", "available_commands_update"]);
+    if (!paged) {
+      expect(loaded.result._meta?.fx?.historyCursor).toBeUndefined();
+      expect(sent.some((params) => params._meta?.fx?.historyNewestEnd)).toBe(false);
+      return { updates: sent.filter((params) => !tail.has(params.update.sessionUpdate)), pages: 1, newest: sent.length };
+    }
+    const marker = sent.findIndex((params) => params._meta?.fx?.historyNewestEnd === true);
+    expect(marker).toBeGreaterThan(0);
+    expect(sent[marker].update).toEqual({ sessionUpdate: "session_info_update" });
+    const newest = sent.slice(0, marker);
+    const renames = sent.slice(marker + 1).filter((params) => !tail.has(params.update.sessionUpdate));
+    // Newest first, each with whether its last message goes on in the page below it.
+    const pages: { updates: any[]; continues: boolean }[] = [{ updates: newest, continues: false }];
+    let cursor = loaded.result._meta.fx.historyCursor ?? null;
+    expect(JSON.stringify(cursor).length).toBeLessThanOrEqual(1024);
+    let id = 3;
+    while (cursor !== null) {
+      const page = await client.request("_fx/session/history", { sessionId, cursor }, id++) as any;
+      expect(page.error).toBeUndefined();
+      expect(page.result.damaged).toBe(false);
+      expect(page.result.updates.length).toBeGreaterThan(0);
+      for (const params of page.result.updates) expect(params.sessionId).toBe(sessionId);
+      pages.push({ updates: page.result.updates, continues: page.result.continues });
+      cursor = page.result.cursor;
+    }
+    for (let older = pages.length - 1; older > 0; older--) {
+      if (!pages[older]!.continues) continue;
+      const head = pages[older]!.updates.at(-1).update.messageId;
+      const newer = pages[older - 1]!.updates;
+      const first = newer[0].update.messageId;
+      for (const params of newer) {
+        if (params.update.messageId !== first) break;
+        params.update.messageId = head;
+      }
+    }
+    const joined = pages.reverse().flatMap((page) => page.updates);
+    for (const rename of renames) {
+      expect(Object.keys(rename.update).sort()).toEqual(["sessionUpdate", "title", "toolCallId"]);
+      for (const params of joined) {
+        if (params.update.sessionUpdate === "tool_call" && params.update.toolCallId === rename.update.toolCallId) params.update.title = rename.update.title;
+      }
+    }
+    expect(client.stderr).toBe("");
+    return { updates: joined, pages: pages.length, newest: newest.length };
+  } finally {
+    await client.close();
+  }
+}
+
+/// Each update as JSON, its message ids numbered in order: every load names each message afresh.
+function withNumberedMessages(updates: any[]): string[] {
+  const ids = new Map<string, number>();
+  return updates.map((params) => {
+    const copy = structuredClone(params);
+    const id = copy.update.messageId;
+    if (typeof id === "string") {
+      if (!ids.has(id)) ids.set(id, ids.size);
+      copy.update.messageId = ids.get(id);
+    }
+    return JSON.stringify(copy);
+  });
+}
+
+test(
+  "ACP history pages: a long chat opens at its newest page, and its pages joined to the top are the whole load",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-history-pages-");
+    writeFileSync(join(root.workspace, "notes.md"), "notes the chat reads\n");
+    let requests = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      requests += 1;
+      return requests % 2 === 1 ? fakeGatewayToolCall(`notes_${requests}`, "read_file", { path: "notes.md" }) : finalText(`answer ${requests}`);
+    }, { titleResponses: [() => finalText("Pages chat")] });
+    const env = { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } as Record<string, string>;
+    try {
+      const writer = await AcpClient.create({ cwd: root.workspace, env });
+      let sessionId = "";
+      try {
+        writer.setPermissionOption("allow_once");
+        await writer.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 1);
+        const created = await writer.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        sessionId = created.result.sessionId;
+        for (const text of ["read the notes", "read them again", "and once more"]) {
+          const result = await runPrompt(writer, text, TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+        }
+      } finally {
+        await writer.close();
+      }
+      repeatChatTurns(root.home, sessionId, 120);
+
+      const whole = await loadedHistory(root.workspace, env, sessionId, false);
+      const paged = await loadedHistory(root.workspace, env, sessionId, true);
+      expect(whole.updates.length).toBeGreaterThan(1000);
+      expect(paged.newest).toBeLessThanOrEqual(256);
+      expect(paged.pages).toBeGreaterThan(3);
+      expect(withNumberedMessages(paged.updates)).toEqual(withNumberedMessages(whole.updates));
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  LIVE_TIMEOUT,
 );

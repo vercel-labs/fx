@@ -1,5 +1,6 @@
 const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
 const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -279,7 +280,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         error.NoReadableSessions => {
             // The unreadable sessions can belong to any workspace, so only
             // the absence of a readable one is tied to this workspace.
-            writeStderr(deps, "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor` for recovery guidance.\n");
+            writeStderr(deps, "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance.\n");
             return .{ .exit = 1 };
         },
         error.SessionNotFound => {
@@ -297,7 +298,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         error.SessionAuthorityBoundaryUnavailable,
         error.SessionCommitBoundaryUnavailable,
         => {
-            writeStderr(deps, "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n");
+            writeStderr(deps, "fx: a saved session has an unfinished update that could not be recovered; run `" ++ doctor_areas.Area.command(.sessions) ++ "` to identify the affected session\n");
             return .{ .exit = 1 };
         },
         error.OneOffSessionNotResumable => {
@@ -309,7 +310,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
                 const message = alloc.print("fx: this session can't be converted (InvalidSessionFormat): {s}\n", .{reason}) catch null;
                 defer if (message) |text| alloc.free(text);
                 writeStderr(deps, message orelse "fx: this session can't be converted (InvalidSessionFormat)\n");
-            } else writeStderr(deps, "fx: saved session is unreadable. Run `fx doctor`; if it is recoverable, use `fx session recover <id>`.\n");
+            } else writeStderr(deps, "fx: saved session is unreadable. Run `" ++ doctor_areas.Area.command(.sessions) ++ "`; if it is recoverable, use `fx session recover <id>`.\n");
             return .{ .exit = 1 };
         },
         error.UnsupportedSessionSchema => {
@@ -370,7 +371,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             // does. What the save left to say is printed once the terminal is back.
             const report: CrashReportOutcome = if (comptime @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
             defer report.deinit(app.alloc);
-            app.releaseTerminal();
+            releaseTerminalNamed(App, app);
             reportUnexpectedInteractiveError(deps, err);
             reportCrashReport(deps, report);
             return err;
@@ -402,7 +403,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // report reads is still the one that failed.
         const report: CrashReportOutcome = if (comptime !cooperative and @hasDecl(App, "writeCrashReport")) saveCrashReport(App, app, err) else .skipped;
         defer report.deinit(app.alloc);
-        app.releaseTerminal();
+        releaseTerminalNamed(App, app);
         if (hung_up) {
             app_needs_deinit = false;
             if (comptime cooperative) {
@@ -504,7 +505,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             writeStderr(
                 deps,
-                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor`.\n",
+                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `" ++ doctor_areas.Area.command(.sessions) ++ "`.\n",
             );
         }
         return .{ .exit = 1 };
@@ -545,6 +546,13 @@ fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
         std.mem.print(&buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch return;
     // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
     deps.write_stdout(deps.stdout_ctx, text) catch {};
+}
+
+/// Gives the terminal back on an error path, before the shutdown that follows: restoring a terminal can wait, so
+/// the trace names the step first.
+fn releaseTerminalNamed(comptime App: type, app: *App) void {
+    debug_trace.logf("shutdown", "stage_begin name=terminal_release", .{});
+    app.releaseTerminal();
 }
 
 fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
@@ -647,7 +655,7 @@ fn writeUpgradeRelaunchFailure(
         &buffer,
         "fx: update installed, but relaunch failed: {s}\nResume this session with:\nfx --resume {s}\n",
         .{ types.plainErrorText(@errorName(err), &words), session_id },
-    ) catch "fx: update installed, but relaunch failed; run `fx doctor`.\n";
+    ) catch "fx: update installed, but relaunch failed; run `" ++ doctor_areas.Area.command(.install) ++ "`.\n";
     writeStderr(deps, message);
 }
 
@@ -1298,6 +1306,8 @@ const TestApp = struct {
         if (self.terminal_released) return;
         self.terminal_released = true;
         appendTestEvent("terminal-release");
+        // A test that traces the shutdown reads where in the trace the release ran (`expectReleaseNamedFirst`).
+        debug_trace.logf("shutdown", "{s}", .{test_terminal_released_marker});
     }
 
     fn startResumedSessionWarmup(_: *TestApp) void {
@@ -1570,7 +1580,7 @@ test "app entry falls back to doctor hint when relaunch failure message overflow
     writeUpgradeRelaunchFailure(capture.deps(), error.InvalidExe, &long_id);
 
     try std.testing.expectEqualStrings(
-        "fx: update installed, but relaunch failed; run `fx doctor`.\n",
+        "fx: update installed, but relaunch failed; run `fx doctor install`.\n",
         capture.stderr.written(),
     );
 }
@@ -1761,7 +1771,7 @@ test "app entry never relaunches without a validated handoff" {
         "no validated resume handoff",
     ) != null);
     try std.testing.expectEqualStrings(
-        "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor`.\n",
+        "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `fx doctor sessions`.\n",
         capture.stderr.written(),
     );
 }
@@ -1900,6 +1910,55 @@ test "app entry releases terminal before reporting worker start errors" {
     try std.testing.expectEqualStrings("fx: test worker start failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
+}
+
+const terminal_release_line = "[shutdown] stage_begin name=terminal_release";
+const test_terminal_released_marker = "test_terminal_released";
+
+/// Checks that `text`, a shutdown trace, names the terminal release once, and before the release ran.
+fn expectReleaseNamedFirst(text: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, terminal_release_line));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, test_terminal_released_marker));
+    const begin = std.mem.find(u8, text, terminal_release_line).?;
+    const released = std.mem.find(u8, text, test_terminal_released_marker).?;
+    try std.testing.expect(begin < released);
+}
+
+test "a worker start failure names the terminal release before it gives the terminal back" {
+    const alloc = std.testing.allocator;
+    var trace = try TestShutdownTrace.start(alloc);
+    defer trace.deinit(alloc);
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.worker_error = error.TestWorkerStartFailed;
+
+    try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+
+    const text = try trace.read(alloc);
+    defer alloc.free(text);
+    try expectReleaseNamedFirst(text);
+}
+
+test "a run error and a hang-up name the terminal release before they give the terminal back" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.TestRunFailed, error.TerminalInputClosed }) |run_error| {
+        var trace = try TestShutdownTrace.start(alloc);
+        defer trace.deinit(alloc);
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.run_error = run_error;
+
+        if (run_error == error.TestRunFailed) {
+            try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        } else {
+            // A hang-up ends the run as a normal return.
+            try std.testing.expectEqual(RunOutcome.returned, try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+        }
+
+        const text = try trace.read(alloc);
+        defer alloc.free(text);
+        try expectReleaseNamedFirst(text);
+    }
 }
 
 test "app entry saves a crash report when a worker thread fails to start, before it releases the terminal" {
@@ -2308,7 +2367,7 @@ test "app entry maps missing saved sessions to exit one" {
         .{ .err = error.SessionNotFound, .stderr = "fx: saved session not found.\n" },
         .{
             .err = error.NoReadableSessions,
-            .stderr = "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor` for recovery guidance.\n",
+            .stderr = "fx: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `fx doctor sessions` for recovery guidance.\n",
         },
     }) |case| {
         var capture = TestCapture.init(.{ .interactive = .{} });
@@ -2337,11 +2396,11 @@ test "app entry maps unavailable session state to one expected startup failure" 
         },
         .{
             .init_error = error.SessionAuthorityBoundaryUnavailable,
-            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n",
+            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor sessions` to identify the affected session\n",
         },
         .{
             .init_error = error.SessionCommitBoundaryUnavailable,
-            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor` to identify the affected session\n",
+            .message = "fx: a saved session has an unfinished update that could not be recovered; run `fx doctor sessions` to identify the affected session\n",
         },
         .{
             .init_error = error.OneOffSessionNotResumable,

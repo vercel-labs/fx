@@ -1035,11 +1035,12 @@ pub const Runtime = struct {
             const fetching = self.fetch_in_flight;
             self.mutex.unlock(io_mod.getIo());
             const waited_ms = model_catalog.clockMs() - started_ms;
-            const settled: ?[]const u8 = switch (state) {
-                .ready => "ready",
-                .failed => if (fetching) null else "failed",
-                .idle, .loading => null,
-            };
+            const settled: ?[]const u8 = if (launchEffortWaitsLocked(state, fetching))
+                null
+            else if (state == .ready)
+                "ready"
+            else
+                "failed";
             const too_slow: ?[]const u8 = if (waited_ms >= bound_ms) "too_slow" else null;
             const outcome = settled orelse too_slow;
             if (outcome) |name| {
@@ -1053,6 +1054,33 @@ pub const Runtime = struct {
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
             io_mod.sleep(std.time.ns_per_ms);
         }
+    }
+
+    /// Whether a request's read of the catalog would wait for a fetch now
+    /// (`resolveForRequest`), so the turn can say it waits for the list.
+    pub fn fetchPending(self: *Self) bool {
+        self.finishThreadIfDone();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return fetchPendingLocked(self.state, self.fetch_in_flight);
+    }
+
+    fn fetchPendingLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
+        return state == .loading or (state == .failed and fetch_in_flight);
+    }
+
+    /// Whether `waitForLaunchEffort` would wait for the catalog now: a load
+    /// is due or running. A request's read does not wait for a load that has
+    /// not started (`fetchPending`).
+    pub fn launchEffortWaitPending(self: *Self) bool {
+        self.finishThreadIfDone();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return launchEffortWaitsLocked(self.state, self.fetch_in_flight);
+    }
+
+    fn launchEffortWaitsLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
+        return state == .idle or fetchPendingLocked(state, fetch_in_flight);
     }
 
     pub fn resolveForRequest(
@@ -1085,7 +1113,7 @@ pub const Runtime = struct {
             // or a failed catalog's retry such as the one a submitted prompt
             // starts, so a fetch that lands quickly gives this request its
             // limits. A slow fetch, as on a slow link, never holds it longer.
-            const fetch_pending = state == .loading or (state == .failed and self.fetch_in_flight);
+            const fetch_pending = fetchPendingLocked(state, self.fetch_in_flight);
             self.mutex.unlock(io_mod.getIo());
             if (fetch_pending) {
                 if (cancel_flag.load(.seq_cst)) {
@@ -3047,6 +3075,27 @@ test "a launch effort's catalog wait ends when the catalog is ready, failed, or 
     cancel_flag.store(true, .seq_cst);
     try std.testing.expectError(error.Cancelled, runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
     runtime.state = .idle;
+}
+
+test "a launch effort's catalog wait shows for every state it waits in, an idle catalog's included, and a request's only for a load that runs" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    const cases = [_]struct { state: ModelCacheState, fetching: bool, launch_effort: bool, request: bool }{
+        .{ .state = .idle, .fetching = false, .launch_effort = true, .request = false },
+        .{ .state = .loading, .fetching = true, .launch_effort = true, .request = true },
+        .{ .state = .failed, .fetching = true, .launch_effort = true, .request = true },
+        .{ .state = .failed, .fetching = false, .launch_effort = false, .request = false },
+        .{ .state = .ready, .fetching = false, .launch_effort = false, .request = false },
+    };
+    for (cases) |case| {
+        runtime.state = case.state;
+        runtime.fetch_in_flight = case.fetching;
+        try std.testing.expectEqual(case.launch_effort, runtime.launchEffortWaitPending());
+        try std.testing.expectEqual(case.request, runtime.fetchPending());
+    }
+    runtime.state = .idle;
+    runtime.fetch_in_flight = false;
 }
 
 test "model cache request resolution records lookup misses for the trace report" {

@@ -4,7 +4,9 @@
 //   1. the pinned TLC and the Java that runs it;
 //   2. TLC on McpCall.tla: MCMcpCall.cfg (every safety law, every fault)
 //      and MCQueue.cfg (two requests waiting at once), which also write their
-//      state graphs, and MCDrained.cfg (the liveness law);
+//      state graphs, MCDrained.cfg (the liveness law), and MCContext.cfg
+//      (context requests in two sessions, which the drivers do not walk
+//      until the core takes them, design/FINISH.md F2);
 //   3. the core's own tests, `zig test src/core/tool_bridge/core.zig`;
 //   4. the harness, built from the real src/core/tool_bridge/core.zig;
 //   5. spec to code: every distinct transition of both graphs replayed
@@ -62,6 +64,7 @@ try {
     { name: "MCMcpCall.cfg", dir: "model", args: ["-dump", "dot,actionlabels", join(out, "model", "graph")] },
     { name: "MCQueue.cfg", dir: "queue", args: ["-dump", "dot,actionlabels", join(out, "queue", "graph")] },
     { name: "MCDrained.cfg", dir: "drained", args: ["-lncheck", "final"] },
+    { name: "MCContext.cfg", dir: "context", args: [] },
   ];
   const models: Record<string, unknown> = {};
   for (const config of configs) {

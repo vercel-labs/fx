@@ -94,6 +94,9 @@ pub const ProvisionalToolStatuses = struct {
         id: []u8,
         tool_name: []u8,
         label_value: ?[]u8,
+        /// Whether the call runs an MCP tool, whose `label_value` is the
+        /// tool's words, so its cancelled row says it in an MCP call's words.
+        runs_mcp: bool = false,
         /// Whether the call's row was published. A toolbox call's row waits,
         /// hidden, until its arguments name what it does.
         shown: bool = true,
@@ -195,7 +198,7 @@ pub const ProvisionalToolStatuses = struct {
             };
             const spec = hooks.tool_registry.lookup(tool_name) orelse break :resource null;
             const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-            const value = try tooling_presentation.statusLabelValue(scratch.allocator(), presentation, args) orelse break :resource null;
+            const value = try tooling_presentation.shownStatusLabelValue(scratch.allocator(), presentation, args, null) orelse break :resource null;
             const encoded = text_utils.encodeTerminalSafe(scratch.allocator(), value, buf.len) catch break :resource null;
             if (encoded.truncated) break :resource null;
             const formatted = formatProvisionalProgressLabel(&buf, presentation.action_label, encoded.bytes) catch break :resource null;
@@ -237,6 +240,7 @@ pub const ProvisionalToolStatuses = struct {
             observed_label,
         );
         const index = self.findTracked(tool_id).?;
+        if (observed_label != null) self.tracked.items[index].runs_mcp = observed_kind == .mcp;
         // A toolbox call says nothing about itself until its arguments name
         // what it opens, runs, or searches, so its row never reads a bare
         // "Using": it stays hidden until that name streams in, or until the
@@ -254,7 +258,7 @@ pub const ProvisionalToolStatuses = struct {
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
-                .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked.tool_name, tracked.label_value),
+                .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked),
             },
         }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -310,6 +314,10 @@ pub const ProvisionalToolStatuses = struct {
             alloc.free(action);
             return true;
         }
+        // Only arguments that end their object can be the whole call, so
+        // the parse below runs once, not on every chunk.
+        const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         _ = tool_args.parseToolArgsObject(scratch.allocator(), arguments) catch |err| switch (err) {
@@ -590,7 +598,7 @@ pub const ProvisionalToolStatuses = struct {
                 continue;
             }
             errdefer self.forgetTerminal(alloc, status.id);
-            const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.tool_name, status.label_value);
+            const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.*);
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
@@ -1463,11 +1471,11 @@ pub fn finishCancelledToolStatus(
 fn trackedCancelledSummary(
     arena: Allocator,
     registry: tool_dispatch.Registry,
-    tool_name: []const u8,
-    label_value: ?[]const u8,
-) Allocator.Error![]u8 {
-    const detail = label_value orelse fallbackToolDisplay(registry, tool_name);
+    tracked: ProvisionalToolStatuses.TrackedStatus,
+) Allocator.Error![]const u8 {
+    const detail = tracked.label_value orelse fallbackToolDisplay(registry, tracked.tool_name);
     const encoded = try text_utils.encodeTerminalSafe(arena, detail, diff.max_encoded_label_bytes);
+    if (tracked.runs_mcp) return tooling_presentation.formatMcpPlainAction(arena, .{ .ended = "Cancelled" }, encoded.bytes);
     return fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
 }
 
@@ -2933,6 +2941,18 @@ test "a provisional row carries its call's arguments once all of them have arriv
     try std.testing.expectEqualStrings(whole, capture.events.items[2].provisional.arguments_json.?);
 }
 
+test "a toolbox call's arguments that cannot be whole yet are not parsed on each chunk" {
+    // An allocator that refuses every request: a parse of the arguments so
+    // far would fail, so a false answer shows that none was tried.
+    var refusing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const alloc = refusing.allocator();
+    for ([_][]const u8{ "{\"search\":\"rev", "{\"search\":\"review\"", "{\"server\":\"fixture\",\"search\":\"echo\"  " }) |partial| {
+        try std.testing.expect(!try ProvisionalToolStatuses.toolboxArgumentsNameAction(alloc, partial));
+    }
+    // The whole call still names its action.
+    try std.testing.expect(try ProvisionalToolStatuses.toolboxArgumentsNameAction(std.testing.allocator, "{\"search\":\"review\"}"));
+}
+
 test "provisional toolbox labels read as what the call opens, runs, or searches" {
     // The stream's hint is the first string in the arguments, which may name
     // what a run runs or what a search looks for, so it never labels the row.
@@ -2958,7 +2978,7 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"a\\\"b\"", .label = "Reading", .hidden = true },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\",\"off", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{}}", .label = "Reading", .hidden = true },
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .label = tooling_presentation.mcp_using_label, .value = "Fixture to echo" },
         // A name fx doesn't hold keeps toolbox's own row, which names it.
         .{ .arguments_json = "{\"run\":\"no_such_tool\",\"argu", .label = "Running", .value = "no_such_tool" },
         // A server may follow a search's words, so a search shows no row
@@ -2972,7 +2992,7 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
         .{ .arguments_json = "{\"open\":\"skill:0123456789abcdef:6/ste-english\",\"res", .label = "Opening", .value = "ste-english" },
         .{ .arguments_json = "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", .label = "Matching", .value = "*.md", .tool_name = "glob_files" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}", .label = "Reading", .value = "notes.txt", .tool_name = "read_file" },
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_running_label, .value = "mcp_fixture_echo" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .label = tooling_presentation.mcp_using_label, .value = "Fixture to echo" },
         .{ .arguments_json = "{\"search\":\"list files\"}", .label = "Searching", .value = "skills and tools for list files" },
         .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .label = "Searching", .value = "fixture's tools for echo" },
         .{ .arguments_json = "{\"open\":\"fixture\"}", .label = "Opening", .value = "fixture" },
@@ -3005,6 +3025,10 @@ test "provisional toolbox labels read as what the call opens, runs, or searches"
             try std.testing.expectEqualStrings(value, statuses.tracked.items[0].label_value.?);
         } else {
             try std.testing.expect(statuses.tracked.items[0].label_value == null);
+        }
+        // A run of an MCP tool that a cancel stops says so in its words.
+        if (std.mem.eql(u8, case.label, tooling_presentation.mcp_using_label)) {
+            try std.testing.expectEqualStrings("Cancelled using Fixture to echo", capture.events.items[0].provisional.cancelled_summary.?);
         }
     }
 }

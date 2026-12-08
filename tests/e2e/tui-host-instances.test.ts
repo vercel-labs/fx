@@ -1017,6 +1017,41 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   );
 
   test(
+    "/close on an instance whose prompt waits behind its running turn says the queued prompt was not sent",
+    async () => {
+      // The launched instance's turn runs a command that waits until the test ends, so the next prompt waits
+      // behind the turn in its worker, as a prompt sent while a tool runs does.
+      const respond = (body: string) => {
+        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        return answerByLetter(body);
+      };
+      await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+        await session.sendText("/launch");
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("HOST_B held");
+        await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+        session.sendLiteralImmediate("HOST_C behind the turn");
+        session.sendKeysImmediate(["Enter"]);
+        await session.waitForPane(
+          (pane) => pane.split("\n").some((line) => line.includes("HOST_C behind the turn") && line.trimStart().startsWith("┋")),
+          15_000,
+        );
+
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+        const scrollback = await session.captureFullScrollback();
+        expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+        // A closed instance's prompts are not promised back.
+        expect(scrollback).not.toContain("comes back when you reopen");
+        expect(scrollback).not.toContain("had not started");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a launched instance takes its own copy of the provider order, so closing it leaves the first one's",
     async () => {
       const order = ["openai", "anthropic"];
@@ -1816,36 +1851,45 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const hold = held();
       const seen = { childDone: false, reported: false };
       const command = [mcpCallStep(1, "go1"), mcpCallStep(2, "go2"), mcpCallStep(3)].join("; ");
+      const trace = join(tmpdir(), `fx-subagent-mcp-call-${process.pid}-${Date.now()}.log`);
+      const reportedBlocked = () => existsSync(trace) && /subagent report agent=\S+ activity=blocked/.test(readFileSync(trace, "utf8"));
       // In auto the reviewer clears the command, and the rule makes each call
       // of the tool need a person.
-      await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } } }, async ({ home, workspace, session }) => {
-        useMcpCallFixture(home);
-        await session.waitForComposer(15_000);
-        await session.sendText("SUBCALL_1 start alpha");
-        await waitShows(session, "main's message to alpha", (pane) => sentRow("alpha").test(pane));
-        // Alpha's run is in flight: its next request waits for `hold`. Its
-        // command's first call asks the person, on main's screen, and never
-        // main's model.
-        writeFileSync(join(workspace, "go1"), "");
-        await waitShows(session, "alpha's call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
-        expect(seen.childDone).toBe(false);
-        await session.sendKeys("1");
-        await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
-        expect(exitOf(workspace, 1)).toBe("exit=0");
-        // The run ends, and main hears alpha's report.
-        hold.release();
-        await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
-        // The command's next call comes after the run ended: it asks the
-        // person on main's screen again, through alpha's own worker.
-        writeFileSync(join(workspace, "go2"), "");
-        await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
-        await session.sendKeys("2");
-        await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
-        expect(exitOf(workspace, 2)).toBe("exit=0");
-        // Allow for this session holds for the command's next call.
-        expect(exitOf(workspace, 3)).toBe("exit=0");
-        expect(approvalOpen(await session.capturePane())).toBe(false);
-      });
+      try {
+        await withHost(subagentCalls(command, hold, seen), { settings: { permission: { mcp_fixture_echo: "ask" } }, env: { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "program_status" } }, async ({ home, workspace, session }) => {
+          useMcpCallFixture(home);
+          await session.waitForComposer(15_000);
+          await session.sendText("SUBCALL_1 start alpha");
+          await waitShows(session, "main's message to alpha", (pane) => sentRow("alpha").test(pane));
+          // Alpha's run is in flight: its next request waits for `hold`. Its
+          // command's first call asks the person, on main's screen, and never
+          // main's model.
+          writeFileSync(join(workspace, "go1"), "");
+          await waitShows(session, "alpha's call prompt in its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          expect(seen.childDone).toBe(false);
+          // The terminal hears that alpha waits on the person, though main's
+          // screen holds its prompt.
+          await waitUntil("alpha's blocked status report in its run", reportedBlocked, 10_000, session, () => (existsSync(trace) ? readFileSync(trace, "utf8") : "no trace"));
+          await session.sendKeys("1");
+          await waitUntil("the first call", () => exitOf(workspace, 1) !== "", 30_000, session);
+          expect(exitOf(workspace, 1)).toBe("exit=0");
+          // The run ends, and main hears alpha's report.
+          hold.release();
+          await waitUntil("alpha's report to main", () => seen.reported, 45_000, session);
+          // The command's next call comes after the run ended: it asks the
+          // person on main's screen again, through alpha's own worker.
+          writeFileSync(join(workspace, "go2"), "");
+          await waitShows(session, "alpha's call prompt after its run", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(MCP_PROMPT), 45_000);
+          await session.sendKeys("2");
+          await waitUntil("the second and third calls", () => exitOf(workspace, 3) !== "", 30_000, session);
+          expect(exitOf(workspace, 2)).toBe("exit=0");
+          // Allow for this session holds for the command's next call.
+          expect(exitOf(workspace, 3)).toBe("exit=0");
+          expect(approvalOpen(await session.capturePane())).toBe(false);
+        });
+      } finally {
+        rmSync(trace, { force: true });
+      }
     },
     TIMEOUT,
   );

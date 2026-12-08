@@ -1085,6 +1085,50 @@ class ThreadStartTests(unittest.TestCase):
         self.assertNotIn(listed_path.encode(), result.stderr)
 
 
+class WorkerWaitTests(unittest.TestCase):
+    def test_a_wait_on_the_worker_condition_outside_its_wait_methods_is_found(self) -> None:
+        # FXC-3456: a permission wait on worker_cond spun in the browser
+        # terminal, whose one thread no condition wait can wake.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": (
+                    'const std = @import("std");\n'
+                    "fn waitForChange(self: *W) !void {\n"
+                    "    try self.worker_cond.wait(io, &self.worker_mutex);\n"
+                    "}\n"
+                    "fn waitForChangeTimeout(self: *W, timeout: std.Io.Timeout) !void {\n"
+                    "    try self.worker_cond.waitTimeout(io, &self.worker_mutex, timeout);\n"
+                    "}\n"
+                    "fn waitForChangeUntil(self: *W, timeout: std.Io.Timeout, ready: anytype) !bool {\n"
+                    "    return cond_wait.waitUntil(io, &self.worker_cond, &self.worker_mutex, timeout, ready);\n"
+                    "}\n"
+                    "fn waitForAnswer(self: *W) void {\n"
+                    "    self.worker_cond.wait(io, &self.worker_mutex) catch {};\n"
+                    "}\n"
+                    'test "x" {\n'
+                    "    try runtime.worker_cond.wait(io, &runtime.worker_mutex);\n"
+                    "}\n"
+                ),
+                "src/core/subagent/owner.zig": (
+                    "fn waitForStop(worker: *W) void {\n"
+                    "    worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};\n"
+                    "    _ = cond_wait.waitUntil(io, &worker.worker_cond, &worker.worker_mutex, limit, Ready{});\n"
+                    "    _ = cond_wait.waitUntil(io, &box.changed, &box.mutex, limit, Ready{});\n"
+                    "    worker.worker_cond.broadcast(io);\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("worker-wait")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/agent/worker_runtime.zig:12:     self.worker_cond.wait(io, &self.worker_mutex) catch {};", result.stderr)
+        self.assertIn(b"src/core/subagent/owner.zig:2:     worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};", result.stderr)
+        self.assertIn(b"src/core/subagent/owner.zig:3:", result.stderr)
+        for line in (b"worker_runtime.zig:3:", b"worker_runtime.zig:6:", b"worker_runtime.zig:9:", b"worker_runtime.zig:15:", b"owner.zig:4:", b"owner.zig:5:"):
+            self.assertNotIn(line, result.stderr)
+
+
 class StartDoorTests(unittest.TestCase):
     def test_a_process_started_past_the_door_is_found(self) -> None:
         repo = Repo(self)

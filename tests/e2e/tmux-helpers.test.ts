@@ -1152,6 +1152,10 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "  Gateway error · retrying (try 2) · 3s\n\n┃",
     "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
     "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
+    "• Loading skills (3s)\n\n┃",
+    "  Refreshing sign-in (12s)\n\n┃",
+    "• Starting (1m5s)\n\n┃",
+    "• Loading models (0s)\n\n┃",
   ];
   for (const pane of unsettledPanes) {
     expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
@@ -1167,6 +1171,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "● Running sleep 5\n\n  STARTED\n\n┃",
     "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
     "  Thinking about Running a test.\n\n┃",
+    "  Starting the server takes a moment.\n\n┃",
   ];
   for (const pane of settledPanes) {
     expect(turnSettled(pane)).toBe(true);
@@ -1893,7 +1898,7 @@ test("buildTmuxLaunchCommand refuses each form of a copy of the runner's environ
   }
 });
 
-test("TmuxSession's refusal advises the test's own names first, and an fx-spawn door's advises fxChildEnv first", () => {
+test("TmuxSession's and runFx's refusals advise the test's own names first, and an fx-spawn door's advises fxChildEnv first", async () => {
   const inherited = { PATH: "/usr/bin", FX_TEST_RUNNER_CANARY: "1" };
   const message = (refuse: () => unknown) => {
     try {
@@ -1908,6 +1913,17 @@ test("TmuxSession's refusal advises the test's own names first, and an fx-spawn 
   expect(tmux.indexOf("Set only the names")).toBeLessThan(tmux.indexOf("fxChildEnv(...)"));
   const door = message(() => fxProcessEnv("spawnFx", { env: { ...inherited } }, inherited));
   expect(door).toContain("Build it with fxChildEnv(...), or set only the names the test needs.");
+  // runFx builds fx's environment itself, so fxChildEnv(...) there would
+  // replace runFx's own names, such as NO_COLOR.
+  const run = await runFx(["--version"], { env: { ...process.env } }).then(
+    () => {
+      throw new Error("expected a refusal");
+    },
+    (err: unknown) => String(err),
+  );
+  expect(run).toContain("runFx env is a copy of process.env: it carries FX_TEST_RUNNER_CANARY.");
+  expect(run).toContain("Pass only the names the test sets; runFx builds the rest.");
+  expect(run).not.toContain("fxChildEnv");
 });
 
 test("buildTmuxLaunchCommand takes a test's own values even when the runner's shell holds the same ones", () => {
