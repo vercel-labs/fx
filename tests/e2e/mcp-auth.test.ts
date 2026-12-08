@@ -4694,6 +4694,44 @@ describe("MCP login", () => {
     expect(await noticesIn(tui!)).toBe(1);
   }, 120_000);
 
+  // The next call after another fx drops a stepped-up login finds it gone (`Runtime.pickUpLogin`), and goes out
+  // with no login. The refusal it gets names no reason of its own, so `/trace` still names the drop once,
+  // whether `/mcp list` found the drop first or the call did.
+  for (const [how, listFirst] of [["a call", false], ["/mcp list and then a call", true]] as const) {
+    test.skipIf(!tmuxAvailable())(`a login that asked for more access, then another fx dropped it, names the drop once in /trace after ${how}`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      const options: { rejectRefresh?: boolean } = {};
+      auth = startAuthFixture(upstream.url, options);
+      const root = createRoot(auth);
+      const env = v2Env(root);
+      expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+      const report = await traceOfSignIn(root, async (session) => {
+        await callNumber(1);
+        auth!.askForMoreScopes("tools.write");
+        await callNumber(2);
+        await session.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+        // Another fx's refresh is refused, and it drops the login both hold, with the record of why.
+        auth!.validTokens.clear();
+        options.rejectRefresh = true;
+        const other = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+        expect(JSON.parse(other.stdout).error).toMatch(RENEWAL_REFUSED);
+        if (listFirst) {
+          await session.waitForComposer(5_000);
+          await session.sendText("/mcp list");
+          await session.waitForText(/fixture +~\/\.fx\/mcp\.json +http +needs login · renewal refused/, 10_000);
+        }
+        await callNumber(3);
+        await session.waitForText(RENEWAL_REFUSED_NOTICE, 10_000);
+        await session.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+        expect(await noticesIn(session)).toBe(1);
+        await session.waitForComposer(5_000);
+      }, callScript(3), 200);
+      // The shell sent no refresh of its own: the other fx's refusal dropped the login.
+      expect(auth.refreshes).toBe(1);
+      expectDropNamedOnce(report);
+    }, 120_000);
+  }
+
   // A login that drops while the shell runs: one notice in the transcript, a status line hint that
   // stays until the login is fixed, and `/mcp`, Enter, Enter to log in again. No browser opens unasked.
   test.skipIf(!tmuxAvailable())("a login dropped mid-session says so once, keeps its hint, and is first in /mcp", async () => {
