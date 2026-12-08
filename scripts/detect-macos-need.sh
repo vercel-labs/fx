@@ -106,14 +106,17 @@ in_list() {
   return 1
 }
 
+# Reads each driver and file once per revision, so a file that only the head
+# imports is read on the head even when the base already listed its importer.
 collect_driver_inputs() {
-  local revision="$1" queue file spec target area name
+  local revision="$1" queue file spec target area name visited=""
   queue="$(git show "$revision:.github/workflows/macos.yml" 2>/dev/null | grep -oE 'tests/tla/drivers/[A-Za-z0-9_./-]+\.test\.ts' | sort -u || true)"
   while [ -n "$queue" ]; do
     file="${queue%%$'\n'*}"
     if [ "$file" = "$queue" ]; then queue=""; else queue="${queue#*$'\n'}"; fi
-    in_list "$file" "$driver_inputs" && continue
-    driver_inputs+="$file"$'\n'
+    in_list "$file" "$visited" && continue
+    visited+="$file"$'\n'
+    in_list "$file" "$driver_inputs" || driver_inputs+="$file"$'\n'
     while IFS= read -r spec; do
       target="$(normalize_path "${file%/*}/$spec")"
       case "$target" in *.ts | *.js | *.mjs | *.json) ;; *) target="$target.ts" ;; esac
@@ -122,7 +125,7 @@ collect_driver_inputs() {
     area="${file#tests/tla/drivers/}"
     area="${area%%/*}"
     while IFS= read -r name; do
-      driver_models+="tests/tla/$area/$name"$'\n'
+      in_list "tests/tla/$area/$name" "$driver_models" || driver_models+="tests/tla/$area/$name"$'\n'
     done < <(git show "$revision:$file" 2>/dev/null | grep -oE 'module: "[A-Za-z0-9_]+"' | sed -E 's/^module: "(.*)"$/\1/' || true)
   done
 }
