@@ -3970,9 +3970,13 @@ pub fn publishTrace(written: *const WrittenTrace) !void {
     try std.Io.Dir.renameAbsolute(written.temp_path, written.final_path, io_mod.getIo());
 }
 
-/// Removes `written`, which a cancelled or closing job did not publish.
+/// Removes `written`, which a cancelled or closing job did not publish. The delete is blocked from a cancel, so
+/// the shutdown that cancels the job's task cannot leave the temporary file behind.
 pub fn discardTrace(written: *const WrittenTrace) void {
-    std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), written.temp_path) catch |err|
+    const io = io_mod.getIo();
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    std.Io.Dir.deleteFileAbsolute(io, written.temp_path) catch |err|
         debug_trace.logf("core", "unpublished trace file left err={s}", .{@errorName(err)});
 }
 
@@ -6099,6 +6103,38 @@ test "a trace has its final name only once it is whole and published, and a priv
     if (builtin.target.os.tag != .windows) {
         try std.testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o077);
     }
+}
+
+/// Waits for the test's cancel, which is the only thing that ends the wait, then takes that cancel again and
+/// discards `written` with it pending, as a job does when shutdown cancels its task during the write.
+fn discardWhileCancelRequested(io: std.Io, written: *const WrittenTrace) error{Canceled}!void {
+    var never_set: std.Io.Event = .unset;
+    never_set.wait(io) catch |err| switch (err) {
+        error.Canceled => {
+            io.recancel();
+            discardTrace(written);
+            return io.checkCancel();
+        },
+    };
+    unreachable; // nothing sets `never_set`
+}
+
+test "a trace that a cancelled job discards is removed, though the cancel is still pending" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var written = try writeTraceIn(alloc, dir, "{\"type\":\"end\",\"records\":0}\n");
+    defer written.deinit(alloc);
+
+    var task = try io.concurrent(discardWhileCancelRequested, .{ io, &written });
+    // A task that has not started yet meets the cancel at its first wait, so the order of the two needs no help.
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, written.temp_path, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, written.final_path, .{}));
 }
 
 test "a trace removes the partial traces a closed fx left, and keeps new ones and other files" {

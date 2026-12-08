@@ -321,9 +321,8 @@ fn expectNoFiles(dir: std.Io.Dir) !void {
     var opened = try dir.openDir(testing.io, ".", .{ .iterate = true });
     defer opened.close(testing.io);
     var entries = opened.iterate();
-    while (try entries.next(testing.io)) |entry| {
-        std.debug.print("left: {s}\n", .{entry.name});
-        return error.TestFileLeft;
+    if (try entries.next(testing.io)) |entry| {
+        try testing.expectEqualStrings("", entry.name);
     }
 }
 
