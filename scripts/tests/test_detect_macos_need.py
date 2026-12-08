@@ -413,6 +413,83 @@ class DetectMacosNeedTests(unittest.TestCase):
         self.commit("plain helper")
         self.assert_not_needed()
 
+    def _macos_only_driver(self) -> None:
+        """A macos.yml that runs one TLA+ driver, as the real one runs the Keychain
+        store lock driver, with the local files it imports at two depths and the
+        model it checks; and a driver and model that only Linux runs."""
+        self.write(
+            ".github/workflows/macos.yml",
+            "jobs:\n  store-lock:\n    steps:\n"
+            "      - run: bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts\n",
+        )
+        self.write(
+            "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
+            'import { expect } from "bun:test";\n'
+            'import { artifacts } from "../lib/context";\n'
+            'import { traceOrder } from "./lock-trace";\n'
+            'import { checkTrace, type TraceRecord } from "./trace";\n'
+            'await checkTrace({ module: "StoreLockBudget" });\n',
+        )
+        self.write("tests/tla/drivers/mcp_host/lock-trace.ts", 'import type { TraceRecord } from "./trace";\n')
+        self.write("tests/tla/drivers/mcp_host/trace.ts", 'import { runTlc } from "./tlc";\n')
+        self.write("tests/tla/drivers/mcp_host/tlc.ts", 'import { TLA_ROOT } from "../lib/tlc";\n')
+        self.write("tests/tla/drivers/lib/context.ts", 'import { outDir } from "./tlc";\n')
+        self.write("tests/tla/drivers/lib/tlc.ts", "export const TLA_ROOT = 1;\n")
+        self.write(
+            "tests/tla/drivers/mcp_host/refresh-lease.test.ts",
+            'import { traceOrder } from "./lock-trace";\nawait checkTrace({ module: "RefreshLease" });\n',
+        )
+        self.write("tests/tla/drivers/mcp_host/other.ts", "export const other = 1;\n")
+        self.write("tests/tla/mcp_host/StoreLockBudget.tla", "---- MODULE StoreLockBudget ----\n")
+        self.write("tests/tla/mcp_host/RefreshLease.tla", "---- MODULE RefreshLease ----\n")
+        self.base = self.commit("drivers")
+
+    def change(self, path: str) -> None:
+        """Adds a line to `path`, or writes it new, keeping what it imports."""
+        target = self.root / path
+        old = target.read_text(encoding="utf-8") if target.exists() else ""
+        self.write(path, old + f"// {path} changed\n")
+
+    def test_macos_only_driver_its_imports_and_its_models_need_macos(self) -> None:
+        self._macos_only_driver()
+        for path in (
+            "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
+            "tests/tla/drivers/mcp_host/lock-trace.ts",
+            "tests/tla/drivers/mcp_host/trace.ts",
+            "tests/tla/drivers/mcp_host/tlc.ts",
+            "tests/tla/drivers/lib/context.ts",
+            "tests/tla/drivers/lib/tlc.ts",
+            "tests/tla/mcp_host/StoreLockBudget.tla",
+            "tests/tla/mcp_host/StoreLockBudgetTrace.tla",
+            "tests/tla/mcp_host/StoreLockBudget.mutants.json",
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.commit(path)
+                self.assertIn(f"{path}: a TLA+ driver that only macOS runs uses it", self.assert_needed())
+                self.base = self.git("rev-parse", "HEAD")
+
+    def test_driver_that_macos_ran_before_the_change_still_needs_macos(self) -> None:
+        self._macos_only_driver()
+        # The change drops the driver from macos.yml and edits a file it imported.
+        self.write(".github/workflows/macos.yml", "jobs: {}\n")
+        self.change("tests/tla/drivers/mcp_host/lock-trace.ts")
+        self.commit("drop the driver")
+        self.assertIn("tests/tla/drivers/mcp_host/lock-trace.ts", self.assert_needed(sdk_native=True))
+
+    def test_drivers_and_models_only_linux_runs_skip_macos(self) -> None:
+        self._macos_only_driver()
+        for path in (
+            "tests/tla/drivers/mcp_host/refresh-lease.test.ts",
+            "tests/tla/drivers/mcp_host/other.ts",
+            "tests/tla/mcp_host/RefreshLease.tla",
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                self.commit(path)
+                self.assert_not_needed()
+                self.base = self.git("rev-parse", "HEAD")
+
     def test_requests_force_the_checks(self) -> None:
         self.assertIn("ci:macos label", self.assert_needed(MACOS_REQUESTED="ci:macos label"))
         self.assert_needed(sdk_native=True, SDK_NATIVE_REQUESTED="true")
