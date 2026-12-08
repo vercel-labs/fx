@@ -11265,12 +11265,16 @@ test "piped fx ask starts every stderr line on its own line after an unended ans
     );
 }
 
-test "piped fx ask starts a new paragraph on stdout only when a cut reply's next answer is new" {
+test "fx ask starts a new paragraph only when a cut reply's next answer is new" {
     const alloc = std.testing.allocator;
-    const Case = struct { name: []const u8, answer_break: bool, stdout: []const u8 };
+    // `answer` is stdout for piped output and the `output` field for --json,
+    // which gets the same separator as after a tool start.
+    const Case = struct { name: []const u8, mode: OutputMode, answer_break: bool, answer: []const u8 };
     const cases = [_]Case{
-        .{ .name = "new answer", .answer_break = true, .stdout = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
-        .{ .name = "continued text", .answer_break = false, .stdout = "Writing numbers.txt now. And the rest." },
+        .{ .name = "new answer", .mode = .raw, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text", .mode = .raw, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
+        .{ .name = "new answer, --json", .mode = .json, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text, --json", .mode = .json, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -11285,7 +11289,7 @@ test "piped fx ask starts a new paragraph on stdout only when a cut reply's next
             "/tmp/workspace",
         );
         defer ctx.deinit();
-        ctx.output_mode = .raw;
+        ctx.output_mode = case.mode;
 
         const deps = agentRuntimeDeps(&ctx);
         try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
@@ -11296,7 +11300,8 @@ test "piped fx ask starts a new paragraph on stdout only when a cut reply's next
         try deps.push_text(deps.ctx, .assistant_started);
         try deps.push_text(deps.ctx, .{ .assistant_source = if (case.answer_break) "Wrote it in smaller steps." else " And the rest." });
 
-        try std.testing.expectEqualStrings(case.stdout, stdout_capture.bytes.items);
+        const answer = if (case.mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
+        try std.testing.expectEqualStrings(case.answer, answer);
     }
 }
 
