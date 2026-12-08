@@ -789,6 +789,10 @@ class ScanTests(unittest.TestCase):
                     "}\n"
                     "// @field(agent.worker, \"agent_turn_settings\") in a note\n"
                     'const field_note = "@field(worker, agent_turn_settings_name)";\n'
+                    # A call in the first argument closes a parenthesis before the name.
+                    "fn byCall(app: *App) bool {\n"
+                    '    return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n'
+                    "}\n"
                 ),
             }
         )
@@ -797,6 +801,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:2:     agent.worker.agent_turn_settings.ultrafast_mode = false;\n", result.stderr)
         self.assertIn(b"src/core/session/speed.zig:8:     return agent.worker.agent_turn_settings.fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:16:     return @field(agent.worker, "agent_turn_settings").fast_mode;\n', result.stderr)
+        self.assertIn(b'src/core/session/speed.zig:21:     return @field(app.agent().worker, "agent_turn_settings").fast_mode;\n', result.stderr)
         for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
