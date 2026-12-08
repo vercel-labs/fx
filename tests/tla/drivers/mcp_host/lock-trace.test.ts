@@ -6,10 +6,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { tlcToolchain } from "../lib/tlc";
-import { lastRecordAt, pastRecords, searchBudget, tieRank, traceOrder } from "./lock-trace";
+import { type Holder, type Lock, lastRecordAt, lockKey, pastRecords, searchBudget, tieRank, traceOrder } from "./lock-trace";
 import { checkTrace, type TraceRecord } from "./trace";
 
-const rec = (event: string, p: string, at: number): TraceRecord => ({ event, data: { p, at }, at });
+const rec = (event: string, p: string | undefined, at: number): TraceRecord => ({ event, data: p === undefined ? { at } : { p, at }, at });
 const order = (records: TraceRecord[]) => traceOrder(records).map((r) => `${r.event}:${(r.data as { p: string }).p}`);
 
 test("time comes first, whatever the kinds", () => {
@@ -69,6 +69,27 @@ test("waiters folded in before the holder keep the holder's take before its rele
 test("a thaw after a kill does not bring the killed process back: its take stays before the kill", () => {
   const input = [rec("take", "P", 1), rec("kill", "P", 1), rec("thaw", "P", 1), rec("take", "Q", 2), rec("release", "Q", 3)];
   expect(order(input)).toEqual(["take:P", "kill:P", "thaw:P", "take:Q", "release:Q"]);
+});
+
+/** `traceOrder(input)` as `event:p` words, and the lines it warned. */
+function ordered(input: TraceRecord[]) {
+  const warned: string[] = [];
+  const out = traceOrder(input, (line) => warned.push(line)).map((r) => `${r.event}:${(r.data as { p?: string }).p}`);
+  return { out, warned };
+}
+
+test("a name a process shares with a foreign hold: the one order that fits comes out, with no warning (the review's C1 and C2)", () => {
+  // C1: the take must come before the foreign release that ends it, or Q could never take.
+  expect(ordered([rec("foreign_release", "P", 5), rec("take", "P", 5), rec("take", "Q", 5)]))
+    .toEqual({ out: ["take:P", "foreign_release:P", "take:Q"], warned: [] });
+  // C2: the foreign hold opens before the release that ends it.
+  expect(ordered([rec("release", "P", 5), rec("foreign", "P", 5), rec("take", "Q", 5)]))
+    .toEqual({ out: ["foreign:P", "release:P", "take:Q"], warned: [] });
+});
+
+test("records with no name: the one order that fits comes out, with no warning (the review's C6)", () => {
+  expect(ordered([rec("foreign_release", undefined, 5), rec("take", undefined, 5), rec("take", "Q", 5)]))
+    .toEqual({ out: ["take:undefined", "foreign_release:undefined", "take:Q"], warned: [] });
 });
 
 const haveTlc = (() => {
@@ -137,15 +158,27 @@ for (const n of [30, 100]) {
 // Two alphabets from two processes and the harness: every kind the drivers
 // write, and the kinds that open, close, or need a hold of the lock, with a
 // thaw that may come after a kill.
-const kinds: [string, string][] = [
+const kinds: [string, string | undefined][] = [
   ["take", "P"], ["release", "P"], ["giveup", "P"],
   ["take", "Q"], ["release", "Q"], ["giveup", "Q"],
   ["thaw", "P"], ["kill", "Q"], ["freeze", "P"],
 ];
-const holds: [string, string][] = [
+const holds: [string, string | undefined][] = [
   ["take", "P"], ["release", "P"], ["stamp", "P"],
   ["take", "Q"], ["release", "Q"], ["thaw", "P"],
   ["kill", "P"], ["foreign", "O"], ["foreign_release", "O"],
+];
+// A process and the harness's foreign hold under one name, P; and records
+// with no name at all, which the drivers never write but traceOrder takes.
+const shared: [string, string | undefined][] = [
+  ["take", "P"], ["release", "P"], ["stamp", "P"],
+  ["foreign", "P"], ["foreign_release", "P"], ["take", "Q"],
+  ["release", "Q"], ["foreign", "Q"], ["foreign_release", "Q"],
+];
+const unnamed: [string, string | undefined][] = [
+  ["take", undefined], ["release", undefined], ["stamp", undefined],
+  ["foreign", undefined], ["foreign_release", undefined], ["take", "Q"],
+  ["release", "Q"], ["kill", undefined], ["thaw", undefined],
 ];
 const harnessKinds = new Set(["freeze", "thaw", "kill", "foreign", "foreign_release", "scribble"]);
 const writer = (r: TraceRecord) => (harnessKinds.has(r.event) ? "harness" : (r.data as { p: string }).p);
@@ -199,11 +232,12 @@ function next(w: World, r: TraceRecord, always: boolean): World | null {
  * earlier ones left: of the orders that keep each writer's given order, the
  * first by rank and then by place in the input at each step, among those in
  * which every record could have come, or among all of them when none could.
- * Also whether every millisecond had an order that could have come, and
- * whether every such order of a millisecond left the same world: then no
- * choice in one millisecond can change what the next one allows.
+ * Also whether every millisecond had an order that could have come, and,
+ * with `listAll`, whether every such order of a millisecond left the same
+ * world: then no choice in one millisecond can change what the next one
+ * allows. Without `listAll` the walk stops at the first such order.
  */
-function expected(input: readonly TraceRecord[]): { order: TraceRecord[]; possible: boolean; oneEnd: boolean } {
+function expected(input: readonly TraceRecord[], listAll: boolean): { order: TraceRecord[]; possible: boolean; oneEnd: boolean } {
   const key = new Map(input.map((r, k) => [r, rankOf(r) * 1_000 + k]));
   const order: TraceRecord[] = [];
   let world = start;
@@ -220,12 +254,13 @@ function expected(input: readonly TraceRecord[]): { order: TraceRecord[]; possib
     const choices = () => lists.flatMap((q, k) => (taken[k]! < q.length ? [k] : [])).sort((a, b) => key.get(lists[a]![taken[a]!]!)! - key.get(lists[b]![taken[b]!]!)!);
     let first: { got: TraceRecord[]; world: World } | null = null;
     const ends = new Set<string>();
-    // Every order in which each record could come; `first` is the first of them.
-    const walkAll = (w: World) => {
+    // The orders in which each record could come, every one with `listAll`,
+    // else up to the first; `first` is the first of them.
+    const walkAll = (w: World): boolean => {
       if (got.length === size) {
         first ??= { got: [...got], world: w };
         ends.add(worldText(w));
-        return;
+        return !listAll;
       }
       for (const k of choices()) {
         const r = lists[k]![taken[k]!]!;
@@ -233,10 +268,12 @@ function expected(input: readonly TraceRecord[]): { order: TraceRecord[]; possib
         if (after === null) continue;
         got.push(r);
         taken[k]! += 1;
-        walkAll(after);
+        const done = walkAll(after);
         taken[k]! -= 1;
         got.pop();
+        if (done) return true;
       }
+      return false;
     };
     walkAll(world);
     if (ends.size > 1) oneEnd = false;
@@ -273,7 +310,7 @@ function expected(input: readonly TraceRecord[]): { order: TraceRecord[]; possib
  * writes its lines in time order, so its given order holds within each
  * millisecond, and time decides across them.
  */
-function broken(input: TraceRecord[]): string | null {
+function broken(input: TraceRecord[], sameEnd: boolean): string | null {
   const out = traceOrder(input);
   if (out.length !== input.length || new Set(out).size !== input.length || !out.every((r) => input.includes(r))) return "(a) not a permutation";
   const again = traceOrder(input);
@@ -285,8 +322,8 @@ function broken(input: TraceRecord[]): string | null {
       if (given.some((r, k) => r !== got[k])) return `(b) ${w}'s order changed at ${at}`;
     }
   }
-  const want = expected(input);
-  if (!want.oneEnd) return "(f) two orders that could have happened leave a millisecond in different states";
+  const want = expected(input, sameEnd);
+  if (sameEnd && !want.oneEnd) return "(f) two orders that could have happened leave a millisecond in different states";
   if (want.possible) {
     let world: World | null = start;
     for (const r of out) world = world && next(world, r, false);
@@ -298,7 +335,7 @@ function broken(input: TraceRecord[]): string | null {
 }
 
 /** Every sequence of `n` of `symbols`, each record at the millisecond `at(k)` gives its place. */
-function brokenCount(symbols: [string, string][], n: number, at: (k: number) => number): { runs: number; broken: number; first: string | null } {
+function brokenCount(symbols: [string, string | undefined][], n: number, at: (k: number) => number, sameEnd = true): { runs: number; broken: number; first: string | null } {
   let runs = 0;
   let count = 0;
   let first: string | null = null;
@@ -306,7 +343,7 @@ function brokenCount(symbols: [string, string][], n: number, at: (k: number) => 
   for (;;) {
     const input = picks.map((s, k) => rec(symbols[s]![0], symbols[s]![1], at(k)));
     runs += 1;
-    const why = broken(input);
+    const why = broken(input, sameEnd);
     if (why) {
       count += 1;
       first ??= `${why} in [${input.map((r) => `${r.event}:${holder(r)}@${r.at}`).join(" ")}]`;
@@ -333,6 +370,79 @@ for (const [name, symbols] of [["every kind", kinds], ["the hold kinds", holds]]
     }, 30_000);
   }
 }
+
+// With a shared name or none, two orders that fit one millisecond can leave
+// different owners: foreign_release:P then take:P leaves P, take:P then
+// foreign_release:P leaves none. So (f) does not hold there; (a) to (e)
+// still do, millisecond by millisecond: every 4 records in one millisecond
+// and every 5 over two, the shapes where the dead key once lost the one
+// order that fits. A record with no name is one more name that a process
+// and the harness share, so 4 records in one millisecond cover it.
+test("every sequence of 4 records in one millisecond and of 5 over two, with a name shared by a process and a foreign hold, keeps rules (a) to (e)", () => {
+  const four = brokenCount(shared, 4, () => 7, false);
+  const five = brokenCount(shared, 5, twoMs, false);
+  console.log(`a shared name: 4 records in one millisecond ${four.broken}/${four.runs} broken, 5 records over two ${five.broken}/${five.runs} broken${four.first ?? five.first ? `; first: ${four.first ?? five.first}` : ""}`);
+  expect(four.runs).toBe(6_561);
+  expect(five.runs).toBe(59_049);
+  expect(four.broken + five.broken).toBe(0);
+}, 30_000);
+
+test("every sequence of 4 records in one millisecond with no name keeps rules (a) to (e)", () => {
+  const four = brokenCount(unnamed, 4, () => 7, false);
+  console.log(`no name: 4 records in one millisecond ${four.broken}/${four.runs} broken${four.first ? `; first: ${four.first}` : ""}`);
+  expect(four.runs).toBe(6_561);
+  expect(four.broken).toBe(0);
+}, 30_000);
+
+const lockOf = (owner: Holder | null, frozen: Holder[] = [], killed: Holder[] = []): Lock => ({ owner, frozen: new Set(frozen), killed: new Set(killed) });
+
+test("lockKey tells apart no one, no name, and names that look like the key's own marks", () => {
+  const locks = [
+    lockOf(null), lockOf(undefined), lockOf(""), lockOf("?"), lockOf("=x"), lockOf("x"), lockOf("0:"),
+    // Names with the key's marks and digits, as owner and in a set.
+    lockOf("a"), lockOf("1:a"), lockOf("2:=a"), lockOf("a|"), lockOf("|"), lockOf(":"),
+    lockOf("a", ["b"]), lockOf("a|=b"), lockOf("a", [], ["b"]), lockOf("a", ["", "b"]), lockOf("a", ["=b"]),
+    lockOf(null, ["a", "b"]), lockOf(null, ["a=b"]), lockOf(null, ["1:a"]), lockOf(null, ["a"]),
+    // One name frozen, killed, or both.
+    lockOf(null, ["x"]), lockOf(null, [], ["x"]), lockOf(null, ["x"], ["x"]),
+    lockOf(null, [undefined]), lockOf(null, [], [undefined]), lockOf(null, [""]), lockOf(null, ["?"]),
+  ];
+  const keys = locks.map(lockKey);
+  expect(new Set(keys).size).toBe(locks.length);
+});
+
+test("lockKey gives one key to sets with the same names in another order", () => {
+  const names: Holder[] = ["b", "1:a", undefined, "a|", ""];
+  const reversed = [...names].reverse();
+  expect(lockKey(lockOf("x", names, names))).toBe(lockKey(lockOf("x", reversed, reversed)));
+  expect(lockKey(lockOf(undefined, names, ["a"]))).toBe(lockKey(lockOf(undefined, reversed, ["a"])));
+});
+
+test("lockKey gives two locks one key exactly when they are equal, over every lock of seven names", () => {
+  // Each lock is built once from its own owner and sets, so two keys may
+  // match only for one lock built two ways: its sets in another order.
+  const names: Holder[] = [undefined, "", "?", "a", "=a", "a|", "1:a"];
+  const subsets = Array.from({ length: 1 << names.length }, (_, bits) => names.filter((_, k) => bits & (1 << k)));
+  const seen = new Map<string, string>();
+  let locks = 0;
+  let collision: string | null = null;
+  for (const [o, owner] of ([null, ...names] as (Holder | null)[]).entries()) {
+    for (const [f, frozen] of subsets.entries()) {
+      for (const [k, killed] of subsets.entries()) {
+        const id = `${o}/${f}/${k}`;
+        // Half the sets are built in reverse order, which must not change the key.
+        const key = lockKey(lockOf(owner, (f + k) % 2 ? [...frozen].reverse() : frozen, killed));
+        const other = seen.get(key);
+        if (other !== undefined) collision ??= `locks ${other} and ${id} share the key ${JSON.stringify(key)}`;
+        seen.set(key, id);
+        locks += 1;
+      }
+    }
+  }
+  expect(collision).toBeNull();
+  expect(locks).toBe(8 * 128 * 128);
+  expect(seen.size).toBe(locks);
+});
 
 test("a kind with no rank goes after every ranked one, and the input is left as it was", () => {
   const input = [rec("mystery", "a", 1), rec("stamp", "b", 1)];

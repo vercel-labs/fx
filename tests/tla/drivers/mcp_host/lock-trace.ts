@@ -50,17 +50,34 @@ const writerOf = (r: TraceRecord) => (harnessSteps.has(r.event) ? "harness" : ho
 const opensHold: ReadonlySet<string> = new Set(["take", "foreign"]);
 const endsHold: ReadonlySet<string> = new Set(["release", "kill", "foreign_release"]);
 
-type Holder = string | undefined;
+export type Holder = string | undefined;
 
 /**
  * What the records so far say: who holds the lock, which processes are
  * frozen, and which are killed. A thaw ends a freeze, never a kill: a killed
  * process writes nothing again.
  */
-interface Lock {
+export interface Lock {
   owner: Holder | null;
   frozen: ReadonlySet<Holder>;
   killed: ReadonlySet<Holder>;
+}
+
+/**
+ * A text that is the same for two locks exactly when they are the same:
+ * the owner, with no one (null) and no name (undefined) told apart from
+ * each other and from every name, and the frozen and killed processes.
+ * Each name has its length first, so no name can run into what follows;
+ * the two sets, almost always empty, add only their ends then.
+ * lock-trace.test.ts checks this directly.
+ */
+export function lockKey(lock: Lock): string {
+  const name = (p: Holder | null) => {
+    const text = p === null ? "" : p === undefined ? "?" : `=${p}`;
+    return `${text.length}:${text}`;
+  };
+  const names = (set: ReadonlySet<Holder>) => (set.size === 0 ? "" : [...set].map(name).sort().join(""));
+  return `${name(lock.owner)}|${names(lock.frozen)}|${names(lock.killed)}`;
 }
 
 /** The lock after `r`, whether or not `r` could come now. */
@@ -69,6 +86,8 @@ function moved(lock: Lock, r: TraceRecord): Lock {
   let owner = lock.owner;
   if (opensHold.has(r.event)) owner = p;
   else if (endsHold.has(r.event) && owner === p) owner = null;
+  // Most lines change nothing; a lock is never changed in place, so it can be shared.
+  if (owner === lock.owner && r.event !== "freeze" && r.event !== "thaw" && r.event !== "kill") return lock;
   let { frozen, killed } = lock;
   if (r.event === "freeze") frozen = new Set(frozen).add(p);
   else if (r.event === "thaw" && frozen.has(p)) {
@@ -111,7 +130,12 @@ function after(lock: Lock, r: TraceRecord): Lock | null {
  * its process wrote in that millisecond, as the harness notes a freeze after
  * the stop. When some order of a millisecond fits the lock, the output is
  * one, so the coarse stamps cannot make a false `OneOwner`, unless the
- * search runs out of steps first, which `warn` reports.
+ * search runs out of steps first, which `warn` reports. Each millisecond is
+ * chosen on its own: when processes and the harness's foreign holds use
+ * distinct names, as both drivers' do, every fitting order of a millisecond
+ * leaves the same lock, so the choice cannot spoil the next millisecond.
+ * With a shared name, or none, two fitting orders can leave different
+ * owners, and the next millisecond may then fit no order.
  *
  * A comparator cannot say this: inside one millisecond its two rules, given
  * order within a writer and rank between writers, can form a cycle, and
@@ -220,19 +244,25 @@ function mergeWriters(group: readonly TraceRecord[], lock: Lock): { order: Trace
         return rankOf(x.r) - rankOf(y.r) || x.given - y.given;
       });
 
-  // Depth first, best head first. The lock depends only on which records
-  // that are not free have come, so a place from which no order could
-  // finish, keyed by how many of those each queue has given, is never tried
+  // Depth first, best head first. Whether an order can finish from a place
+  // depends on the records still to come that are not free, and on the lock.
+  // The records that have come do not fix the lock: when a process and the
+  // harness's foreign hold share a name, or records have none, two orders of
+  // the same records can leave different owners (foreign_release:P then
+  // take:P leaves P; take:P then foreign_release:P leaves no one). So a place
+  // from which no order could finish is keyed by both, how many records that
+  // are not free each queue has given and the whole lock, and is never tried
   // twice.
   const counted = queues.map(() => 0);
+  const placeKey = (now: Lock) => `${lockKey(now)}#${counted.join()}`;
   const order: TraceRecord[] = [];
   const dead = new Set<string>();
-  const frames: { lock: Lock; options: number[]; tried: number }[] = [{ lock, options: heads(), tried: 0 }];
+  const frames: { lock: Lock; key: string; options: number[]; tried: number }[] = [{ lock, key: placeKey(lock), options: heads(), tried: 0 }];
   let steps = 0;
   for (;;) {
     const frame = frames[frames.length - 1]!;
     if (order.length === group.length) return { order, lock: frame.lock, outOfBudget: false };
-    let step: { w: number; lock: Lock } | null = null;
+    let step: { w: number; lock: Lock; key: string } | null = null;
     while (step === null && frame.tried < frame.options.length) {
       if (++steps > searchBudget) return { order: first.order, lock: first.lock, outOfBudget: true };
       const w = frame.options[frame.tried++]!;
@@ -241,19 +271,20 @@ function mergeWriters(group: readonly TraceRecord[], lock: Lock): { order: Trace
       if (lockAfter === null) continue;
       // A free record keeps the key, so it is dead exactly when this place is.
       if (!head.free) counted[w]! += 1;
-      if (dead.has(counted.join())) {
+      const key = placeKey(lockAfter);
+      if (dead.has(key)) {
         if (!head.free) counted[w]! -= 1;
         continue;
       }
       next[w]! += 1;
-      step = { w, lock: lockAfter };
+      step = { w, lock: lockAfter, key };
     }
     if (step !== null) {
       order.push(queues[step.w]![next[step.w]! - 1]!.r);
-      frames.push({ lock: step.lock, options: heads(), tried: 0 });
+      frames.push({ lock: step.lock, key: step.key, options: heads(), tried: 0 });
       continue;
     }
-    dead.add(counted.join());
+    dead.add(frame.key);
     frames.pop();
     // No order could: the first by rank and place alone.
     if (frames.length === 0) return { order: first.order, lock: first.lock, outOfBudget: false };
