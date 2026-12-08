@@ -730,6 +730,7 @@ fn commitPreparedPartiallyForTest(
         .committed_cursor_row = transition.materialized.cursor_row,
         .committed_cursor_col = transition.materialized.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(transition.materialized.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 }
@@ -1019,6 +1020,7 @@ fn enterRendererDerivedSemanticRecovery(
         .committed_cursor_row = attempt_prepared.cursor.cursor_row,
         .committed_cursor_col = attempt_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(attempt_prepared.cursor.cursor_row, accepted_semantic_rows),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -1586,6 +1588,7 @@ fn consumeUnacceptedSemanticRecoveryRetry(
         .committed_cursor_row = runtime.layout.content_bottom,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(runtime.layout.content_bottom, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     const recovery = runtime.transcriptCommitDiagnostic();
@@ -1595,6 +1598,21 @@ fn consumeUnacceptedSemanticRecoveryRetry(
     );
     try std.testing.expectEqual(@as(u32, 3), recovery.visual_offset);
     try std.testing.expectEqual(@as(u16, 1), recovery.remaining_inline_rows);
+}
+
+/// The cut fx names for a frame the terminal took up to the scroll after
+/// its document append (`terminal_diff.FrameCut`): `scrolled_rows` rows
+/// moved up whole, and no row was written in part. Every partial write
+/// fx commits names a cut; only a shadow that failed to feed names none.
+fn scrollCutForTest(cursor_row: u16, scrolled_rows: u16) render_engine.terminal_diff.FrameCut {
+    return .{
+        .cursor_row = cursor_row,
+        .phase = .after_document_append,
+        .first_row_off_frame = 1,
+        .band_kept_by_paint = true,
+        .scrolled_rows = scrolled_rows,
+        .top_kept_by_frame = true,
+    };
 }
 
 fn enterResizeReflowRecovery(
@@ -1679,6 +1697,7 @@ fn enterResizeReflowRecoveryWithAcceptedRows(
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = shadow_state,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(2, accepted_rows) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -1768,6 +1787,7 @@ fn consumeRendererRecoveryAttempt(
         .committed_cursor_row = transition.cursor_row,
         .committed_cursor_col = transition.cursor_col,
         .shadow_state = shadow_state,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(transition.cursor_row, committed_inline_rows) else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     return .{
@@ -3492,6 +3512,7 @@ test "uncommitted stable-origin append retries from the materialized source endp
         .committed_cursor_row = stable_prepared.cursor.cursor_row,
         .committed_cursor_col = stable_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(stable_prepared.cursor.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -3696,6 +3717,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -3746,6 +3768,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -3892,6 +3915,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4058,6 +4082,7 @@ test "stable origin projection rebase measured history is not semantic debt" {
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -5562,6 +5587,7 @@ test "partial transcript transition records exact recovery debt" {
         .committed_cursor_row = 3,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(3, 2),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -5827,6 +5853,7 @@ test "recovery consumes resize reflow before semantic debt across partial result
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(2, 2),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -6036,6 +6063,7 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6134,6 +6162,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = old_transition.cursor_row,
         .committed_cursor_col = old_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(old_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6203,6 +6232,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = replacement_transition.cursor_row,
         .committed_cursor_col = replacement_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(replacement_transition.cursor_row, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -6254,6 +6284,7 @@ test "structured replacement preserves reflow debt and drops old semantic debt" 
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -6425,6 +6456,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(first_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -6479,6 +6511,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -7033,6 +7066,7 @@ test "committed deferred shrink installs target geometry before recovery stabili
         .committed_cursor_row = 8,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(8, 5),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqualDeep(stable_layout, runtime.committed_frame_layout);
@@ -7187,6 +7221,7 @@ test "recovery forward area movement stabilizes at acknowledged semantic endpoin
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -7236,6 +7271,7 @@ test "recovery forward area movement stabilizes at acknowledged semantic endpoin
         .committed_cursor_row = 6,
         .committed_cursor_col = 1,
         .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(6, 1),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
