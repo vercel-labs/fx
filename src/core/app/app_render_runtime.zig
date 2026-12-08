@@ -1200,7 +1200,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
             // Owed bytes go out as soon as the terminal takes bytes, before
             // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) app.shell.drainOwedBytes(&app.metrics);
+            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
+            // At most one frame is in flight: while an in-flight frame tail is
+            // still owed, plan no new frame; changes coalesce into the next
+            // frame once the tail lands.
+            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
+                if (app.shell.hasOwedFrameBytes()) return;
+            }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
             }
@@ -9329,7 +9335,7 @@ test "an approval screen larger than any one write a busy terminal takes still r
     try std.testing.expect(app.agent().worker.submitted_permission == null);
 
     tty.budget = std.math.maxInt(usize);
-    app.shell.drainOwedBytes(&app.metrics);
+    try app.shell.drainOwedBytes(&app.metrics);
     try std.testing.expectEqual(@as(usize, 0), app.shell.terminal_owed.len);
     const want = try readApprovalTestWire(alloc, whole_file);
     defer alloc.free(want);
@@ -9448,7 +9454,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
     }
     app.shell.render_requests.request(.transcript);
     var frames: usize = 0;
-    while (app.shell.render_requests.hasPending() or app.shell.terminal_owed.len > 0) : (frames += 1) {
+    while (app.shell.render_requests.hasPending() or app.shell.hasOwedBytes()) : (frames += 1) {
         // The frames never finish when each one sends the whole band again.
         if (frames >= max_frames) return error.TestBusyRowsNeverFinished;
         tty.budget = budget;
