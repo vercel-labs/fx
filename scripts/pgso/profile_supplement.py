@@ -9,10 +9,11 @@ import re
 import uuid
 from collections.abc import Sequence
 
-from scripts.pgso.model import PgsoError, missing_or_empty
+from scripts.pgso.model import PgsoError, missing_or_empty, path_error
 from scripts.pgso.pipeline import parse_llvm_function_name
 from scripts.pgso.runner import run_checked
 from scripts.pgso.toolchain import Toolchain
+from scripts.zig_imports import display
 
 
 PROFILE_SUMMARY_CUTOFF_COLD = 600_000
@@ -394,6 +395,30 @@ def _dump_profile_text(
         raise PgsoError(f"{label} text profile is missing: {destination}")
 
 
+def _note_temporaries_left(error: BaseException, temporaries: Sequence[tuple[pathlib.Path, str]]) -> None:
+    """Removes each `(path, what)` of `temporaries` after `error`. A file that
+    is left is a note on `error`, so `error` stays the one raised."""
+    for path, what in temporaries:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
+
+
+def _remove_temporaries(temporaries: Sequence[tuple[pathlib.Path, str]]) -> None:
+    """Removes each `(path, what)` of `temporaries`, all of them. The first
+    that is left is PgsoError `could not remove temporary <what>: <path>: ...`."""
+    left: tuple[pathlib.Path, str, OSError] | None = None
+    for path, what in temporaries:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            left = left or (path, what, error)
+    if left is not None:
+        path, what, error = left
+        raise PgsoError(f"could not remove temporary {what}: {path_error(path, error)}") from error
+
+
 def create_profile_supplement(
     toolchain: Toolchain,
     *,
@@ -429,6 +454,7 @@ def create_profile_supplement(
             log_dir=log_dir,
         )
 
+    temporaries = ((production_text, "production text profile"), (benchmark_text, "benchmark text profile"))
     try:
         benchmark_profile_text = benchmark_text.read_text(encoding="utf-8")
         speed_functions = speed_shaped_functions(
@@ -446,10 +472,11 @@ def create_profile_supplement(
             speed_functions=speed_functions,
         )
         output_text.write_text(supplement.text, encoding="utf-8")
-        return supplement
-    finally:
-        production_text.unlink(missing_ok=True)
-        benchmark_text.unlink(missing_ok=True)
+    except BaseException as error:
+        _note_temporaries_left(error, temporaries)
+        raise
+    _remove_temporaries(temporaries)
+    return supplement
 
 
 def create_mapped_benchmark_profile(
@@ -488,6 +515,11 @@ def create_mapped_benchmark_profile(
     temporary = output_profile.with_name(
         f".{output_profile.name}.{uuid.uuid4().hex}.tmp"
     )
+    temporaries = (
+        (temporary, "mapped benchmark profile"),
+        (production_text, "production text profile"),
+        (benchmark_text, "benchmark text profile"),
+    )
     try:
         mapped = map_production_profile(
             production_text.read_text(encoding="utf-8"),
@@ -515,11 +547,11 @@ def create_mapped_benchmark_profile(
                 f"mapped benchmark profile is missing: {temporary}"
             )
         os.replace(temporary, output_profile)
-        return mapped
-    finally:
-        temporary.unlink(missing_ok=True)
-        production_text.unlink(missing_ok=True)
-        benchmark_text.unlink(missing_ok=True)
+    except BaseException as error:
+        _note_temporaries_left(error, temporaries)
+        raise
+    _remove_temporaries(temporaries)
+    return mapped
 
 
 def merge_profile_supplement(
