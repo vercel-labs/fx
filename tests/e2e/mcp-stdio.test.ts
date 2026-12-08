@@ -28,6 +28,7 @@ import {
   turnSettled,
 } from "./tmux-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, arrayOf, escapedString, expectRawRetry, longNumber, longString, nested, objectOf, rawForm, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { bunSpawnFx } from "./fx-spawn";
 import { catalogMenuShown } from "./tui-render-assertions";
@@ -3194,6 +3195,182 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         await expectNamedCallRow(root, alias, call.decision, call.row, call.row.slice("└ ".length));
       },
       60_000,
+    );
+  }
+
+  // An open alone, with no call, still records the tool it opened, so a
+  // resume names it before, or without, its server.
+  for (const opened of [{ server: "my_srv", words: "My_srv to echo" }, { server: "ünï", words: "ünï to echo" }]) {
+    test.skipIf(!tmuxAvailable())(
+      `the TUI names a tool it only opened on ${opened.server} after a resume with its server gone`,
+      async () => {
+        const root = createRoot("tui-named-open", MODERN_FIXTURE, { expectedElicitation: "both" });
+        configureFixtureServer(root, opened.server, {});
+        const alias = aliasOf(opened.server, "echo");
+        const finalText = "NAMED_OPEN_DONE";
+        const activeGateway = startFakeGateway([
+          fakeGatewayToolCall("search_mcp", "toolbox", { search: "echo", server: opened.server }),
+          fakeGatewayToolCall("select_mcp", "toolbox", { open: alias }),
+          fakeGatewayFinalText(finalText),
+        ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        gateway = activeGateway;
+        const stderrPath = join(root.root, "stderr.log");
+        const env = fixtureEnv(root, activeGateway);
+        tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath, env });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("Open the MCP tool.");
+        await tui.waitForReplyAndTurnEnd(finalText, 25_000);
+        await tui.waitForStableComposer(10_000);
+        await tui.sendKeys("C-o");
+        expect(await tui.waitForText(`● Opened ${opened.words}`, 10_000)).not.toContain("an MCP tool");
+        await tui.sendKeys("Escape");
+        await tui.waitForComposer(10_000);
+        await tui.sendText("/quit");
+        expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp: {} }));
+        const resumedStderrPath = join(root.root, "resumed-stderr.log");
+        tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 120, height: 32, stderrPath: resumedStderrPath, env });
+        await tui.waitForComposer(15_000);
+        await tui.waitForText(finalText, 15_000);
+        await tui.sendKeys("C-o");
+        const full = await tui.waitForText(`● Opened ${opened.words}`, 10_000);
+        expect(full).not.toContain("Opened an MCP tool");
+        expect(full).not.toContain(`Opened ${alias}`);
+        await tui.sendKeys("Escape");
+        await tui.waitForComposer(10_000);
+        expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
+        await tui.kill();
+        tui = null;
+      },
+      60_000,
+    );
+  }
+
+  // The servers whose alias says least: my_srv's echo could be my's
+  // srv_echo, and a server name of 56 bytes or more gives an alias cut at 64
+  // bytes, which has lost the end of the tool's name.
+  const goneNamedServers = [
+    { label: "a server whose name has a _", server: "my_srv" },
+    { label: "a server whose name cuts its alias", server: `long_server_${"n".repeat(44)}` },
+  ];
+  for (const named of goneNamedServers) {
+    test.skipIf(!tmuxAvailable())(
+      `the TUI names a run's tool that went away before it ran by the session's record, for ${named.label}`,
+      async () => {
+        // The server's list changes after the open, so no catalog has echo
+        // when the model runs it: only the names the session recorded at the
+        // open say which tool it was.
+        const root = createRoot("tui-gone-named", MODERN_FIXTURE, { mode: "subscription_cache", recoveredToolName: "fresh", expectedElicitation: "both" });
+        const releasePath = join(root.root, "list-change-release");
+        configureFixtureServer(root, named.server, { FX_MCP_LIST_CHANGE_RELEASE_PATH: releasePath });
+        const alias = aliasOf(named.server, "echo");
+        const words = `${named.server.charAt(0).toUpperCase()}${named.server.slice(1)} to echo`;
+        const finalText = "GONE_NAMED_DONE";
+        const maxSearches = 50;
+        let searches = 0;
+        const activeGateway = startDynamicFakeGateway((body) => {
+          if (body.includes('"toolCallId":"call_old"')) return fakeGatewayFinalText(finalText);
+          if (searches === 0 && !body.includes('"toolCallId":"select_old"')) return fakeGatewayToolCall("select_old", "toolbox", { open: alias });
+          // Once the tool is open, the server changes its list. The model
+          // searches until fx's own list no longer has echo, then runs it.
+          if (searches === 0) writeFileSync(releasePath, "ready");
+          if (searches > 0 && !toolResultText(body, `search_${searches}`).includes(alias)) {
+            return fakeGatewayToolCall("call_old", "toolbox", { run: alias, arguments: { text: "old" } });
+          }
+          if (searches >= maxSearches) return fakeGatewayFinalText("GONE_NAMED_LIST_NEVER_CHANGED");
+          searches += 1;
+          return fakeGatewayToolCall(`search_${searches}`, "toolbox", { search: "echo", server: named.server });
+        }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        gateway = activeGateway;
+        const stderrPath = join(root.root, "stderr.log");
+        tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 240, height: 40, stderrPath, env: fixtureEnv(root, activeGateway) });
+        await tui.waitForComposer(15_000);
+        await tui.sendText("Call the tool.");
+        await tui.waitForReplyAndTurnEnd(finalText, 30_000);
+        const screen = await tui.captureFullScrollback();
+        // The model hears toolbox's words, with the alias it called.
+        expect(toolResultText(activeGateway.requests.at(-1)!.body, "call_old")).toBe(`No tool named ${alias} is in the toolbox. Use toolbox search to find it.`);
+        expect(screen).toContain(`└ Couldn't use ${words} · fx can't find ${words}`);
+        expect(screen).not.toContain("an MCP tool");
+        expect(screen).not.toContain(alias);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      },
+      60_000,
+    );
+  }
+
+  // A subagent's status names the call it is in by the catalog's names, as
+  // its rows do: fx ask's subagents through their own adapter, the TUI's
+  // through the app that hosts them. my_srv's echo could be my's srv_echo,
+  // so only those names say which tool it is.
+  async function childCallStatus(root: FixtureRoot, surface: "fx ask" | "TUI"): Promise<string> {
+    let status = "";
+    const alias = aliasOf("my_srv", "echo");
+    const activeGateway = startDynamicFakeGateway(async (body) => {
+      // The parent's own history holds the child's task, so its turns are
+      // told apart first.
+      if (body.includes('"toolCallId":"main_stop"')) return fakeGatewayFinalText("STATUS_PARENT_DONE");
+      if (body.includes('"toolCallId":"main_status"')) {
+        status ||= toolResultText(body, "main_status");
+        return fakeGatewayToolCall("main_stop", "subagent", { request: { action: "stop", agent: "worker" } });
+      }
+      if (body.includes('"toolCallId":"create_child"')) {
+        // Status once the child's call reached the server, which never answers it.
+        await waitForCondition(() => existsSync(root.wireLogPath) && readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/call"), 15_000);
+        return fakeGatewayToolCall("main_status", "subagent", { request: { action: "status" } });
+      }
+      if (body.includes('"toolCallId":"child_call"')) return fakeGatewayFinalText("STATUS_CHILD_DONE");
+      if (body.includes('"toolCallId":"child_search"')) {
+        return fakeGatewayToolCall("child_call", "toolbox", { run: alias, arguments: { text: "hello" } });
+      }
+      if (body.includes("STATUS_CHILD_TASK")) return fakeGatewayToolCall("child_search", "toolbox", { search: "echo", server: "my_srv" });
+      if (body.includes("STATUS_PARENT_TASK")) {
+        return fakeGatewayToolCall("create_child", "subagent", { request: { action: "message", agent: "worker", message: "STATUS_CHILD_TASK" } });
+      }
+      return fakeGatewayFinalText("unexpected child status request");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    if (surface === "fx ask") {
+      // Subagents need a saved session.
+      const result = await runFx(["ask", "--json", "--auto", "STATUS_PARENT_TASK"], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, activeGateway),
+        timeoutMs: 60_000,
+      });
+      expect(result.code).toBe(0);
+    } else {
+      const stderrPath = join(root.root, "stderr.log");
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 120, height: 40, stderrPath, env: { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "auto" } });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("STATUS_PARENT_TASK");
+      await tui.waitForText("STATUS_PARENT_DONE", 40_000);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      await tui.kill();
+      tui = null;
+    }
+    return status;
+  }
+
+  for (const surface of ["fx ask", "TUI"] as const) {
+    test.skipIf(surface === "TUI" && !tmuxAvailable())(
+      `${surface}: a subagent's status names its MCP call by the catalog's names`,
+      async () => {
+        const root = createRoot(`child-status-${surface === "TUI" ? "tui" : "ask"}`, MODERN_FIXTURE, {
+          mode: "stall_operation",
+          operationTimeoutMs: 30_000,
+          expectedElicitation: "both",
+        });
+        configureFixtureServer(root, "my_srv", {});
+        const status = await childCallStatus(root, surface);
+        expect(status).toMatch(/worker: working, in Using My_srv to echo for \d+s/);
+        expect(status).not.toContain("an MCP tool");
+      },
+      90_000,
     );
   }
 
@@ -7370,6 +7547,53 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
       tui = null;
       expect(activeGateway.requests).toHaveLength(2);
+      expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "in the TUI, a command's call of a server whose name has a _ keeps its server's name after --resume last with the servers gone",
+    async () => {
+      // my_srv's echo could be my's srv_echo, so only the names the session
+      // recorded for the call say which tool the resumed row ran.
+      const root = createRoot("bridge-tui-named-resume", MODERN_FIXTURE, { expectedElicitation: "both" });
+      const profilePath = join(root.home, ".fx", "mcp.json");
+      const profile = JSON.parse(readFileSync(profilePath, "utf8")) as { mcp: Record<string, unknown> };
+      writeFileSync(profilePath, JSON.stringify({ mcp: { my_srv: profile.mcp.fixture } }));
+      const stderrPath = join(root.root, "stderr.log");
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("run_call", "shell", { action: "run", command: `"${FX_BIN}" mcp call mcp_my_srv_echo '{"text":"hello"}' > out.txt; echo "exit=$?"` }),
+        fakeGatewayFinalText("BRIDGE_NAMED_SAVED"),
+      ], {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      });
+      gateway = activeGateway;
+      const env = { ...fixtureEnv(root, activeGateway), FX_PERMISSION_MODE: "full-access" };
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, stderrPath, env });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Call the tool from a command.");
+      await tui.waitForReplyAndTurnEnd("BRIDGE_NAMED_SAVED", 30_000);
+      await tui.waitForComposer(10_000);
+      expect(await tui.captureFullScrollback()).toContain("└ Used My_srv to echo");
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      // With no server left to ask, the row reads from the session's record.
+      writeFileSync(profilePath, JSON.stringify({ mcp: {} }));
+      const resumedStderrPath = join(root.root, "resumed-stderr.log");
+      tui = await TmuxSession.create({ cmd: `${JSON.stringify(FX_BIN)} --resume last`, isolated: true, cwd: root.workspace, width: 140, height: 40, stderrPath: resumedStderrPath, env });
+      await tui.waitForComposer(15_000);
+      await tui.waitForText("BRIDGE_NAMED_SAVED", 15_000);
+      const resumed = await tui.captureFullScrollback();
+      expect(resumed).toContain("└ Used My_srv to echo");
+      expect(resumed).not.toContain("Used an MCP tool");
+      await tui.sendKeys("C-o");
+      expect(await tui.waitForText("● Used My_srv to echo", 10_000)).not.toContain("● Used an MCP tool");
+      await tui.sendKeys("C-o");
+      await tui.waitForComposer(10_000);
       expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
     },
     90_000,

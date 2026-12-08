@@ -554,6 +554,10 @@ class CheckCliShapeTests(unittest.TestCase):
             check_cli_shape.doctor_area_names(real),
         )
 
+    def test_doctor_areas_with_an_empty_enum_is_a_source_error(self) -> None:
+        with self.assertRaises(check_cli_shape.ShapeSourceError):
+            check_cli_shape.doctor_area_names("pub const Area = enum {\n    pub fn heading() void {}\n};\n")
+
     def test_doctor_areas_without_their_enum_is_a_source_error(self) -> None:
         self.files[check_cli_shape.DOCTOR_AREAS] = "pub const Area = u8;\n"
         with self.assertRaises(check_cli_shape.ShapeSourceError):

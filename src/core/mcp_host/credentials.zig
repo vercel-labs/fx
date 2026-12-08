@@ -198,15 +198,13 @@ pub const Store = struct {
         defer locked.release();
         var doc = try s.read(alloc, &locked);
         defer doc.deinit(alloc);
-        if (doc.find(key)) |i| {
-            const entry = &doc.entries.items[i];
-            const copy = try alloc.dupe(u8, credential);
-            secret.zeroAndFree(alloc, entry.credential);
-            entry.credential = copy;
-        } else {
-            try doc.entries.ensureUnusedCapacity(alloc, 1);
-            doc.entries.appendAssumeCapacity(try Entry.of(alloc, key, credential));
-        }
+        var entry = try Entry.of(alloc, key, credential);
+        doc.entries.ensureUnusedCapacity(alloc, 1) catch |err| {
+            entry.deinit(alloc);
+            return err;
+        };
+        _ = doc.clear(alloc, key);
+        doc.entries.appendAssumeCapacity(entry);
         try s.write(alloc, &locked, doc);
         clearDropped(alloc, &locked.dir, key);
     }
@@ -220,16 +218,15 @@ pub const Store = struct {
         defer doc.deinit(alloc);
         // A logout or a removed server ends the story of the last login too.
         clearDropped(alloc, &locked.dir, key);
-        const i = doc.find(key) orelse return false;
-        var entry = doc.entries.orderedRemove(i);
-        entry.deinit(alloc);
+        if (!doc.clear(alloc, key)) return false;
         try s.write(alloc, &locked, doc);
         return true;
     }
 
     /// Deletes the credential saved under `key` only if it is `own`, the
     /// digest of the one this process had, so one another fx saved since
-    /// stays. False when none was deleted. When it deletes this process's
+    /// stays. Readers see the first entry of a key, so that is the one
+    /// compared, and every entry of the key goes. False when none was deleted. When it deletes this process's
     /// own, `why` the login was dropped is recorded in the same step
     /// (`dropped_logins`, `tests/tla/mcp_host/SharedLogins.tla`
     /// `DroppedOnlyWhileNoLogin`). Nothing is recorded when the login was
@@ -242,8 +239,7 @@ pub const Store = struct {
         defer doc.deinit(alloc);
         const i = doc.find(key) orelse return false;
         if (!std.mem.eql(u8, &digest(doc.entries.items[i].credential), &own)) return false;
-        var entry = doc.entries.orderedRemove(i);
-        entry.deinit(alloc);
+        _ = doc.clear(alloc, key);
         try s.write(alloc, &locked, doc);
         if (dropped_logins.Record.of(dropped_logins.keyHex(keyDigest(key)), why)) |record| recordDropped(alloc, &locked.dir, record);
         return true;
@@ -579,6 +575,24 @@ const Doc = struct {
     fn find(d: *const Doc, key: Key) ?usize {
         for (d.entries.items, 0..) |e, i| if (key.matches(e)) return i;
         return null;
+    }
+
+    /// Drops every entry of `key`; false when there was none. A file that
+    /// names a key twice still reads, and readers see only its first entry,
+    /// so a later one must not outlive a save, a logout or a drop.
+    fn clear(d: *Doc, alloc: Allocator, key: Key) bool {
+        var kept: usize = 0;
+        for (d.entries.items) |*e| {
+            if (key.matches(e.*)) {
+                e.deinit(alloc);
+                continue;
+            }
+            d.entries.items[kept] = e.*;
+            kept += 1;
+        }
+        const cleared = kept < d.entries.items.len;
+        d.entries.shrinkRetainingCapacity(kept);
+        return cleared;
     }
 
     fn parse(alloc: Allocator, bytes: []const u8) !Doc {
@@ -1100,6 +1114,59 @@ test "a refresh lock's waiter goes ahead 2 s after both the holder's step and th
 const test_path = ".fx/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ file_name;
 
 const dropped_test_path = ".fx/" ++ profile_paths.mcp_credentials_dir_name ++ "/" ++ dropped_logins.file_name;
+
+test "a store file that names a key twice keeps no copy alive: a put leaves one entry, and a remove or a drop takes every one" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer alloc.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    const key: Key = .{ .name = "datadog", .url = "https://mcp.datadoghq.com/mcp" };
+    const other: Key = .{ .name = "plain", .url = "https://mcp.plain.com/mcp" };
+    const refused: login_words.Reason = .{ .kind = .refresh_refused, .code = "invalid_grant", .status = 400, .at_ms = 1_765_000_000_000 };
+    // The file is readable, so fx writes it; a second entry of a key must not outlive what is done to the first.
+    const twice = "{\"version\":2,\"servers\":[" ++
+        "{\"name\":\"datadog\",\"url\":\"https://mcp.datadoghq.com/mcp\",\"credential\":\"first\"}," ++
+        "{\"name\":\"plain\",\"url\":\"https://mcp.plain.com/mcp\",\"credential\":\"p1\"}," ++
+        "{\"name\":\"datadog\",\"url\":\"https://mcp.datadoghq.com/mcp\",\"credential\":\"second\"}]}";
+    try store.put(alloc, other, "p1");
+    const Check = struct {
+        fn saved(st: Store, k: Key, want: ?[]const u8) !void {
+            const got = try st.lookup(testing.allocator, k);
+            defer if (got) |c| secret.zeroAndFree(testing.allocator, c);
+            if (want) |w| try testing.expectEqualStrings(w, got orelse return error.TestUnexpectedResult) else try testing.expect(got == null);
+        }
+    };
+
+    // A logout takes every entry of the key.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try testing.expect(try store.remove(alloc, key));
+    try Check.saved(store, key, null);
+    try Check.saved(store, other, "p1");
+
+    // A drop of the login readers see, the first, takes every entry of the key.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try testing.expect(try store.removeIfSame(alloc, key, digest("first"), refused));
+    try Check.saved(store, key, null);
+    _ = try store.remove(alloc, key);
+
+    // The hidden second is no login of this fx's: readers see the first, which stays.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try testing.expect(!try store.removeIfSame(alloc, key, digest("second"), refused));
+    try Check.saved(store, key, "first");
+
+    // A save leaves one entry of the key: one remove after it leaves none.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = test_path, .data = twice });
+    try store.put(alloc, key, "new");
+    try Check.saved(store, key, "new");
+    const bytes = try tmp.dir.readFileAlloc(testing.io, test_path, alloc, .limited(1 << 16));
+    defer alloc.free(bytes);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "mcp.datadoghq.com"));
+    try testing.expect(try store.remove(alloc, key));
+    try Check.saved(store, key, null);
+    try Check.saved(store, other, "p1");
+}
 
 test "a dropped login's reason is kept in a private file while no login is saved, and a save, a logout or a remove clears it" {
     const alloc = testing.allocator;

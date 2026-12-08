@@ -4105,7 +4105,7 @@ fn reopenedCallWords(scratch: std.mem.Allocator, saved: types.OpenedRecord) !?[]
         }),
         .run => try std.mem.concat(scratch, u8, &.{ "run of ", try shortCommand(scratch, target) orelse try terminalSafeText(scratch, target) }),
         .fetch => try std.mem.concat(scratch, u8, &.{ "fetch of ", try fetchTargetText(scratch, target) }),
-        .mcp => try std.mem.concat(scratch, u8, &.{ "use of ", try mcp_tool_words.fromAlias(scratch, target, "") orelse mcp_tool_words.unnamed }),
+        .mcp => try std.mem.concat(scratch, u8, &.{ "use of ", try mcp_tool_words.words(scratch, target, null, "") }),
     };
 }
 
@@ -6074,7 +6074,7 @@ fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, 
     for (details) |*other| {
         if (other == record or other.activity_kind != .mcp) continue;
         const alias = storyArgString(scratch, other, "run") orelse other.tool_name;
-        const guessed = try mcp_tool_words.fromAlias(scratch, alias, "") orelse continue;
+        const guessed = try mcp_tool_words.guess(scratch, alias, "") orelse continue;
         if (std.mem.eql(u8, guessed, words)) return .{ .kind = .mcp, .key = alias };
     }
     return identity;
@@ -6151,8 +6151,11 @@ pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolD
 /// it says them itself.
 fn mcpRowWords(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const alias = rowMcpAlias(scratch, row) orelse return null;
-    const name = if (types.isMcpToolName(alias)) row.mcp_tool else null;
-    return mcp_tool_words.words(scratch, alias, name, row.mcp_server);
+    if (!types.isMcpToolName(alias)) return null;
+    if (row.mcp_tool != null) return try mcp_tool_words.words(scratch, alias, row.mcp_tool, row.mcp_server);
+    // With no names the alias is only what the model sent; core's line, which
+    // knows whether the call ran an MCP tool, names one that reads as none.
+    return mcp_tool_words.guess(scratch, alias, row.mcp_server);
 }
 
 /// The alias of the MCP tool an MCP row's calls run, which core's lines name
@@ -7278,7 +7281,8 @@ fn shownLine(line: []const u8) ?ShownLine {
 /// The words before a heading's colon. Null for a line that heads no list.
 fn headingWords(line: []const u8, shown: ShownLine) ?[]const u8 {
     if (line[shown.last] != ':' or shown.indented or shown.code_like) return null;
-    const words = std.mem.trimEnd(u8, line[0..shown.last], " \t");
+    // The spaces go, but not a space or a tab that ends a sequence.
+    const words = display_width.withoutSpacesAtEnd(line[0..shown.last]);
     return if (shownLine(words) == null) null else words;
 }
 
@@ -7302,6 +7306,15 @@ const tracked_paths_output_for_test =
     \\src/core/workspace_trust/workspace_trust.zig:256:    try expectCover(.special_folder, coverFor("/Users/example/.fx", "/Users/example/.fx", .session_only, home_places));
     \\
 ;
+
+test "a list heading keeps whole a sequence before its colon that ends in a tab" {
+    // From #4805's review: the heading's spaces were trimmed byte by byte,
+    // which took the tab off `ESC` and a tab and left the words inside the
+    // sequence.
+    const words = verdictLine("Missing\x1b\t:\na.zig\nb.zig", &.{}).?;
+    try std.testing.expectEqualStrings("Missing\x1b\t", words);
+    try std.testing.expectEqualStrings("Unused files", verdictLine("Unused files \t:\na.zig\nb.zig", &.{}).?);
+}
 
 test "a failed command that reports no error says the heading of the list it printed" {
     const programs = [_][]const u8{ "git", "echo", "check-public-surface.sh" };

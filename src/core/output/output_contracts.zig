@@ -1806,7 +1806,7 @@ pub const ThemeListSnapshot = struct {
         name_width = @min(name_width, theme_list_name_columns);
         for (self.themes) |theme| {
             try out.writer.writeAll(if (theme.current) "* " else "  ");
-            try writeSafeInline(&out.writer, arena, theme.name, theme_text_max_bytes);
+            try writeThemeText(&out.writer, arena, theme.name, theme_text_max_bytes);
             const width = text_utils.terminalSafeVisibleWidth(theme.name);
             try out.writer.splatByteAll(' ', (if (width < name_width) name_width - width else 0) + 2);
             try writeSafeInline(&out.writer, arena, theme.about, 240);
@@ -1874,15 +1874,15 @@ pub const ThemeProblemSnapshot = struct {
     /// `colors.divider "red" is not a color: ...; did you mean ...?`, or
     /// `why` alone when there is no key.
     fn writeSentence(self: ThemeProblemSnapshot, w: *std.Io.Writer, arena: Allocator) !void {
-        const key = self.key orelse return writeSafeInline(w, arena, self.why, theme_text_max_bytes);
-        try writeSafeInline(w, arena, key, 256);
+        const key = self.key orelse return writeThemeText(w, arena, self.why, theme_text_max_bytes);
+        try writeThemeText(w, arena, key, 256);
         if (self.value) |value| {
             try w.writeAll(" \"");
-            try writeSafeInline(w, arena, value, 256);
+            try writeThemeText(w, arena, value, 256);
             try w.writeByte('"');
         }
         try w.writeByte(' ');
-        try writeSafeInline(w, arena, self.why, theme_text_max_bytes);
+        try writeThemeText(w, arena, self.why, theme_text_max_bytes);
         if (self.suggestion) |name| try w.print("; did you mean {s}?", .{name});
     }
 
@@ -1939,7 +1939,7 @@ pub const ThemeCheckSnapshot = struct {
         const arena = arena_state.allocator();
         const w = &out.writer;
         for (self.files) |file| {
-            try writeSafeInline(w, arena, file.file, theme_text_max_bytes);
+            try writeThemeText(w, arena, file.file, theme_text_max_bytes);
             if (file.mode) |mode| try w.print(", {s}", .{mode});
             try w.writeByte('\n');
             for (file.problems) |problem| {
@@ -1949,7 +1949,7 @@ pub const ThemeCheckSnapshot = struct {
             }
             if (file.left_out > 0) try w.print("  and {d} more\n", .{file.left_out});
         }
-        try writeSafeInline(w, arena, self.summary, 4096);
+        try writeThemeText(w, arena, self.summary, 4096);
         try w.writeByte('\n');
         return try out.toOwnedSlice();
     }
@@ -2009,6 +2009,9 @@ pub const ThemeShowSnapshot = struct {
     mod: ?[]const u8 = null,
     /// `light` or `dark`: the mode of the colors fx shows.
     mode: []const u8,
+    /// The `#rrggbb` background the theme that shows gives the terminal, or
+    /// null when the terminal keeps its own.
+    background: ?[]const u8 = null,
     /// `light`, `dark`, or null when nothing says.
     terminal_mode: ?[]const u8,
     /// `pin`, `colorfgbg`, or `unknown`.
@@ -2032,7 +2035,7 @@ pub const ThemeShowSnapshot = struct {
         const arena = arena_state.allocator();
         const w = &out.writer;
         try w.writeAll("theme     ");
-        try writeSafeInline(w, arena, self.value, 128);
+        try writeThemeText(w, arena, self.value, 128);
         try w.writeAll(if (std.mem.eql(u8, self.origin, "env"))
             ", from FX_THEME\n"
         else if (std.mem.eql(u8, self.origin, "global"))
@@ -2042,16 +2045,20 @@ pub const ThemeShowSnapshot = struct {
         else
             ", the default\n");
         try w.writeAll("shows     ");
-        try writeSafeInline(w, arena, self.shown, 128);
+        try writeThemeText(w, arena, self.shown, 128);
         if (self.file) |file| {
             try w.writeAll(", ");
-            try writeSafeInline(w, arena, file, theme_text_max_bytes);
+            try writeThemeText(w, arena, file, theme_text_max_bytes);
         } else if (self.mod) |mod| {
             try w.writeAll(", from mod ");
-            try writeSafeInline(w, arena, mod, 128);
+            try writeThemeText(w, arena, mod, 128);
         }
         try w.writeAll("\nmode      ");
         try w.writeAll(self.mode);
+        if (self.background) |background| {
+            try w.writeAll(", with background ");
+            try w.writeAll(background);
+        }
         try w.writeAll("\nterminal  ");
         if (self.terminal_mode) |mode| {
             try w.writeAll(mode);
@@ -2086,6 +2093,7 @@ pub const ThemeShowSnapshot = struct {
             .file = self.file,
             .mod = self.mod,
             .mode = self.mode,
+            .background = self.background,
             .terminal_mode = self.terminal_mode,
             .terminal_mode_from = self.terminal_mode_from,
             .left_out = self.left_out,
@@ -2726,6 +2734,12 @@ pub const ModInstallPreviewSnapshot = struct {
         return try out.toOwnedSlice();
     }
 };
+
+/// Theme names, paths, and sentences as `fx theme --json` gives them: escaped,
+/// with each space kept.
+noinline fn writeThemeText(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
+    try w.writeAll((try text_utils.encodeTerminalSafe(arena, value, max_len)).bytes);
+}
 
 noinline fn writeSafeInline(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
     try w.writeAll((try text_utils.encodeTerminalSafeInline(arena, value, max_len)).bytes);

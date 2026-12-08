@@ -291,6 +291,13 @@
       "replace": "LET reason == FirstRefusal(t, 1) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
       "expect": "ContextAnswersOnlyValid",
       "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S41",
+      "breaks": "A command's end lets its work go but keeps its token in force.",
+      "find": "THEN /\\ registered' = {r \\in registered : r.owner # o}",
+      "replace": "THEN /\\ registered' = registered",
+      "expect": "CommandEndRevokes"
     }
   ],
   "code": [
@@ -503,6 +510,13 @@
       "find": "            .deny => {\n                entry.stage = .answering;\n                out.push(.{ .reply = .{ .id = id, .outcome = .denied } });\n            },",
       "replace": "            .deny => {\n                entry.stage = .awaiting_turn;\n            },",
       "expect": "WaitOnlyWithoutTurn"
+    },
+    {
+      "id": "C31",
+      "breaks": "A command's end lets its work go but keeps its token in force.",
+      "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
+      "replace": "    _ = index;\n    abandonWhere(state, &out, owner);",
+      "expect": "CommandEndRevokes"
     }
   ]
 }

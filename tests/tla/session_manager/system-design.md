@@ -2725,6 +2725,28 @@ not drop the cached prompt):
   contract: sessions stay global, and a resume no longer moves one
   silently.
 
+  The session picker (`fx -r`, `/resume`) asks instead. Its worker reads
+  the folder before the open, without the lock, and a session that works in
+  another existing folder, and that no other fx holds, ends the read with a
+  question: Enter or y restarts fx as `fx --resume <id>` in that folder, n
+  opens it here with the line that says it moved, and Esc goes back. While
+  the question shows, nothing holds or moves the session. The restart is
+  refused while another instance is open or a turn runs, which it would
+  stop (`tests/tla/session_picker/SessionOpen.tla` NoMoveBeforeAnswer,
+  AskHoldsNothing, NoRestartOverWork). A restart, not a move of the live
+  app, because the app's folder is app-wide state that every instance
+  shares, and only a launch reads a folder's settings, instructions,
+  skills, hooks, and MCP servers. The restart keeps this launch's own
+  flags, such as `--ask`, `--model`, or `--add-dir` (made absolute), but not
+  `--instances`, and names last the permission mode the person chose in
+  this run, with `/permissions` or its key, so a restart never trades a
+  chosen mode for a saved or inherited one. A mode fx only started in is
+  not named, so the session's own profile decides it as `fx --resume <id>`
+  there would (`FolderRelaunch.restartArgs`, `Agent.permission_mode_chosen`). A mode the launch names wins over an
+  agent profile's own, the launch profile's and the one a resumed session
+  restores, as `--model` wins over a profile's model
+  (`app_profile_runtime` `applyLaunchMode`).
+
   **Why:** a resume from another folder ran the conversation against the
   wrong tree, with that folder's instructions, skills, permission
   overrides, and project MCP servers, and moved the session there with no

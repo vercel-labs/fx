@@ -768,17 +768,22 @@ pub fn Runtime(comptime App: type) type {
 
         /// `event`, with the MCP tool a starting call runs
         /// (`app_session_runtime.Runtime.liveMcpToolName`); any other event
-        /// as it is. The name lives in `arena`.
+        /// as it is. A start that already names its tool, as an `fx mcp
+        /// call` row does, keeps its names, and the session still records
+        /// them so a resume names the row before the servers connect. The
+        /// name lives in `arena`.
         fn withMcpToolName(app: *App, agent: *AppAgent, arena: std.mem.Allocator, event: types.ToolLifecycleEvent) !types.ToolLifecycleEvent {
             if (comptime !@hasField(App, "main_agent")) return event;
             const Session = app_session_runtime.Runtime(App);
             var named = event;
             switch (named) {
-                .provisional => |*started| if (started.mcp_tool == null) if (started.tool_name) |name| {
-                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, name, started.arguments_json);
+                .provisional => |*started| if (started.tool_name) |name| {
+                    const live = try Session.liveMcpToolName(app, agent, arena, name, started.arguments_json);
+                    started.mcp_tool = started.mcp_tool orelse live;
                 },
-                .authoritative_started => |*started| if (started.mcp_tool == null) {
-                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, started.tool_name, started.arguments_json);
+                .authoritative_started => |*started| {
+                    const live = try Session.liveMcpToolName(app, agent, arena, started.tool_name, started.arguments_json);
+                    started.mcp_tool = started.mcp_tool orelse live;
                 },
                 else => {},
             }
