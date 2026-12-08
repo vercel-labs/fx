@@ -184,7 +184,27 @@ pub const Status = struct {
     /// The key the shared owner runs this server under; null for a server
     /// that runs in this session.
     share_key: ?share_key.Key = null,
+    /// fx is making the server's first connect attempt since it loaded the server's config: `state` is
+    /// `connecting`, and no attempt ended before (`FirstConnect`). The activity row counts only these
+    /// (`status_words.connecting`).
+    first_connect: bool = false,
 };
+
+/// Where a server is in its first connect attempt since fx loaded its config.
+const FirstConnect = enum { not_started, under_way, over };
+
+/// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
+/// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
+/// failed, or idle. A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at
+/// least a second (`request.reconnectDelay`).
+fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
+    if (phase == .connecting) {
+        if (first.* == .not_started) first.* = .under_way;
+    } else if (first.* == .under_way) {
+        first.* = .over;
+    }
+    return phase == .connecting and first.* == .under_way;
+}
 
 pub const Tool = struct { name: []const u8, raw: []const u8 };
 
@@ -875,6 +895,9 @@ pub const Runtime = struct {
         /// not at every status snapshot.
         read_here: dropped_tools.Reading = .{},
         dropped_key: ?u64 = null,
+        /// A reload keeps it only for a server whose config did not change, so an added or changed server
+        /// makes a first connect attempt again.
+        first_connect: FirstConnect = .not_started,
     };
 
     /// A refresh the engine said was due: waiting for its login's refresh lock,
@@ -2911,6 +2934,7 @@ pub const Runtime = struct {
             }
             const st = r.statusOf(i) orelse continue;
             o.state = State.ofPhase(st.phase);
+            o.first_connect = noteFirstConnect(&r.flags[i].first_connect, st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
             o.tools_known = st.tools_known;
@@ -2927,6 +2951,7 @@ pub const Runtime = struct {
                 o.signing_in = r.loginFor(i) != null;
                 if (try r.unreadText(a, i)) |why| {
                     o.state = .failed;
+                    o.first_connect = false;
                     o.needs_login = false;
                     o.last_error = why;
                 }
@@ -3687,6 +3712,29 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
     }
     if (said.len == 0) return what;
     return fmt_rt.bufPrint(buffer, "{s} ({s})", .{ what, said }) catch what;
+}
+
+test "only a server's first connect attempt since fx loaded its config counts, and an added or changed server's counts again" {
+    var first: FirstConnect = .not_started;
+    // A server fx has not started yet waits idle, which is no attempt.
+    try std.testing.expect(!noteFirstConnect(&first, .idle));
+    try std.testing.expect(noteFirstConnect(&first, .connecting));
+    try std.testing.expect(noteFirstConnect(&first, .connecting));
+    // The attempt failed: neither the backoff nor any attempt after it counts, also one that gets ready.
+    try std.testing.expect(!noteFirstConnect(&first, .backoff));
+    try std.testing.expect(!noteFirstConnect(&first, .connecting));
+    try std.testing.expect(!noteFirstConnect(&first, .ready));
+    try std.testing.expect(!noteFirstConnect(&first, .connecting));
+    // Ready, failed, or stopped idle ends the first attempt as well.
+    for ([_]engine.Phase{ .ready, .failed, .idle }) |end| {
+        var again: FirstConnect = .not_started;
+        try std.testing.expect(noteFirstConnect(&again, .connecting));
+        try std.testing.expect(!noteFirstConnect(&again, end));
+        try std.testing.expect(!noteFirstConnect(&again, .connecting));
+    }
+    // A reload gives an added or changed server new flags, so its first attempt counts.
+    var reloaded = (Runtime.Flags{}).first_connect;
+    try std.testing.expect(noteFirstConnect(&reloaded, .connecting));
 }
 
 test "a saved login taken back counts as the one from before a refusal only for a moment after it" {

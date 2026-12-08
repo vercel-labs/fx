@@ -271,9 +271,11 @@ pub const State = struct {
 
     /// The servers fx is connecting now, the activity row's
     /// `connecting_mcp` wait: from when fx started them until the last is
-    /// connected, failed, or idle. A server fx connects on demand reads idle
-    /// and is not counted (`status_words.connecting`). Read from the last
-    /// refresh, so the UI thread never waits on the host's thread.
+    /// connected, failed, or idle. A server counts only in its first connect
+    /// attempt, so one that fx tries again after a failure leaves the row,
+    /// and a server fx connects on demand reads idle until then
+    /// (`status_words.connecting`). Read from the last refresh, so the UI
+    /// thread never waits on the host's thread.
     pub fn connectingWait(self: *const State) ?wait.Wait {
         return self.host_connecting;
     }
