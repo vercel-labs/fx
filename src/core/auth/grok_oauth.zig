@@ -624,18 +624,14 @@ fn refreshReplacement(
     if (!std.mem.eql(u8, account_id, current.account_id)) {
         return error.GrokAccountChanged;
     }
-    // Taking the rotated token out of the reply leaves the errdefer below its
-    // only owner, so a failed check frees it once.
+    const expires_at_ms = try refreshedExpiresAtMs(token.expires_in);
+    // The reply keeps the rotated token until every check has passed, so a
+    // failed one leaves it there for the plan to save (`settleFailedRefresh`).
+    // Nothing after the take can fail.
     const refresh_token = if (token.refresh_token) |rotated| blk: {
         token.refresh_token = null;
         break :blk rotated;
     } else try alloc.dupe(u8, current.refresh_token);
-    errdefer secret.zeroAndFree(alloc, refresh_token);
-    const expires_in = token.expires_in orelse return error.InvalidGrokOAuthResponse;
-    const duration_ms = std.math.mul(i64, expires_in, std.time.ms_per_s) catch
-        return error.InvalidGrokOAuthResponse;
-    const expires_at_ms = std.math.add(i64, io_mod.milliTimestamp(), duration_ms) catch
-        return error.InvalidGrokOAuthResponse;
     const replacement = grok_session.Session{
         .access_token = token.access_token,
         .refresh_token = refresh_token,
@@ -646,6 +642,18 @@ fn refreshReplacement(
     return replacement;
 }
 
+/// When a refreshed login whose reply gave `expires_in` seconds expires, or
+/// `error.InvalidGrokOAuthResponse` for no lifetime, one of zero or less, or
+/// one that overflows an i64 in milliseconds from now.
+fn refreshedExpiresAtMs(expires_in: ?i64) !i64 {
+    const seconds = expires_in orelse return error.InvalidGrokOAuthResponse;
+    if (seconds <= 0) return error.InvalidGrokOAuthResponse;
+    const duration_ms = std.math.mul(i64, seconds, std.time.ms_per_s) catch
+        return error.InvalidGrokOAuthResponse;
+    return std.math.add(i64, io_mod.milliTimestamp(), duration_ms) catch
+        return error.InvalidGrokOAuthResponse;
+}
+
 fn retireRefreshSession(mutation: *grok_session.Mutation) !void {
     const outcome = mutation.delete() catch return error.CredentialRefreshPersistenceUncertain;
     if (outcome == .deleted_not_durable) return error.CredentialRefreshPersistenceUncertain;
@@ -654,6 +662,8 @@ fn retireRefreshSession(mutation: *grok_session.Mutation) !void {
 const RefreshTokenResponse = struct {
     access_token: []u8,
     refresh_token: ?[]u8,
+    /// The lifetime in seconds as the reply gave it, unchecked, or null when
+    /// it gave none that is an integer.
     expires_in: ?i64,
 
     fn deinit(self: *RefreshTokenResponse, alloc: Allocator) void {
@@ -698,9 +708,11 @@ fn requestRefreshToken(
         break :blk try alloc.dupe(u8, value.string);
     } else null;
     errdefer if (refresh_token) |token| secret.zeroAndFree(alloc, token);
-    const expires_in = if (object.get("expires_in")) |value| blk: {
-        if (value != .integer or value.integer <= 0) return error.InvalidGrokOAuthResponse;
-        break :blk value.integer;
+    // refreshReplacement checks the lifetime, so a reply that rotated the
+    // refresh token reaches the plan whatever lifetime it gave.
+    const expires_in: ?i64 = if (object.get("expires_in")) |value| switch (value) {
+        .integer => |seconds| seconds,
+        else => null,
     } else null;
     return .{
         .access_token = access_token,
