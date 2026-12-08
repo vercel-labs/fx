@@ -10408,6 +10408,50 @@ var mcp_local_inspection_calls_for_test: usize = 0;
 var mcp_profile_add_calls_for_test: usize = 0;
 var mcp_profile_remove_calls_for_test: usize = 0;
 
+test "doctor mcp warns that configured servers were not checked when the MCP host does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = oneServerMcpLocalInspectionForTest;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    // A warning, not a failure: the server may be fine.
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expect(std.mem.find(
+        u8,
+        capture.stdout.written(),
+        "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"",
+    ) != null);
+}
+
+/// One configured server, `docs`, and nothing wrong with the config.
+fn oneServerMcpLocalInspectionForTest(
+    alloc: Allocator,
+    _: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    const servers = try alloc.alloc(mcp_health.ConfiguredServerSnapshot, 1);
+    errdefer alloc.free(servers);
+    servers[0] = .{ .configured_name = try alloc.dupe(u8, "docs"), .source = .profile, .scope = .profile, .required = false, .transport = .stdio };
+    errdefer alloc.free(servers[0].configured_name);
+    return .{ .snapshot = .{ .servers = servers, .configuration_issues = try alloc.alloc(mcp_health.ConfigurationIssue, 0) } };
+}
+
+fn failingMcpHostLoadForTest(_: Allocator, _: []const u8, _: @import("../tooling/tool_dispatch.zig").Registry, _: mcp_host.Extras) anyerror!?*mcp_host.Host {
+    return error.TestMcpHostLoadFailed;
+}
+
 fn failingMcpLocalInspectionForTest(
     alloc: Allocator,
     workspace_root: []const u8,

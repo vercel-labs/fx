@@ -487,8 +487,10 @@ pub fn inspectLocalConfig(
 
 /// Composes the inspection's merged servers with the host's own
 /// `composeHostConfigs`, so `fx status` and `fx doctor` list the servers the
-/// host runs. Each server it holds back, such as one whose `${VAR}` is unset
-/// or whose name a terminal can't print, is noted in `notes`.
+/// host composes from this configuration. Each server it holds back, such as
+/// one whose `${VAR}` is unset or whose name a terminal can't print, is noted
+/// in `notes`. With no HOME the host starts no server at all; the servers
+/// still show as configured, and `fx doctor mcp` says they were not checked.
 fn composeForInspection(
     alloc: Allocator,
     configs: *std.ArrayList(McpServerConfig),
