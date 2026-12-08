@@ -84,7 +84,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/flight_recorder/lab.zig", ".+", /^stdio_acquisition_write$/, "noninteractive_output", "flight-recorder-lab test program output"),
   rule("src/core/flight_recorder/lab_script.zig", ".+", /^(?:stdio_acquisition|stdio_acquisition_write|debug_print)$/, "noninteractive_output", "flight-recorder-lab test program output"),
   rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
-  rule("src/core/mcp_host/owner_client.zig", "expectStormWaitEnded", /debug_print/, "tests", "test diagnostics"),
+  rule("src/core/mcp_host/owner_client.zig", "(?:expectStormWaitEnded|expectEndedBy)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectToolStatusRowCells", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
