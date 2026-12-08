@@ -337,7 +337,10 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     # The test names come from the run's stderr and the error from a child,
     # so both are outside text; display_line() keeps the annotation one line
     # and starts no "##[" command in it.
-    detail = ", ".join(first["failed_tests"]) or first["error"]
+    # The first run's notes follow the test names, or its error when no name
+    # was read, so a note such as a log that stayed is not lost.
+    names = ", ".join(first["failed_tests"])
+    detail = "\n".join([names, *getattr(first_error, "__notes__", ())]) if names else first["error"]
     show(sys.stdout, f"::warning title=Unit tests passed only on retry::{display_line(detail)}\n")
     return {**summary, "retried": True, "first_attempt": first}
 

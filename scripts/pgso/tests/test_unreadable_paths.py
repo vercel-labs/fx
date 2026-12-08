@@ -3001,6 +3001,16 @@ class UnreadablePathTests(unittest.TestCase):
             self.assertEqual(f"could not write the record: {record}: Permission denied", str(raised.exception))
             [temporary] = [path for path in folder.iterdir() if path.name.startswith(".kept.json.")]
             self.assertEqual([f"the temporary the record {temporary} could not be removed"], raised.exception.__notes__)
+        for interrupt in (KeyboardInterrupt, SystemExit):
+            with self.subTest(case=f"write_text_replacing stopped by {interrupt.__name__}"):
+                # The ship gate of #5022: an interrupt during the move left
+                # the temporary file behind. The record keeps its old text.
+                record = folder / "stopped.json"
+                record.write_text("old\n", encoding="utf-8")
+                with mock.patch("os.replace", side_effect=interrupt()), self.assertRaises(interrupt):
+                    model.write_text_replacing(record, "new\n", "the record")
+                self.assertEqual("old\n", record.read_text(encoding="utf-8"))
+                self.assertEqual([], [path.name for path in folder.iterdir() if path.name.startswith(".stopped.json.")])
 
     def test_a_corpus_manifest_whose_hash_cannot_be_read_is_named(self) -> None:
         # The manifest is read as text first, so only its hash read, which

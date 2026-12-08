@@ -151,7 +151,8 @@ def write_text_replacing(path: pathlib.Path, text: str, what: str) -> None:
             os.replace(temporary, path)
         except OSError as error:
             raise PgsoError(f"could not write {what}: {path_error(path, error)}") from error
-    except PgsoError as error:
+    except BaseException as error:
+        # Also on Ctrl+C or SystemExit: no temporary file is left behind.
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
