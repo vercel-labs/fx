@@ -1434,9 +1434,14 @@ const AskContext = struct {
         try self.writeStdout(line);
     }
 
+    /// A pipe can merge stdout and stderr, so a stderr line that follows
+    /// an answer line left open starts a line of its own. The swap lets
+    /// only one writer add that break.
     fn writeStderr(self: *AskContext, text: []const u8) !void {
+        if (text.len > 0 and self.answer_line_open.swap(false, .acq_rel) and text[0] != '\n') {
+            try self.deps.write_stderr(self.deps.stderr_ctx, "\n");
+        }
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
-        if (text.len > 0) self.answer_line_open.store(false, .release);
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -4188,14 +4193,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
+        // The answer after a cut reply starts its own paragraph, as after a
+        // tool start (`pushToolLifecycle`).
+        .answer_break => if (ctx.raw_has_output) {
+            ctx.raw_boundary_pending = true;
+        },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => {
-                // No tool row ends the answer's line here, as it does in
-                // the terminal, so a cut tool start leaves it open.
-                if (ctx.answer_line_open.load(.acquire) and text.len > 0 and text[0] != '\n') try ctx.writeStderr("\n");
-                try ctx.writeStderr(text);
-            },
+            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
         },
     }
 }
@@ -11212,6 +11217,82 @@ test "piped fx ask starts a notice on its own line after an unended answer line"
 
         try std.testing.expectEqualStrings(case.answer, stdout_capture.bytes.items);
         try std.testing.expectEqualStrings(case.stderr, stderr_capture.bytes.items);
+    }
+}
+
+test "piped fx ask starts every stderr line on its own line after an unended answer line" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Third cut." });
+    try deps.push_system_notice(deps.ctx, "The response hit the provider's length limit and may be incomplete.");
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Let me check." });
+    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "read_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "read_1" },
+        .text = "Reading src/main.zig",
+    } });
+
+    try std.testing.expectEqualStrings(
+        "\n[notice] The response hit the provider's length limit and may be incomplete.\n\nReading src/main.zig\n",
+        stderr_capture.bytes.items,
+    );
+}
+
+test "fx ask starts a new paragraph only when a cut reply's next answer is new" {
+    const alloc = std.testing.allocator;
+    // `answer` is stdout for piped output and the `output` field for --json,
+    // which gets the same separator as after a tool start.
+    const Case = struct { name: []const u8, mode: OutputMode, answer_break: bool, answer: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "new answer", .mode = .raw, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text", .mode = .raw, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
+        .{ .name = "new answer, --json", .mode = .json, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text, --json", .mode = .json, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = case.mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+        try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+        if (case.answer_break) try deps.push_text(deps.ctx, .answer_break);
+        try deps.push_text(deps.ctx, .assistant_started);
+        try deps.push_text(deps.ctx, .{ .assistant_source = if (case.answer_break) "Wrote it in smaller steps." else " And the rest." });
+
+        const answer = if (case.mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
+        try std.testing.expectEqualStrings(case.answer, answer);
     }
 }
 
