@@ -18,6 +18,7 @@ const js_host_session_store = @import("js_host_session_store.zig");
 const session_title_generation = @import("session_title_generation.zig");
 const session_open_test_controls = @import("session_open_test_controls.zig");
 const session_adapter = @import("session_adapter.zig");
+const resume_folder = @import("resume_folder.zig");
 const tool_call_identities = @import("../mcp/tool_call_identities.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_store = @import("session_store.zig");
@@ -702,6 +703,9 @@ pub const SessionPickerOpen = struct {
     pub const Request = struct {
         session_id: []u8,
         workspace_root: []u8,
+        /// The person chose to open the session here though it works in
+        /// another folder, so the read does not ask again.
+        stay_here: bool = false,
 
         pub fn init(session_id: []const u8, workspace_root: []const u8) !Request {
             const id = try Task.alloc.dupe(u8, session_id);
@@ -752,6 +756,10 @@ pub const SessionPickerOpen = struct {
         /// which the install shows in the opened session. The worker
         /// appends; the UI thread reads only once the task is done.
         notices: std.ArrayList([]u8) = .empty,
+        /// The other folder the session works in, which still exists: the
+        /// read stopped before it opened the session, so the person can
+        /// choose where it works (D112).
+        other_folder: ?[]u8 = null,
         failure: ?anyerror = null,
         started_ns: i128,
         read_ns: i128 = 0,
@@ -791,6 +799,7 @@ pub const SessionPickerOpen = struct {
 
         fn read(self: *Task) !void {
             if (self.cancelled()) return error.Cancelled;
+            if (try self.asksForFolder()) return;
             const id = self.request.session_id;
             const workspace = self.request.workspace_root;
             // A session open in another fx shows as busy at once (D38). A
@@ -814,6 +823,44 @@ pub const SessionPickerOpen = struct {
             };
             var visitor = Visitor{ .task = self };
             self.holds_previous_cycle = try session.visitHistorySinceCompaction(alloc, &visitor);
+        }
+
+        /// Reads the folder the session works in before the open, which
+        /// moves the session to this one (D112), without its lock. Returns
+        /// true when the person chooses first, unless another fx has the
+        /// session open: that shows as busy, as the open would say. A folder
+        /// that is gone, or the choice to stay, leaves the line that says so
+        /// for the install.
+        fn asksForFolder(self: *Task) !bool {
+            const here = self.request.workspace_root;
+            const saved = session_adapter.sessionFolder(self.store, alloc, self.request.session_id) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    // The open reports a session it cannot read.
+                    debug_trace.logf("session", "event=picker_open_folder_unread err={s}", .{@errorName(err)});
+                    return false;
+                },
+            };
+            defer if (saved) |folder| alloc.free(folder);
+            const saved_real = if (saved) |folder| try io_mod.realFolderAlloc(alloc, folder) else null;
+            defer if (saved_real) |folder| alloc.free(folder);
+            var line: std.Io.Writer.Allocating = .init(alloc);
+            defer line.deinit();
+            switch (resume_folder.choose(saved, saved_real, here)) {
+                .here => return false,
+                .elsewhere => |folder| {
+                    if (!self.request.stay_here) {
+                        if (self.store.sessionBusy(self.request.session_id)) return error.SessionBusy;
+                        self.other_folder = try alloc.dupe(u8, folder);
+                        return true;
+                    }
+                    try resume_folder.writeMoved(&line.writer, folder, here);
+                },
+                .gone => |folder| try resume_folder.writeGone(&line.writer, folder, here),
+            }
+            try self.notices.ensureUnusedCapacity(alloc, 1);
+            self.notices.appendAssumeCapacity(try line.toOwnedSlice());
+            return false;
         }
 
         /// Keeps a line the conversion says for the install. The line that
@@ -861,6 +908,7 @@ pub const SessionPickerOpen = struct {
             }
             for (self.notices.items) |text| alloc.free(text);
             self.notices.deinit(alloc);
+            if (self.other_folder) |folder| alloc.free(folder);
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.cycle.deinit(alloc);
@@ -895,13 +943,31 @@ pub const SessionPickerOpen = struct {
     const EnterPlan = enum { start, queue, ignore };
 
     /// What the UI does with a task its worker finished. Pure.
-    pub const DonePlan = enum { drop, fail, replay, install };
+    pub const DonePlan = enum { drop, fail, ask, replay, install };
+
+    /// The open waits for the person: the session works in `folder`, which
+    /// still exists, and fx works here. Nothing is open or locked
+    /// (`tests/tla/session_picker/SessionOpen.tla` NoMoveBeforeAnswer).
+    pub const Question = struct {
+        request: Request,
+        folder: []u8,
+        /// The person chose the restart while other work runs here, which
+        /// the restart would stop; the question says what to do instead.
+        refused: bool = false,
+
+        fn deinit(self: *Question) void {
+            Task.alloc.free(self.folder);
+            self.request.deinit();
+            self.* = undefined;
+        }
+    };
 
     task: ?*Task = null,
     /// An open Enter asked for while an abandoned one still ran: it starts
     /// once that one is freed, so the process never opens a session twice
     /// at once (R3.6).
     pending: ?Request = null,
+    question: ?Question = null,
 
     fn planEnter(task_running: bool, task_abandoned: bool, pending: bool) EnterPlan {
         if (pending) return .ignore;
@@ -909,11 +975,11 @@ pub const SessionPickerOpen = struct {
         return if (task_abandoned) .queue else .ignore;
     }
 
-    pub fn planDone(abandoned: bool, stage: Stage, failure: ?anyerror) DonePlan {
+    pub fn planDone(abandoned: bool, stage: Stage, failure: ?anyerror, asks: bool) DonePlan {
         if (abandoned) return .drop;
         if (failure != null) return .fail;
         return switch (stage) {
-            .read => .replay,
+            .read => if (asks) .ask else .replay,
             .finalize => .install,
             .replay => unreachable,
         };
@@ -927,7 +993,44 @@ pub const SessionPickerOpen = struct {
     }
 
     pub fn busy(self: *const SessionPickerOpen) bool {
-        return self.task != null or self.pending != null;
+        return self.task != null or self.pending != null or self.question != null;
+    }
+
+    pub fn asking(self: *SessionPickerOpen) ?*Question {
+        return if (self.question) |*question| question else null;
+    }
+
+    /// The finished read asks where the session works: its request and
+    /// folder move to the question, and the task, which holds nothing
+    /// else, is freed.
+    pub fn ask(self: *SessionPickerOpen) !void {
+        const task = self.task.?;
+        std.debug.assert(task.future == null and task.stage == .read and self.pending == null);
+        const folder = task.other_folder.?;
+        var request = try Request.init(task.request.session_id, task.request.workspace_root);
+        errdefer request.deinit();
+        task.other_folder = null;
+        self.question = .{ .request = request, .folder = folder };
+        self.task = null;
+        task.destroy();
+    }
+
+    /// The person chose to open the session here: the open reads it again
+    /// and moves it, with the line that says so.
+    pub fn answerHere(self: *SessionPickerOpen, store: *session_adapter.Store) !void {
+        var question = self.question.?;
+        self.question = null;
+        Task.alloc.free(question.folder);
+        question.request.stay_here = true;
+        try self.startRead(store, question.request);
+    }
+
+    /// Drops the question: Esc, a restart, or anything that closes the picker.
+    pub fn dropQuestion(self: *SessionPickerOpen, reason: []const u8) void {
+        var question = self.question orelse return;
+        debug_trace.logf("session", "event=picker_folder_question_dropped reason={s} session={s}", .{ reason, question.request.session_id });
+        question.deinit();
+        self.question = null;
     }
 
     /// Whether a theme change waits: the UI replays, or the worker
@@ -1043,6 +1146,7 @@ pub const SessionPickerOpen = struct {
     /// its worker. A finished or replaying open is freed now; a running one
     /// is freed by the poll that finds it done.
     pub fn cancel(self: *SessionPickerOpen, reason: []const u8) void {
+        self.dropQuestion(reason);
         if (self.pending) |*request| {
             debug_trace.logf("session", "event=picker_open_cancelled reason={s} stage=queued session={s}", .{ reason, request.session_id });
             request.deinit();
@@ -1072,6 +1176,117 @@ pub const SessionPickerOpen = struct {
         self.* = .{};
     }
 };
+
+/// The restart the folder question asked for: fx exits, then starts again
+/// as `fx --resume <id>` in the session's folder, the one path that reads a
+/// folder's settings, instructions, skills, hooks, and MCP servers (D112).
+pub const FolderRelaunch = struct {
+    const max_session_id_bytes = 256;
+
+    folder_buf: [std.Io.Dir.max_path_bytes]u8 = undefined,
+    folder_len: usize = 0,
+    session_id_buf: [max_session_id_bytes]u8 = undefined,
+    session_id_len: usize = 0,
+    /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
+    /// the allocator given to `deinit`.
+    args: [][]u8 = &.{},
+
+    pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
+        var relaunch: FolderRelaunch = .{};
+        if (folder_path.len > relaunch.folder_buf.len or session_id_text.len > relaunch.session_id_buf.len) return error.NameTooLong;
+        @memcpy(relaunch.folder_buf[0..folder_path.len], folder_path);
+        relaunch.folder_len = folder_path.len;
+        @memcpy(relaunch.session_id_buf[0..session_id_text.len], session_id_text);
+        relaunch.session_id_len = session_id_text.len;
+        return relaunch;
+    }
+
+    pub fn deinit(self: *FolderRelaunch, alloc: Allocator) void {
+        for (self.args) |arg| alloc.free(arg);
+        if (self.args.len > 0) alloc.free(self.args);
+        self.args = &.{};
+    }
+
+    /// The restarted fx's flags: this launch's own (`launch_args`, such as
+    /// `--ask` or `--model=x`), then the permission mode the person works in
+    /// now, which wins. A restart then never trades a stricter mode, from a
+    /// flag or from this session, for a saved or inherited one. Caller owns
+    /// the words.
+    pub fn restartArgs(alloc: Allocator, launch_args: []const []const u8, mode: types.PermissionMode) ![][]u8 {
+        const words = try alloc.alloc([]u8, launch_args.len + 1);
+        var filled: usize = 0;
+        errdefer {
+            for (words[0..filled]) |word| alloc.free(word);
+            alloc.free(words);
+        }
+        for (launch_args) |arg| {
+            words[filled] = try alloc.dupe(u8, arg);
+            filled += 1;
+        }
+        words[filled] = try std.mem.concat(alloc, u8, &.{ "--permission-mode=", mode.label() });
+        filled += 1;
+        return words;
+    }
+
+    /// `exe`, the flags, then `--resume <id>`. Borrows every word; caller
+    /// frees the slice.
+    pub fn argv(self: *const FolderRelaunch, alloc: Allocator, exe: []const u8) ![]const []const u8 {
+        const words = try alloc.alloc([]const u8, self.args.len + 3);
+        words[0] = exe;
+        for (self.args, 1..) |arg, index| words[index] = arg;
+        words[self.args.len + 1] = "--resume";
+        words[self.args.len + 2] = self.sessionId();
+        return words;
+    }
+
+    pub fn folder(self: *const FolderRelaunch) []const u8 {
+        return self.folder_buf[0..self.folder_len];
+    }
+
+    pub fn sessionId(self: *const FolderRelaunch) []const u8 {
+        return self.session_id_buf[0..self.session_id_len];
+    }
+
+    /// Whether the restart would stop work the person still has here:
+    /// another instance's conversation, or a turn that runs (I5). The
+    /// question then says what to do instead, and nothing restarts.
+    pub fn stopsWork(open_instances: usize, turn_running: bool) bool {
+        return open_instances > 1 or turn_running;
+    }
+};
+
+test "the folder restart waits for no work: it is refused while another instance is open or a turn runs" {
+    try std.testing.expect(!FolderRelaunch.stopsWork(1, false));
+    try std.testing.expect(FolderRelaunch.stopsWork(2, false));
+    try std.testing.expect(FolderRelaunch.stopsWork(1, true));
+    const relaunch = try FolderRelaunch.init("/a/b", "abc123");
+    try std.testing.expectEqualStrings("/a/b", relaunch.folder());
+    try std.testing.expectEqualStrings("abc123", relaunch.sessionId());
+    const long: [std.Io.Dir.max_path_bytes + 1]u8 = @splat('a');
+    try std.testing.expectError(error.NameTooLong, FolderRelaunch.init(&long, "abc123"));
+}
+
+test "the folder restart starts fx with the launch's flags and the permission mode in use now, which wins (D112)" {
+    const alloc = std.testing.allocator;
+    var relaunch = try FolderRelaunch.init("/a/b", "abc123");
+    defer relaunch.deinit(alloc);
+    relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{ "--full-access", "--model=x", "--effort=low" }, .ask);
+    const argv = try relaunch.argv(alloc, "/bin/fx");
+    defer alloc.free(argv);
+    const expected = [_][]const u8{ "/bin/fx", "--full-access", "--model=x", "--effort=low", "--permission-mode=ask", "--resume", "abc123" };
+    try std.testing.expectEqual(expected.len, argv.len);
+    for (expected, argv) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    // A launch with no flags still names the mode, so a saved full access
+    // never replaces the ask the person works in.
+    var bare = try FolderRelaunch.init("/a/b", "abc123");
+    defer bare.deinit(alloc);
+    bare.args = try FolderRelaunch.restartArgs(alloc, &.{}, .auto);
+    const bare_argv = try bare.argv(alloc, "/bin/fx");
+    defer alloc.free(bare_argv);
+    try std.testing.expectEqual(@as(usize, 4), bare_argv.len);
+    try std.testing.expectEqualStrings("--permission-mode=auto", bare_argv[1]);
+}
 
 pub const TitleGenerationLoad = struct {
     task: ?*session_title_generation.Task = null,
@@ -2183,13 +2398,16 @@ test "Enter starts an open only when none is in flight, and queues one behind an
 test "a finished open stage is dropped once abandoned, else fails, replays, or installs" {
     const Plan = SessionPickerOpen.DonePlan;
     // `SessionOpen.tla` NoHalfOpen: abandoned wins over every outcome.
-    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, null));
-    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .finalize, null));
-    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, error.SessionBusy));
-    try std.testing.expectEqual(Plan.fail, SessionPickerOpen.planDone(false, .read, error.SessionBusy));
-    try std.testing.expectEqual(Plan.fail, SessionPickerOpen.planDone(false, .finalize, error.OutOfMemory));
-    try std.testing.expectEqual(Plan.replay, SessionPickerOpen.planDone(false, .read, null));
-    try std.testing.expectEqual(Plan.install, SessionPickerOpen.planDone(false, .finalize, null));
+    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, null, false));
+    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .finalize, null, false));
+    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, error.SessionBusy, false));
+    try std.testing.expectEqual(Plan.fail, SessionPickerOpen.planDone(false, .read, error.SessionBusy, false));
+    try std.testing.expectEqual(Plan.fail, SessionPickerOpen.planDone(false, .finalize, error.OutOfMemory, false));
+    try std.testing.expectEqual(Plan.replay, SessionPickerOpen.planDone(false, .read, null, false));
+    try std.testing.expectEqual(Plan.ask, SessionPickerOpen.planDone(false, .read, null, true));
+    try std.testing.expectEqual(Plan.drop, SessionPickerOpen.planDone(true, .read, null, true));
+    try std.testing.expectEqual(Plan.fail, SessionPickerOpen.planDone(false, .read, error.SessionBusy, true));
+    try std.testing.expectEqual(Plan.install, SessionPickerOpen.planDone(false, .finalize, null, false));
 }
 
 /// A saved session with `turns` turns, closed so an open can take it.
@@ -2287,7 +2505,7 @@ test "an open reads the session off the calling thread, then the replay is final
     try std.testing.expect(!try open.enter(&home.store, try home.request()));
 
     const read = try waitForOpenStage(&open);
-    try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure));
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
     try std.testing.expectEqual(@as(usize, 2), read.cycle.items.len);
     try std.testing.expect(read.resumed != null and read.ran_only_here);
     // The read holds the session open: no other open can take it.
@@ -2299,7 +2517,7 @@ test "an open reads the session off the calling thread, then the replay is final
     try std.testing.expect(open.completed() == null);
     try open.startFinalize();
     const finalized = try waitForOpenStage(&open);
-    try std.testing.expectEqual(SessionPickerOpen.DonePlan.install, SessionPickerOpen.planDone(finalized.abandoned, finalized.stage, finalized.failure));
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.install, SessionPickerOpen.planDone(finalized.abandoned, finalized.stage, finalized.failure, finalized.other_folder != null));
     try std.testing.expectEqual(@as(usize, 1), counting.finalized);
 
     const session = finalized.takeSession();
@@ -2308,6 +2526,104 @@ test "an open reads the session off the calling thread, then the replay is final
     try std.testing.expect(open.openingId() == null and !open.busy());
     session.close();
     try std.testing.expect(try home.lockFree());
+}
+
+/// Makes the test session work in `folder`, as a resume there does.
+fn moveOpenTestSession(home: *OpenTestHome, folder: []const u8) !void {
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, folder, .app);
+    session.close();
+}
+
+fn expectOpenTestFolder(home: *OpenTestHome, folder: []const u8) !void {
+    const saved = (try session_adapter.sessionFolder(&home.store, std.testing.allocator, home.id)).?;
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings(folder, saved);
+}
+
+test "an open of a session that works in another folder asks first, holds nothing while it asks, and opens here only when chosen (D112)" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    // The session works in the test's home folder, which exists; the app works in /w.
+    try moveOpenTestSession(&home, home.home);
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.ask, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
+    try std.testing.expectEqualStrings(home.home, read.other_folder.?);
+    try std.testing.expect(read.session == null);
+    try open.ask();
+    try std.testing.expectEqualStrings(home.home, open.asking().?.folder);
+    try std.testing.expect(open.openingId() == null and open.busy());
+    // While the person chooses, no lock is held and the session stays where it works.
+    try std.testing.expect(!home.store.sessionBusy(home.id));
+    try expectOpenTestFolder(&home, home.home);
+
+    try open.answerHere(&home.store);
+    try std.testing.expect(open.asking() == null);
+    const here = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(here.abandoned, here.stage, here.failure, here.other_folder != null));
+    try std.testing.expectEqual(@as(usize, 1), here.notices.items.len);
+    const moved = try std.testing.allocator.print("this session worked in {s} · it now works in /w", .{home.home});
+    defer std.testing.allocator.free(moved);
+    try std.testing.expectEqualStrings(moved, here.notices.items[0]);
+    try expectOpenTestFolder(&home, "/w");
+}
+
+test "Esc on the folder question goes back with nothing open, and a closer drops the question" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    try moveOpenTestSession(&home, home.home);
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    _ = try waitForOpenStage(&open);
+    try open.ask();
+    open.dropQuestion("escape");
+    try std.testing.expect(!open.busy());
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    _ = try waitForOpenStage(&open);
+    try open.ask();
+    open.cancel("picker_closed");
+    try std.testing.expect(!open.busy());
+    try expectOpenTestFolder(&home, home.home);
+}
+
+test "an open of a session whose folder is gone opens here and says so, without a question" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    // The session works in /w, which does not exist; the app works in the test's home folder.
+    try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.init(home.id, home.home)));
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.replay, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
+    const gone = try std.testing.allocator.print("/w no longer exists · this session now works in {s}", .{home.home});
+    defer std.testing.allocator.free(gone);
+    try std.testing.expectEqual(@as(usize, 1), read.notices.items.len);
+    try std.testing.expectEqualStrings(gone, read.notices.items[0]);
+}
+
+test "an open of a session another fx holds in another folder says it is busy, not where it works" {
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const holder = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, home.home, .app);
+    defer holder.close();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    const read = try waitForOpenStage(&open);
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(read.abandoned, read.stage, read.failure, read.other_folder != null));
+    try std.testing.expectEqual(error.SessionBusy, read.failure.?);
+    try std.testing.expect(read.other_folder == null);
 }
 
 test "Esc during the replay frees the open at once and gives the session's lock back" {
@@ -2343,7 +2659,7 @@ test "Esc while the worker runs leaves its result to the poll, and an Enter mean
     try std.testing.expectEqualStrings(home.id, open.openingId().?);
 
     const abandoned = try waitForOpenStage(&open);
-    try std.testing.expectEqual(SessionPickerOpen.DonePlan.drop, SessionPickerOpen.planDone(abandoned.abandoned, abandoned.stage, abandoned.failure));
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.drop, SessionPickerOpen.planDone(abandoned.abandoned, abandoned.stage, abandoned.failure, abandoned.other_folder != null));
     try open.finish();
     // The queued open starts only now, and reads the session whole.
     const read = try waitForOpenStage(&open);
@@ -2363,7 +2679,7 @@ test "an open of a session that is gone fails with its reason and holds nothing"
     try std.testing.expect(try open.enter(&home.store, try SessionPickerOpen.Request.init("missing", "/w")));
     const task = try waitForOpenStage(&open);
     try std.testing.expect(task.failure != null);
-    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure));
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure, task.other_folder != null));
     try std.testing.expect(task.session == null);
     try open.finish();
     try std.testing.expect(!open.busy());
@@ -2547,7 +2863,7 @@ test "the theme hold ends on every path: an abandoned read at once, a failed fin
     open.beginReplay().replay = .{ .state = &state, .finalize_fn = FailingReplay.finalize, .deinit_fn = FailingReplay.free };
     try open.startFinalize();
     const failed = try waitForOpenStage(&open);
-    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(failed.abandoned, failed.stage, failed.failure));
+    try std.testing.expectEqual(SessionPickerOpen.DonePlan.fail, SessionPickerOpen.planDone(failed.abandoned, failed.stage, failed.failure, failed.other_folder != null));
     // The poll that shows the failure frees it, and the hold with it.
     try std.testing.expect(open.holdsTheme());
     try open.finish();

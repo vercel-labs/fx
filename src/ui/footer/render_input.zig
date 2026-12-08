@@ -126,8 +126,24 @@ pub const SessionMenuProjection = struct {
     rest_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
+    /// The picker asks where the session it opens works (D112).
+    folder_question: ?FolderQuestion = null,
     /// Animation phase of the opening row's loading marker.
     marker_phase: i16 = 0,
+
+    pub const FolderQuestion = struct {
+        /// The folder the session works in, which still exists.
+        folder: []const u8,
+        session_id: []const u8,
+        /// The restart would stop other work here, so the row says what to do.
+        refused: bool = false,
+    };
+
+    /// Whether a row under the list speaks for the selected session: why
+    /// its open failed, or the folder question.
+    pub fn hasFeedback(self: SessionMenuProjection) bool {
+        return self.selection_failure != null or self.folder_question != null;
+    }
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {
         return session_catalog.filteredCount(self.summaries, self.query);

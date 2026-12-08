@@ -4,13 +4,12 @@ import dataclasses
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 
 from typing import Any
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, path_error, resolve_executable
 
 
 REQUIRED_ZIG_VERSION = "0.17.1"
@@ -21,10 +20,7 @@ IR_MERGE_SIMILAR_SCRIPT = pathlib.Path(__file__).resolve().with_name("ir_merge_s
 
 
 def _resolve_executable(command: str, display_name: str) -> pathlib.Path:
-    resolved = shutil.which(command)
-    if resolved is None:
-        raise PgsoError(f"missing executable: {display_name}")
-    return pathlib.Path(resolved).resolve()
+    return resolve_executable(command, "executable", display_name)
 
 
 def _capture(argv: tuple[str, ...], stage: str) -> str:

@@ -1180,6 +1180,50 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "/theme names a file whose name it can't take, also when the name holds a character fx escapes",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-escaped-")));
+      workDirs.push(root);
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const themesDir = join(home, ".fx", "themes");
+      mkdirSync(themesDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+      writeFileSync(join(themesDir, "a\u200bb.json"), JSON.stringify({ type: "dark" }));
+      gateway = startFakeGateway([]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-theme-escaped-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 110,
+        height: 30,
+        stderrPath,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+
+      // The list keeps the name escaped, so /theme looks it up the same way.
+      await s.sendText("/theme a\u200bb");
+      const flat = (pane: string) => pane.replace(/\s+/g, " ");
+      const pane = await s.waitForPane((text) => flat(text).includes("can't take") || flat(text).includes("no theme named"), 5_000);
+      expect(flat(pane)).toContain("~/.fx/themes/a\\u{200b}b.json has a name /theme can't take");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).theme).toBeUndefined();
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "/theme applies a file added for the theme in use, and the shipped theme once its file is gone",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-theme-rebind-")));

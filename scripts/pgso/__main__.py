@@ -5,13 +5,12 @@ import dataclasses
 import json
 import os
 import pathlib
-import shutil
 import sys
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
-from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, path_error, present, profile_evidence, sha256_file
+from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, present, profile_evidence, resolve_executable, sha256_file
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -37,7 +36,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, json_result, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -218,25 +217,7 @@ def _configuration(arguments: argparse.Namespace) -> dict[str, object]:
 
 
 def _resolve_runtime_executable(command: str, label: str) -> pathlib.Path:
-    candidate = shutil.which(command)
-    if candidate is None:
-        # which() gives nothing for a path it cannot check, such as one in a
-        # folder without search permission; such a path is not missing.
-        if os.path.dirname(command):
-            given = pathlib.Path(command)
-            try:
-                present(given)
-            except OSError as error:
-                raise PgsoError(f"could not read runtime executable: {label}: {path_error(given, error)}") from error
-        raise PgsoError(f"missing runtime executable: {label}")
-    resolved = pathlib.Path(candidate).resolve()
-    try:
-        usable = checked_is_file(resolved) and os.access(resolved, os.X_OK)
-    except OSError as error:
-        raise PgsoError(f"could not read runtime executable: {label}: {path_error(resolved, error)}") from error
-    if not usable:
-        raise PgsoError(f"runtime executable is not usable: {label}: {resolved}")
-    return resolved
+    return resolve_executable(command, "runtime executable", label)
 
 
 def _runtime_versions(
@@ -654,8 +635,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (PgsoError, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
-        # way: one escaped line, not a traceback.
-        show(sys.stderr, f"PGSO failed: {entry_text(str(error))}\n")
+        # way: one escaped entry, not a traceback.
+        show(sys.stderr, f"PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
 
