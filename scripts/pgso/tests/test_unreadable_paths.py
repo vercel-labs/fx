@@ -35,6 +35,68 @@ def denied(method: str, target: pathlib.Path) -> Iterator[None]:
         yield
 
 
+def failing_io(target: pathlib.Path, method: str, number: int, reason: str) -> contextlib.AbstractContextManager:
+    """The file that model.copy_file opens at `target` raises OSError(number)
+    from its `method` (read, write or close), as a disk or a full disk does."""
+    import builtins
+    import os
+
+    from scripts.pgso import model
+
+    real_open = builtins.open
+
+    class Failing:
+        def __init__(self, file):
+            self._file = file
+
+        def __getattr__(self, name):
+            if name == method:
+                def fail(*args, **kwargs):
+                    if method == "close":
+                        self._file.close()
+                    raise OSError(number, reason)
+
+                return fail
+            return getattr(self._file, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._file.close()
+            return False
+
+    def fake(path, *args, **kwargs):
+        file = real_open(path, *args, **kwargs)
+        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+            return Failing(file)
+        return file
+
+    return mock.patch.object(model, "open", fake, create=True)
+
+
+def full_disk(target: pathlib.Path) -> contextlib.AbstractContextManager:
+    """A write to the copy at `target` fails as on a full disk (ENOSPC)."""
+    return failing_io(target, "write", 28, "No space left on device")
+
+
+def refused_open(target: pathlib.Path) -> contextlib.AbstractContextManager:
+    """model.copy_file cannot open `target`: PermissionError, as for mode 000."""
+    import builtins
+    import os
+
+    from scripts.pgso import model
+
+    real_open = builtins.open
+
+    def fake(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real_open(path, *args, **kwargs)
+
+    return mock.patch.object(model, "open", fake, create=True)
+
+
 def mode_holds(attempt) -> bool:
     """Whether a permission mode the test set refuses `attempt`. A user that
     reads any file, such as root or the Linux sandbox's user with its read
@@ -558,17 +620,75 @@ class UnreadablePathTests(unittest.TestCase):
         logs.mkdir()
         record = seed_logs / "control-link.json"
         record.write_text("{}", encoding="utf-8")
-        refused = PermissionError(13, "Permission denied", str(record))
-        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+        copy = logs / "control-link.json"
+        with refused_open(record), self.assertRaises(PgsoError) as raised:
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
-        self.assertFalse((logs / "control-link.json").exists())
+        self.assertFalse(copy.exists())
         # The #4919 gate: a copy that logs/ refuses is a write, not a read.
-        copy = logs / "control-link.json"
-        refused = PermissionError(13, "Permission denied", str(copy))
-        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+        with refused_open(copy), self.assertRaises(PgsoError) as raised:
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assertEqual(f"could not write seed control link copy: {copy}: Permission denied", str(raised.exception))
+        # The deep review of #4919: a full disk during the copy was called a
+        # read of the record, since shutil's fast copy names both files.
+        with full_disk(copy), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual(f"could not write seed control link copy: {copy}: No space left on device", str(raised.exception))
+        self.assertFalse(copy.exists())
+        distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual("{}", copy.read_text(encoding="utf-8"))
+
+    def test_a_file_to_place_that_cannot_be_read_or_written(self) -> None:
+        # The deep review of #4919: the file to place passed its stat check,
+        # and then shutil.copyfile raised a raw PermissionError (mode 000).
+        source = self.root / "addon\x1b[2J.node"
+        source.write_bytes(b"addon")
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        destination = snapshot / "zig-out" / "lib" / "fx.node"
+        parts = ("zig-out", "lib", "fx.node")
+        with refused_open(source), self.assertRaises(PgsoError) as raised:
+            repository_copy._place(snapshot, parts, source)
+        self.assert_could_not_read(raised.exception, "could not read the file to place at zig-out/lib/fx.node: ", source)
+        self.assertFalse(destination.exists())
+        with full_disk(destination), self.assertRaises(PgsoError) as raised:
+            repository_copy._place(snapshot, parts, source)
+        self.assertEqual(
+            f"could not write the snapshot's zig-out/lib/fx.node: {destination}: No space left on device", str(raised.exception)
+        )
+        self.assertFalse(destination.exists())
+        source.chmod(0)
+        try:
+            if mode_holds(lambda: source.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    repository_copy._place(snapshot, parts, source)
+                self.assert_could_not_read(raised.exception, "could not read the file to place at zig-out/lib/fx.node: ", source)
+        finally:
+            source.chmod(0o644)
+        repository_copy._place(snapshot, parts, source)
+        self.assertEqual(b"addon", destination.read_bytes())
+
+    def test_copy_file_names_the_side_that_failed(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"x" * (model.COPY_CHUNK_BYTES + 3))
+        destination = self.root / "destination"
+        cases = (
+            ("open source", refused_open(source), f"could not read the source: {source}: Permission denied"),
+            ("open destination", refused_open(destination), f"could not write the copy: {destination}: Permission denied"),
+            ("read", failing_io(source, "read", 5, "Input/output error"), f"could not read the source: {source}: Input/output error"),
+            ("write", full_disk(destination), f"could not write the copy: {destination}: No space left on device"),
+            ("close", failing_io(destination, "close", 28, "No space left on device"), f"could not write the copy: {destination}: No space left on device"),
+        )
+        for name, patch, message in cases:
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    model.copy_file(source, destination, "the source", "the copy")
+                self.assertEqual(message, str(raised.exception))
+                self.assertFalse(destination.exists())
+        model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(source.read_bytes(), destination.read_bytes())
 
     def test_a_stray_link_in_the_shard_root_is_skipped(self) -> None:
         # The deep review of #4879: the root walk checked an entry's target
