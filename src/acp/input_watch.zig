@@ -78,17 +78,7 @@ pub const Watch = struct {
         // How much of `reader.unread()` was checked for cancels.
         var checked: usize = 0;
         while (true) {
-            const rest = reader.unread()[checked..];
-            var lines = rest;
-            while (std.mem.findScalar(u8, lines, '\n')) |end| {
-                if (cancels(self.alloc, lines[0..end], self.request)) {
-                    debug_trace.logf("acp", "input watch: the waiting request was cancelled", .{});
-                    self.cancelled.store(true, .seq_cst);
-                    return;
-                }
-                lines = lines[end + 1 ..];
-            }
-            checked += rest.len - lines.len;
+            if (self.checkLines(reader, &checked)) return;
 
             var fds = [_]std.posix.pollfd{
                 .{ .fd = reader.fd.?, .events = std.posix.POLL.IN, .revents = 0 },
@@ -98,8 +88,6 @@ pub const Watch = struct {
                 debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
                 return;
             };
-            if (fds[1].revents != 0) return;
-            if (fds[0].revents == 0) continue;
             // macOS does not poll some devices. A read there could block
             // past `stop`, so the reader reads after the wait, as without the
             // watch.
@@ -107,21 +95,53 @@ pub const Watch = struct {
                 debug_trace.logf("acp", "input watch stopped: the input cannot be polled", .{});
                 return;
             }
-            switch (reader.readAhead(self.alloc)) {
-                .read => {},
-                .ended => {
-                    debug_trace.logf("acp", "input watch: the input ended", .{});
-                    self.cancelled.store(true, .seq_cst);
-                    return;
-                },
-                // The read ahead holds its limit, one frame's, or memory ran
-                // out. The reader takes the rest itself after the wait, which
-                // then goes on until the load ends.
-                .full => {
-                    debug_trace.logf("acp", "input watch stopped: the read ahead is full bytes={d}", .{reader.unread().len});
-                    return;
-                },
+            if (fds[1].revents != 0) {
+                // The input can be ready in the same poll as the stop: a
+                // cancel or EOF that came before the wait ended still counts.
+                // The poll said the read does not block.
+                if (fds[0].revents != 0 and self.readAhead(reader)) _ = self.checkLines(reader, &checked);
+                return;
             }
+            if (fds[0].revents == 0) continue;
+            if (!self.readAhead(reader)) return;
+        }
+    }
+
+    /// Checks the lines in `reader.unread()` past `checked.*` for a cancel of
+    /// the request, sets the flag on one, and returns whether it did.
+    fn checkLines(self: *Watch, reader: *jsonrpc.Reader, checked: *usize) bool {
+        const rest = reader.unread()[checked.*..];
+        var lines = rest;
+        while (std.mem.findScalar(u8, lines, '\n')) |end| {
+            if (cancels(self.alloc, lines[0..end], self.request)) {
+                debug_trace.logf("acp", "input watch: the waiting request was cancelled", .{});
+                self.cancelled.store(true, .seq_cst);
+                return true;
+            }
+            lines = lines[end + 1 ..];
+        }
+        checked.* += rest.len - lines.len;
+        return false;
+    }
+
+    /// Reads once more into the reader's buffer. Returns whether the watch
+    /// goes on: not at the end of the input, which sets the flag, nor when
+    /// the read ahead is full.
+    fn readAhead(self: *Watch, reader: *jsonrpc.Reader) bool {
+        switch (reader.readAhead(self.alloc)) {
+            .read => return true,
+            .ended => {
+                debug_trace.logf("acp", "input watch: the input ended", .{});
+                self.cancelled.store(true, .seq_cst);
+                return false;
+            },
+            // The read ahead holds its limit, one frame's, or memory ran
+            // out. The reader takes the rest itself after the wait, which
+            // then goes on until the load ends.
+            .full => {
+                debug_trace.logf("acp", "input watch stopped: the read ahead is full bytes={d}", .{reader.unread().len});
+                return false;
+            },
         }
     }
 };
@@ -238,6 +258,9 @@ const PipeInput = struct {
     hold: bool = false,
     in_read: std.atomic.Value(bool) = .init(false),
     release: std.atomic.Value(bool) = .init(false),
+    /// When set, the watch's first read takes at most this many bytes, so
+    /// what the test sends after them waits in the pipe.
+    first_read_bytes: ?usize = null,
 
     fn init(self: *PipeInput) !void {
         self.* = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }), .reader = undefined };
@@ -262,7 +285,8 @@ const PipeInput = struct {
                 return 0;
             };
         }
-        const count = std.posix.read(self.fds[0], destination) catch 0;
+        const first_limit = if (self.reads.load(.seq_cst) == 0) self.first_read_bytes else null;
+        const count = std.posix.read(self.fds[0], destination[0..@min(destination.len, first_limit orelse destination.len)]) catch 0;
         _ = self.reads.fetchAdd(1, .seq_cst);
         self.in_read.store(false, .seq_cst);
         return count;
@@ -412,6 +436,41 @@ test "a cancel ends the wait, also one the reader read with the request" {
         if (!read_with_request) try input.expectLine(alloc, cancel);
         // The cancel, not the end of the input, ended the watch.
         try std.testing.expect(!input.reader.ended);
+    }
+}
+
+test "a cancel or EOF ready in the same poll as the stop still ends the wait" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
+    const first = "{\"id\":3}\n";
+    for ([_]bool{ false, true }) |ends| {
+        var input: PipeInput = undefined;
+        try input.init();
+        defer input.deinit();
+        var request = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{}}");
+        defer jsonrpc.freeMessage(alloc, &request);
+
+        input.hold = true;
+        input.first_read_bytes = first.len;
+        var watch: Watch = .{ .alloc = alloc, .reader = &input.reader, .request = &request };
+        watch.start();
+        try input.send(first);
+        try PipeInput.awaitFlag(&input.in_read);
+        // While the watch reads the first line, the cancel or EOF and the
+        // stop both arrive, so its next poll finds the two ready at once.
+        if (ends) input.end() else try input.send(cancel ++ "\n");
+        _ = std.c.write(watch.stop_pipe[1], &[1]u8{0}, 1);
+        input.release.store(true, .seq_cst);
+        watch.stop();
+
+        try std.testing.expect(watch.cancelled.load(.seq_cst));
+        try input.expectLine(alloc, "{\"id\":3}");
+        if (ends) {
+            try std.testing.expect((try input.reader.readLine(alloc)) == null);
+        } else {
+            try input.expectLine(alloc, cancel);
+        }
     }
 }
 

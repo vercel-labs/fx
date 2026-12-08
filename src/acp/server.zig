@@ -4492,7 +4492,7 @@ fn resolveSelectedModelCapabilities(
     // Only a catalog the server does not hold yet waits (`resolveWithin`).
     if (!holdsServerCatalog(state, provider)) watch.start();
     defer watch.stop();
-    return state.capability_resolver.resolveWithin(
+    const capabilities = try state.capability_resolver.resolveWithin(
         state.alloc,
         provider,
         serverCatalogInput(state, &watch.cancelled),
@@ -4500,6 +4500,19 @@ fn resolveSelectedModelCapabilities(
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
         gateway_provider.catalog_connect_wait_ms,
     );
+    try stopWatchAfterWait(&watch);
+    return capabilities;
+}
+
+/// Stops `watch` once the wait it watched ended, and returns
+/// `error.Cancelled` when it saw EOF or a cancel of the request. The load can
+/// end just after the watch saw one, and then the wait ends as if the load
+/// ended first: the catalog is kept, but the request is still cancelled. The
+/// watch stops before the check, so a cancel it read up to then is not missed
+/// (`tests/tla/acp_eof/CatalogUpdate.tla` `NoTurnAfterWaitEnded`).
+fn stopWatchAfterWait(watch: *input_watch.Watch) model_capabilities.ResolveError!void {
+    watch.stop();
+    if (watch.cancelled.load(.seq_cst)) return error.Cancelled;
 }
 
 /// Watches the client's input while the reader's thread waits for the
@@ -4558,6 +4571,7 @@ fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!vo
     watch.start();
     defer watch.stop();
     try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+    try stopWatchAfterWait(&watch);
 }
 
 /// Whether the resolver holds the server's own catalog for `provider`: one
@@ -5065,7 +5079,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         if (comptime !host_target.is_wasm) {
             if (session.provider != .gateway) {
                 if (session.provider != .configured) {
-                    try refreshModelCatalogForOptions(state);
+                    try refreshModelCatalog(state);
                     var model_available = false;
                     if (state.capability_resolver.catalogEntries()) |entries| {
                         for (entries) |entry| {
@@ -5417,16 +5431,10 @@ pub fn refreshModelCatalog(state: *ServerState) model_capabilities.ResolveError!
             return error.Cancelled;
         },
     };
-    // The load can end just after the watch saw EOF or a cancel of the
-    // request, and then the wait ends as if the load ended first. The catalog
-    // is kept, but the request is still cancelled. The watch stops before the
-    // check, so a cancel it reads up to then is not missed
-    // (`tests/tla/acp_eof/CatalogUpdate.tla` `NoTurnAfterWaitEnded`).
-    watch.stop();
-    if (watch.cancelled.load(.seq_cst)) {
+    stopWatchAfterWait(&watch) catch |err| {
         debug_trace.logf("acp", "event=model_catalog_refresh_cancelled session={s} after=load_ended", .{request.session_id});
-        return error.Cancelled;
-    }
+        return err;
+    };
 }
 
 /// The active session's catalog request: its provider's catalog and its
@@ -8084,6 +8092,89 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google --api-key") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "GEMINI_API_KEY") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "Vercel AI Gateway") == null);
+}
+
+test "ACP setConfigOption model on a provider with its own catalog answers cancelled, and changes nothing, when EOF ends its catalog wait" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.released.waitUncancelable(io_mod.getIo());
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    // The client's input, a pipe that has ended.
+    const Input = struct {
+        fds: [2]std.posix.fd_t,
+
+        fn read(raw: ?*anyopaque, destination: []u8) usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return std.posix.read(self.fds[0], destination) catch 0;
+        }
+    };
+    var input: Input = .{ .fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) };
+    defer _ = std.c.close(input.fds[0]);
+    _ = std.c.close(input.fds[1]);
+    var reader = jsonrpc.Reader.initCallback(&input, Input.read);
+    defer reader.deinit();
+    reader.fd = input.fds[0];
+    var catalog: HeldCatalog = .{};
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+
+    var cfg = prompt_handler.testServerConfig();
+    cfg.provider_set.codex.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = cfg,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+        .input_reader = &reader,
+    };
+    defer state.capability_resolver.deinit(alloc);
+    // The load ends before the resolver joins it.
+    defer catalog.released.set(io);
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-codex-model"),
+        .model = try alloc.dupe(u8, "openai/gpt-5"),
+        .provider = .codex,
+        .mode = "default",
+        .workspace_root = "/tmp",
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer destroyActiveSession(&state);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 7 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"s-codex-model\",\"configId\":\"model\",\"value\":\"openai/gpt-5-mini\"}",
+    };
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+
+    // The read loop answers `error.Cancelled` as a cancelled request.
+    try std.testing.expectError(error.Cancelled, handleSetConfigOption(&state, alloc, &msg));
+    try std.testing.expectEqualStrings("openai/gpt-5", state.active_session.?.model);
+    try std.testing.expectEqual(@as(usize, 0), capture.buf.items.len);
 }
 
 test "ACP missingCredentialMessage returns provider-specific guidance for every provider" {

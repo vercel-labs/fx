@@ -3976,6 +3976,73 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  for (const request of ["initialize with --fast", "session/new"] as const) {
+    for (const way of ["$/cancel_request", "EOF"] as const) {
+      test(
+        `ACP answers ${request === "session/new" ? "a" : "an"} ${request} whose catalog wait ${way === "EOF" ? "an" : "a"} ${way} ended as cancelled, also when the catalog lands right after it`,
+        async () => {
+          const held = startHeldCatalogGateway("ACP_CATALOG_WAIT_CANCEL_AT_RELEASE");
+          const root = createIsolatedRoot("fx-acp-catalog-wait-cancel-at-release-");
+          const tracePath = join(root.root, "trace.log");
+          const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          const label = `${request}, ${way}`;
+          try {
+            held.held = true;
+            client = await AcpClient.create({
+              cwd: root.workspace,
+              env: { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,acp" },
+              args: request === "session/new" ? ["acp"] : ["acp", "--fast"],
+            });
+            const id = request === "session/new" ? 2 : 1;
+            if (request === "session/new") await client.request("initialize", { protocolVersion: 1 }, 1, 8_000);
+            client.send({ jsonrpc: "2.0", id, method: request === "session/new" ? "session/new" : "initialize", params: request === "session/new" ? { mcpServers: [] } : { protocolVersion: 1 } });
+            await waitForCondition(`${label}: the request to wait for the catalog`, () => trace().includes("model catalog first load wait started"));
+            // The catalog lands in the same tick, so the load often ends
+            // before the wait reads the cancel flag again.
+            if (way === "EOF") client.endStdin();
+            else client.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: id } });
+            held.held = false;
+            held.release();
+            const exitCode = way === "EOF" ? await client.waitForExit(8_000) : undefined;
+            const answered = way === "EOF"
+              ? client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === id)
+              : await readResponse(client, id, 8_000);
+            const seen = trace().includes(way === "EOF" ? "input watch: the input ended" : "input watch: the waiting request was cancelled");
+            if (seen) {
+              // The watch read the cancel or EOF during the wait, so the
+              // request is cancelled, though the catalog landed.
+              expect([label, answered?.error]).toEqual([label, { code: -32800, message: "Request cancelled" }]);
+            } else {
+              // The load ended first, and the request went on with it.
+              expect([label, answered?.error?.message === "Request cancelled"]).toEqual([label, false]);
+            }
+            if (way === "EOF") {
+              expect([label, exitCode]).toEqual([label, 0]);
+            } else if (request === "session/new") {
+              // A cancelled session/new left no session; the next one opens.
+              const saved = existsSync(join(root.home, ".fx", "sessions")) ? savedSessionIds(root.home) : [];
+              if (seen) expect([label, saved]).toEqual([label, []]);
+              const created = await client.request("session/new", { mcpServers: [] }, 4, 8_000) as any;
+              expect([label, typeof created.result?.sessionId]).toEqual([label, "string"]);
+            } else {
+              // initialize sent again takes the catalog that landed.
+              const retried = await client.request("initialize", { protocolVersion: 1 }, 2, 8_000) as any;
+              expect([label, retried.error?.message === "Request cancelled"]).toEqual([label, false]);
+            }
+            expect([label, client.stderr]).toEqual([label, ""]);
+          } finally {
+            held.release();
+            await client?.close();
+            client = undefined;
+            held.gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        },
+        TIMEOUT,
+      );
+    }
+  }
+
   test(
     "ACP leaves no session behind, and the open chat and its key as they were, when it cancels a session/new that waits for the model catalog",
     async () => {
