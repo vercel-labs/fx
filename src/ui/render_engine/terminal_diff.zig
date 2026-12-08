@@ -551,14 +551,16 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const previous_for_diff = movement.post_movement;
     const changed_cells = countChangedCells(previous_for_diff, target, repaint_window);
     const full_repaint = input.surface.plan.reset_terminal or dimensions_changed or terminal_scroll_rows > 0 or invalidationRequiresFullRepaint(input.surface.plan.invalidation);
-    // A frame whose only change is the theme's default text color still
-    // goes out, so the terminal gets OSC 10 or OSC 110.
+    // A frame whose only change is the theme's default text color or
+    // background still goes out, so the terminal gets OSC 10 or 11, or
+    // OSC 110 or 111.
     if (terminal_scroll_bytes.len == 0 and
         terminal_scroll_rows == 0 and
         !full_repaint and
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
-        themeForeground() == input.previous.default_foreground)
+        themeForeground() == input.previous.default_foreground and
+        themeBackground() == input.previous.default_background)
     {
         debug_trace.logf(
             "frame_commit",
@@ -861,6 +863,8 @@ fn composeWireFrame(
 
     const terminal_foreground = if (movement.reset.isRis()) null else input.previous.default_foreground;
     try writeThemeForeground(&wire_frame.writer, themeForeground(), terminal_foreground);
+    const terminal_background = if (movement.reset.isRis()) null else input.previous.default_background;
+    try writeThemeBackground(&wire_frame.writer, themeBackground(), terminal_background);
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
@@ -873,6 +877,23 @@ fn themeForeground() ?u24 {
     if (!vt_emulator.colors_enabled) return null;
     const rgb = shared_theme.current().foreground orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// The background the active theme gives the terminal, which a terminal
+/// without colors keeps as its own.
+fn themeBackground() ?u24 {
+    if (!vt_emulator.colors_enabled) return null;
+    const rgb = shared_theme.current().background orelse return null;
+    return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// Gives the terminal the theme's background when it differs from the one
+/// the committed shadow says it has, as `writeThemeForeground` does for the
+/// text color (`tests/tla/theme/TerminalColors.tla` Shows, GivesBack).
+fn writeThemeBackground(writer: *std.Io.Writer, wanted: ?u24, terminal_has: ?u24) std.Io.Writer.Error!void {
+    if (wanted == terminal_has) return;
+    const color = wanted orelse return writer.writeAll(ui_terminal.background_reset_sequence);
+    try ui_terminal.writeBackground(writer, .{ .r = @truncate(color >> 16), .g = @truncate(color >> 8), .b = @truncate(color) });
 }
 
 /// Gives the terminal the theme's default text color when it differs from
@@ -1003,6 +1024,64 @@ test "a frame whose only change is the theme's text color still sends it" {
     sink.bytes.clearRetainingCapacity();
     _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
     try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
+}
+
+test "a frame with a background theme sets the terminal's background, and a theme without one gives it back" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const holly = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{});
+    const plain = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\" }", .{});
+    const osc11 = "\x1b]11;#0b3d0b\x1b\\";
+    const osc111 = "\x1b]111\x1b\\";
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("holly");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+
+    shared_theme.activate(holly);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc11) != null);
+    try std.testing.expectEqual(@as(?u24, 0x0b3d0b), shadow.default_background);
+
+    // The terminal has it now, so the next frame sends nothing.
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
+
+    shared_theme.activate(plain);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc111) != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
+
+    // RIS gives the terminal its own background, as the fx app's reattach
+    // does, so the next frame sets the theme's again.
+    shared_theme.activate(holly);
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
+    var reset_plan = testPlan();
+    reset_plan.reset_terminal = true;
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .plan = reset_plan, .surface_shadow = target, .history_reset_uses_ris = true })).is_committed());
+    const ris = std.mem.find(u8, sink.bytes.items, "\x1bc") orelse return error.TestExpectedRis;
+    const set = std.mem.find(u8, sink.bytes.items, osc11) orelse return error.TestExpectedBackground;
+    try std.testing.expect(set > ris);
+
+    // Without colors the terminal keeps its own background.
+    defer vt_emulator.colors_enabled = true;
+    vt_emulator.colors_enabled = false;
+    var plain_shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer plain_shadow.deinit();
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&plain_shadow, &sink, .{ .surface_shadow = target });
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
 }
 
 fn recoverPartialFrame(

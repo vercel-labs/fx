@@ -21,6 +21,9 @@ pub const theme_background_query_with_fence = theme_background_query ++ theme_re
 /// Returns the terminal's default text color to its own, after a theme set
 /// one with `writeForeground`.
 pub const foreground_reset_sequence = "\x1b]110\x1b\\";
+/// Returns the terminal's background to its own, after a theme set one with
+/// `writeBackground`.
+pub const background_reset_sequence = "\x1b]111\x1b\\";
 pub const alternate_screen_leave_sequence = "\x1b[?1049l";
 
 /// Sets the terminal's default text color with OSC 10, or returns it to the
@@ -28,6 +31,13 @@ pub const alternate_screen_leave_sequence = "\x1b[?1049l";
 pub fn writeForeground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Writer.Error!void {
     const color = rgb orelse return writer.writeAll(foreground_reset_sequence);
     try writer.print("\x1b]10;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
+}
+
+/// Sets the terminal's background with OSC 11, or returns it to the
+/// terminal's own with OSC 111 when `rgb` is null.
+pub fn writeBackground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Writer.Error!void {
+    const color = rgb orelse return writer.writeAll(background_reset_sequence);
+    try writer.print("\x1b]11;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
 }
 pub const alternate_mouse_tracking_leave_sequence = "\x1b[?1000l\x1b[?1006l";
 
@@ -129,6 +139,16 @@ test "alternate screen leave sequence includes active mouse modes exactly once" 
         alternate_mouse_tracking_leave_sequence ++ alternate_screen_leave_sequence,
         alternateScreenLeaveSequence(true),
     );
+}
+
+test "background sets the terminal's background or returns it" {
+    var buf: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeBackground(&writer, .{ .r = 0x0b, .g = 0x3d, .b = 0x0b });
+    try std.testing.expectEqualStrings("\x1b]11;#0b3d0b\x1b\\", writer.buffered());
+    writer = .fixed(&buf);
+    try writeBackground(&writer, null);
+    try std.testing.expectEqualStrings(background_reset_sequence, writer.buffered());
 }
 
 test "foreground sets the terminal's default text color or returns it" {

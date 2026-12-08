@@ -104,6 +104,9 @@ pub const Theme = struct {
     /// text and everything else fx writes without a color. Null leaves the
     /// terminal's own color.
     foreground: ?Rgb = null,
+    /// The terminal's background while the theme is active, set at the top
+    /// of a theme file. Null leaves the terminal's own.
+    background: ?Rgb = null,
     /// Only the terminal's own colors: its default text color and its 16
     /// palette colors, with bold and reverse, and no fills.
     palette_only: bool = false,
@@ -551,7 +554,28 @@ pub fn noteTerminalMode(light: bool) void {
 /// The terminal's mode, or null when fx never detected it: with no terminal,
 /// as in ACP and libfx, or with the theme pinned to light or dark.
 pub fn terminalLight() ?bool {
-    return switch (terminal_mode.load(.acquire)) {
+    return modeLight(terminal_mode.load(.acquire));
+}
+
+/// The mode of the background fx gives the terminal: 0 while it gives none,
+/// 1 for a dark theme's, 2 for a light one's. Atomic as `terminal_mode`.
+var shown_background_mode: std.atomic.Value(u8) = .init(0);
+
+/// Records the background the ui shows: the theme's type while it gives the
+/// terminal the theme's background, or null while the terminal shows its own.
+pub fn noteShownBackground(light: ?bool) void {
+    shown_background_mode.store(if (light) |l| (if (l) 2 else 1) else 0, .release);
+}
+
+/// The mode of the background the person sees, which the programs an
+/// agent starts get as COLORFGBG: the theme's type while fx gives the
+/// terminal the theme's background, else the terminal's own mode.
+pub fn backgroundLight() ?bool {
+    return modeLight(shown_background_mode.load(.acquire)) orelse terminalLight();
+}
+
+fn modeLight(mode: u8) ?bool {
+    return switch (mode) {
         1 => false,
         2 => true,
         else => null,
@@ -563,6 +587,21 @@ pub fn terminalLight() ?bool {
 pub fn resetTerminalModeForTest() void {
     if (comptime !@import("builtin").is_test) @compileError("resetTerminalModeForTest is test-only");
     terminal_mode.store(0, .release);
+    shown_background_mode.store(0, .release);
+}
+
+test "programs get the mode of the background the person sees" {
+    defer resetTerminalModeForTest();
+    resetTerminalModeForTest();
+    try std.testing.expectEqual(@as(?bool, null), backgroundLight());
+    noteTerminalMode(true);
+    try std.testing.expectEqual(@as(?bool, true), backgroundLight());
+    // A dark theme's background in a light terminal: the person sees dark.
+    noteShownBackground(false);
+    try std.testing.expectEqual(@as(?bool, false), backgroundLight());
+    try std.testing.expectEqual(@as(?bool, true), terminalLight());
+    noteShownBackground(null);
+    try std.testing.expectEqual(@as(?bool, true), backgroundLight());
 }
 
 /// A theme the configuration fixes, which terminal light/dark flips leave
@@ -867,7 +906,7 @@ pub const ParseOptions = struct {
 };
 
 /// The keys a theme file in fx's own format takes at its top level.
-pub const top_level_keys = [_][]const u8{ "$schema", "type", "name", "colors", "syntax" };
+pub const top_level_keys = [_][]const u8{ "$schema", "type", "name", "background", "colors", "syntax" };
 
 /// The keys `syntax` takes, in the order the docs list them.
 pub const syntax_slot_names = [_][]const u8{ "keyword", "string", "number", "comment", "function", "variable", "operator", "constant", "type", "punctuation" };
@@ -936,6 +975,7 @@ pub const Issue = enum {
     style_needs_color,
     bad_style_field,
     color_only,
+    not_a_plain_color,
     /// The one warning: fx loads the file and ignores the key.
     unknown_key,
 
@@ -957,6 +997,7 @@ pub const Issue = enum {
             .style_needs_color => "needs \"fg\" or \"bg\"",
             .bad_style_field => "must be a color for fg and bg, and true or false for bold and italic",
             .color_only => "takes one color and no other style",
+            .not_a_plain_color => "is not a color: use \"#RGB\" or \"#RRGGBB\"",
             .unknown_key => "is not a key fx reads, so fx ignores it",
         };
     }
@@ -1257,6 +1298,18 @@ fn parseNative(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
             try note(options, Where.at(.{}, "name"), .bad_name, null);
         } else {
             theme.name = try alloc.dupe(u8, name);
+        }
+    }
+    if (root.get("background")) |background_value| {
+        const where = Where.at(.{}, "background");
+        if (jsonString(background_value)) |text| {
+            if (parseHexColor(text) == null) {
+                try note(options, where, .not_a_plain_color, text);
+            } else if (try parseColor(text, options, where)) |rgb| {
+                theme.background = rgb;
+            }
+        } else {
+            try note(options, where, .not_a_plain_color, null);
         }
     }
     if (root.get("colors")) |colors_value| {
@@ -2460,7 +2513,7 @@ test "a theme report names every problem by its key, and the theme still loads w
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const camel = "{\"type\":\"dark\",\"background\":\"#0b3d0b\",\"colors\":{\"statusLine\":\"#ff0000\",\"hint\":\"#00ff00\",\"dim\":{\"fg\":\"#888\",\"underline\":true}}}";
+    const camel = "{\"type\":\"dark\",\"palette\":\"#0b3d0b\",\"colors\":{\"statusLine\":\"#ff0000\",\"hint\":\"#00ff00\",\"dim\":{\"fg\":\"#888\",\"underline\":true}}}";
 
     // Loading ignores what it does not read, as before.
     const loaded = try parse(arena, camel, .{});
@@ -2476,10 +2529,42 @@ test "a theme report names every problem by its key, and the theme still loads w
     }
     const found = paths[0..report.findings.items.len];
     try std.testing.expectEqual(@as(usize, 3), found.len);
-    for ([_][]const u8{ "colors.statusLine", "colors.dim.underline", "background" }) |want| {
+    for ([_][]const u8{ "colors.statusLine", "colors.dim.underline", "palette" }) |want| {
         var seen = false;
         for (found) |path| seen = seen or std.mem.eql(u8, path, want);
         try std.testing.expect(seen);
+    }
+}
+
+test "a theme's top-level background is one color, and a bad one is an error on its key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var clean: Report = .{ .arena = arena };
+    const holly = try parse(arena, "{ \"type\": \"dark\", \"background\": \"#0B3D0B\" }", .{ .report = &clean });
+    try std.testing.expectEqual(@as(usize, 0), clean.findings.items.len);
+    try std.testing.expectEqual(Rgb{ .r = 0x0b, .g = 0x3d, .b = 0x0b }, holly.background.?);
+    try std.testing.expect(fx_dark.background == null and fx_light.background == null);
+    for (named_themes) |named| {
+        try std.testing.expect((try parse(arena, named.bytes(false), .{})).background == null);
+        try std.testing.expect((try parse(arena, named.bytes(true), .{})).background == null);
+    }
+
+    for ([_]struct { json: []const u8, value: ?[]const u8, issue: Issue }{
+        .{ .json = "{ \"background\": \"red\" }", .value = "red", .issue = .not_a_plain_color },
+        .{ .json = "{ \"background\": \"#0b3d0b80\" }", .value = "#0b3d0b80", .issue = .color_has_alpha },
+        .{ .json = "{ \"background\": 5 }", .value = null, .issue = .not_a_plain_color },
+        .{ .json = "{ \"background\": { \"fg\": \"#0b3d0b\" } }", .value = null, .issue = .not_a_plain_color },
+    }) |case| {
+        try std.testing.expectError(error.InvalidTheme, parse(arena, case.json, .{}));
+        var report: Report = .{ .arena = arena };
+        try std.testing.expectError(error.InvalidTheme, parse(arena, case.json, .{ .report = &report }));
+        try std.testing.expectEqual(@as(usize, 1), report.findings.items.len);
+        const finding = report.findings.items[0];
+        try std.testing.expectEqualStrings("background", finding.path);
+        try std.testing.expectEqual(case.issue, finding.issue);
+        if (case.value) |value| try std.testing.expectEqualStrings(value, finding.value.?) else try std.testing.expect(finding.value == null);
     }
 }
 

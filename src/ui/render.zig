@@ -8,6 +8,7 @@ const assistant_presentation = @import("../core/agent/assistant_presentation.zig
 const theme_detection = @import("terminal/theme_detection.zig");
 const theme_protocol = @import("terminal/theme_protocol.zig");
 const shared_theme = @import("../core/shared/theme.zig");
+const vt_emulator = @import("../core/terminal/engine.zig");
 const visual_layout = @import("input/visual_layout.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
@@ -146,7 +147,51 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
         diff_removed_marker_style = theme.diff_removed_marker_fallback;
     }
 
-    user_message_card.applyTheme(theme, terminal_bg, truecolor_enabled);
+    const shown_background = shownBackground(theme);
+    shared_theme.noteShownBackground(if (shown_background != null) theme.light else null);
+    user_message_card.applyTheme(theme, shown_background orelse terminal_bg, truecolor_enabled);
+}
+
+/// The background the frames give the terminal under `theme`: its own, which
+/// the message fill then tints, or null when the terminal keeps its own, as
+/// without colors.
+fn shownBackground(theme: shared_theme.Theme) ?TerminalRgb {
+    if (!vt_emulator.colors_enabled) return null;
+    const rgb = theme.background orelse return null;
+    return .{ .r = rgb.r, .g = rgb.g, .b = rgb.b };
+}
+
+test "a theme's background is the one the message fill tints and the one programs are told of" {
+    const saved = shared_theme.current();
+    defer applyTheme(saved, null);
+    defer shared_theme.resetTerminalModeForTest();
+    var holly = shared_theme.fx_dark;
+    holly.background = .{ .r = 0x0b, .g = 0x3d, .b = 0x0b };
+    const light_terminal: TerminalRgb = .{ .r = 0xff, .g = 0xff, .b = 0xff };
+    shared_theme.noteTerminalMode(true);
+
+    const alloc = std.testing.allocator;
+    const was_filled = messageBackgroundEnabled();
+    defer setMessageBackground(was_filled);
+    setMessageBackground(true);
+
+    user_message_card.applyTheme(holly, .{ .r = 0x0b, .g = 0x3d, .b = 0x0b }, truecolor_enabled);
+    const on_holly = try user_message_card.buildUserPromptCard(alloc, "merry", &.{}, 40);
+    defer alloc.free(on_holly);
+    user_message_card.applyTheme(holly, light_terminal, truecolor_enabled);
+    const on_terminal = try user_message_card.buildUserPromptCard(alloc, "merry", &.{}, 40);
+    defer alloc.free(on_terminal);
+    try std.testing.expect(!std.mem.eql(u8, on_holly, on_terminal));
+
+    applyTheme(holly, light_terminal);
+    try std.testing.expectEqual(@as(?bool, false), shared_theme.backgroundLight());
+    try std.testing.expectEqual(light_terminal, activeTerminalBackground().?);
+    const card = try user_message_card.buildUserPromptCard(alloc, "merry", &.{}, 40);
+    defer alloc.free(card);
+    try std.testing.expectEqualStrings(on_holly, card);
+
+    applyTheme(shared_theme.fx_light, light_terminal);
+    try std.testing.expectEqual(@as(?bool, true), shared_theme.backgroundLight());
 }
 
 /// The background color the active theme was applied with.
@@ -187,8 +232,13 @@ pub fn themeModeLight() bool {
     return shared_theme.terminalLight() orelse is_light;
 }
 
+/// Whether a terminal now in mode `light`, on `terminal_bg` when it said,
+/// needs the theme resolved and drawn again. A theme with its own background
+/// keeps its type in a terminal of either mode, so for it only a change of
+/// the terminal's mode counts. Call it before `noteTerminalMode`.
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
-    if (light != is_light) return true;
+    const resolved_for = if (shared_theme.current().background != null) themeModeLight() else is_light;
+    if (light != resolved_for) return true;
     const background = terminal_bg orelse return false;
     const current = active_terminal_background orelse return true;
     return current.r != background.r or current.g != background.g or current.b != background.b;
@@ -980,6 +1030,23 @@ test "resume handoff follows the active muted theme shade" {
         "\x1b[38;5;247mResume this session with:\nfx --resume session-123\x1b[0m\n",
         message,
     );
+}
+
+test "a theme with its own background is drawn again only when the terminal's mode changes" {
+    const saved = shared_theme.current();
+    defer applyTheme(saved, null);
+    defer shared_theme.resetTerminalModeForTest();
+    var holly = shared_theme.fx_dark;
+    holly.background = .{ .r = 0x0b, .g = 0x3d, .b = 0x0b };
+    applyTheme(holly, null);
+    shared_theme.noteTerminalMode(true);
+    // A dark theme on a light terminal: another light report changes nothing.
+    try std.testing.expect(!themeNeedsUpdate(true, null));
+    try std.testing.expect(themeNeedsUpdate(false, null));
+    var plain = shared_theme.fx_dark;
+    plain.background = null;
+    applyTheme(plain, null);
+    try std.testing.expect(themeNeedsUpdate(true, null));
 }
 
 test "themeNeedsUpdate compares the active terminal background" {

@@ -1,0 +1,380 @@
+---------------------------- MODULE TerminalColors ----------------------------
+(***************************************************************************)
+(* The terminal's background while fx shows a theme that sets one, with   *)
+(* the terminal as a second actor.                                         *)
+(*                                                                         *)
+(* fx sets the background with OSC 11 and gives it back with OSC 111. The  *)
+(* bytes fx writes reach the terminal in order (toTerm), and its replies   *)
+(* reach fx in order (toFx), so a reply to a query that fx wrote before    *)
+(* its own background describes the terminal's own, and a reply to one     *)
+(* written after it is fx's echo, whenever fx reads it.                    *)
+(*                                                                         *)
+(* Code (src/):                                                            *)
+(*   Frame        ui/render_engine/terminal_diff.zig writeThemeBackground: *)
+(*                a frame sends the theme's background when the shadow     *)
+(*                (core/terminal/engine.zig default_background) says the   *)
+(*                terminal has another, and OSC 111 for a theme without.   *)
+(*   Exit         core/app/app_lifecycle.zig normal and abnormal restore,  *)
+(*                ui/ask_presentation.zig restoreTerminal.                 *)
+(*   Suspend      app_lifecycle.zig suspendTerminalForJobControl; the      *)
+(*                shadow forgets what fx set, so the resume frame sets it  *)
+(*                again.                                                   *)
+(*   Ris          fx's own RIS (ESC c), as on a redraw that resets the     *)
+(*                terminal: the terminal and the shadow both forget it.    *)
+(*   FxRead       ui/terminal/theme_monitor.zig: a color-scheme report     *)
+(*                (DEC 2031) and the OSC 11 reply to fx's query.           *)
+(*   Observe      main.zig collectThemeFacts: fx reads the shadow before   *)
+(*                it decides on a report, and reads the terminal's own     *)
+(*                background again once it gave its own back.              *)
+(*   kind         "app" reports its own appearance, as the fx app's        *)
+(*                Ghostty does; "tmux" derives every report from the       *)
+(*                pane's background, fx's OSC 11 included, so fx drops     *)
+(*                reports there while it holds its background.             *)
+(*   ProgramMode  core/shared/theme.zig backgroundLight: COLORFGBG for the *)
+(*                programs fx's agent starts.                              *)
+(*   FillBase     ui/render.zig applyTheme: the background the message     *)
+(*                fill tints.                                              *)
+(*                                                                         *)
+(* Kill -9 leaves the terminal with fx's color until its next reset; no    *)
+(* rule covers it, as fx runs no code then.                                *)
+(***************************************************************************)
+EXTENDS Naturals, Sequences
+
+CONSTANTS
+    ResetOnSwitch,   \* a frame sends OSC 111 for a theme without a background
+    ResetOnExit,     \* every controlled exit writes OSC 111
+    ResetOnSuspend,  \* the suspend restore writes OSC 111
+    ForgetOnSuspend, \* the suspend clears the shadow's record, so resume sets it again
+    QueryWhileOwned, \* fx asks the terminal's background (OSC 11 ?) while it holds its own
+    TagAt,           \* "none": take every reply; "send": drop a reply to a query sent
+                     \* while fx held its background; "reply": drop it only when fx holds
+                     \* its background as the reply arrives
+    ModeFromTheme,   \* COLORFGBG and the message fill follow the theme's background
+    StartUnknown,    \* the startup probe may get no answer, so fx guesses dark
+    DropReportsInTmux, \* inside tmux, while fx holds its background, fx drops
+                     \* color-scheme reports and does not rearm
+    ReadOnRelease,   \* when fx gives its background back, it reads the terminal's
+                     \* own again (fence and OSC 11)
+    Kinds,           \* the terminals to check: "app" reports its own appearance, as
+                     \* the fx app's Ghostty does; "tmux" derives every report from
+                     \* the pane's background, which fx's OSC 11 changes
+    Faults,          \* allow kill -9, suspend, and fx's own RIS
+    MaxSwitches, MaxFlips, MaxRearms
+
+Colors == {"c1", "c2"}
+ThemeLight == [c \in Colors |-> c = "c2"]
+Names == {"plain", "pair", "solo"}
+
+\* "plain" sets no background; "pair" has a dark variant on c1 and a light
+\* variant on c2, as xmas-dark.json and xmas-light.json; "solo" is one dark
+\* file on c1, as xmas.json, which loads in a light terminal too because it
+\* brings its own background (src/core/themes/source.zig resolveFromDir).
+Resolve(n, light) ==
+    CASE n = "plain" -> "none"
+      [] n = "pair" -> (IF light THEN "c2" ELSE "c1")
+      [] OTHER -> "c1"
+
+Msg(k, c, owned) == [k |-> k, c |-> c, owned |-> owned]
+Reply(k, v, light, owned) == [k |-> k, v |-> v, light |-> light, owned |-> owned]
+
+VARIABLES
+    kind,        \* the terminal: "app" or "tmux"
+    was_owned,   \* whether the shadow held fx's background when fx last looked
+    notif_echo,  \* the waiting report came from fx's own background
+    fx,          \* "running", "suspended", "exited", or "killed"
+    name,        \* the theme setting
+    want,        \* the background the shown theme sets, or "none"
+    shadow,      \* what fx's committed frames gave the terminal, or "none"
+    term_bg,     \* the terminal's background: "own" or a color fx set
+    term_light,  \* the terminal's own mode
+    toTerm,      \* bytes fx wrote that the terminal has not read
+    toFx,        \* replies the terminal sent that fx has not read
+    noted_known, \* fx knows the terminal's mode
+    noted_light, \* the terminal's mode, as fx last learned it
+    noted_bg,    \* the background fx last read: "own" or, when wrong, a color fx set
+    notif,       \* a color-scheme report waiting for its OSC 11 reply: "none", or its mode
+    switches, flips, rearms, faults
+
+vars == <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light, toTerm, toFx,
+          noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+
+Owned == shadow # "none"
+
+\* The mode a report gives: tmux reads the pane's background, fx's color
+\* included; the app reports its own appearance.
+Scheme(bg) == IF kind = "tmux" /\ bg # "own" THEN ThemeLight[bg] ELSE term_light
+ReportSource(bg) == IF kind = "tmux" THEN bg ELSE "own"
+DropsReports == DropReportsInTmux /\ kind = "tmux" /\ Owned
+
+\* fx's guess when nothing said: dark.
+GuessLight == noted_known /\ noted_light
+
+TypeOK ==
+    /\ fx \in {"running", "suspended", "exited", "killed"}
+    /\ name \in Names
+    /\ want \in Colors \cup {"none"}
+    /\ shadow \in Colors \cup {"none"}
+    /\ term_bg \in Colors \cup {"own"}
+    /\ term_light \in BOOLEAN
+    /\ noted_known \in BOOLEAN /\ noted_light \in BOOLEAN
+    /\ noted_bg \in Colors \cup {"own", "unknown"}
+    /\ notif \in {"none", "dark", "light"}
+    /\ kind \in {"app", "tmux"} /\ was_owned \in BOOLEAN /\ notif_echo \in BOOLEAN
+
+Init ==
+    /\ kind \in Kinds
+    /\ was_owned = FALSE
+    /\ notif_echo = FALSE
+    /\ fx = "running"
+    /\ term_light \in BOOLEAN
+    /\ term_bg = "own"
+    \* The startup probe runs before fx writes any color, so it reads the
+    \* terminal's own background (theme_detection.zig detectTheme).
+    /\ noted_known \in (IF StartUnknown THEN BOOLEAN ELSE {TRUE})
+    /\ noted_light = (noted_known /\ term_light)
+    /\ noted_bg = (IF noted_known THEN "own" ELSE "unknown")
+    /\ name \in Names
+    /\ want = Resolve(name, noted_known /\ term_light)
+    /\ shadow = "none"
+    /\ toTerm = <<>> /\ toFx = <<>>
+    /\ notif = "none"
+    /\ switches = 0 /\ flips = 0 /\ rearms = 0 /\ faults = 0
+
+---------------------------------------------------------------------------
+\* fx
+
+Switch(n) ==
+    /\ fx = "running" /\ switches < MaxSwitches
+    /\ name' = n
+    /\ want' = Resolve(n, GuessLight)
+    /\ switches' = switches + 1
+    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, shadow, term_bg, term_light, toTerm, toFx,
+                   noted_known, noted_light, noted_bg, notif, flips, rearms, faults>>
+
+\* A frame gives the terminal what the theme wants when the shadow says it
+\* has another. A frame cut before the color is the same as no frame: the
+\* shadow takes exactly the bytes the terminal took (shadowAfterCut).
+Frame ==
+    /\ fx = "running" /\ want # shadow
+    /\ IF want = "none"
+         THEN toTerm' = IF ResetOnSwitch THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
+         ELSE toTerm' = Append(toTerm, Msg("set", want, FALSE))
+    /\ shadow' = want
+    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+
+\* fx looks at the shadow before it asks the terminal anything
+\* (main.zig collectThemeFacts). When its background is gone, it reads the
+\* terminal's own again: the bytes go after the reset, so the reply is real.
+Observe ==
+    /\ fx = "running" /\ was_owned # Owned
+    /\ was_owned' = Owned
+    /\ toTerm' = IF was_owned /\ ReadOnRelease THEN Append(toTerm, Msg("query", "none", FALSE)) ELSE toTerm
+    /\ UNCHANGED <<kind, notif_echo, fx, name, want, shadow, term_bg, term_light, toFx,
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+
+\* fx learned the terminal's mode: the shown theme follows it.
+Settle(light, bg) ==
+    /\ noted_known' = TRUE
+    /\ noted_light' = light
+    /\ noted_bg' = bg
+    /\ want' = Resolve(name, light)
+    /\ notif' = "none"
+    /\ notif_echo' = FALSE
+
+Query == Msg("query", "none", Owned)
+
+\* fx decides on a report right after it looked at the shadow (Observe).
+FxReadScheme ==
+    /\ fx = "running" /\ was_owned = Owned /\ toFx # <<>> /\ Head(toFx).k = "scheme"
+    /\ toFx' = Tail(toFx)
+    /\ LET r == Head(toFx) IN
+         CASE DropsReports ->
+                \* tmux read fx's own color for this report.
+                /\ toTerm' = toTerm
+                /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
+                               term_light, noted_known, noted_light, noted_bg, notif, switches,
+                               flips, rearms, faults>>
+           [] Owned /\ ~QueryWhileOwned ->
+                \* The terminal would answer with fx's own color, so fx takes
+                \* the report's mode and asks nothing.
+                /\ Settle(r.light, IF r.v \in Colors THEN r.v ELSE noted_bg)
+                /\ toTerm' = toTerm
+                /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light, switches,
+                               flips, rearms, faults>>
+           [] OTHER ->
+                /\ notif' = IF r.light THEN "light" ELSE "dark"
+                /\ notif_echo' = (r.v \in Colors)
+                /\ toTerm' = Append(toTerm, Query)
+                /\ UNCHANGED <<kind, was_owned, fx, name, want, shadow, term_bg, term_light,
+                               noted_known, noted_light, noted_bg, switches, flips, rearms,
+                               faults>>
+
+Echo(r) ==
+    CASE TagAt = "send" -> r.owned
+      [] TagAt = "reply" -> Owned
+      [] OTHER -> FALSE
+
+FxReadBackground ==
+    /\ fx = "running" /\ toFx # <<>> /\ Head(toFx).k = "bg"
+    /\ toFx' = Tail(toFx)
+    /\ LET r == Head(toFx) IN
+         IF Echo(r)
+           THEN IF notif = "none"
+                  THEN UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
+                                   term_light, toTerm, noted_known, noted_light, noted_bg, notif,
+                                   switches, flips, rearms, faults>>
+                  \* A color stands for "read from fx's own background".
+                  ELSE /\ Settle(notif = "light", IF notif_echo THEN "c1" ELSE noted_bg)
+                       /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light,
+                                      toTerm, switches, flips, rearms, faults>>
+           ELSE /\ Settle(r.light, r.v)
+                /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm,
+                               switches, flips, rearms, faults>>
+
+\* fx turns the color-scheme report on again and asks for it (CSI ?996n).
+Rearm ==
+    /\ fx = "running" /\ was_owned = Owned /\ rearms < MaxRearms /\ ~DropsReports
+    /\ toTerm' = Append(toTerm, Msg("scheme_query", "none", FALSE))
+    /\ rearms' = rearms + 1
+    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light,
+                   toFx, noted_known, noted_light, noted_bg, notif, switches, flips, faults>>
+
+Exit ==
+    /\ fx = "running"
+    /\ fx' = "exited"
+    /\ toTerm' = IF ResetOnExit THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
+    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+
+Kill ==
+    /\ Faults /\ fx \in {"running", "suspended"}
+    /\ fx' = "killed"
+    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toTerm,
+                   toFx, noted_known, noted_light, noted_bg, notif, switches, flips, rearms,
+                   faults>>
+
+Suspend ==
+    /\ Faults /\ fx = "running" /\ faults < 1
+    /\ fx' = "suspended"
+    /\ toTerm' = IF ResetOnSuspend THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
+    /\ shadow' = IF ForgetOnSuspend THEN "none" ELSE shadow
+    /\ faults' = faults + 1
+    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, term_bg, term_light, toFx,
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms>>
+
+\* Resume asks for the color scheme again, since the suspend turned the
+\* report off and the terminal may have flipped meanwhile.
+Resume ==
+    /\ fx = "suspended"
+    /\ fx' = "running"
+    /\ toTerm' = IF DropsReports THEN toTerm ELSE Append(toTerm, Msg("scheme_query", "none", FALSE))
+    /\ UNCHANGED <<kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+
+\* fx's own RIS (ESC c) starts a frame, which then sets the theme's
+\* background again in the same write (terminal_diff.zig composeWireFrame).
+Ris ==
+    /\ Faults /\ fx = "running" /\ faults < 1
+    /\ toTerm' = IF want = "none"
+                   THEN Append(toTerm, Msg("ris", "none", FALSE))
+                   ELSE Append(Append(toTerm, Msg("ris", "none", FALSE)), Msg("set", want, FALSE))
+    /\ shadow' = want
+    /\ faults' = faults + 1
+    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms>>
+
+---------------------------------------------------------------------------
+\* The terminal
+
+Report(bg) == Reply("scheme", ReportSource(bg), Scheme(bg), FALSE)
+
+\* tmux tells a program with the report on when its pane's mode changes,
+\* also when the program's own OSC 11 or OSC 111 changed it.
+Notify(old_bg, new_bg) ==
+    IF kind = "tmux" /\ fx = "running" /\ Scheme(old_bg) # Scheme(new_bg)
+      THEN Append(toFx, Report(new_bg)) ELSE toFx
+
+TermRead ==
+    /\ toTerm # <<>>
+    /\ toTerm' = Tail(toTerm)
+    /\ LET m == Head(toTerm) IN
+         CASE m.k = "set" -> /\ term_bg' = m.c /\ toFx' = Notify(term_bg, m.c)
+           [] m.k \in {"reset", "ris"} -> /\ term_bg' = "own" /\ toFx' = Notify(term_bg, "own")
+           [] m.k = "query" ->
+                /\ term_bg' = term_bg
+                /\ toFx' = Append(toFx, Reply("bg", term_bg,
+                                              IF term_bg = "own" THEN term_light ELSE ThemeLight[term_bg],
+                                              m.owned))
+           [] m.k = "scheme_query" ->
+                /\ term_bg' = term_bg
+                /\ toFx' = IF fx \in {"exited", "killed"} THEN toFx ELSE Append(toFx, Report(term_bg))
+    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_light, noted_known,
+                   noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+
+\* The person flips the terminal between light and dark. While fx runs, the
+\* report tells it; tmux tells only when the pane shows its own background.
+TermFlip ==
+    /\ flips < MaxFlips
+    /\ term_light' = ~term_light
+    /\ toFx' = IF fx = "running" /\ (kind = "app" \/ term_bg = "own")
+                 THEN Append(toFx, Reply("scheme", "own", ~term_light, FALSE)) ELSE toFx
+    /\ flips' = flips + 1
+    /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, toTerm,
+                   noted_known, noted_light, noted_bg, notif, switches, rearms, faults>>
+
+Next ==
+    \/ \E n \in Names : Switch(n)
+    \/ Frame \/ Observe \/ FxReadScheme \/ FxReadBackground \/ Rearm
+    \/ Exit \/ Kill \/ Suspend \/ Resume \/ Ris
+    \/ TermRead \/ TermFlip
+
+Spec == Init /\ [][Next]_vars
+
+---------------------------------------------------------------------------
+\* What the person sees
+
+\* COLORFGBG for the agent's programs: "dark", "light", or "inherit" when fx
+\* does not know and passes the inherited value on.
+ProgramMode ==
+    IF ModeFromTheme /\ want # "none" THEN (IF ThemeLight[want] THEN "light" ELSE "dark")
+    ELSE IF noted_known THEN (IF noted_light THEN "light" ELSE "dark")
+    ELSE "inherit"
+
+ShownLight == IF want # "none" THEN ThemeLight[want] ELSE GuessLight
+
+FillBase == IF ModeFromTheme /\ want # "none" THEN want ELSE noted_bg
+
+Quiet == toTerm = <<>> /\ shadow = want
+
+\* Every controlled exit, every suspend, and every switch to a theme without
+\* a background gives the terminal its own background back.
+GivesBack ==
+    /\ (fx \in {"exited", "suspended"} /\ toTerm = <<>>) => term_bg = "own"
+    /\ (fx = "running" /\ want = "none" /\ Quiet) => term_bg = "own"
+
+\* fx never takes its own background for the terminal's.
+NoOwnEcho == noted_bg \notin Colors
+
+\* While fx shows a background, the theme's type is the one mode: the colors
+\* fx draws, the mode its programs get, and the background the fill tints.
+OneMode ==
+    (fx = "running" /\ want # "none") =>
+        /\ ShownLight = ThemeLight[want]
+        /\ ProgramMode = (IF ThemeLight[want] THEN "light" ELSE "dark")
+        /\ FillBase = want
+
+\* Once its frame is out, the terminal shows the theme's background, after a
+\* resume and after fx's own RIS too.
+Shows == (fx = "running" /\ Quiet) => term_bg = (IF want = "none" THEN "own" ELSE want)
+
+\* With nothing in flight, fx knows the terminal's real mode: always in the
+\* app, and in tmux once fx shows no background of its own, as tmux tells
+\* nothing of the outer terminal while the pane shows fx's.
+Follows ==
+    (fx = "running" /\ toFx = <<>> /\ toTerm = <<>> /\ notif = "none" /\ noted_known
+        /\ was_owned = Owned /\ (kind = "app" \/ ~Owned))
+        => noted_light = term_light
+
+Invariants == TypeOK /\ GivesBack /\ NoOwnEcho /\ OneMode /\ Shows /\ Follows
+=============================================================================

@@ -486,10 +486,11 @@ pub const Runtime = struct {
     fn restoreTerminal(self: *Runtime) !void {
         if (!self.terminal_prepared) return;
         self.terminal_prepared = false;
-        // A theme's default text color goes back to the terminal's own; the
-        // shadow records what the frames gave the terminal.
+        // A theme's default text color and background go back to the
+        // terminal's own; the shadow records what the frames gave it.
         if (self.shell.shadow_vt) |shadow| {
             if (shadow.default_foreground != null) try self.writeTerminalBytes(ui_terminal.foreground_reset_sequence);
+            if (shadow.default_background != null) try self.writeTerminalBytes(ui_terminal.background_reset_sequence);
         }
         try self.writeTerminalBytes(restore_terminal_sequence);
     }
@@ -538,10 +539,14 @@ pub const Runtime = struct {
     /// flags stay as they are, so the caller's lock still covers the new area.
     fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !void {
         const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled);
-        // The terminal keeps the text color the old area gave it, so the new
-        // shadow starts with it and the end of fx ask still gives it back.
+        // The terminal keeps the text color and background the old area gave
+        // it, so the new shadow starts with them and the end of fx ask still
+        // gives them back.
         if (self.shell.shadow_vt) |old| {
-            if (next.shell.shadow_vt) |new| new.default_foreground = old.default_foreground;
+            if (next.shell.shadow_vt) |new| {
+                new.default_foreground = old.default_foreground;
+                new.default_background = old.default_background;
+            }
         }
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
@@ -843,6 +848,47 @@ test "ask presentation gives the terminal its own text color back after a theme 
         } else {
             try std.testing.expect(set != null and reset != null and reset.? > set.?);
         }
+    }
+}
+
+test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside prompt too" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    ui_render.applyTheme(try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{}), null);
+
+    for ([_]bool{ false, true }) |outside_prompt| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var output = try tmp.dir.createFile(std.testing.io, "ask-background.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(
+            alloc,
+            .{ .model = "openai/gpt-5" },
+            false,
+            output,
+            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+            .{ .row = 1, .col = 1 },
+            true,
+        );
+        defer runtime.deinit();
+        try runtime.pushText("answer\n");
+        if (outside_prompt) {
+            try runtime.beginOutsidePrompt();
+            try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 });
+            runtime.unlock();
+            try runtime.restoreTerminal();
+        } else {
+            try runtime.finish();
+        }
+
+        var bytes: [64 * 1024]u8 = undefined;
+        const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+        const set = std.mem.find(u8, written, "\x1b]11;#0b3d0b\x1b\\") orelse return error.TestExpectedBackground;
+        const reset = std.mem.findLast(u8, written, "\x1b]111\x1b\\") orelse return error.TestExpectedBackgroundReset;
+        try std.testing.expect(reset > set);
     }
 }
 
