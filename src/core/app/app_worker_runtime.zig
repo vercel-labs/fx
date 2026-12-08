@@ -1842,20 +1842,8 @@ pub fn Runtime(comptime App: type) type {
         /// prompt in the trace. True when one closed.
         pub fn giveBackBorrowedComposer(app: *App, reason: []const u8) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
-            var closed = app.input_runtime.cancelEffortMenu(app.alloc, reason);
-            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
-                if (app.input_runtime.usage_menu.active) closed = true;
-                app_commands.Handlers(App).closeUsageMenu(app, reason);
-            }
-            // Help clears its own query and gives back the draft it set aside.
-            if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
             const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
-            if (app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) closed = true;
-            // The agent list gives its draft back as it closes.
-            if (comptime @hasDecl(App, "openAgentsMenu")) {
-                if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
-            }
-            return closed;
+            return app_commands.Handlers(App).closeComposerMenus(app, agent, reason, .{});
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
