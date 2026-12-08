@@ -2209,8 +2209,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     };
                     const launch_args: []const []const u8 = if (comptime @hasField(App, "launch_args")) app.launch_args else &.{};
-                    const mode = app_permission_runtime.Runtime(App).modeOf(app, agent);
-                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, mode) catch |err| {
+                    relaunch.args = session_persistence.FolderRelaunch.restartArgs(app.alloc, launch_args, chosenPermissionMode(app, agent)) catch |err| {
                         debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
                         question.refused = true;
                         return;
@@ -2224,6 +2223,15 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "should_exit")) app.should_exit = true;
                 },
             }
+        }
+
+        /// The mode the person chose for `agent` in this run, which the
+        /// folder restart keeps; null when only startup or a profile set it.
+        fn chosenPermissionMode(app: *App, agent: *AppAgent) ?types.PermissionMode {
+            if (comptime !agents.hasAgentField(App, "permission_mode_chosen")) return null;
+            const Permission = app_permission_runtime.Runtime(App);
+            if (!Permission.chosenMode(app, agent)) return null;
+            return Permission.modeOf(app, agent);
         }
 
         fn folderRestartStopsWork(app: *App) bool {
