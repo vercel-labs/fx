@@ -34,8 +34,25 @@ test("one process's own lines keep the order it wrote them, against their kinds"
 
 test("the harness's steps keep the order it took them, whatever process they name", () => {
   expect(order([rec("freeze", "a", 2), rec("thaw", "b", 2)])).toEqual(["freeze:a", "thaw:b"]);
-  // A step on a process is the harness's, not that process's line: it goes by its kind.
-  expect(order([rec("stamp", "a", 2), rec("freeze", "a", 2)])).toEqual(["freeze:a", "stamp:a"]);
+  // A step on a process is the harness's, not that process's line: against another process's line it goes by its kind.
+  expect(order([rec("stamp", "b", 2), rec("freeze", "a", 2)])).toEqual(["freeze:a", "stamp:b"]);
+});
+
+test("a process's own lines go before the freeze or the kill that stops it in the same millisecond", () => {
+  // The harness notes a freeze after the stop, and a process writes nothing once stopped or dead.
+  expect(order([rec("take", "a", 2), rec("freeze", "a", 2)])).toEqual(["take:a", "freeze:a"]);
+  // The take came before the kill; a kill first would leave the dead process holding the lock at 7.
+  expect(order([rec("kill", "P", 6), rec("take", "P", 6), rec("take", "Q", 7)])).toEqual(["take:P", "kill:P", "take:Q"]);
+});
+
+test("a hold that ends in its millisecond goes before one that goes on past it, though the other is given first (the review's v1b)", () => {
+  expect(order([rec("take", "waiter", 100), rec("take", "holder", 100), rec("stamp", "holder", 100), rec("release", "holder", 100), rec("release", "waiter", 150)]))
+    .toEqual(["take:holder", "stamp:holder", "release:holder", "take:waiter", "release:waiter"]);
+});
+
+test("a take waits for the hold it would break, even behind a stamp the rank puts after it", () => {
+  expect(order([rec("take", "P", 5), rec("take", "Q", 5), rec("release", "Q", 5), rec("stamp", "P", 5), rec("release", "P", 5)]))
+    .toEqual(["take:P", "stamp:P", "release:P", "take:Q", "release:Q"]);
 });
 
 test("waiters folded in before the holder keep the holder's take before its release (the gate's inputs)", () => {
@@ -45,22 +62,119 @@ test("waiters folded in before the holder keep the holder's take before its rele
     .toEqual(["giveup:Q", "giveup:R", "take:P", "release:P"]);
 });
 
-// Every record kind the drivers write, from two processes and the harness.
-const symbols: [string, string][] = [
+// Two alphabets from two processes and the harness: every kind the drivers
+// write, and the kinds that open, close, or need a hold of the lock.
+const kinds: [string, string][] = [
   ["take", "P"], ["release", "P"], ["giveup", "P"],
   ["take", "Q"], ["release", "Q"], ["giveup", "Q"],
   ["thaw", "P"], ["kill", "Q"], ["freeze", "P"],
 ];
+const holds: [string, string][] = [
+  ["take", "P"], ["release", "P"], ["stamp", "P"],
+  ["take", "Q"], ["release", "Q"], ["stamp", "Q"],
+  ["kill", "P"], ["foreign", "O"], ["foreign_release", "O"],
+];
 const harnessKinds = new Set(["freeze", "thaw", "kill", "foreign", "foreign_release", "scribble"]);
 const writer = (r: TraceRecord) => (harnessKinds.has(r.event) ? "harness" : (r.data as { p: string }).p);
+const holder = (r: TraceRecord) => (r.data as { p: string }).p;
+const rankOf = (r: TraceRecord) => tieRank[r.event] ?? 6;
+
+interface World {
+  owner: string | null;
+  stopped: ReadonlySet<string>;
+}
+
+const start: World = { owner: null, stopped: new Set() };
+
+/**
+ * The world after `r`, or null when `r` could not have come now, whatever
+ * the clock: one owner of the lock at a time (`OneOwner` in
+ * StoreLockBudgetTrace.tla and RefreshLeaseTrace.tla: no take or foreign
+ * hold while another holds it, no stamp but the holder's), and no line from
+ * a process while it is frozen or after its kill. With `always`, never null.
+ */
+function next(w: World, r: TraceRecord, always: boolean): World | null {
+  const p = holder(r);
+  let ok = writer(r) === "harness" || !w.stopped.has(p);
+  let owner = w.owner;
+  if (r.event === "take" || r.event === "foreign") {
+    ok &&= owner === null;
+    owner = p;
+  } else if (r.event === "stamp") {
+    ok &&= owner === p;
+  } else if ((r.event === "release" || r.event === "kill" || r.event === "foreign_release") && owner === p) {
+    owner = null;
+  }
+  if (!ok && !always) return null;
+  let stopped = w.stopped;
+  if (r.event === "freeze" || r.event === "kill" || r.event === "thaw") {
+    const copy = new Set(stopped);
+    if (r.event === "thaw") copy.delete(p);
+    else copy.add(p);
+    stopped = copy;
+  }
+  return { owner, stopped };
+}
+
+/**
+ * The order of `input` the rules ask for, found by walking orders, not as
+ * lock-trace.ts searches. Millisecond by millisecond, from the world the
+ * earlier ones left: of the orders that keep each writer's given order, the
+ * first by rank and then by place in the input at each step, among those in
+ * which every record could have come, or among all of them when none could.
+ * The walk tries each step's records in that order, so the first whole
+ * order it reaches is the first of them. Also whether every millisecond had
+ * an order that could have come.
+ */
+function expected(input: readonly TraceRecord[]): { order: TraceRecord[]; possible: boolean } {
+  const key = new Map(input.map((r, k) => [r, rankOf(r) * 1_000 + k]));
+  const order: TraceRecord[] = [];
+  let world = start;
+  let possible = true;
+  for (const at of [...new Set(input.map((r) => r.at ?? 0))].sort((a, b) => a - b)) {
+    const queues = new Map<string, TraceRecord[]>();
+    for (const r of input) if ((r.at ?? 0) === at) queues.set(writer(r), [...(queues.get(writer(r)) ?? []), r]);
+    const lists = [...queues.values()];
+    const size = lists.reduce((n, q) => n + q.length, 0);
+    const taken = lists.map(() => 0);
+    const got: TraceRecord[] = [];
+    const walk = (w: World, always: boolean): World | null => {
+      if (got.length === size) return w;
+      const choices = lists.flatMap((q, k) => (taken[k]! < q.length ? [k] : [])).sort((a, b) => key.get(lists[a]![taken[a]!]!)! - key.get(lists[b]![taken[b]!]!)!);
+      for (const k of choices) {
+        const r = lists[k]![taken[k]!]!;
+        const after = next(w, r, always);
+        if (after === null) continue;
+        got.push(r);
+        taken[k]! += 1;
+        const end = walk(after, always);
+        if (end !== null) return end;
+        taken[k]! -= 1;
+        got.pop();
+      }
+      return null;
+    };
+    let end = walk(world, false);
+    if (end === null) {
+      possible = false;
+      end = walk(world, true)!;
+    }
+    order.push(...got);
+    world = end;
+  }
+  return { order, possible };
+}
 
 /**
  * Why `out`, the order of `input`, breaks a rule, or null: (a) it is not a
  * permutation of the input; (b) in one millisecond a writer's records left
- * their given order; (c) in one millisecond a record went before the head of
- * another writer's records with a lower rank, or time went back; (d) a second
- * call gives another order. A process writes its lines in time order, so its
- * given order holds within each millisecond, and time decides across them.
+ * their given order; (c) it is not the order `expected` gives: millisecond
+ * by millisecond, the first by rank and then by place, of the orders in
+ * which every record could have come, or, when none could, of all orders
+ * that keep (b); (d) a second call gives another order; (e) the output
+ * could not have happened, though another order could have. A process
+ * writes its lines in time order, so its given order holds within each
+ * millisecond, and time decides across them.
  */
 function broken(input: TraceRecord[]): string | null {
   const out = traceOrder(input);
@@ -74,24 +188,19 @@ function broken(input: TraceRecord[]): string | null {
       if (given.some((r, k) => r !== got[k])) return `(b) ${w}'s order changed at ${at}`;
     }
   }
-  const left = [...input];
-  for (const r of out) {
-    const at = r.at ?? 0;
-    if (left.some((x) => (x.at ?? 0) < at)) return "(c) time went back";
-    // The heads still to come in this millisecond: each writer's first record left.
-    const heads = new Map<string, TraceRecord>();
-    for (const x of left) if ((x.at ?? 0) === at && !heads.has(writer(x))) heads.set(writer(x), x);
-    if (heads.get(writer(r)) !== r) return "(b) not its writer's head";
-    for (const h of heads.values()) {
-      if ((tieRank[h.event] ?? 6) < (tieRank[r.event] ?? 6)) return `(c) ${r.event}:${writer(r)} went before ${h.event}:${writer(h)}`;
-    }
-    left.splice(left.indexOf(r), 1);
+  const want = expected(input);
+  if (want.possible) {
+    let world: World | null = start;
+    for (const r of out) world = world && next(world, r, false);
+    if (world === null) return "(e) the output could not have happened, though another order could have";
   }
+  const k = out.findIndex((r, j) => r !== want.order[j]);
+  if (k >= 0) return `(c) ${out[k]!.event}:${writer(out[k]!)} went before ${want.order[k]!.event}:${writer(want.order[k]!)}`;
   return null;
 }
 
-/** Every sequence of `n` symbols, each record at the millisecond `at(k)` gives its place. */
-function brokenCount(n: number, at: (k: number) => number): { runs: number; broken: number; first: string | null } {
+/** Every sequence of `n` of `symbols`, each record at the millisecond `at(k)` gives its place. */
+function brokenCount(symbols: [string, string][], n: number, at: (k: number) => number): { runs: number; broken: number; first: string | null } {
   let runs = 0;
   let count = 0;
   let first: string | null = null;
@@ -102,7 +211,7 @@ function brokenCount(n: number, at: (k: number) => number): { runs: number; brok
     const why = broken(input);
     if (why) {
       count += 1;
-      first ??= `${why} in [${input.map((r) => `${r.event}:${writer(r)}@${r.at}`).join(" ")}]`;
+      first ??= `${why} in [${input.map((r) => `${r.event}:${holder(r)}@${r.at}`).join(" ")}]`;
     }
     let k = n - 1;
     while (k >= 0 && picks[k] === symbols.length - 1) picks[k--] = 0;
@@ -111,22 +220,21 @@ function brokenCount(n: number, at: (k: number) => number): { runs: number; brok
   }
 }
 
-test("every sequence of 4 and 5 records in one millisecond keeps the four rules", () => {
-  const four = brokenCount(4, () => 7);
-  const five = brokenCount(5, () => 7);
-  console.log(`one millisecond: 4 records ${four.broken}/${four.runs} broken, 5 records ${five.broken}/${five.runs} broken${four.first ?? five.first ? `; first: ${four.first ?? five.first}` : ""}`);
-  expect(four.runs).toBe(6_561);
-  expect(five.runs).toBe(59_049);
-  expect(four.broken + five.broken).toBe(0);
-});
+// Late and early records interleave: places 0 and 2 at 9 ms, the rest at 8.
+const twoMs = (k: number) => (k === 0 || k === 2 ? 9 : 8);
 
-test("every sequence of 4 and 5 records over two milliseconds keeps the four rules", () => {
-  // Late and early records interleave: places 0 and 2 at 9 ms, the rest at 8.
-  const four = brokenCount(4, (k) => (k === 0 || k === 2 ? 9 : 8));
-  const five = brokenCount(5, (k) => (k === 0 || k === 2 ? 9 : 8));
-  console.log(`two milliseconds: 4 records ${four.broken}/${four.runs} broken, 5 records ${five.broken}/${five.runs} broken${four.first ?? five.first ? `; first: ${four.first ?? five.first}` : ""}`);
-  expect(four.broken + five.broken).toBe(0);
-});
+for (const [name, symbols] of [["every kind", kinds], ["the hold kinds", holds]] as const) {
+  for (const [span, at] of [["one millisecond", () => 7], ["two milliseconds", twoMs]] as const) {
+    test(`every sequence of 4 and 5 records of ${name} over ${span} keeps the five rules`, () => {
+      const four = brokenCount(symbols, 4, at);
+      const five = brokenCount(symbols, 5, at);
+      console.log(`${name}, ${span}: 4 records ${four.broken}/${four.runs} broken, 5 records ${five.broken}/${five.runs} broken${four.first ?? five.first ? `; first: ${four.first ?? five.first}` : ""}`);
+      expect(four.runs).toBe(6_561);
+      expect(five.runs).toBe(59_049);
+      expect(four.broken + five.broken).toBe(0);
+    });
+  }
+}
 
 test("a kind with no rank goes after every ranked one, and the input is left as it was", () => {
   const input = [rec("mystery", "a", 1), rec("stamp", "b", 1)];
