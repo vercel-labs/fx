@@ -456,7 +456,10 @@ def _installed_training_binary(
     if missing:
         raise PgsoError(f"training binary is missing or empty: {binary}")
     canonical = corpus.repo_root / "zig-out" / "bin" / "fx"
-    canonical.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not prepare canonical training binary folder: {path_error(canonical.parent, error)}") from error
     try:
         linked = canonical.is_symlink()
     except OSError as error:
@@ -473,10 +476,11 @@ def _installed_training_binary(
         installed = present(canonical)
         if installed and not checked_is_file(canonical):
             raise PgsoError(f"canonical training binary is not a file: {canonical}")
+        if installed:
+            original_hash = sha256_file(canonical)
     except OSError as error:
         raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
     if installed:
-        original_hash = sha256_file(canonical)
         backup = canonical.with_name(
             f".{canonical.name}.pgso-backup-{uuid.uuid4().hex}"
         )

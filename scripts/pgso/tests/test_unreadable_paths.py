@@ -859,6 +859,53 @@ class UnreadablePathTests(unittest.TestCase):
                         self.fail("the binary must not be installed")
                 self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
                 self.assertEqual(b"old", canonical.read_bytes())
+        # The #4926 gate: a zig-out/bin/fx that is there but cannot be read
+        # (mode 000) raised raw from its hash, before the old one was kept.
+        real_hash = corpus.sha256_file
+
+        def hash_refused(path):
+            if path == canonical:
+                raise PermissionError(13, "Permission denied", str(canonical))
+            return real_hash(path)
+
+        with mock.patch.object(corpus, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+        self.assertEqual(b"old", canonical.read_bytes())
+        canonical.chmod(0)
+        try:
+            if mode_holds(lambda: canonical.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+        finally:
+            canonical.chmod(0o644)
+        self.assertEqual(b"old", canonical.read_bytes())
+
+    def test_a_canonical_binary_folder_that_cannot_be_made(self) -> None:
+        # The #4926 gate: the mkdir of zig-out/bin raised raw for a zig-out
+        # without write or search permission.
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        folder = self.root / "zig-out" / "bin"
+        with denied("mkdir", folder), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertTrue(str(raised.exception).startswith("could not prepare canonical training binary folder: "), str(raised.exception))
+        self.assert_named_error(raised.exception, folder)
+        (self.root / "zig-out").mkdir()
+        (self.root / "zig-out").chmod(0)
+        try:
+            if mode_holds(lambda: folder.mkdir()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_named_error(raised.exception, folder)
+        finally:
+            (self.root / "zig-out").chmod(0o755)
 
     def test_a_host_keychains_folder_that_cannot_be_checked(self) -> None:
         # The deep review of #4898: a bare is_dir() raised on 3.12 and said
