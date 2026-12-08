@@ -3011,6 +3011,40 @@ class UnreadablePathTests(unittest.TestCase):
                     model.write_text_replacing(record, "new\n", "the record")
                 self.assertEqual("old\n", record.read_text(encoding="utf-8"))
                 self.assertEqual([], [path.name for path in folder.iterdir() if path.name.startswith(".stopped.json.")])
+        with self.subTest(case="write_text_replacing whose temporary cannot be made"):
+            # The deep review of #5022: in a folder that cannot be searched the
+            # temporary is never made, so its removal fails too, and a note
+            # said that a temporary file was left. None is.
+            record = folder / "blocked.json"
+            real_open, real_unlink = pathlib.Path.open, pathlib.Path.unlink
+
+            def refused(real):
+                def fake(path, *args, **kwargs):
+                    if path.name.startswith(".blocked.json."):
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real(path, *args, **kwargs)
+                return fake
+
+            with mock.patch.object(pathlib.Path, "open", refused(real_open)), mock.patch.object(pathlib.Path, "unlink", refused(real_unlink)):
+                with self.assertRaises(PgsoError) as raised:
+                    model.write_text_replacing(record, "new\n", "the record")
+            self.assertRegex(str(raised.exception), rf"^could not write the record: {folder}/\.blocked\.json\.[0-9a-f]+\.tmp: Permission denied$")
+            self.assertIsNone(getattr(raised.exception, "__notes__", None))
+        for mode in (0o000, 0o444):
+            with self.subTest(case=f"write_text_replacing in a folder at {mode:o}"):
+                locked = self.root / f"locked-{mode:o}"
+                locked.mkdir()
+                locked.chmod(mode)
+                try:
+                    if not mode_holds(lambda: (locked / "probe").write_text("")):
+                        continue
+                    with self.assertRaises(PgsoError) as raised:
+                        model.write_text_replacing(locked / "record.json", "new\n", "the record")
+                    self.assertRegex(str(raised.exception), rf"^could not write the record: {locked}/\.record\.json\.[0-9a-f]+\.tmp: Permission denied$")
+                    self.assertIsNone(getattr(raised.exception, "__notes__", None))
+                finally:
+                    locked.chmod(0o700)
+                self.assertEqual([], sorted(path.name for path in locked.iterdir() if path.name != "probe"))
 
     def test_a_corpus_manifest_whose_hash_cannot_be_read_is_named(self) -> None:
         # The manifest is read as text first, so only its hash read, which

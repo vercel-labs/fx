@@ -48,7 +48,42 @@ def without_proc():
     )
 
 
+def hidden_proc_record(pid: int):
+    """/proc is there, and /proc/<pid>/stat refuses to be read, as /proc does
+    for another user's pid with hidepid=1."""
+    real_exists, real_read_text = pathlib.Path.exists, pathlib.Path.read_text
+    record = f"/proc/{pid}/stat"
+
+    def exists(path, *args, **kwargs):
+        return True if str(path) == "/proc/self/stat" else real_exists(path, *args, **kwargs)
+
+    def read_text(path, *args, **kwargs):
+        if str(path) == record:
+            raise PermissionError(13, "Permission denied", record)
+        return real_read_text(path, *args, **kwargs)
+
+    patches = [mock.patch.object(pathlib.Path, "exists", exists), mock.patch.object(pathlib.Path, "read_text", read_text)]
+    return patches
+
+
 class ProcessStateTests(unittest.TestCase):
+    def test_a_process_that_proc_hides_is_running(self) -> None:
+        # The deep review of #5022: a /proc record that refuses to be read
+        # raised PermissionError out of process_state.
+        first, second = hidden_proc_record(os.getpid())
+        with first, second:
+            self.assertIsNone(process_state.process_state(os.getpid()))
+            self.assertTrue(process_state.running(os.getpid()))
+
+    def test_a_process_of_another_user_is_running(self) -> None:
+        # os.kill(pid, 0) gives PermissionError for a pid that is there but
+        # belongs to another user.
+        for state in ("S", None):
+            with self.subTest(state=state), mock.patch.object(os, "kill", side_effect=PermissionError(1, "Operation not permitted")), mock.patch.object(process_state, "process_state", return_value=state):
+                self.assertTrue(process_state.running(12345))
+        with mock.patch.object(os, "kill", side_effect=PermissionError(1, "Operation not permitted")), mock.patch.object(process_state, "process_state", return_value="Z"):
+            self.assertFalse(process_state.running(12345))
+
     def test_a_child_that_exited_and_is_not_reaped_is_stopped(self) -> None:
         child = exited_unreaped_child()
         try:

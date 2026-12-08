@@ -20,7 +20,8 @@ def process_state(pid: int) -> str | None:
     if pathlib.Path("/proc/self/stat").exists():
         try:
             record = pathlib.Path(f"/proc/{pid}/stat").read_text()
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # PermissionError: /proc hides the pid, as with hidepid=1.
             return None
         # The state follows the last ")", since the name can hold one.
         return record.rsplit(")", 1)[1].split()[0]
@@ -43,15 +44,21 @@ def running(pid: int) -> bool:
     as a pid that /proc hides or one that `ps` prints nothing for, is asked
     once more: only one that is gone by then, reaped since the first check,
     is stopped."""
+    if not exists(pid):
+        return False
+    state = process_state(pid)
+    if state is None:
+        return exists(pid)
+    return state != "Z"
+
+
+def exists(pid: int) -> bool:
+    """Whether a process `pid` is there, a zombie too. PermissionError means
+    that it is there but belongs to another user."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    state = process_state(pid)
-    if state is None:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
+    except PermissionError:
         return True
-    return state != "Z"
+    return True
