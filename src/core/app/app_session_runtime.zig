@@ -5896,10 +5896,11 @@ pub fn Runtime(comptime App: type) type {
             return try toolbox.shownBuiltinRun(arena, app.toolAdvertisementSet(agent).registry, call) orelse call;
         }
 
-        /// The MCP tool a starting call runs, for its compact rows: from the
-        /// live catalog, which the session then records so a resume knows it
-        /// before the servers connect (D46), else from that record. Null for
-        /// any other call, and for one neither knows. Copied into `arena`.
+        /// The MCP tool a starting call runs or a toolbox open opens, for its
+        /// compact rows: from the live catalog, which the session then
+        /// records so a resume knows it before the servers connect (D46),
+        /// else from that record. Null for any other call, and for one
+        /// neither knows. Copied into `arena`.
         pub fn liveMcpToolName(
             app: *App,
             agent: *AppAgent,
@@ -5907,7 +5908,7 @@ pub fn Runtime(comptime App: type) type {
             tool_name: []const u8,
             arguments_json: ?[]const u8,
         ) !?types.McpToolName {
-            const alias = try toolbox.mcpToolAlias(arena, tool_name, arguments_json) orelse return null;
+            const alias = try toolbox.mcpToolTarget(arena, tool_name, arguments_json) orelse return null;
             if (comptime @hasField(App, "mcp")) {
                 if (try app.mcp.toolIdentity(arena, alias)) |identity| {
                     rememberMcpToolName(agent, alias, identity);
@@ -6765,7 +6766,7 @@ pub fn Runtime(comptime App: type) type {
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
                 const name = if (comptime @hasField(@TypeOf(sink.*), "agent")) if (sink.agent) |agent| try replayedMcpToolName(app, agent, sink, arena, record.tool) else null else null;
-                const words = try mcp_tool_words.words(arena, record.tool, name, "") orelse mcp_tool_words.unnamed;
+                const words = try mcp_tool_words.words(arena, record.tool, name, "");
                 const status = try tooling_presentation.bridgeCallRowSummary(arena, words, record.outcome);
                 const kind = record.outcome.toolOutcome();
                 const entry_id = try writeCompletedToolStatus(sink, kind, status);

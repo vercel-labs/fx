@@ -131,6 +131,7 @@
     {"name": "ask_questions_text", "module": "fx", "test": "ask_user_question questions sent as JSON text decode or refuse arbitrary bytes", "iterations": 250000},
     {"name": "question_answers_saved", "module": "fx", "test": "a question's saved result lists answers that are text, or none, on fuzzed bytes", "iterations": 400000},
     {"name": "read_tool_result_request_text", "module": "fx", "test": "read_tool_result requests sent as JSON text decode and label alike", "iterations": 250000},
+    {"name": "mcp_tool_words", "module": "fx", "test": "an MCP tool reads in terminal-safe words that never hold its alias, on fuzzed bytes", "iterations": 200000},
     {"name": "stored_answer_reads", "module": "fx", "test": "stored answer reads stay inside their limits and their text on fuzzed reviewer calls", "iterations": 250000},
     {"name": "request_wrapper_text", "module": "fx", "test": "request wrappers sent as JSON text unwrap as tool_args reads them", "iterations": 250000},
     {"name": "transcript_window", "module": "fx", "test": "the transcript window keeps the model's laws on arbitrary event sequences", "iterations": 2000000},

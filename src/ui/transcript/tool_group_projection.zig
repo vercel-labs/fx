@@ -4105,7 +4105,7 @@ fn reopenedCallWords(scratch: std.mem.Allocator, saved: types.OpenedRecord) !?[]
         }),
         .run => try std.mem.concat(scratch, u8, &.{ "run of ", try shortCommand(scratch, target) orelse try terminalSafeText(scratch, target) }),
         .fetch => try std.mem.concat(scratch, u8, &.{ "fetch of ", try fetchTargetText(scratch, target) }),
-        .mcp => try std.mem.concat(scratch, u8, &.{ "use of ", try mcp_tool_words.fromAlias(scratch, target, "") orelse mcp_tool_words.unnamed }),
+        .mcp => try std.mem.concat(scratch, u8, &.{ "use of ", try mcp_tool_words.words(scratch, target, null, "") }),
     };
 }
 
@@ -6074,7 +6074,8 @@ fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, 
     for (details) |*other| {
         if (other == record or other.activity_kind != .mcp) continue;
         const alias = storyArgString(scratch, other, "run") orelse other.tool_name;
-        const guessed = try mcp_tool_words.fromAlias(scratch, alias, "") orelse continue;
+        if (!types.isMcpToolName(alias)) continue;
+        const guessed = try mcp_tool_words.words(scratch, alias, null, "");
         if (std.mem.eql(u8, guessed, words)) return .{ .kind = .mcp, .key = alias };
     }
     return identity;
@@ -6151,8 +6152,8 @@ pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolD
 /// it says them itself.
 fn mcpRowWords(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const alias = rowMcpAlias(scratch, row) orelse return null;
-    const name = if (types.isMcpToolName(alias)) row.mcp_tool else null;
-    return mcp_tool_words.words(scratch, alias, name, row.mcp_server);
+    if (!types.isMcpToolName(alias)) return null;
+    return try mcp_tool_words.words(scratch, alias, row.mcp_tool, row.mcp_server);
 }
 
 /// The alias of the MCP tool an MCP row's calls run, which core's lines name

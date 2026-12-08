@@ -11028,6 +11028,58 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  test(
+    "ACP names an opened MCP tool by the catalog's names for a server whose name has a _ or is not ASCII, live and on session/load with the servers gone",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-open-named-");
+      // my_srv's echo could be my's srv_echo, and ünï's alias spells no
+      // server at all, so only the catalog's names say which tool an open
+      // opens.
+      const servers = ["my_srv", "ünï"].map((name) => ({ name, command: process.execPath, args: [MCP_STDIO_FIXTURE], env: [] }));
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("search_us", "toolbox", { search: "echo", server: "my_srv" }),
+        fakeGatewayToolCall("search_uni", "toolbox", { search: "echo", server: "ünï" }),
+        fakeGatewayToolCall("open_us", "toolbox", { open: "mcp_my_srv_echo" }),
+        fakeGatewayToolCall("open_uni", "toolbox", { open: "mcp___n___echo" }),
+        finalText("ACP MCP opened"),
+      ]);
+      const titles = (messages: any[]) => Object.fromEntries(messages
+        .map((message) => message.params?.update)
+        .filter((update) => update?.sessionUpdate === "tool_call" && update.toolCallId.startsWith("open_"))
+        .map((update) => [update.toolCallId, update.title]));
+      const expected = { open_us: "Opening My_srv to echo", open_uni: "Opening ünï to echo" };
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        const prompt = await runPrompt(client, "Open the echo tools.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        expect(titles(prompt.messages)).toEqual(expected);
+        await client.close();
+
+        // The session recorded what each open opened, so a load with no
+        // server names them the same.
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const loaded = await readUntilResponses(client, [2]);
+        expect(loaded.responses.get(2)!.error).toBeUndefined();
+        expect(titles(loaded.messages)).toEqual(expected);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
   // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
   // those, falls back to the tool's name; a tool with no usable title shows its annotation title.
   test(

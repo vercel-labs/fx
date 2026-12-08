@@ -16,6 +16,7 @@ const tool_args = @import("../../tooling/tool_args.zig");
 const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../mcp/tool_result.zig");
+const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -75,13 +76,18 @@ fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Err
     return if (try std.json.validate(scratch, json)) json else null;
 }
 
+/// What a row names a call by when nothing better is known: an MCP tool in
+/// words (`src/core/mcp/tool_words.zig`), never its alias. Lives in `arena`
+/// or is static.
 fn fallbackToolDisplay(
+    arena: Allocator,
     registry: tool_dispatch.Registry,
     tool_name: []const u8,
-) []const u8 {
+) Allocator.Error![]const u8 {
     // Provider-executed search backends are never registered locally; their
     // stream names (exa_search, ...) are internal identifiers, not display copy.
     if (tooling_presentation.isProviderSearchAlias(tool_name)) return "web search";
+    if (types.isMcpToolName(tool_name)) return mcp_tool_words.words(arena, tool_name, null, "");
     const lookup_name = if (std.mem.eql(u8, tool_name, "run_command"))
         "shell"
     else
@@ -339,7 +345,7 @@ pub const ProvisionalToolStatuses = struct {
         const summary = try fmt_rt.allocPrint(
             arena,
             "{s} failed: {s}",
-            .{ fallbackToolDisplay(hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
+            .{ try fallbackToolDisplay(arena, hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
@@ -659,7 +665,7 @@ pub const ProvisionalToolStatuses = struct {
             }
             errdefer self.forgetTerminal(alloc, status.id);
             const detail = status.label_value orelse
-                fallbackToolDisplay(hooks.tool_registry, status.tool_name);
+                try fallbackToolDisplay(arena, hooks.tool_registry, status.tool_name);
             const encoded = try text_utils.encodeTerminalSafe(
                 arena,
                 detail,
@@ -1469,7 +1475,7 @@ fn trackedCancelledSummary(
     registry: tool_dispatch.Registry,
     tracked: ProvisionalToolStatuses.TrackedStatus,
 ) Allocator.Error![]const u8 {
-    const detail = tracked.label_value orelse fallbackToolDisplay(registry, tracked.tool_name);
+    const detail = tracked.label_value orelse try fallbackToolDisplay(arena, registry, tracked.tool_name);
     const encoded = try text_utils.encodeTerminalSafe(arena, detail, diff.max_encoded_label_bytes);
     if (tracked.runs_mcp) return tooling_presentation.formatMcpPlainAction(arena, .{ .ended = "Cancelled" }, encoded.bytes);
     return fmt_rt.allocPrint(arena, "Cancelled {s}", .{encoded.bytes});
@@ -2653,13 +2659,19 @@ test "tool summaries use the light theme's grays in a light terminal" {
     try std.testing.expect(std.mem.find(u8, neutral, "\x1b[38;5;252m") == null);
 }
 
-test "fallback tool display never exposes provider search backend names" {
+test "fallback tool display never exposes provider search backend names or MCP aliases" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     for ([_][]const u8{ "exa_search", "perplexity_search", "parallel_search" }) |name| {
-        try std.testing.expectEqualStrings("web search", fallbackToolDisplay(test_tool_registry, name));
+        try std.testing.expectEqualStrings("web search", try fallbackToolDisplay(arena, test_tool_registry, name));
     }
-    try std.testing.expectEqualStrings("tool call", fallbackToolDisplay(test_tool_registry, "read_file"));
-    try std.testing.expectEqualStrings("tool call", fallbackToolDisplay(test_tool_registry, "run_command"));
-    try std.testing.expectEqualStrings("mcp_custom", fallbackToolDisplay(test_tool_registry, "mcp_custom"));
+    try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "read_file"));
+    try std.testing.expectEqualStrings("tool call", try fallbackToolDisplay(arena, test_tool_registry, "run_command"));
+    try std.testing.expectEqualStrings("Fixture to echo", try fallbackToolDisplay(arena, test_tool_registry, "mcp_fixture_echo"));
+    try std.testing.expectEqualStrings("an MCP tool", try fallbackToolDisplay(arena, test_tool_registry, "mcp_custom"));
+    try std.testing.expectEqualStrings("an MCP tool", try fallbackToolDisplay(arena, test_tool_registry, "mcp___n___echo"));
+    try std.testing.expectEqualStrings("other_tool", try fallbackToolDisplay(arena, test_tool_registry, "other_tool"));
 }
 
 test "provisional lifecycle preflight distinguishes unknown eligible and ineligible tools" {
@@ -3603,7 +3615,7 @@ test "provisional lifecycle terminal matching prefers final id then provisional 
         switch (event) {
             .terminal => |terminal| {
                 if (std.mem.eql(u8, terminal.id.call_id, "mcp_invalid")) {
-                    try std.testing.expectEqualStrings("mcp_lookup failed: invalid JSON arguments", terminal.outcome.summary);
+                    try std.testing.expectEqualStrings("an MCP tool failed: invalid JSON arguments", terminal.outcome.summary);
                 } else if (std.mem.eql(u8, terminal.id.call_id, "provider_search_invalid")) {
                     try std.testing.expectEqualStrings("web search failed: invalid JSON arguments", terminal.outcome.summary);
                 } else {

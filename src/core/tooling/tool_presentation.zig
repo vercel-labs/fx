@@ -1975,7 +1975,7 @@ pub fn mcpCallLine(alloc: Allocator, state: McpCallState, words: []const u8) All
 /// it. Null for any other call, a toolbox open included. Lives in `alloc`.
 pub fn mcpRunWords(alloc: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {
     const alias = try toolbox.mcpToolAlias(alloc, call.name, call.arguments_json) orelse return null;
-    return mcp_tool_words.words(alloc, alias, call.mcp_tool, "");
+    return try mcp_tool_words.words(alloc, alias, call.mcp_tool, "");
 }
 
 /// A tool row's status line: a bold label, then the value in tool text.
@@ -2026,7 +2026,7 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
 pub fn shownStatusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap, mcp_tool: ?types.McpToolName) Allocator.Error!?[]const u8 {
     switch (presentation.label_arg_kind) {
         .run, .open => if (tool_dispatch.presentationLabelValue(presentation, args)) |value| {
-            if (try mcp_tool_words.words(alloc, value, mcp_tool, "")) |words| return words;
+            if (types.isMcpToolName(value)) return try mcp_tool_words.words(alloc, value, mcp_tool, "");
         },
         else => {},
     }
@@ -2462,8 +2462,12 @@ test "an MCP tool's line names it by its server and name, never its alias" {
         // other one.
         .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
         .{ .call = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" }, .line = "Using an MCP tool" },
-        // A name that is no alias fx gives keeps it.
-        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Working: mcp_lookup" },
+        // An alias that spells no server, as a unicode server's does, or no
+        // tool still never shows.
+        .{ .call = .{ .id = "unicode", .name = "mcp___n___echo", .arguments_json = "{}" }, .line = "Using an MCP tool" },
+        .{ .call = .{ .id = "unicode-run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using an MCP tool" },
+        .{ .call = .{ .id = "unicode-open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening an MCP tool" },
+        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Using an MCP tool" },
     };
     for (cases) |case| {
         const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.advertisement_set.registry, .call = case.call });

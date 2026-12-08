@@ -3448,7 +3448,9 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
         .arguments_json = "{",
     };
     const malformed_unknown_completed = try app.describeToolActionCompleted(app.agent(), arena, malformed_unknown);
-    try std.testing.expect(std.mem.find(u8, malformed_unknown_completed, "mcp_unknown") != null);
+    // An alias the guess can't read still never shows; the line names no tool.
+    try std.testing.expect(std.mem.find(u8, malformed_unknown_completed, "mcp_unknown") == null);
+    try std.testing.expect(std.mem.find(u8, malformed_unknown_completed, "an MCP tool") != null);
 
     const historical_memory: ToolCall = .{
         .id = "historical_memory",
@@ -3473,14 +3475,14 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     for (ended) |case| try std.testing.expectEqualStrings(case.line, try app.describeToolActionDenied(app.agent(), arena, mcp_call, case.label));
 
     // With no names, the alias names the tool when it can be no other one,
-    // and a name that is no alias stays as it is.
+    // and an alias the guess can't read names no tool, never the alias.
     app.mcp_tool_name = null;
     const guessed: ToolCall = .{ .id = "guessed", .name = "mcp_fixture_echo", .arguments_json = "{}" };
     try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245mFixture to echo\x1b[0m", try app.describeToolActionCompleted(app.agent(), arena, guessed));
     const unsure: ToolCall = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" };
     try std.testing.expectEqualStrings("● Didn't use\x1b[0m \x1b[38;5;245man MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
     const mcp_action = try app.describeToolActionCompleted(app.agent(), arena, mcp_call);
-    try std.testing.expectEqualStrings("● Completed\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m", mcp_action);
+    try std.testing.expectEqualStrings("● Used\x1b[0m \x1b[38;5;245man MCP tool\x1b[0m", mcp_action);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};

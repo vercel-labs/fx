@@ -60,7 +60,7 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
         return arena.print("{s}", .{presentation.action_label});
     }
     // An MCP tool the session's catalog does not know still never shows its alias.
-    if (types.isMcpToolName(call.name)) return try mcp_tool_words.words(arena, call.name, null, "") orelse mcp_tool_words.unnamed;
+    if (types.isMcpToolName(call.name)) return mcp_tool_words.words(arena, call.name, null, "");
     return arena.print("{s}", .{call.name});
 }
 
@@ -81,10 +81,20 @@ pub const ToolCallPresentation = struct {
     meta: acp_types.ToolCallMeta,
 };
 
+/// The MCP tool whose names in the session's catalog an editor's card of
+/// `shown` takes (`describeToolCall`): the one a call outside the registry
+/// runs, or the one a toolbox open opens. Null for any other call. Borrows
+/// `shown` or lives in `arena`.
+pub fn mcpTarget(registry: tool_dispatch.Registry, arena: Allocator, shown: ToolCall) Allocator.Error!?[]const u8 {
+    if (registry.lookup(shown.name) == null) return shown.name;
+    return toolbox.mcpToolTarget(arena, shown.name, shown.arguments_json);
+}
+
 /// Title and host metadata for one tool call. `mcp_identity`, resolved from
-/// the session's MCP catalog for names outside the tool registry, gives MCP
-/// calls the server's display title or the tool's own name. Out of memory
-/// reaches the caller; other title failures show the generic "Tool call".
+/// the session's MCP catalog for `mcpTarget`, gives MCP calls the server's
+/// display title or the tool's own name, and a toolbox open the tool it
+/// opens in words. Out of memory reaches the caller; other title failures
+/// show the generic "Tool call".
 pub fn describeToolCall(
     registry: tool_dispatch.Registry,
     arena: Allocator,
@@ -92,8 +102,10 @@ pub fn describeToolCall(
     mcp_identity: ?catalog_state.ToolIdentity,
 ) Allocator.Error!ToolCallPresentation {
     if (registry.lookup(call.name)) |tool| {
+        var named = call;
+        if (mcp_identity) |identity| named.mcp_tool = .{ .server = identity.server, .tool = identity.tool };
         return .{
-            .title = try describeTitleOrGeneric(registry, arena, call),
+            .title = try describeTitleOrGeneric(registry, arena, named),
             .meta = .{ .internal = tool.internal },
         };
     }
@@ -206,6 +218,15 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }, null);
     try std.testing.expect(open.meta.internal);
     try std.testing.expectEqualStrings("Opening demo-review", open.title);
+    // An open of an MCP tool names it by the catalog's names, which only
+    // they know for a server whose name has a "_" or is not ASCII.
+    const open_mcp: ToolCall = .{ .id = "g", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" };
+    try std.testing.expectEqualStrings("mcp___n___echo", (try mcpTarget(registry, arena, open_mcp)).?);
+    var unicode_server = "\u{00fc}n\u{00ef}".*;
+    var echo_tool = "echo".*;
+    try std.testing.expectEqualStrings("Opening \u{00fc}n\u{00ef} to echo", (try describeToolCall(registry, arena, open_mcp, .{ .server = &unicode_server, .tool = &echo_tool })).title);
+    try std.testing.expectEqualStrings("Opening an MCP tool", (try describeToolCall(registry, arena, open_mcp, null)).title);
+    try std.testing.expect(try mcpTarget(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"demo-review\"}" }) == null);
     // An MCP tool the catalog does not know reads in words, never its alias.
     const unknown = try describeToolCall(registry, arena, .{ .id = "f", .name = "mcp_fixture_nosuch", .arguments_json = "{}" }, null);
     try std.testing.expectEqualStrings("Fixture to nosuch", unknown.title);

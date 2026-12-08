@@ -1054,9 +1054,8 @@ fn lifecycleStartLine(
     if (tool_name) |name| if (types.isMcpToolName(name)) {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        if (try mcp_tool_words.words(scratch.allocator(), name, null, "")) |words| {
-            return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
-        }
+        const words = try mcp_tool_words.words(scratch.allocator(), name, null, "");
+        return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
     };
     var label_buf: [512]u8 = undefined;
     const label = std.mem.print(
@@ -1075,6 +1074,10 @@ test "an MCP call's line names its tool in words before core's line arrives" {
     const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo");
     defer alloc.free(mcp);
     try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
+    // A unicode server's alias spells no server, so the line names no tool.
+    const unicode = try lifecycleStartLine(alloc, "mcp___n___echo");
+    defer alloc.free(unicode);
+    try std.testing.expect(std.mem.startsWith(u8, unicode, "● Using an MCP tool"));
     const builtin_line = try lifecycleStartLine(alloc, "read_file");
     defer alloc.free(builtin_line);
     try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
