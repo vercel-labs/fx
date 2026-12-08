@@ -6437,6 +6437,68 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a prompt sent while a team switch prepares says it waits for the team switch, then goes on the new team",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-team-switch-wait-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    // The launch's model list and the team pick's check come at once; the
+    // list the team switch prepares waits, so its preparation is still
+    // running when the prompt is sent.
+    let modelCalls = 0;
+    let holdFromCall = Number.POSITIVE_INFINITY;
+    let releaseTeamModels!: () => void;
+    const teamModels = new Promise<void>((resolve) => { releaseTeamModels = resolve; });
+    gateway = startFakeGateway([fakeGatewayFinalText(LOGIN_RESPONSE)], {
+      models: async () => {
+        modelCalls += 1;
+        if (modelCalls >= holdFromCall) await teamModels;
+        return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+      },
+    });
+    oauth = startFakeOAuth(
+      ACQUIRED_LOGIN_TOKEN,
+      undefined,
+      3600,
+      Number.POSITIVE_INFINITY,
+      { teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }] },
+    );
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl);
+    try {
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+      await session.waitForComposer(TIMEOUT);
+      await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+      // The next call is the team pick's check, and the one after it the
+      // preparation's.
+      holdFromCall = modelCalls + 2;
+
+      await openProviderPicker(session);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("vercel-labs", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => modelCalls >= holdFromCall, TIMEOUT);
+
+      await session.sendText("send this on the new team");
+      const waiting = await session.waitForPane((pane) => /Switching team \(\d+s\)/.test(pane), TIMEOUT);
+      expect(waiting).not.toContain("Switching provider");
+      expect(gateway.requests).toHaveLength(0);
+
+      releaseTeamModels();
+      await session.waitForText("Changed Vercel team to Vercel Labs", TIMEOUT);
+      await session.waitForText(LOGIN_RESPONSE, TIMEOUT);
+      expect(gateway.requests).toHaveLength(1);
+      expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${LOGIN_TOKEN}`);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseTeamModels();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
   "API key and fx login coexist through selection, restart, login, and logout",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-lifecycle-"));

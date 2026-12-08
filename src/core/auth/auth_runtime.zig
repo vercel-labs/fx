@@ -1630,6 +1630,8 @@ const StartupCredentialTask = struct {
     }
 };
 
+pub const ProviderPreparationKind = std.meta.Tag(ProviderPreparationIntent);
+
 pub const ProviderPreparationIntent = union(enum) {
     provider: struct {
         target: model_provider.ProviderId,
@@ -3380,6 +3382,13 @@ pub const Runtime = struct {
 
     pub fn providerPreparationPending(self: *const Self) bool {
         return self.provider_preparation != null;
+    }
+
+    /// Whether the preparation that runs switches the provider or the
+    /// team, or null with none.
+    pub fn providerPreparationKind(self: *const Self) ?ProviderPreparationKind {
+        const task = self.provider_preparation orelse return null;
+        return std.meta.activeTag(task.input.intent);
     }
 
     pub fn cancelProviderPreparation(self: *Self) bool {
