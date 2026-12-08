@@ -1,5 +1,16 @@
-//! Opt-in external control directory (`--control-dir` / `FX_CONTROL_DIR`) for
-//! interactive TUI sessions. When unset, fx performs no directory I/O.
+//! Opt-in external control directory (`--control-dir`) for interactive TUI
+//! sessions. When unset, fx performs no directory I/O.
+//!
+//! Every file in it is signed. The controller hands fx a per-launch key once,
+//! through an inherited fd (`--control-key-fd`), which fx reads before any tool
+//! runs and then closes; the key never reaches a child, a file, or a trace.
+//! A command must carry an HMAC-SHA256 under that key over its session and its
+//! exact payload, so a file that the agent's own tools write is refused, and
+//! fx signs wait.json and each ack the same way, so the controller can trust
+//! what it shows the person (`sealEnvelope`). A fresh key per launch and the
+//! ids a launch has seen refuse replays. The folders are private (0700, owned
+//! by this user) and the files 0600, and fx's file tools never write inside
+//! the root (`permissions.protectControlRoot`).
 //!
 //! Layout under `<root>/<session_id>/`:
 //! - `wait.json`: atomic snapshot of the active question, approval, or recovery
@@ -26,6 +37,8 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const types = @import("../shared/types.zig");
+const collections = @import("../shared/collections.zig");
+const permissions = @import("../permissions/permissions.zig");
 const continuation = @import("../continuation/continuation.zig");
 const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
@@ -84,10 +97,143 @@ const AckStatus = enum {
     busy,
 };
 
+pub const key_bytes = 32;
+pub const Key = [key_bytes]u8;
+const key_hex_bytes = key_bytes * 2;
+/// The most bytes a key fd may hold: the hex key and a line ending.
+const max_key_input_bytes = key_hex_bytes + 2;
+/// How long startup waits for the key (RULES.md R2.3).
+const key_read_timeout_ms: i64 = 2000;
+/// The most command ids one launch keeps to refuse replays (RULES.md R3.7).
+const max_seen_commands: usize = 10_000;
+
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const mac_bytes = HmacSha256.mac_length;
+
+/// What a signed file is: the MAC of each kind starts with its own label, so a
+/// signature for one kind never passes as another.
+const Domain = enum {
+    command,
+    wait,
+    ack,
+
+    fn label(self: Domain) []const u8 {
+        return switch (self) {
+            .command => "fx-control-command-v1",
+            .wait => "fx-control-wait-v1",
+            .ack => "fx-control-ack-v1",
+        };
+    }
+};
+
+/// HMAC-SHA256 under `key` of `label 0x00 session_id 0x00 payload`.
+fn macOf(key: *const Key, domain: Domain, session_id: []const u8, payload: []const u8) [mac_bytes]u8 {
+    var out: [mac_bytes]u8 = undefined;
+    var hmac = HmacSha256.init(key);
+    hmac.update(domain.label());
+    hmac.update("\x00");
+    hmac.update(session_id);
+    hmac.update("\x00");
+    hmac.update(payload);
+    hmac.final(&out);
+    return out;
+}
+
+/// `{"payload":"<payload as a JSON string>","mac":"<64 lowercase hex>"}` and a
+/// newline. The caller owns the result.
+fn sealEnvelope(alloc: Allocator, key: *const Key, domain: Domain, session_id: []const u8, payload: []const u8) ![]u8 {
+    const hex = std.fmt.bytesToHex(macOf(key, domain, session_id, payload), .lower);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\"payload\":");
+    try text_utils.writeJsonCompact(payload, w);
+    try w.writeAll(",\"mac\":\"");
+    try w.writeAll(&hex);
+    try w.writeAll("\"}\n");
+    return out.toOwnedSlice();
+}
+
+const EnvelopeError = error{ InvalidEnvelope, BadSignature, OutOfMemory };
+
+/// The payload of a sealed file whose MAC verifies under `key` for
+/// `session_id` and `domain`, allocated in `arena`. A missing or wrong MAC is
+/// `BadSignature`. Never panics on arbitrary bytes.
+fn openEnvelope(arena: Allocator, key: *const Key, domain: Domain, session_id: []const u8, bytes: []const u8) EnvelopeError![]const u8 {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidEnvelope,
+    };
+    if (root != .object) return error.InvalidEnvelope;
+    const payload = root.object.get("payload") orelse return error.InvalidEnvelope;
+    if (payload != .string) return error.InvalidEnvelope;
+    const mac_value = root.object.get("mac") orelse return error.BadSignature;
+    if (mac_value != .string or mac_value.string.len != mac_bytes * 2) return error.BadSignature;
+    var got: [mac_bytes]u8 = undefined;
+    _ = std.fmt.hexToBytes(&got, mac_value.string) catch return error.BadSignature;
+    const want = macOf(key, domain, session_id, payload.string);
+    if (!std.crypto.timing_safe.eql([mac_bytes]u8, got, want)) return error.BadSignature;
+    return payload.string;
+}
+
+/// 64 hex digits and at most one line ending.
+fn parseKey(text: []const u8) error{ControlKeyInvalid}!Key {
+    var hex = text;
+    if (std.mem.endsWith(u8, hex, "\r\n")) {
+        hex = hex[0 .. hex.len - 2];
+    } else if (std.mem.endsWith(u8, hex, "\n")) {
+        hex = hex[0 .. hex.len - 1];
+    }
+    if (hex.len != key_hex_bytes) return error.ControlKeyInvalid;
+    var key: Key = undefined;
+    _ = std.fmt.hexToBytes(&key, hex) catch return error.ControlKeyInvalid;
+    return key;
+}
+
+/// Reads the control key from `fd` once, to the end of its input, and closes
+/// `fd` whatever happens, so no child inherits it. Waits at most `timeout_ms`.
+fn readKeyFromFd(fd: std.posix.fd_t, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid }!Key {
+    defer _ = std.c.close(fd);
+    var buf: [max_key_input_bytes + 1]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    var len: usize = 0;
+    const deadline = io_mod.milliTimestamp() + timeout_ms;
+    while (true) {
+        const left = deadline - io_mod.milliTimestamp();
+        if (left <= 0) return error.ControlKeyUnreadable;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, @intCast(left)) catch return error.ControlKeyUnreadable;
+        if (ready == 0) return error.ControlKeyUnreadable;
+        if (len == buf.len) return error.ControlKeyInvalid;
+        const n = std.posix.read(fd, buf[len..]) catch return error.ControlKeyUnreadable;
+        if (n == 0) break;
+        len += n;
+    }
+    return parseKey(buf[0..len]);
+}
+
+/// Stops other processes of this user from reading fx's memory, where the key
+/// lives: a non-dumpable process on Linux, and no debugger attach on macOS.
+fn denyMemoryReads() error{ControlProtectFailed}!void {
+    switch (comptime builtin.target.os.tag) {
+        .linux => _ = std.posix.prctl(.SET_DUMPABLE, .{@as(usize, 0)}) catch return error.ControlProtectFailed,
+        .macos => std.posix.ptrace(@intCast(@backingInt(std.c.PT.DENY_ATTACH)), 0, 0, 0) catch return error.ControlProtectFailed,
+        else => {},
+    }
+}
+
+const Seen = enum { fresh, replayed, full };
+
 pub const State = struct {
+    /// Absolute. Null when the control dir is off.
     root_dir: ?[]u8 = null,
+    /// Set with `root_dir`.
+    key: Key = @splat(0),
     session_id: ?[]u8 = null,
-    session_dir: ?[]u8 = null,
+    dirs: ?SessionDirs = null,
+    /// The command ids this launch has taken, with their keys owned, so a
+    /// replayed command is refused.
+    seen: collections.StringArrayMap(void) = .empty,
     next_poll_ms: i64 = 0,
     wait_seq: u64 = 0,
     active_wait_id: ?[]u8 = null,
@@ -98,32 +244,78 @@ pub const State = struct {
         return self.root_dir != null;
     }
 
-    pub fn configure(self: *State, alloc: Allocator, path: ?[]const u8) !void {
-        if (self.root_dir) |old| alloc.free(old);
-        self.root_dir = null;
+    /// Turns the control dir on at `path` with the key read from `key_fd`, or
+    /// leaves it off when `path` is null. Runs before any tool can run.
+    pub fn configure(self: *State, alloc: Allocator, path: ?[]const u8, key_fd: ?i32) !void {
         const raw = path orelse return;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len == 0) return;
-        self.root_dir = try alloc.dupe(u8, trimmed);
+        const fd = key_fd orelse return error.ControlKeyUnreadable;
+        self.key = try readKeyFromFd(fd, key_read_timeout_ms);
+        const trimmed = std.mem.trimEnd(u8, std.mem.trim(u8, raw, " \t\r\n"), "/");
+        if (trimmed.len == 0) return error.ControlDirUnsafe;
+        const absolute = if (std.Io.Dir.path.isAbsolute(trimmed)) try alloc.dupe(u8, trimmed) else blk: {
+            const cwd = try io_mod.realpathAlloc(alloc, ".");
+            defer alloc.free(cwd);
+            break :blk try std.Io.Dir.path.join(alloc, &.{ cwd, trimmed });
+        };
+        errdefer alloc.free(absolute);
+        try permissions.protectControlRoot(absolute);
+        try denyMemoryReads();
+        self.root_dir = absolute;
     }
 
     pub fn deinit(self: *State, alloc: Allocator) void {
-        self.clearWaitFile(alloc);
+        self.clearWaitFile();
+        self.closeSession(alloc);
         if (self.active_wait_id) |id| alloc.free(id);
-        if (self.session_dir) |dir| alloc.free(dir);
-        if (self.session_id) |id| alloc.free(id);
         if (self.root_dir) |dir| alloc.free(dir);
+        for (self.seen.keys()) |id| alloc.free(id);
+        self.seen.deinit(alloc);
+        std.crypto.secureZero(u8, &self.key);
         self.* = .{};
     }
 
-    fn clearWaitFile(self: *State, alloc: Allocator) void {
+    fn closeSession(self: *State, alloc: Allocator) void {
+        if (self.dirs) |*dirs| dirs.close();
+        self.dirs = null;
+        if (self.session_id) |id| alloc.free(id);
+        self.session_id = null;
+    }
+
+    fn clearWaitFile(self: *State) void {
         if (!self.wait_file_present) return;
         defer self.wait_file_present = false;
-        const dir = self.session_dir orelse return;
-        const path = std.Io.Dir.path.join(alloc, &.{ dir, "wait.json" }) catch return;
-        defer alloc.free(path);
+        const dirs = self.dirs orelse return;
         // Safe to ignore FileNotFound or teardown I/O failure on exit.
-        std.Io.Dir.cwd().deleteFile(io_mod.getIo(), path) catch {};
+        dirs.session.deleteFile(io_mod.getIo(), "wait.json") catch {};
+    }
+
+    /// Takes `id` once per launch.
+    fn noteSeen(self: *State, alloc: Allocator, id: []const u8) Seen {
+        if (self.seen.contains(id)) return .replayed;
+        if (self.seen.count() >= max_seen_commands) return .full;
+        const owned = alloc.dupe(u8, id) catch return .full;
+        self.seen.put(alloc, owned, {}) catch {
+            alloc.free(owned);
+            return .full;
+        };
+        return .fresh;
+    }
+};
+
+/// A session's control folders, held open so a path swapped under them
+/// cannot redirect the channel.
+const SessionDirs = struct {
+    session: std.Io.Dir,
+    inbox: std.Io.Dir,
+    acks: std.Io.Dir,
+    rejected: std.Io.Dir,
+
+    fn close(self: *SessionDirs) void {
+        const io = io_mod.getIo();
+        self.rejected.close(io);
+        self.acks.close(io);
+        self.inbox.close(io);
+        self.session.close(io);
     }
 };
 
@@ -489,30 +681,65 @@ fn encodeApprovalWaitJson(
     return out.toOwnedSlice();
 }
 
-fn pathIsSymlink(path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch return false;
-    return stat.kind == .sym_link;
+const OwnerAndMode = struct { uid: u32, mode: u32 };
+
+fn ownerAndMode(fd: std.posix.fd_t) error{ControlDirUnsafe}!OwnerAndMode {
+    if (comptime builtin.target.os.tag == .linux) {
+        const linux = std.os.linux;
+        var buf = std.mem.zeroes(linux.Statx);
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return error.ControlDirUnsafe;
+        return .{ .uid = buf.uid, .mode = buf.mode };
+    } else {
+        var buf = std.mem.zeroes(std.c.Stat);
+        if (std.c.fstat(fd, &buf) != 0) return error.ControlDirUnsafe;
+        return .{ .uid = @intCast(buf.uid), .mode = @intCast(buf.mode) };
+    }
 }
 
-fn ensureSafeDirectoryLayout(alloc: Allocator, root_dir: []const u8, session_id: []const u8) ![]u8 {
-    if (!isSafeId(session_id)) return error.InvalidSessionId;
-    if (pathIsSymlink(root_dir)) return error.SymlinkRefused;
+fn effectiveUid() u32 {
+    if (comptime builtin.target.os.tag == .linux) return std.os.linux.geteuid();
+    return @intCast(std.c.geteuid());
+}
+
+/// Opens `name` in `parent` as a private folder, made 0700 when it is missing.
+/// Never through a symlink; refused when another user owns it or its group or
+/// others have any access, so no other account can plant or read a file there.
+fn openPrivateDir(parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
     const io = io_mod.getIo();
-    try std.Io.Dir.cwd().createDirPath(io, root_dir);
+    parent.createDir(io, name, std.Io.File.Permissions.fromMode(0o700)) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop, error.NotDir => return error.ControlDirUnsafe,
+        else => return err,
+    };
+    errdefer dir.close(io);
+    const stat = try ownerAndMode(dir.handle);
+    if (stat.uid != effectiveUid()) return error.ControlDirNotOwned;
+    if (stat.mode & 0o077 != 0) return error.ControlDirNotPrivate;
+    return dir;
+}
 
-    const session_dir = try std.Io.Dir.path.join(alloc, &.{ root_dir, session_id });
-    errdefer alloc.free(session_dir);
-    if (pathIsSymlink(session_dir)) return error.SymlinkRefused;
-    try std.Io.Dir.cwd().createDirPath(io, session_dir);
-
-    inline for (.{ "inbox", "acks", "rejected" }) |sub| {
-        const sub_path = try std.Io.Dir.path.join(alloc, &.{ session_dir, sub });
-        defer alloc.free(sub_path);
-        if (pathIsSymlink(sub_path)) return error.SymlinkRefused;
-        try std.Io.Dir.cwd().createDirPath(io, sub_path);
-    }
-
-    return session_dir;
+/// Opens `<root_dir>/<session_id>/{inbox,acks,rejected}`, each checked by
+/// `openPrivateDir`. `root_dir` is absolute.
+fn openSessionDirs(root_dir: []const u8, session_id: []const u8) !SessionDirs {
+    if (!isSafeId(session_id)) return error.InvalidSessionId;
+    const io = io_mod.getIo();
+    const parent_path = std.Io.Dir.path.dirname(root_dir) orelse return error.ControlDirUnsafe;
+    try std.Io.Dir.cwd().createDirPath(io, parent_path);
+    var parent = try std.Io.Dir.cwd().openDir(io, parent_path, .{});
+    defer parent.close(io);
+    var root = try openPrivateDir(parent, std.Io.Dir.path.basename(root_dir));
+    defer root.close(io);
+    var session = try openPrivateDir(root, session_id);
+    errdefer session.close(io);
+    var inbox = try openPrivateDir(session, "inbox");
+    errdefer inbox.close(io);
+    var acks = try openPrivateDir(session, "acks");
+    errdefer acks.close(io);
+    const rejected = try openPrivateDir(session, "rejected");
+    return .{ .session = session, .inbox = inbox, .acks = acks, .rejected = rejected };
 }
 
 fn dupeResumedAnswer(alloc: Allocator, file_name: []const u8, cmd_id: []const u8) !ResumedAnswer {
@@ -554,18 +781,15 @@ pub fn Runtime(comptime App: type) type {
 
         fn ensureSessionReady(app: *App, session_id: []const u8) bool {
             if (app.control.session_id) |current| {
-                if (std.mem.eql(u8, current, session_id) and app.control.session_dir != null) return true;
-                app.control.clearWaitFile(app.alloc);
-                app.alloc.free(current);
-                app.control.session_id = null;
-                if (app.control.session_dir) |old_dir| app.alloc.free(old_dir);
-                app.control.session_dir = null;
+                if (std.mem.eql(u8, current, session_id) and app.control.dirs != null) return true;
+                app.control.clearWaitFile();
+                app.control.closeSession(app.alloc);
                 if (app.control.active_wait_id) |old_wait| app.alloc.free(old_wait);
                 app.control.active_wait_id = null;
                 app.control.active_wait_hash = 0;
             }
             const root_dir = app.control.root_dir orelse return false;
-            const dir = ensureSafeDirectoryLayout(app.alloc, root_dir, session_id) catch |err| {
+            const dirs = openSessionDirs(root_dir, session_id) catch |err| {
                 debug_trace.logf("control", "init_failed err={s} control=off", .{@errorName(err)});
                 noteSetupFailed(app, root_dir, err);
                 // Off for the rest of the process, so no tick tries again.
@@ -574,11 +798,12 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             };
             const sid_copy = app.alloc.dupe(u8, session_id) catch {
-                app.alloc.free(dir);
+                var unused = dirs;
+                unused.close();
                 return false;
             };
             app.control.session_id = sid_copy;
-            app.control.session_dir = dir;
+            app.control.dirs = dirs;
             app.control.next_poll_ms = 0;
             return true;
         }
@@ -594,7 +819,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn syncWaitFile(app: *App, session_id: []const u8) void {
             const agent = &app.main_agent;
-            const session_dir = app.control.session_dir orelse return;
 
             if (agent.question_prompt.isActive()) {
                 const source = agent.worker.pendingQuestionBatchSource();
@@ -603,7 +827,7 @@ pub fn Runtime(comptime App: type) type {
                 const wait_id = nextWaitId(app) orelse return;
                 const payload = encodeQuestionWaitJson(app.alloc, session_id, wait_id, source, &agent.question_prompt) catch return;
                 defer app.alloc.free(payload);
-                writeWaitAtomic(app, session_dir, payload, hash);
+                writeWait(app, payload, hash);
                 return;
             }
 
@@ -623,12 +847,12 @@ pub fn Runtime(comptime App: type) type {
                     view.explanation,
                 ) catch return;
                 defer app.alloc.free(payload);
-                writeWaitAtomic(app, session_dir, payload, hash);
+                writeWait(app, payload, hash);
                 return;
             }
 
             if (app.control.wait_file_present) {
-                app.control.clearWaitFile(app.alloc);
+                app.control.clearWaitFile();
                 if (app.control.active_wait_id) |old| app.alloc.free(old);
                 app.control.active_wait_id = null;
                 app.control.active_wait_hash = 0;
@@ -643,14 +867,19 @@ pub fn Runtime(comptime App: type) type {
             return id;
         }
 
-        fn writeWaitAtomic(app: *App, session_dir: []const u8, payload: []const u8, hash: u64) void {
-            const path = std.Io.Dir.path.join(app.alloc, &.{ session_dir, "wait.json" }) catch return;
-            defer app.alloc.free(path);
-            if (pathIsSymlink(path)) {
-                debug_trace.logf("control", "wait_write_refused reason=symlink", .{});
-                return;
-            }
-            io_mod.writeFileAtomic(app.alloc, path, payload) catch |err| {
+        /// Writes `payload` sealed for `domain` as `name` in `dir`: a 0600 file
+        /// replaced atomically.
+        fn writeSealed(app: *App, dir: std.Io.Dir, name: []const u8, domain: Domain, payload: []const u8) !void {
+            const session_id = app.control.session_id orelse return error.NoControlSession;
+            const sealed = try sealEnvelope(app.alloc, &app.control.key, domain, session_id, payload);
+            defer app.alloc.free(sealed);
+            var verified: io_mod.VerifiedDir = .{ .dir = dir };
+            try io_mod.durableReplaceVerified(app.alloc, &verified, name, sealed);
+        }
+
+        fn writeWait(app: *App, payload: []const u8, hash: u64) void {
+            const dirs = app.control.dirs orelse return;
+            writeSealed(app, dirs.session, "wait.json", .wait, payload) catch |err| {
                 debug_trace.logf("control", "wait_write_failed err={s}", .{@errorName(err)});
                 return;
             };
@@ -659,24 +888,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn pollInbox(app: *App) void {
-            const session_dir = app.control.session_dir orelse return;
-            const io = io_mod.getIo();
-            var inbox_dir = openInbox(app, session_dir) orelse return;
-            defer inbox_dir.close(io);
-
+            const dirs = app.control.dirs orelse return;
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer arena_state.deinit();
-            const names = inboxNames(arena_state.allocator(), inbox_dir);
+            const names = inboxNames(arena_state.allocator(), dirs.inbox);
             for (names) |name| {
-                processInboxFile(app, session_dir, inbox_dir, name);
+                processInboxFile(app, dirs, name);
                 if (app.should_exit) break;
             }
-        }
-
-        fn openInbox(app: *App, session_dir: []const u8) ?std.Io.Dir {
-            const inbox_path = std.Io.Dir.path.join(app.alloc, &.{ session_dir, "inbox" }) catch return null;
-            defer app.alloc.free(inbox_path);
-            return std.Io.Dir.cwd().openDir(io_mod.getIo(), inbox_path, .{ .iterate = true, .follow_symlinks = false }) catch null;
         }
 
         /// The inbox's command files, in name order. Allocated in `arena`.
@@ -685,7 +904,6 @@ pub fn Runtime(comptime App: type) type {
             var names: std.ArrayList([]const u8) = .empty;
             var it = inbox_dir.iterate();
             while (it.next(io) catch null) |entry| {
-                if (entry.kind != .file) continue;
                 if (std.mem.startsWith(u8, entry.name, ".")) continue;
                 if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
                 const copy = arena.dupe(u8, entry.name) catch break;
@@ -698,63 +916,86 @@ pub fn Runtime(comptime App: type) type {
         const InboxRead = union(enum) {
             bytes: []const u8,
             too_large,
+            not_a_file,
         };
 
-        /// Reads one command file. Null when it is not a regular file or
+        /// Reads one command file, never through a symlink. Null when it
         /// cannot be read.
         fn readInboxFile(arena: Allocator, inbox_dir: std.Io.Dir, name: []const u8) ?InboxRead {
             const io = io_mod.getIo();
             const stat = inbox_dir.statFile(io, name, .{ .follow_symlinks = false }) catch return null;
-            if (stat.kind != .file) return null;
+            if (stat.kind != .file) return .not_a_file;
             if (stat.size > max_command_bytes) return .too_large;
             var file = inbox_dir.openFile(io, name, .{ .follow_symlinks = false }) catch return null;
             defer file.close(io);
-            const bytes = io_mod.readFileToEnd(arena, &file, max_command_bytes) catch |err| switch (err) {
-                error.StreamTooLong => return .too_large,
-                else => return null,
-            };
+            const bytes = io_mod.readFileToEnd(arena, &file, max_command_bytes + 1) catch return null;
+            if (bytes.len > max_command_bytes) return .too_large;
             return .{ .bytes = bytes };
         }
 
-        fn processInboxFile(app: *App, session_dir: []const u8, inbox_dir: std.Io.Dir, name: []const u8) void {
+        /// A signed command from inbox/, or why it is refused.
+        const Taken = union(enum) {
+            command: Command,
+            refused: []const u8,
+        };
+
+        /// Verifies one inbox file: a regular file within the size cap, sealed
+        /// under this launch's key for this session, a valid command, and named
+        /// by its id. Null when the file cannot be read now.
+        fn verifyInboxFile(app: *App, arena: Allocator, inbox_dir: std.Io.Dir, name: []const u8) ?Taken {
+            const session_id = app.control.session_id orelse return null;
+            const bytes = switch (readInboxFile(arena, inbox_dir, name) orelse return null) {
+                .bytes => |value| value,
+                .too_large => return .{ .refused = "command_too_large" },
+                .not_a_file => return .{ .refused = "not_a_file" },
+            };
+            const payload = openEnvelope(arena, &app.control.key, .command, session_id, bytes) catch |err| switch (err) {
+                error.OutOfMemory => return null,
+                error.InvalidEnvelope, error.BadSignature => return .{ .refused = "bad_signature" },
+            };
+            const cmd = decodeCommand(arena, payload) catch return .{ .refused = "invalid_command" };
+            // The caller watches for the ack under the file's name.
+            if (!std.mem.eql(u8, cmd.id, name[0 .. name.len - ".json".len])) return .{ .refused = "id_not_file_name" };
+            return .{ .command = cmd };
+        }
+
+        fn processInboxFile(app: *App, dirs: SessionDirs, name: []const u8) void {
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            const read = readInboxFile(arena, inbox_dir, name) orelse return;
-
             const file_id = name[0 .. name.len - ".json".len];
-            const bytes = switch (read) {
-                .bytes => |value| value,
-                .too_large => {
-                    writeAck(app, session_dir, file_id, "unknown", .rejected, "command_too_large");
-                    keepRejected(app, session_dir, inbox_dir, name, "command_too_large");
+            const cmd = switch (verifyInboxFile(app, arena_state.allocator(), dirs.inbox, name) orelse return) {
+                .command => |value| value,
+                .refused => |reason| {
+                    writeAck(app, dirs, file_id, "unknown", .rejected, reason);
+                    keepRejected(dirs, name, reason);
                     return;
                 },
             };
-
-            const cmd = decodeCommand(arena, bytes) catch {
-                writeAck(app, session_dir, file_id, "unknown", .rejected, "invalid_command");
-                keepRejected(app, session_dir, inbox_dir, name, "invalid_command");
-                return;
-            };
-            // The caller watches for the ack under the file's name.
-            if (!std.mem.eql(u8, cmd.id, file_id)) {
-                writeAck(app, session_dir, file_id, cmd.op_name, .rejected, "id_not_file_name");
-                keepRejected(app, session_dir, inbox_dir, name, "id_not_file_name");
-                return;
+            switch (app.control.noteSeen(app.alloc, cmd.id)) {
+                .fresh => {},
+                // The first command's ack stands.
+                .replayed => {
+                    keepRejected(dirs, name, "replayed");
+                    return;
+                },
+                .full => {
+                    writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, "too_many_commands");
+                    keepRejected(dirs, name, "too_many_commands");
+                    return;
+                },
             }
 
             const outcome = applyCommand(app, cmd);
-            writeAck(app, session_dir, cmd.id, cmd.op_name, outcome.status, outcome.reason);
+            writeAck(app, dirs, cmd.id, cmd.op_name, outcome.status, outcome.reason);
             if (outcome.status == .applied) {
                 // Safe to ignore: the command is applied and acked, and the
                 // caller may have removed its file already.
-                inbox_dir.deleteFile(io_mod.getIo(), name) catch {};
+                dirs.inbox.deleteFile(io_mod.getIo(), name) catch {};
             } else {
-                keepRejected(app, session_dir, inbox_dir, name, outcome.reason orelse @tagName(outcome.status));
+                keepRejected(dirs, name, outcome.reason orelse @tagName(outcome.status));
             }
             if (outcome.exit_now) {
-                app.control.clearWaitFile(app.alloc);
+                app.control.clearWaitFile();
                 // A turn that waits or runs stays open for the next launch, as
                 // a closed window leaves it; a graceful exit would cancel it,
                 // and its waiting answer could never reach it. Returns only
@@ -769,56 +1010,44 @@ pub fn Runtime(comptime App: type) type {
         /// Moves a command fx did not apply from inbox/ to rejected/, after its
         /// ack, so it is never dropped unseen (RULES.md R3.8). A command that
         /// cannot move is deleted, so it is not read again on every poll.
-        fn keepRejected(app: *App, session_dir: []const u8, inbox_dir: std.Io.Dir, name: []const u8, reason: []const u8) void {
+        fn keepRejected(dirs: SessionDirs, name: []const u8, reason: []const u8) void {
             const io = io_mod.getIo();
-            const kept = blk: {
-                const dest = std.Io.Dir.path.join(app.alloc, &.{ session_dir, "rejected", name }) catch break :blk false;
-                defer app.alloc.free(dest);
-                if (pathIsSymlink(dest)) break :blk false;
-                inbox_dir.rename(name, std.Io.Dir.cwd(), dest, io) catch break :blk false;
-                break :blk true;
-            };
-            if (kept) {
+            if (dirs.inbox.rename(name, dirs.rejected, name, io)) |_| {
                 debug_trace.logf("control", "command_not_applied file={s} reason={s} kept=rejected", .{ name, reason });
                 return;
-            }
+            } else |_| {}
             debug_trace.logf("control", "command_not_applied file={s} reason={s} dropped=command why=move_failed", .{ name, reason });
             // Safe to ignore: the caller may have removed the file already.
-            inbox_dir.deleteFile(io, name) catch {};
+            dirs.inbox.deleteFile(io, name) catch {};
         }
 
         /// Answers the `ask_user_question` call a stopped turn left open with
         /// an `answer_question` waiting in inbox/ for that call, in `execution`,
         /// the turn about to go on. The result is the one a live answer gives.
         /// The caller settles the answer once the turn is queued. Null when the
-        /// control dir is off, no call is open, or no answer waits for it.
+        /// control dir is off, no call is open, or no signed answer waits for it.
         pub fn takeResumedAnswer(app: *App, agent: *AppAgent, execution: *types.ExecutionMemory) ?ResumedAnswer {
             if (!app.control.enabled() or agent != &app.main_agent) return null;
             const open = openAskCall(execution) orelse return null;
             const session_id = SessionRt.activeSessionId(agent) orelse return null;
             if (!ensureSessionReady(app, session_id)) return null;
-            const session_dir = app.control.session_dir orelse return null;
-            const io = io_mod.getIo();
-            var inbox_dir = openInbox(app, session_dir) orelse return null;
-            defer inbox_dir.close(io);
+            const dirs = app.control.dirs orelse return null;
 
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            for (inboxNames(arena, inbox_dir)) |name| {
-                // A command that is too large, fails to decode, or is not named
-                // by its id is the poll's to reject.
-                const bytes = switch (readInboxFile(arena, inbox_dir, name) orelse continue) {
-                    .bytes => |value| value,
-                    .too_large => continue,
-                };
-                const cmd = decodeCommand(arena, bytes) catch continue;
-                if (!std.mem.eql(u8, cmd.id, name[0 .. name.len - ".json".len])) continue;
-                const q = switch (cmd.op) {
-                    .answer_question => |value| value,
-                    else => continue,
+            for (inboxNames(arena, dirs.inbox)) |name| {
+                // A refused file is the poll's to ack and keep.
+                const cmd = switch (verifyInboxFile(app, arena, dirs.inbox, name) orelse continue) {
+                    .command => |value| value,
+                    .refused => continue,
                 };
                 if (!answersResumedCall(cmd, open.result.tool_call_id)) continue;
+                const q = cmd.op.answer_question;
+                switch (app.control.noteSeen(app.alloc, cmd.id)) {
+                    .fresh => {},
+                    .replayed, .full => continue,
+                }
 
                 var waiting: WaitingAnswers = .{ .answers = if (q.cancel) null else q.answers };
                 const output = ask_user_question.executeWithRequester(app.alloc, arena, open.arguments_json, .{
@@ -827,8 +1056,8 @@ pub fn Runtime(comptime App: type) type {
                     .request = WaitingAnswers.request,
                 }) catch |err| {
                     const reason = if (err == error.AnswerCountMismatch) "answer_count_mismatch" else "submit_failed";
-                    writeAck(app, session_dir, cmd.id, cmd.op_name, .rejected, reason);
-                    keepRejected(app, session_dir, inbox_dir, name, reason);
+                    writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, reason);
+                    keepRejected(dirs, name, reason);
                     return null;
                 };
                 const taken = dupeResumedAnswer(app.alloc, name, cmd.id) catch {
@@ -854,19 +1083,16 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc.free(taken.file_name);
                 app.alloc.free(taken.cmd_id);
             }
-            const session_dir = app.control.session_dir orelse return;
-            const io = io_mod.getIo();
-            var inbox_dir = openInbox(app, session_dir) orelse return;
-            defer inbox_dir.close(io);
+            const dirs = app.control.dirs orelse return;
             if (applied) {
-                writeAck(app, session_dir, taken.cmd_id, "answer_question", .applied, null);
+                writeAck(app, dirs, taken.cmd_id, "answer_question", .applied, null);
                 // Safe to ignore: the answer is applied and acked, and the
                 // caller may have removed its file already.
-                inbox_dir.deleteFile(io, taken.file_name) catch {};
+                dirs.inbox.deleteFile(io_mod.getIo(), taken.file_name) catch {};
                 return;
             }
-            writeAck(app, session_dir, taken.cmd_id, "answer_question", .rejected, "resume_failed");
-            keepRejected(app, session_dir, inbox_dir, taken.file_name, "resume_failed");
+            writeAck(app, dirs, taken.cmd_id, "answer_question", .rejected, "resume_failed");
+            keepRejected(dirs, taken.file_name, "resume_failed");
         }
 
         const Outcome = struct {
@@ -930,10 +1156,13 @@ pub fn Runtime(comptime App: type) type {
                     return if (applied) .{ .status = .applied } else .{ .status = .rejected, .reason = "no_active_recovery" };
                 },
                 .send_prompt => |p| {
-                    if (p.if_idle and (agent.worker.isProcessing() or
-                        agent.question_prompt.isActive() or
-                        agent.approval_prompt.isActive()))
-                    {
+                    // The keyboard cannot send a prompt while a question,
+                    // approval, or recovery picker holds it, and a prompt sent
+                    // past one would leave it open with no turn to read it.
+                    if (agent.question_prompt.isActive() or agent.approval_prompt.isActive()) {
+                        return .{ .status = .busy, .reason = "prompt_open" };
+                    }
+                    if (p.if_idle and agent.worker.isProcessing()) {
                         return .{ .status = .busy, .reason = "agent_busy" };
                     }
                     const result = SubmitRt.submitExternalPrompt(app, agent, p.text) catch {
@@ -959,7 +1188,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn writeAck(
             app: *App,
-            session_dir: []const u8,
+            dirs: SessionDirs,
             id: []const u8,
             op_name: []const u8,
             status: AckStatus,
@@ -968,12 +1197,9 @@ pub fn Runtime(comptime App: type) type {
             if (!isSafeId(id)) return;
             const file_name = app.alloc.print("{s}.json", .{id}) catch return;
             defer app.alloc.free(file_name);
-            const path = std.Io.Dir.path.join(app.alloc, &.{ session_dir, "acks", file_name }) catch return;
-            defer app.alloc.free(path);
-            if (pathIsSymlink(path)) return;
             const payload = encodeAckJson(app.alloc, id, op_name, status, reason) catch return;
             defer app.alloc.free(payload);
-            io_mod.writeFileAtomic(app.alloc, path, payload) catch |err| {
+            writeSealed(app, dirs.acks, file_name, .ack, payload) catch |err| {
                 debug_trace.logf("control", "ack_write_failed id={s} err={s}", .{ id, @errorName(err) });
             };
         }
@@ -1034,37 +1260,111 @@ test "decodeCommand parses every supported op and rejects unsafe ids and malform
     try std.testing.expectEqual(@as(?u64, null), bare_deny.op.answer_approval.request_id);
 }
 
-test "ensureSafeDirectoryLayout creates inbox and acks and refuses symlinks" {
+fn testKey(byte: u8) Key {
+    return @splat(byte);
+}
+
+test "a sealed file opens only under its key, session, and kind, and never unsigned" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const key = testKey(0x11);
+    const payload = "{\"id\":\"cmd-1\",\"op\":\"quit\"}";
+    const sealed = try sealEnvelope(arena, &key, .command, "sess-1", payload);
+
+    try std.testing.expectEqualStrings(payload, try openEnvelope(arena, &key, .command, "sess-1", sealed));
+    try std.testing.expectError(error.BadSignature, openEnvelope(arena, &testKey(0x12), .command, "sess-1", sealed));
+    try std.testing.expectError(error.BadSignature, openEnvelope(arena, &key, .command, "sess-2", sealed));
+    // A signed ack or wait.json never passes as a command.
+    try std.testing.expectError(error.BadSignature, openEnvelope(arena, &key, .command, "sess-1", try sealEnvelope(arena, &key, .ack, "sess-1", payload)));
+    // A changed payload keeps no valid MAC.
+    const tampered = try std.mem.replaceOwned(u8, arena, sealed, "quit", "qui_");
+    try std.testing.expectError(error.BadSignature, openEnvelope(arena, &key, .command, "sess-1", tampered));
+    try std.testing.expectError(error.BadSignature, openEnvelope(arena, &key, .command, "sess-1", "{\"payload\":\"{}\"}"));
+    try std.testing.expectError(error.BadSignature, openEnvelope(arena, &key, .command, "sess-1", "{\"payload\":\"{}\",\"mac\":\"00\"}"));
+    try std.testing.expectError(error.InvalidEnvelope, openEnvelope(arena, &key, .command, "sess-1", payload));
+    try std.testing.expectError(error.InvalidEnvelope, openEnvelope(arena, &key, .command, "sess-1", "not json"));
+}
+
+test "the MAC is HMAC-SHA256 over the kind label, the session, and the payload, as the signer computes it" {
+    // The signer side (fx-manager) builds the same bytes: label 0x00 session 0x00 payload.
+    const key = testKey(0x42);
+    var want: [mac_bytes]u8 = undefined;
+    HmacSha256.create(&want, "fx-control-command-v1\x00sess-9\x00{\"id\":\"a\",\"op\":\"quit\"}", &key);
+    try std.testing.expectEqualSlices(u8, &want, &macOf(&key, .command, "sess-9", "{\"id\":\"a\",\"op\":\"quit\"}"));
+}
+
+fn writeKeyPipe(text: []const u8, close_write: bool) ![2]std.posix.fd_t {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.PipeFailed;
+    if (text.len > 0 and std.c.write(fds[1], text.ptr, text.len) != @as(isize, @intCast(text.len))) return error.WriteFailed;
+    if (close_write) {
+        _ = std.c.close(fds[1]);
+        fds[1] = -1;
+    }
+    return fds;
+}
+
+test "the key reads once from its fd as 64 hex digits, and the fd is closed after" {
+    const hex = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF";
+    const good = try writeKeyPipe(hex ++ "\n", true);
+    const key = try readKeyFromFd(good[0], 1000);
+    try std.testing.expectEqual(@as(u8, 0x00), key[0]);
+    try std.testing.expectEqual(@as(u8, 0xff), key[31]);
+    // Closed: a second read of the same fd fails.
+    var probe: [1]u8 = undefined;
+    try std.testing.expect(std.c.read(good[0], &probe, 1) < 0);
+
+    try std.testing.expectError(error.ControlKeyInvalid, readKeyFromFd((try writeKeyPipe("abcd\n", true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, readKeyFromFd((try writeKeyPipe(hex ++ hex, true))[0], 1000));
+    try std.testing.expectError(error.ControlKeyInvalid, readKeyFromFd((try writeKeyPipe("zz" ++ hex[2..], true))[0], 1000));
+    // A controller that never finishes the key does not hold startup.
+    const open = try writeKeyPipe(hex, false);
+    defer _ = std.c.close(open[1]);
+    try std.testing.expectError(error.ControlKeyUnreadable, readKeyFromFd(open[0], 50));
+}
+
+test "a launch takes each command id once" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer {
+        for (state.seen.keys()) |id| alloc.free(id);
+        state.seen.deinit(alloc);
+    }
+    try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, "cmd-1"));
+    try std.testing.expectEqual(Seen.replayed, state.noteSeen(alloc, "cmd-1"));
+    try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, "cmd-2"));
+}
+
+test "control folders are made private, and a symlinked or shared one is refused" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
     const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(base);
 
     const root = try std.Io.Dir.path.join(alloc, &.{ base, "ctrl" });
     defer alloc.free(root);
-    const sdir = try ensureSafeDirectoryLayout(alloc, root, "sess-1");
-    defer alloc.free(sdir);
-
-    const inbox = try std.Io.Dir.path.join(alloc, &.{ sdir, "inbox" });
-    defer alloc.free(inbox);
-    const acks = try std.Io.Dir.path.join(alloc, &.{ sdir, "acks" });
-    defer alloc.free(acks);
-    _ = try std.Io.Dir.cwd().statFile(std.testing.io, inbox, .{ .follow_symlinks = false });
-    _ = try std.Io.Dir.cwd().statFile(std.testing.io, acks, .{ .follow_symlinks = false });
-    const rejected = try std.Io.Dir.path.join(alloc, &.{ sdir, "rejected" });
-    defer alloc.free(rejected);
-    _ = try std.Io.Dir.cwd().statFile(std.testing.io, rejected, .{ .follow_symlinks = false });
-
-    if (builtin.target.os.tag != .windows) {
-        const target = try std.Io.Dir.path.join(alloc, &.{ base, "elsewhere" });
-        defer alloc.free(target);
-        try std.Io.Dir.cwd().createDirPath(std.testing.io, target);
-        const linked = try std.Io.Dir.path.join(alloc, &.{ base, "linked-ctrl" });
-        defer alloc.free(linked);
-        try std.Io.Dir.cwd().symLink(std.testing.io, target, linked, .{ .is_directory = true });
-        try std.testing.expectError(error.SymlinkRefused, ensureSafeDirectoryLayout(alloc, linked, "sess-2"));
+    var dirs = try openSessionDirs(root, "sess-1");
+    dirs.close();
+    for ([_][]const u8{ "ctrl", "ctrl/sess-1", "ctrl/sess-1/inbox", "ctrl/sess-1/acks", "ctrl/sess-1/rejected" }) |sub| {
+        const stat = try tmp.dir.statFile(io, sub, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
     }
+
+    // A folder others can read is refused, not made private.
+    try tmp.dir.createDirPath(io, "shared/sess-1");
+    try tmp.dir.setFilePermissions(io, "shared", std.Io.File.Permissions.fromMode(0o755), .{});
+    const shared = try std.Io.Dir.path.join(alloc, &.{ base, "shared" });
+    defer alloc.free(shared);
+    try std.testing.expectError(error.ControlDirNotPrivate, openSessionDirs(shared, "sess-1"));
+
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "elsewhere", "linked", .{ .is_directory = true });
+    const linked = try std.Io.Dir.path.join(alloc, &.{ base, "linked" });
+    defer alloc.free(linked);
+    try std.testing.expectError(error.ControlDirUnsafe, openSessionDirs(linked, "sess-2"));
 }
 
 test "an answer matches a live ask by wait_id and a resumed open call by call_id" {
@@ -1157,6 +1457,7 @@ fn fuzzDecodeCommand(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena_state.deinit();
     var buffer: [control_dir_command_buffer_bytes]u8 = undefined;
     const input = buffer[0..@intCast(smith.slice(&buffer))];
+    _ = openEnvelope(arena_state.allocator(), &testKey(0x5a), .command, "sess-1", input) catch {};
     const cmd = decodeCommand(arena_state.allocator(), input) catch return;
     try std.testing.expect(isSafeId(cmd.id));
     const ack = try encodeAckJson(arena_state.allocator(), cmd.id, cmd.op_name, .applied, null);

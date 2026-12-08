@@ -28,10 +28,6 @@
       "stability": "internal",
       "reader": "src/wasm_core_main.zig"
     },
-    "FX_CONTROL_DIR": {
-      "job": "integration",
-      "stability": "stable"
-    },
     "FX_DEBUG_RECORD": {
       "job": "diagnostics",
       "stability": "stable"

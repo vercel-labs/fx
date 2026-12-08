@@ -925,7 +925,7 @@ const App = struct {
         app.launch_args = try cli_surface.dupeArgs(alloc, launch.modifiers.relaunch_args);
         errdefer cli_surface.freeArgs(alloc, app.launch_args);
         if (comptime !host_target.is_wasm) {
-            try app.control.configure(alloc, launch.modifiers.control_dir orelse io_mod.getenv("FX_CONTROL_DIR"));
+            try app.control.configure(alloc, launch.modifiers.control_dir, launch.modifiers.control_key_fd);
         }
         errdefer app.control.deinit(alloc);
         // The `fx "<prompt>"` prompt is the first instance's.
