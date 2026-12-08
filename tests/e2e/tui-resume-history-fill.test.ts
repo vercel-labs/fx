@@ -141,11 +141,15 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // The turn's tool rows and the first lines of its reply arrive while the
     // terminal is stopped and a frame tail is owed; once the owed tail drains,
     // the next frame paints them cleanly on top of the post-tail shadow.
+    // The stop must come while the history is still being written, or no
+    // write is refused: in 16 KiB slices, 6,000 lines were written whole
+    // before the turn started on the macOS arm64 PGSO build. 4 KiB slices make
+    // the fill four times longer, so it outlasts the turn's start.
     const result = await resumeWithLiveTurn({
       lines: 6000,
       send: "launch",
       busyTerminal: true,
-      sliceBytes: 16 * 1024,
+      sliceBytes: 4 * 1024,
       stopReader: "after_turn_starts",
       toolWhileStopped: true,
       textWhileStopped: "reply line one\nreply line two\nreply line three\n",
