@@ -3998,7 +3998,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
             runtime: *const worker_runtime.WorkerRuntime,
             worker: *const Worker,
             pub fn done(ready: @This()) bool {
-                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned.load(.acquire);
+                return ready.runtime.worker_events.pending().len > 0 or ready.worker.returned.load(.acquire);
             }
         };
         const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
@@ -4134,7 +4134,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
             runtime: *const worker_runtime.WorkerRuntime,
             worker: *const Worker,
             pub fn done(ready: @This()) bool {
-                return ready.runtime.worker_events.items.len > 0 or ready.worker.returned;
+                return ready.runtime.worker_events.pending().len > 0 or ready.worker.returned;
             }
         };
         const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
