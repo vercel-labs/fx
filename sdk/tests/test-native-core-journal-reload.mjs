@@ -14,6 +14,7 @@
 import { strict as assert } from "node:assert";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,34 +49,59 @@ function openCore(home, workspace, replies) {
     else if (message.method === "libfx/journal_flush") send({ id: message.id, result: {} });
     else if (message.method === undefined && message.id !== undefined) answers.set(message.id, message);
   };
+  const waiters = new Set();
+  // A wake byte comes only when the output queue stops being empty, so each
+  // pump drains it until it is empty again.
   const pump = () => {
-    buffered += addon.drainCore(core).toString("utf8");
+    for (let chunk = addon.drainCore(core); chunk.length > 0; chunk = addon.drainCore(core)) {
+      buffered += chunk.toString("utf8");
+    }
     const lines = buffered.split("\n");
     buffered = lines.pop();
     for (const line of lines) if (line) handle(JSON.parse(line));
     for (let taken = addon.takeCoreFetch(core); taken; taken = addon.takeCoreFetch(core)) {
       answerFetch(JSON.parse(taken.request.toString("utf8")));
     }
+    for (const waiter of waiters) waiter();
   };
-  const request = async (method, params) => {
+  // The core writes a byte here when it has output or a fetch for the host.
+  const readyFd = addon.takeCoreReadyFd(core);
+  const readySocket = new Socket({ fd: readyFd, readable: true, writable: false });
+  const readyClosed = new Promise((resolveClosed) => readySocket.once("close", resolveClosed));
+  readySocket.on("data", pump);
+  // Some runtimes adopt the descriptor only on connect(), as `sdk/node.js` notes.
+  if (readySocket.pending) readySocket.connect({ fd: readyFd });
+  const request = (method, params) => new Promise((resolveAnswer, rejectAnswer) => {
     const id = nextId++;
+    const deadline = AbortSignal.timeout(STEP_MS);
+    const settle = () => {
+      waiters.delete(check);
+      deadline.removeEventListener("abort", expire);
+    };
+    const check = () => {
+      if (!answers.has(id)) return;
+      settle();
+      resolveAnswer(answers.get(id));
+    };
+    const expire = () => {
+      settle();
+      rejectAnswer(new Error(`timed out waiting for ${method}`));
+    };
+    waiters.add(check);
+    deadline.addEventListener("abort", expire, { once: true });
     send({ id, method, params });
-    const deadline = Date.now() + STEP_MS;
-    while (Date.now() < deadline) {
-      pump();
-      if (answers.has(id)) return answers.get(id);
-      await new Promise((resolveWait) => setTimeout(resolveWait, 2));
-    }
-    throw new Error(`timed out waiting for ${method}`);
-  };
+    pump();
+  });
   const result = async (method, params) => {
     const answer = await request(method, params);
     assert.equal(answer.error, undefined, `${method} failed: ${JSON.stringify(answer.error)}`);
     return answer.result;
   };
-  const close = () => {
+  const close = async () => {
     addon.closeCore(core);
     addon.destroyCore(core);
+    readySocket.destroy();
+    await readyClosed;
   };
   return { core, request, result, updates, journalEvents, close };
 }
@@ -102,7 +128,7 @@ try {
   await startJournaledSession(first, null);
   assert.equal((await first.result("session/prompt", { sessionId: SESSION_ID, prompt: [{ type: "text", text: "first question" }] })).stopReason, "end_turn");
   const stored = [...first.journalEvents];
-  first.close();
+  await first.close();
   assert.ok(stored.length > 0, "the first turn appended no journal events");
 
   const second = openCore(home, workspace, ["second answer"]);
@@ -116,7 +142,7 @@ try {
   assert.ok(load.result);
   assert.deepEqual(chunkTexts(second.updates, "user_message_chunk"), ["first question", "second question"]);
   assert.deepEqual(chunkTexts(second.updates, "agent_message_chunk"), ["first answer", "second answer"]);
-  second.close();
+  await second.close();
 } finally {
   rmSync(home, { recursive: true, force: true });
   rmSync(workspace, { recursive: true, force: true });
