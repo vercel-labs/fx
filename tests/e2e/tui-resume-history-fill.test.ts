@@ -7,7 +7,7 @@
 // `FX_RESUME_FILL_KEEP=1` to keep each case's trace, tape and scrollback.
 import { describe, expect, test } from "bun:test";
 import { FX_BIN } from "../evals/eval-helpers";
-import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
+import { FRAME_BYTES, TIMEOUT, TRANSCRIPT_VIEW_HINT, measureResizes, owesTerminal, refusalAfterStop, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -74,6 +74,19 @@ describe("the harness reads only what fx traces after the stop", () => {
     const last = trace.lastIndexOf("transcript_transition_commit state=");
     expect(last).toBeGreaterThan(first);
     expect(refusalAfterStop(trace, beforeStop.length)).toBe(last);
+  });
+
+  // The reader stops only where fx owes the terminal nothing: stopped while a
+  // cut frame's tail is owed, fx writes nothing more, so no refusal follows.
+  test("fx owes the terminal from a cut until it traces the drain", () => {
+    expect(owesTerminal(beforeStop)).toBe(false);
+    expect(owesTerminal(beforeStop + owed("4"))).toBe(true);
+    expect(owesTerminal(beforeStop + owed("4") + "5 [terminal] owed bytes sent bytes=2048 remaining=111952\n")).toBe(true);
+    expect(owesTerminal(beforeStop + owed("4") + "5 [terminal] owed bytes drained\n")).toBe(false);
+  });
+
+  test("a progress report the terminal has not taken is owed too", () => {
+    expect(owesTerminal(beforeStop + "4 [terminal] progress owed bytes=71 owed_total=71 owed_progress=1 owed_titles=0\n")).toBe(true);
   });
 });
 
