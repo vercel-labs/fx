@@ -165,27 +165,26 @@ pub fn messageBackgroundEnabled() bool {
 }
 
 /// The terminal's own light or dark mode, last detected at startup or told
-/// by a terminal theme notification. Null when fx never detected it, as
+/// by a terminal theme notification, which `shared_theme` keeps so the
+/// programs an agent starts get it too. Null when fx never detected it, as
 /// when it started with the theme pinned to light or dark. The applied
 /// theme's mode can differ from it, so `/theme` reads this, not `is_light`.
-var terminal_light: ?bool = null;
-
 pub fn noteTerminalMode(light: bool) void {
-    terminal_light = light;
+    shared_theme.noteTerminalMode(light);
 }
 
 /// Test-only: forgets the detected mode, as a process that never asked the
 /// terminal has none.
 pub fn resetTerminalModeForTest() void {
     if (comptime !@import("builtin").is_test) @compileError("resetTerminalModeForTest is test-only");
-    terminal_light = null;
+    shared_theme.resetTerminalModeForTest();
 }
 
 /// The terminal's mode for resolving a theme: the last one fx detected, or
 /// the applied theme's when fx never detected one, as when it started
 /// pinned.
 pub fn themeModeLight() bool {
-    return terminal_light orelse is_light;
+    return shared_theme.terminalLight() orelse is_light;
 }
 
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {

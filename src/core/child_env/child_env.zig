@@ -28,12 +28,17 @@ pub const Identity = struct {
     /// The absolute path of the fx that runs the agent, so a program reaches
     /// the same build. Null when fx cannot name its own executable.
     executable: ?[]const u8 = null,
+    /// Whether the terminal the person sees is light, as fx detected it.
+    /// Null when fx does not know, which leaves a program's inherited
+    /// `COLORFGBG` alone.
+    terminal_light: ?bool = null,
 
     pub fn eql(self: Identity, other: Identity) bool {
         return optionalEql(self.session_id, other.session_id) and
             optionalEql(self.agent, other.agent) and
             optionalEql(self.parent_session_id, other.parent_session_id) and
-            optionalEql(self.executable, other.executable);
+            optionalEql(self.executable, other.executable) and
+            self.terminal_light == other.terminal_light;
     }
 
     /// A copy whose slices `alloc` owns; `free` releases it.
@@ -49,6 +54,7 @@ pub const Identity = struct {
             .agent = agent,
             .parent_session_id = parent_session_id,
             .executable = try dupeOptional(alloc, self.executable),
+            .terminal_light = self.terminal_light,
         };
     }
 
@@ -63,10 +69,13 @@ pub const Identity = struct {
 
 /// One variable fx gives a program. A value replaces any value the program
 /// would inherit from fx's own environment; a null value removes the
-/// inherited one, so an outer fx's value never passes through.
+/// inherited one, so an outer fx's value never passes through. With
+/// `keep_inherited`, fx has no value of its own and leaves the inherited
+/// one, whatever it is.
 pub const Variable = struct {
     name: []const u8,
     value: ?[]const u8,
+    keep_inherited: bool = false,
 };
 
 /// The variable that holds `Identity.session_id`.
@@ -77,10 +86,13 @@ pub const agent_name = "FX_AGENT";
 pub const parent_session_id_name = "FX_PARENT_SESSION_ID";
 /// The variable that holds `Identity.executable`. fx never reads it.
 pub const executable_name = "FX_BIN";
+/// The variable that holds `Identity.terminal_light`, as "foreground;
+/// background" palette numbers, the form vim, bat, delta, and fx read.
+pub const colorfgbg_name = "COLORFGBG";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
-pub fn variables(identity: Identity) [5]Variable {
+pub fn variables(identity: Identity) [6]Variable {
     return .{
         // Tells a program that fx's agent started it. fx reads the same name to
         // tell its own agent from another one (`hooks_host/trust.zig` `refusedForAgent`).
@@ -89,6 +101,12 @@ pub fn variables(identity: Identity) [5]Variable {
         .{ .name = agent_name, .value = nonEmpty(identity.agent) },
         .{ .name = parent_session_id_name, .value = nonEmpty(identity.parent_session_id) },
         .{ .name = executable_name, .value = nonEmpty(identity.executable) },
+        // Tells a program whether the terminal is light or dark: white text on
+        // black for dark, black on white for light.
+        if (identity.terminal_light) |light|
+            .{ .name = colorfgbg_name, .value = if (light) "0;15" else "15;0" }
+        else
+            .{ .name = colorfgbg_name, .value = null, .keep_inherited = true },
     };
 }
 
@@ -106,6 +124,7 @@ pub fn sessionTarget(alloc: std.mem.Allocator, identity: Identity) error{ OutOfM
 /// Sets or removes every variable of `variables(identity)` in `environment`.
 pub fn apply(environment: *std.process.Environ.Map, identity: Identity) std.mem.Allocator.Error!void {
     for (variables(identity)) |variable| {
+        if (variable.keep_inherited) continue;
         if (variable.value) |value| {
             try environment.put(variable.name, value);
         } else {
@@ -261,4 +280,23 @@ test "a program's session target is its chat, with the subagent's names below it
     // A session id with a `/` in it would read as the start of the names.
     try std.testing.expectError(error.InvalidSessionId, sessionTarget(alloc, .{ .session_id = "chat-1/reviewer" }));
     try std.testing.expectError(error.InvalidSessionId, sessionTarget(alloc, .{ .session_id = "chat-1/", .agent = "reviewer" }));
+}
+
+test "a program gets the terminal's mode in COLORFGBG, and keeps its own when fx does not know it" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put(colorfgbg_name, "7;0");
+
+    try apply(&environment, .{});
+    try std.testing.expectEqualStrings("7;0", environment.get(colorfgbg_name).?);
+
+    try apply(&environment, .{ .terminal_light = true });
+    try std.testing.expectEqualStrings("0;15", environment.get(colorfgbg_name).?);
+    try apply(&environment, .{ .terminal_light = false });
+    try std.testing.expectEqualStrings("15;0", environment.get(colorfgbg_name).?);
+
+    var bare = std.process.Environ.Map.init(std.testing.allocator);
+    defer bare.deinit();
+    try apply(&bare, .{});
+    try std.testing.expect(bare.get(colorfgbg_name) == null);
 }
