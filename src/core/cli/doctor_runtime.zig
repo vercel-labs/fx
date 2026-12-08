@@ -353,6 +353,12 @@ fn appendUnknownSettingChecksFor(
     for (unknown) |key| {
         try appendCheckPrintedFix(checks, alloc, .config, .warn, try settings_messages.formatUnknownSetting(alloc, key, display_path), "rename or remove that key in {s}", .{display_path});
     }
+    // An older name keeps working forever, so it is a note, not a warning.
+    const older = try settings_keys.findOlderNames(alloc, parsed.value, file);
+    defer alloc.free(older);
+    for (older) |entry| {
+        try appendCheckOwned(checks, alloc, .config, .ok, try settings_messages.formatOlderName(alloc, entry, display_path));
+    }
     if (parsed.value != .object) return;
     try appendOldYolo(checks, alloc, parsed.value.object, null, display_path);
     if (file != .profile) return;

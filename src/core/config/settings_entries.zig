@@ -145,7 +145,37 @@ fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.jso
         }
         // Workspace overrides are shown as their own origin.
         if (std.mem.eql(u8, name, "workspaces")) continue;
+        if (key.renamedTo()) |current| {
+            try appendRenamed(alloc, list, entry.value_ptr.*, object.get(current), settings_keys.find(current).?, origin);
+            continue;
+        }
         try appendValue(alloc, list, name, entry.value_ptr.*, origin, key);
+    }
+}
+
+/// Shows a setting saved under its older name, such as `statusLine`, under its
+/// current one, leaving out each value the current key also sets, since that
+/// one wins.
+fn appendRenamed(
+    alloc: Allocator,
+    list: *std.ArrayList(Entry),
+    older: std.json.Value,
+    current: ?std.json.Value,
+    key: settings_keys.Key,
+    origin: Origin,
+) !void {
+    if (older != .object) {
+        if (current == null) try appendValue(alloc, list, key.name, older, origin, key);
+        return;
+    }
+    const shadow: ?std.json.ObjectMap = if (current) |value| (if (value == .object) value.object else null) else null;
+    var iterator = older.object.iterator();
+    while (iterator.next()) |child| {
+        if (!key.hasChild(child.key_ptr.*)) continue;
+        if (shadow) |object| if (object.contains(child.key_ptr.*)) continue;
+        const child_key = try std.mem.concat(alloc, u8, &.{ key.name, ".", child.key_ptr.* });
+        defer alloc.free(child_key);
+        try appendValue(alloc, list, child_key, child.value_ptr.*, origin, null);
     }
 }
 
@@ -210,6 +240,31 @@ test "entries follow precedence and flatten nested values" {
         try std.testing.expectEqual(want.origin, got.origin);
     }
     try std.testing.expect(entries.items[5].value == .array);
+}
+
+test "an older name shows under the current one, which wins any value both set" {
+    const alloc = std.testing.allocator;
+    var profile = try parseForTest(
+        \\{"status_line":{"context":true},"statusLine":{"context":false,"session":true},
+        \\ "notifications":{"max":true},
+        \\ "workspaces":{"/w":{"notifications":{"turn_end":true}}}}
+    );
+    defer profile.deinit();
+    var entries = try collect(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all);
+    defer entries.deinit(alloc);
+
+    const expected = [_]struct { key: []const u8, value: bool, origin: Origin }{
+        .{ .key = "status_line.context", .value = true, .origin = .global },
+        .{ .key = "status_line.session", .value = true, .origin = .global },
+        .{ .key = "sound.max", .value = true, .origin = .global },
+        .{ .key = "sound.turn_end", .value = true, .origin = .workspace },
+    };
+    try std.testing.expectEqual(expected.len, entries.items.len);
+    for (expected, entries.items) |want, got| {
+        try std.testing.expectEqualStrings(want.key, got.key);
+        try std.testing.expectEqual(want.value, got.value.bool);
+        try std.testing.expectEqual(want.origin, got.origin);
+    }
 }
 
 test "scopes pick the profile's own settings or this workspace's override" {
