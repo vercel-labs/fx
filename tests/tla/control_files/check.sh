@@ -28,14 +28,17 @@
 #   accept-rereads             the take of a person's step accepts the
 #                              disk as it is then, so an agent's write
 #                              right after the step is accepted          NoAgentGrantHonored
-#                              (run with -continue: the person's bytes are
-#                              lost first, PersonChangeNeverLost, and the
-#                              agent's grant loads one step later)
+#                              (its config checks only NoAgentGrantHonored:
+#                              the person's bytes are lost first,
+#                              PersonChangeNeverLost, and the agent's grant
+#                              loads one step later)
 #   mod-verify-before-read-only a mod's tree digest is checked only
 #                              before its loader reads the tree          NoAgentGrantHonored
 #   putback-rereads            the put-back takes its read after the
 #                              write as the accepted state, so a write
 #                              in between is accepted                    NoAgentGrantHonored
+#                              (its config checks only NoAgentGrantHonored:
+#                              it also turns a guard off, NoAgentGuardOff)
 #   startup-reads-first        the startup reads the permission mode,
 #                              MCP servers and hooks from the disk before
 #                              control_files.start takes its first look,
@@ -107,9 +110,9 @@ ControlGuard mutant-no-reap-check NarrowingTakesEffect
 ControlGuard mutant-no-step-counter NoAgentGuardOff
 ControlGuard mutant-unclean-narrowing-accepted NoAgentGuardOff
 ControlGuard mutant-link-step-retakes-tree NoAgentGrantHonored
-ControlGuard mutant-accept-rereads NoAgentGrantHonored -continue
+ControlGuard mutant-accept-rereads NoAgentGrantHonored
 ControlGuard mutant-mod-verify-before-read-only NoAgentGrantHonored
-ControlGuard mutant-putback-rereads NoAgentGrantHonored -continue
+ControlGuard mutant-putback-rereads NoAgentGrantHonored
 ControlGuard mutant-startup-reads-first NoAgentGrantHonored
 ControlGuard mutant-no-reapply AppliedNeverWider
 ControlGuard mutant-guard-removal-as-narrowing NoAgentGuardOff
