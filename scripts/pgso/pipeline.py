@@ -6,7 +6,6 @@ import os
 import pathlib
 import re
 import shlex
-import shutil
 import stat
 import sys
 import uuid
@@ -18,7 +17,9 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_dir,
     checked_is_file,
+    copy_file,
     path_error,
+    present,
     sha256_file,
     size_gate,
 )
@@ -723,7 +724,7 @@ def emit_bitcode(
     # `pgso-ir` installed the optimized module here; it must not survive.
     paths.bitcode.unlink()
     if kept.is_file():
-        shutil.copyfile(kept, paths.bitcode)
+        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
     else:
         run_checked(
             compile_argv,
@@ -740,7 +741,7 @@ def emit_bitcode(
     if not kept.is_file():
         kept.parent.mkdir(parents=True, exist_ok=True)
         staged = kept.with_name(kept.name + ".staged")
-        shutil.copyfile(paths.bitcode, staged)
+        copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
         os.replace(staged, kept)
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
@@ -941,6 +942,21 @@ def rewrite_sparse_constants(
         _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
         cleanup_input.unlink()
         cleanup_input = merged_similar
+    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
+        cold_sched = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-sched"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "cold-arm64-scheduling", cleanup_input, cold_sched),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-arm64-scheduling.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
+        cleanup_input.unlink()
+        cleanup_input = cold_sched
     run_checked(
         (
             str(toolchain.opt),
@@ -1220,7 +1236,12 @@ def keep_startup_profile(
     """
     if not raw_profiles:
         raise PgsoError("startup scenario produced no raw profile")
-    if output.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        kept = present(output)
+    except OSError as error:
+        raise PgsoError(f"could not read startup profile: {path_error(output, error)}") from error
+    if kept:
         raise PgsoError(f"startup profile already exists: {output}")
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
@@ -1370,7 +1391,7 @@ def exempt_cold_startup_functions(
     filtered_text = paths.logs / "production-startup-exempt.proftext"
     filtered_text.write_text(filtered, encoding="utf-8")
     original = paths.profiles / "merged-before-startup-exemption.profdata"
-    shutil.copy2(paths.merged_profile, original)
+    copy_file(paths.merged_profile, original, "merged profile", "profile before startup exemption")
     _merge_profiles(toolchain, (filtered_text,), paths.merged_profile, paths.logs / "production-startup-exempt.json")
 
     startup_order = paths.logs / "startup-profile.order"

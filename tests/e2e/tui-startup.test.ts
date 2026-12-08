@@ -22,6 +22,7 @@ import {
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeShellRun,
   hasEmptyComposer,
   startDynamicFakeGateway,
   TmuxSession,
@@ -451,6 +452,63 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         }
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the agent's programs get the terminal's light or dark mode in COLORFGBG",
+    async () => {
+      // A pane with no background set answers no background query, so fx
+      // does not know the mode and gives the program nothing of its own.
+      for (const [background, want] of [["#ffffff", "0;15"], ["#000000", "15;0"], [undefined, "unset"]] as const) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-colorfgbg-")));
+        const home = join(root, "home");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(home, { recursive: true });
+        writeFileSync(stderrPath, "");
+        // The first request runs the command; the next one ends the turn.
+        const gateway = startDynamicFakeGateway(() =>
+          gateway.requests.length <= 1
+            ? fakeShellRun("colorfgbg-1", "printf 'CFB=%s' \"${COLORFGBG-unset}\"")
+            : fakeGatewayFinalText("COLORFGBG_DONE"));
+        try {
+          session = await TmuxSession.create({
+            cwd: root,
+            env: {
+              HOME: home,
+              // fx learns the mode from the terminal, as in the fx app, which sets no COLORFGBG.
+              COLORFGBG: undefined,
+              FX_THEME: undefined,
+              FX_AUTO_UPGRADE: "0",
+              FX_PERMISSION_MODE: "full-access",
+              AI_GATEWAY_API_KEY: "colorfgbg-fixture-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+            },
+            stderrPath,
+            width: 100,
+            height: 24,
+            paneBackground: background,
+          });
+          await session.waitForComposer(10_000);
+          await session.sendText("print the terminal mode");
+          await session.waitForReplyAndTurnEnd("COLORFGBG_DONE", 15_000);
+          expect(gateway.requests.length).toBeGreaterThanOrEqual(2);
+          expect(gateway.requests[1].body).toContain(`CFB=${want}`);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
       }
     },
     TIMEOUT,

@@ -197,8 +197,15 @@ pub const LaunchModifiers = struct {
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
+    /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
+    /// order given, for the restart in a session's folder (D112), which must
+    /// keep every choice of this launch. A relative `--add-dir` is made
+    /// absolute against the launch folder. `--instances` is left out: the
+    /// restart runs only when every other instance is closed. Owned.
+    relaunch_args: [][]u8 = &.{},
 
     pub fn deinit(self: *LaunchModifiers, alloc: Allocator) void {
+        freeArgs(alloc, self.relaunch_args);
         if (self.context_limit_overrides.len > 0) alloc.free(self.context_limit_overrides);
         if (self.tool_placement_overrides.len > 0) alloc.free(self.tool_placement_overrides);
         for (self.additional_directories) |path| alloc.free(path);
@@ -237,6 +244,41 @@ fn parseProviderOrderFlag(alloc: Allocator, raw: []const u8, previous: ?[][]cons
     };
     if (previous) |old| provider_order.free(alloc, old);
     return parsed;
+}
+
+/// Frees argv words that `LaunchModifiers.relaunch_args` owns.
+pub fn freeArgs(alloc: Allocator, args: []const []u8) void {
+    for (args) |arg| alloc.free(arg);
+    if (args.len > 0) alloc.free(args);
+}
+
+/// A copy of `args` that `freeArgs` frees. Caller owns it.
+pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
+    if (args.len == 0) return &.{};
+    const copy = try alloc.alloc([]u8, args.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |arg| alloc.free(arg);
+        alloc.free(copy);
+    }
+    for (args) |arg| {
+        copy[filled] = try alloc.dupe(u8, arg);
+        filled += 1;
+    }
+    return copy;
+}
+
+/// One launch flag as one argv word: `--ask`, or `--model=x`, which keeps a
+/// value that starts with `-` from reading as a flag. A relative `--add-dir`
+/// joins `launch_folder`, when known. Caller owns the word.
+fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir: bool, launch_folder: ?[]const u8) ![]u8 {
+    const text = value orelse return alloc.dupe(u8, name);
+    if (add_dir and !std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
+        const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
+        defer alloc.free(absolute);
+        return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
+    };
+    return std.mem.concat(alloc, u8, &.{ name, "=", text });
 }
 
 pub const InteractiveLaunch = struct {
@@ -696,6 +738,14 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
         if (modifiers.profile_name) |name| alloc.free(name);
     }
 
+    var relaunch_words: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (relaunch_words.items) |word| alloc.free(word);
+        relaunch_words.deinit(alloc);
+    }
+    var launch_folder: ?[]u8 = null;
+    defer if (launch_folder) |folder| alloc.free(folder);
+
     var prompt: ?[]const u8 = null;
     var parser: cli_flags.Parser = switch (mode) {
         .before_command => .initPrefix(builtin_commands.launch_options, args),
@@ -712,7 +762,18 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
             },
         };
         const value = match.value orelse "";
-        switch (launch_flag_ids[match.index].?) {
+        const flag_id = launch_flag_ids[match.index].?;
+        if (flag_id != .instances) {
+            const add_dir = flag_id == .add_dir;
+            if (add_dir and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
+                launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
+            }
+            const name = cli_flags.flagName(builtin_commands.launch_options.flag(match.index));
+            const word = try relaunchWord(alloc, name, match.value, add_dir, launch_folder);
+            errdefer alloc.free(word);
+            try relaunch_words.append(alloc, word);
+        }
+        switch (flag_id) {
             .context_limit => try overrides.append(alloc, try config_runtime.context_limits.parseOverride(value)),
             .tool_placement => try placements.append(alloc, try config_runtime.tool_placement.parseOverride(value)),
             .add_dir => {
@@ -770,6 +831,9 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
     const placement_slice = try placements.toOwnedSlice(alloc);
     errdefer if (placement_slice.len > 0) alloc.free(placement_slice);
     modifiers.tool_placement_overrides = placement_slice;
+    const relaunch_slice = try relaunch_words.toOwnedSlice(alloc);
+    errdefer freeArgs(alloc, relaunch_slice);
+    modifiers.relaunch_args = relaunch_slice;
     modifiers.additional_directories = try directories.toOwnedSlice(alloc);
     return .{ .remaining = args[parser.index..], .modifiers = modifiers, .prompt = prompt };
 }
@@ -7458,6 +7522,61 @@ test "launch flags may follow the resume word and its target" {
     try std.testing.expectError(error.InvalidFlag, parseInteractiveLaunch(alloc, bad, command_catalog));
     try std.testing.expectEqualStrings("--bogus", launchFlagFailure(bad).?.unknown.flag);
     try std.testing.expectError(error.InvalidResumeArgs, parseInteractiveLaunch(alloc, &.{ "session", "resume", "last", "hello" }, command_catalog));
+}
+
+test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--ask", "--model", "x", "--instances", "2", "-r", "--effort", "low", "--add-dir", "rel/extra", "--add-dir=/abs/extra", "--context-limit", "skill_file_bytes=1" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    const words = launch.modifiers.relaunch_args;
+    try std.testing.expectEqual(@as(usize, 6), words.len);
+    try std.testing.expectEqualStrings("--ask", words[0]);
+    try std.testing.expectEqualStrings("--model=x", words[1]);
+    try std.testing.expectEqualStrings("--effort=low", words[2]);
+    const here = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(here);
+    const relative = try std.Io.Dir.path.join(alloc, &.{ here, "rel/extra" });
+    defer alloc.free(relative);
+    try std.testing.expect(std.mem.startsWith(u8, words[3], "--add-dir="));
+    try std.testing.expectEqualStrings(relative, words[3]["--add-dir=".len..]);
+    try std.testing.expectEqualStrings("--add-dir=/abs/extra", words[4]);
+    try std.testing.expectEqualStrings("--context-limit=skill_file_bytes=1", words[5]);
+
+    // The words and `--resume <id>` give the same launch, but in one instance.
+    var line: std.ArrayList([:0]const u8) = .empty;
+    defer {
+        for (line.items) |word| alloc.free(word);
+        line.deinit(alloc);
+    }
+    for (words) |word| try line.append(alloc, try alloc.dupeSentinel(u8, word, 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "--resume", 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "abc123", 0));
+    var again = try parseInteractiveLaunch(alloc, line.items, command_catalog);
+    const relaunched = switch (again) {
+        .interactive => |*value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer relaunched.deinit(alloc);
+    try std.testing.expectEqualStrings("abc123", relaunched.requested_resume.?.id);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), relaunched.modifiers.permission_override);
+    try std.testing.expectEqualStrings("x", relaunched.modifiers.model_override.?);
+    try std.testing.expectEqualStrings("low", relaunched.modifiers.effort_override.?.label());
+    try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
+    try std.testing.expectEqual(@as(usize, 2), relaunched.modifiers.additional_directories.len);
+    try std.testing.expectEqualStrings(relative, relaunched.modifiers.additional_directories[0]);
+    try std.testing.expectEqual(@as(usize, 1), relaunched.modifiers.context_limit_overrides.len);
+    try std.testing.expectEqual(words.len, relaunched.modifiers.relaunch_args.len);
 }
 
 test "interactive invocation is the bare launch, not another command" {

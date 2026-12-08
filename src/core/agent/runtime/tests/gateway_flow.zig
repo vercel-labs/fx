@@ -15619,6 +15619,38 @@ test "processQueuedPrompt adds no line before the notice when the reply's text e
     }
 }
 
+test "processQueuedPrompt tells the host a cut reply's next answer is new, but not continued text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, first: FakeCompletion, then: []const u8, answer_break: bool };
+    const cases = [_]Case{
+        .{ .name = "dropped tool call", .answer_break = true, .then = "Wrote it in smaller steps.", .first = .{
+            .chunks = &.{"I'll write numbers.txt in a single write_file call."},
+            .content = "I'll write numbers.txt in a single write_file call.",
+            .finish_reason = .length,
+            .usage = .{ .output_tokens = 32_768, .reasoning_tokens = 8_636 },
+        } },
+        .{ .name = "cut text", .answer_break = false, .then = " and the rest.", .first = .{
+            .chunks = &.{"Partial answer"},
+            .content = "Partial answer",
+            .finish_reason = .length,
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const completions = [_]FakeCompletion{ case.first, .{ .content = case.then } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(case.answer_break, logIndex(&hooks, "text:answer_break") != null);
+    }
+}
+
 test "processQueuedPrompt starts the notice on a line of its own after text and a cut start of a tool it does not know" {
     const alloc = std.testing.allocator;
     // A name outside the registry, as an MCP tool called by its own name: its

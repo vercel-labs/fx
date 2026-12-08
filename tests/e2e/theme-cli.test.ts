@@ -552,3 +552,28 @@ describe("fx theme show with a long file name", () => {
     expect(check.problems[0].file).toBe(`./${long}`);
   });
 });
+
+describe("fx theme text keeps a name's spaces", () => {
+  test("list, show, and check print a file name with its runs of spaces, as the JSON does", () => {
+    const r = makeRoot();
+    writeFileSync(join(r.themes, "my  theme.json"), JSON.stringify({ type: "dark" }));
+    writeFileSync(join(r.workspace, "   .json"), JSON.stringify({ type: "dark" }));
+    const list = fx(r, ["theme", "list"]);
+    expect(list.status).toBe(0);
+    expect(list.stdout).toMatch(/^  my  theme +your file has a name \/theme can't take$/m);
+    const show = fx(r, ["theme", "show"], { FX_THEME: "my  theme" });
+    expect(show.stdout).toContain("~/.fx/themes/my  theme.json has a name /theme can't take");
+    const check = fx(r, ["theme", "check", "./   .json"]);
+    expect(check.status).toBe(0);
+    expect(check.stdout.split("\n")[0]).toBe("./   .json, dark");
+  });
+});
+
+describe("fx theme schema", () => {
+  test("takes no --json, as fx config schema does", () => {
+    const r = makeRoot();
+    const result = fx(r, ["theme", "schema", "--json"]);
+    expect(result.status).toBe(2);
+    expect(JSON.parse(result.stdout)).toMatchObject({ kind: "theme" });
+  });
+});

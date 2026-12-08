@@ -135,6 +135,16 @@ def entry_text(text: str) -> str:
     return display_text(text).replace("\n", "\n" + CONTINUATION_GUTTER)
 
 
+def error_with_notes(error: BaseException) -> str:
+    """`error` as a failed command shows it: its message, then each note on
+    it (BaseException.add_note), such as where an old binary that could not
+    be put back is, on a line of its own. Not escaped: the caller shows it
+    through entry_text or emit_progress, which put each note behind
+    CONTINUATION_GUTTER."""
+    notes = getattr(error, "__notes__", ())
+    return "\n".join([str(error), *(str(note) for note in notes)])
+
+
 def emit_progress(
     message: str,
     give_up: Callable[[], bool] | None = None,
