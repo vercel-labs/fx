@@ -1182,16 +1182,26 @@ fn traceLateLifecycleEvent(id: types.ToolLifecycleId, event_kind: []const u8) vo
     );
 }
 
+/// A call's line until core's own line arrives, which can wait on an
+/// approval. An MCP tool's call names it in words: from `mcp_tool`, the names
+/// a host gave the start, which say it runs an MCP tool, so its alias never
+/// shows (`tool_words.words`). With no names the name is only what the model
+/// sent, which may be no tool fx has, so one that reads as no alias shows as
+/// typed (`tool_words.guess`). The activity kind can't tell them apart: any
+/// `mcp_` name fx doesn't hold has the MCP kind.
 fn lifecycleStartLine(
     alloc: Allocator,
     tool_name: ?[]const u8,
+    mcp_tool: ?types.McpToolName,
 ) ![]u8 {
-    // An MCP tool's call names it in words until core's own line arrives,
-    // which can wait on an approval.
     if (tool_name) |name| if (types.isMcpToolName(name)) {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        if (try mcp_tool_words.words(scratch.allocator(), name, null, "")) |words| {
+        const shown = if (mcp_tool != null)
+            try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
+        else
+            try mcp_tool_words.guess(scratch.allocator(), name, "");
+        if (shown) |words| {
             return alloc.print("● {s} {s}{s}\n", .{ tooling_presentation.mcp_using_label, words, ui_render.reset_style });
         }
     };
@@ -1209,12 +1219,68 @@ fn lifecycleStartLine(
 
 test "an MCP call's line names its tool in words before core's line arrives" {
     const alloc = std.testing.allocator;
-    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo");
+    const mcp = try lifecycleStartLine(alloc, "mcp_fixture_echo", null);
     defer alloc.free(mcp);
     try std.testing.expect(std.mem.startsWith(u8, mcp, "● Using Fixture to echo"));
-    const builtin_line = try lifecycleStartLine(alloc, "read_file");
+    // Names a host gave the start say it runs an MCP tool, so even an alias
+    // that spells no server, as a unicode server's does, never shows.
+    const named = try lifecycleStartLine(alloc, "mcp___n___echo", .{ .server = "ünï", .tool = "echo" });
+    defer alloc.free(named);
+    try std.testing.expect(std.mem.startsWith(u8, named, "● Using ünï to echo"));
+    const unsure = try lifecycleStartLine(alloc, "mcp___n___echo", .{ .server = "", .tool = "echo" });
+    defer alloc.free(unsure);
+    try std.testing.expect(std.mem.startsWith(u8, unsure, "● Using an MCP tool"));
+    // With no names the name is only what the model sent: one that reads as
+    // no alias, as another program's mcp__server__tool, may be no tool fx
+    // has, so it shows as typed until core's line, which knows, arrives.
+    const unknown = try lifecycleStartLine(alloc, "mcp__x__y", null);
+    defer alloc.free(unknown);
+    try std.testing.expect(std.mem.startsWith(u8, unknown, "● mcp__x__y"));
+    const builtin_line = try lifecycleStartLine(alloc, "read_file", null);
     defer alloc.free(builtin_line);
     try std.testing.expect(std.mem.startsWith(u8, builtin_line, "● read_file"));
+}
+
+test "a direct MCP call's start names its tool by the names its event carries, and keeps a name fx doesn't know" {
+    const alloc = std.testing.allocator;
+    const Case = struct { provisional: bool, tool: []const u8, mcp_tool: ?types.McpToolName, line: []const u8 };
+    const cases = [_]Case{
+        .{ .provisional = false, .tool = "mcp___n___echo", .mcp_tool = .{ .server = "ünï", .tool = "echo" }, .line = "● Using ünï to echo" },
+        .{ .provisional = true, .tool = "mcp___n___echo", .mcp_tool = .{ .server = "ünï", .tool = "echo" }, .line = "● Using ünï to echo" },
+        // Any mcp_ name fx doesn't hold has the MCP kind, so only names say
+        // fx knows the tool.
+        .{ .provisional = false, .tool = "mcp__x__y", .mcp_tool = null, .line = "● mcp__x__y" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("tool: {s} provisional: {}\n", .{ case.tool, case.provisional });
+        var runtime = TranscriptRuntime{ .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        } };
+        defer runtime.deinit(alloc);
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "mcp-1" };
+        if (case.provisional) {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .tool_name = case.tool, .activity_kind = .mcp, .mcp_tool = case.mcp_tool } });
+        } else {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = case.tool,
+                .activity_kind = .mcp,
+                .arguments_json = "{}",
+                .mcp_tool = case.mcp_tool,
+            } });
+        }
+        const entries = runtime.notebook.entries.items;
+        const line = entries[entries.len - 1].raw_bytes.bytes;
+        try std.testing.expect(std.mem.startsWith(u8, line, case.line));
+        if (case.mcp_tool != null) try std.testing.expect(std.mem.find(u8, line, case.tool) == null);
+    }
 }
 
 fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
@@ -6645,6 +6711,7 @@ pub const TranscriptRuntime = struct {
                 provisional.tool_name,
                 provisional.activity_kind,
                 provisional.arguments_json,
+                provisional.mcp_tool,
             ),
             .authoritative_started => |started| self.applyAuthoritativeLifecycle(
                 alloc,
@@ -6659,6 +6726,7 @@ pub const TranscriptRuntime = struct {
                 started.own_arguments_json orelse started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
+                started.mcp_tool,
             ),
             .progress => |progress| self.applyProgressLifecycle(
                 alloc,
@@ -7124,6 +7192,7 @@ pub const TranscriptRuntime = struct {
         tool_name: ?[]const u8,
         activity_kind: types.ToolActivityKind,
         arguments_json: ?[]const u8,
+        mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
@@ -7144,7 +7213,7 @@ pub const TranscriptRuntime = struct {
             detail_start.streaming = true;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
-            const line = try lifecycleStartLine(alloc, name);
+            const line = try lifecycleStartLine(alloc, name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7179,6 +7248,7 @@ pub const TranscriptRuntime = struct {
             tool_name,
             activity_kind,
             .provisional,
+            mcp_tool,
         );
         self.commitLifecycleToolDetailStart(alloc, id, entry_id, &detail_start);
         self.commitToolPresentationGroup(entry_id, id, presentation_group_id);
@@ -7196,6 +7266,7 @@ pub const TranscriptRuntime = struct {
         arguments_json: ?[]const u8,
         place_after_current_transcript: bool,
         command_placement: ?types.CommandPlacement,
+        mcp_tool: ?types.McpToolName,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
 
@@ -7246,7 +7317,7 @@ pub const TranscriptRuntime = struct {
                 if (keeps_row) {
                     traceLateLifecycleEvent(alias, "authoritative_started");
                 } else {
-                    const line = try lifecycleStartLine(alloc, tool_name);
+                    const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
                     defer alloc.free(line);
                     if (!try self.replacePinnedLifecycleStatus(
                         alloc,
@@ -7291,7 +7362,7 @@ pub const TranscriptRuntime = struct {
             detail_start.command_placement = command_placement;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
-            const line = try lifecycleStartLine(alloc, tool_name);
+            const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7334,6 +7405,7 @@ pub const TranscriptRuntime = struct {
             tool_name,
             activity_kind,
             .authoritative,
+            mcp_tool,
         );
         self.commitLifecycleToolDetailStart(alloc, id, entry_id, &detail_start);
         self.commitToolPresentationGroup(entry_id, id, presentation_group_id);
@@ -7680,6 +7752,7 @@ pub const TranscriptRuntime = struct {
         tool_name: ?[]const u8,
         activity_kind: types.ToolActivityKind,
         phase: activity_runtime.ToolLifecyclePhase,
+        mcp_tool: ?types.McpToolName,
     ) !u32 {
         try self.notebook.lifecycle_state.ensureRecordCapacity(alloc);
         const owned_call_id = try alloc.dupe(u8, id.call_id);
@@ -7689,7 +7762,7 @@ pub const TranscriptRuntime = struct {
         else
             null;
         errdefer if (owned_tool_name) |name| alloc.free(name);
-        const line = try lifecycleStartLine(alloc, tool_name);
+        const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
         defer alloc.free(line);
         const entry_id = try transcript_store.appendPinnedToolStatusAtomic(
             self,

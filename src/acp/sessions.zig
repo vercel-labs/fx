@@ -2088,9 +2088,9 @@ pub fn planToolCallFrame(
     // MCP identity comes from the live catalog, or from the identity recorded
     // when the session made the call; it is never guessed from the exposed
     // name.
-    const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
-            if (identities) |record| try record.lookup(arena, shown.name) else null
+    const mcp_identity = if (try tool_call_presentation.mcpTarget(registry, arena, shown)) |target|
+        (if (session_host) |h| try h.catalog.toolIdentity(arena, target) else null) orelse
+            if (identities) |record| try record.lookup(arena, target) else null
     else
         null;
     const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);

@@ -3672,8 +3672,29 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
 /// `call`, with the names of the MCP tool it runs or opens from this run's
 /// catalog, so its lines name it in words. Lives in `arena`.
 fn withMcpToolName(ctx: *AskContext, arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
-    const runtime: tool_mcp_runtime.RuntimeCapabilities = if (ctx.mcp_host) |h| h.catalog.runtimeCapabilities() else .{};
-    return tool_mcp_runtime.withToolName(runtime, arena, call);
+    return tool_mcp_runtime.withToolName(mcpRuntime(ctx), arena, call);
+}
+
+fn mcpRuntime(ctx: *AskContext) tool_mcp_runtime.RuntimeCapabilities {
+    return if (ctx.mcp_host) |h| h.catalog.runtimeCapabilities() else .{};
+}
+
+/// `event`, with the names of the MCP tool a starting call runs or opens
+/// from this run's catalog, as the TUI's worker names it, so the rows the
+/// terminal draws name the tool in words. Any other event as it is. The
+/// names live in `arena`.
+fn withMcpEventName(ctx: *AskContext, arena: Allocator, event: types.ToolLifecycleEvent) Allocator.Error!types.ToolLifecycleEvent {
+    var named = event;
+    switch (named) {
+        .provisional => |*started| if (started.mcp_tool == null) if (started.tool_name) |name| {
+            started.mcp_tool = try tool_mcp_runtime.callToolName(mcpRuntime(ctx), arena, .{ .id = started.id.call_id, .name = name, .arguments_json = started.arguments_json orelse "{}" });
+        },
+        .authoritative_started => |*started| if (started.mcp_tool == null) {
+            started.mcp_tool = try tool_mcp_runtime.callToolName(mcpRuntime(ctx), arena, .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = started.arguments_json orelse "{}" });
+        },
+        else => {},
+    }
+    return named;
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
@@ -4276,7 +4297,9 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) {
-        try ctx.presenter.?.pushToolLifecycle(event);
+        var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
+        defer scratch.deinit();
+        try ctx.presenter.?.pushToolLifecycle(try withMcpEventName(ctx, scratch.allocator(), event));
     }
     switch (event) {
         .provisional => |provisional| if (!ctx.output_mode.isTerminal()) {

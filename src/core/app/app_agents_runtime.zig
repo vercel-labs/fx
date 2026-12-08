@@ -4783,10 +4783,13 @@ pub fn Runtime(comptime App: type) type {
                     var arena_state = std.heap.ArenaAllocator.init(app.alloc);
                     defer arena_state.deinit();
                     const arena = arena_state.allocator();
+                    // The start carries the names of the MCP tool it runs,
+                    // so the label names it in words as the child's rows do.
                     const call: types.ToolCall = .{
                         .id = started.id.call_id,
                         .name = started.tool_name,
                         .arguments_json = started.arguments_json orelse "{}",
+                        .mcp_tool = started.mcp_tool,
                     };
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.

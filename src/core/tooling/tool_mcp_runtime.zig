@@ -421,16 +421,17 @@ pub fn isAvailableDynamicTool(input: AvailabilityInput, name: []const u8) bool {
 
 /// The result of a direct call of an MCP tool the request didn't send, even
 /// one the model opened: the model hears how to run it, and the person
-/// reads the tool in words, never its alias or the toolbox. The name is the model's, so it is written as
+/// reads the tool in words, from `mcp_tool` when the catalog names it, never
+/// its alias or the toolbox. The name is the model's, so it is written as
 /// visible text.
-pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context_encoding.ModelAndDisplay {
+pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8, mcp_tool: ?types.McpToolName) !model_context_encoding.ModelAndDisplay {
     const shown = model_context_encoding.scalar(name);
     const model = try model_context_encoding.formatModelAndDisplay(
         arena,
         "{f} is not one of the tools in this request. Open it with toolbox to see its arguments, then call toolbox with run: \"{f}\" and those arguments.",
         .{ shown, shown },
     );
-    const words = try mcp_tool_words.words(arena, name, null, "") orelse mcp_tool_words.unnamed;
+    const words = try mcp_tool_words.words(arena, name, mcp_tool, "");
     const display = try arena.print("{s} wasn't in this request's tools, so fx didn't run it.", .{words});
     display[0] = std.ascii.toUpper(display[0]);
     return .{ .model = model.model, .display = display };
@@ -439,12 +440,15 @@ pub fn notSelectedOutputTexts(arena: Allocator, name: []const u8) !model_context
 test "a direct call of a tool the request didn't send names it as visible text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).model;
+    const text = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y", null)).model;
     try std.testing.expect(std.mem.find(u8, text, "mcp_x&#x00;y is not one of the tools") != null);
     for (text) |byte| try std.testing.expect(byte >= 0x20);
     // The person reads the tool in words, never the alias or the toolbox.
-    const shown = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_fixture_echo")).display.?;
+    const shown = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_fixture_echo", null)).display.?;
     try std.testing.expectEqualStrings("Fixture to echo wasn't in this request's tools, so fx didn't run it.", shown);
-    const unsure = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y")).display.?;
+    const unsure = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_x\x00y", null)).display.?;
     try std.testing.expectEqualStrings("An MCP tool wasn't in this request's tools, so fx didn't run it.", unsure);
+    // The catalog's names say which tool an alias the guess can't be sure of is.
+    const named = (try notSelectedOutputTexts(arena_state.allocator(), "mcp_my_srv_echo", .{ .server = "my_srv", .tool = "echo" })).display.?;
+    try std.testing.expectEqualStrings("My_srv to echo wasn't in this request's tools, so fx didn't run it.", named);
 }
