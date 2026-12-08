@@ -271,7 +271,12 @@ class PipelinePaths:
         global_cache = cache / "global"
         logs = root / "logs"
         try:
-            if require_empty and root.exists() and any(root.iterdir()):
+            # exists() is False on Python 3.14 for a path it cannot check.
+            found = require_empty and present(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        try:
+            if found and any(root.iterdir()):
                 raise PgsoError(f"pipeline output directory is not empty: {root}")
             for directory in (
                 root,

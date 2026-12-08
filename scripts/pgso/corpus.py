@@ -314,18 +314,34 @@ def _parse_scenario(
     )
 
 
-def _e2e_test_files(folder: pathlib.Path) -> set[str]:
-    """The names of the `*.test.ts` entries directly in `folder`, as
-    `folder.glob("*.test.ts")` gives them: case and all, hidden names too,
-    and any kind of entry, a link or a folder. Path.glob gives no names for a
-    folder it cannot list, so a locked tests/e2e read as one with no test
-    files; this raises that folder's OSError. A folder that is not there
-    holds no test files, as before."""
+def _matching_names(folder: pathlib.Path, pattern: str) -> set[str]:
+    """The names of the entries directly in `folder` that match `pattern`, as
+    `folder.glob(pattern)` gives them: case and all, hidden names too, and
+    any kind of entry, a link or a folder. Path.glob gives no names for a
+    folder it cannot list; this raises that folder's OSError. A folder that
+    is not there has no entries, as before."""
     try:
         with os.scandir(folder) as entries:
-            return {entry.name for entry in entries if fnmatch.fnmatchcase(entry.name, "*.test.ts")}
+            return {entry.name for entry in entries if fnmatch.fnmatchcase(entry.name, pattern)}
     except (FileNotFoundError, NotADirectoryError):
         return set()
+
+
+def _e2e_test_files(folder: pathlib.Path) -> set[str]:
+    """The names of the `*.test.ts` entries in `folder` (`_matching_names`):
+    a locked tests/e2e is an error, not one with no test files."""
+    return _matching_names(folder, "*.test.ts")
+
+
+def _raw_profiles(profile_dir: pathlib.Path) -> set[pathlib.Path]:
+    """The `*.profraw` entries in `profile_dir` (`_matching_names`). A folder
+    that cannot be listed is PgsoError `could not read raw profile folder:
+    ...`: Path.glob gave nothing for it, which read as a scenario that wrote
+    no profile."""
+    try:
+        return {profile_dir / name for name in _matching_names(profile_dir, "*.profraw")}
+    except OSError as error:
+        raise PgsoError(f"could not read raw profile folder: {path_error(profile_dir, error)}") from error
 
 
 def load_corpus(
@@ -808,7 +824,7 @@ def _reset_failed_tmux_e2e_attempt(
         if not isinstance(state, set):
             raise PgsoError("invalid training profile snapshot")
         profile_dir = pathlib.Path(profile_pattern).parent
-        for profile in set(profile_dir.glob("*.profraw")) - state:
+        for profile in _raw_profiles(profile_dir) - state:
             if profile.parent != profile_dir or profile.suffix != ".profraw":
                 raise PgsoError(f"refusing to remove unsafe profile path: {profile}")
             profile.unlink()
@@ -943,7 +959,7 @@ def run_corpus(
         environment["LLVM_PROFILE_FILE"] = str(
             profile_dir / f"{scenario.name}-%m-%p-%c.profraw"
         )
-        return set(profile_dir.glob("*.profraw"))
+        return _raw_profiles(profile_dir)
 
     def finish(
         scenario: Scenario,
@@ -953,7 +969,7 @@ def run_corpus(
         before = state
         if not isinstance(before, set):
             raise PgsoError("invalid training profile snapshot")
-        generated = tuple(sorted(set(profile_dir.glob("*.profraw")) - before))
+        generated = tuple(sorted(_raw_profiles(profile_dir) - before))
         if not generated or any(missing_or_empty(profile, "raw profile") for profile in generated):
             raise PgsoError("produced no raw profile")
         if scenario.name in startup_scenarios:

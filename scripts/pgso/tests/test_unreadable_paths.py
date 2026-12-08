@@ -2353,6 +2353,7 @@ class UnreadablePathTests(unittest.TestCase):
 
     def test_copy_executable_gives_the_copy_the_mode_of_the_bytes_it_read(self) -> None:
         import builtins
+        import os
 
         from scripts.pgso import model
 
@@ -2377,6 +2378,40 @@ class UnreadablePathTests(unittest.TestCase):
                 model.copy_executable(source, destination, "the tool", "the copy")
             self.assertFalse(source.exists())
             self.assertEqual((0o750, b"#!/bin/sh\n"), (self.mode_of(destination), destination.read_bytes()))
+        # The deep review of #4956: with the destination already there, as
+        # corpus's NamedTemporaryFile and qualify._fresh_copy over an older
+        # copy leave it, the sameness check stated the source by its path,
+        # and the copy failed with "could not write the copy: <source>: No
+        # such file or directory".
+        for name, copy in (
+            ("copy_executable", lambda: model.copy_executable(source, destination, "the tool", "the copy")),
+            ("copy_file", lambda: model.copy_file(source, destination, "the tool", "the copy")),
+        ):
+            with self.subTest(case=f"{name} over an older copy of a source removed once it was opened"):
+                source.write_bytes(b"#!/bin/sh\n")
+                source.chmod(0o750)
+                destination.write_bytes(b"older copy")
+                with mock.patch.object(model, "open", open_then_remove, create=True):
+                    copy()
+                self.assertFalse(source.exists())
+                self.assertEqual(b"#!/bin/sh\n", destination.read_bytes())
+                if name == "copy_executable":
+                    self.assertEqual(0o750, self.mode_of(destination))
+        source.write_bytes(b"#!/bin/sh\n")
+        with self.subTest(case="a destination that cannot be checked"):
+            with denied("stat", destination), self.assertRaises(PgsoError) as raised:
+                model.copy_executable(source, destination, "the tool", "the copy")
+            self.assertEqual(f"could not write the copy: {destination}: Permission denied", str(raised.exception))
+        with self.subTest(case="a destination that is the source by a link"):
+            link = self.root / "link"
+            link.symlink_to(source)
+            with self.assertRaises(PgsoError) as raised:
+                model.copy_executable(source, link, "the tool", "the copy")
+            self.assertEqual(f"the copy is the same file as the tool: {link}", str(raised.exception))
+            self.assertEqual(b"#!/bin/sh\n", source.read_bytes())
+        for path in (self.root / "missing" / "copy", source / "copy", self.root / "a\0b"):
+            with self.subTest(case="a destination that is not there", path=str(path)):
+                self.assertFalse(model._is_file_of(os.stat(source), path, lambda error: self.fail(f"not a write error: {error}")))
 
     def test_copy_executable_removes_a_copy_whose_mode_cannot_be_set(self) -> None:
         from scripts.pgso import model
@@ -2538,6 +2573,66 @@ class UnreadablePathTests(unittest.TestCase):
             with self.assertRaises(PgsoError) as raised:
                 self.aggregate(source, next(outputs))
             self.assertEqual("aggregated candidate hash changed during copy", str(raised.exception))
+
+    # The deep review of #4956, FOLLOW-UP 2: addon.fresh_output and
+    # PipelinePaths.create still used a bare exists(), which is False on
+    # Python 3.14 for a path in a folder without search permission.
+
+    def test_addon_and_pipeline_output_directories_in_a_locked_folder(self) -> None:
+        import os
+
+        from scripts.pgso import addon
+
+        cases = (
+            ("addon", addon.fresh_output, "could not read output directory: ", "output directory is not empty: "),
+            ("pipeline", pipeline.PipelinePaths.create, "could not read pipeline output directory: ", "pipeline output directory is not empty: "),
+        )
+        for name, fresh, could_not_read, not_empty in cases:
+            output = self.root / name / "locked" / "out"
+            output.mkdir(parents=True)
+            message = f"{could_not_read}{output}: Permission denied"
+            for case, patch in (("stat", lambda: denied("stat", output)), ("3.14", lambda: unsearchable_on_3_14(output))):
+                with self.subTest(command=name, case=case):
+                    with patch(), self.assertRaises(PgsoError) as raised:
+                        fresh(output)
+                    self.assertEqual(message, str(raised.exception))
+            output.parent.chmod(0)
+            try:
+                if mode_holds(lambda: os.stat(output)):
+                    with self.subTest(command=name, case="a real mode 000 folder"):
+                        with self.assertRaises(PgsoError) as raised:
+                            fresh(output)
+                        self.assertEqual(message, str(raised.exception))
+            finally:
+                output.parent.chmod(0o755)
+            with self.subTest(command=name, case="the messages that stay"):
+                plain = self.root / name / "plain"
+                plain.mkdir()
+                fresh(plain)
+                fresh(self.root / name / "new")
+                with self.assertRaises(PgsoError) as raised:
+                    fresh(plain)
+                self.assertEqual(f"{not_empty}{plain}", str(raised.exception))
+
+    # The #4958 gate: run_candidate's sizes were a bare stat() right after
+    # the named hash.
+
+    def test_a_candidate_artifact_whose_size_cannot_be_read(self) -> None:
+        import hashlib
+        import inspect
+
+        artifact = self.root / "fx"
+        artifact.write_bytes(b"binary")
+        self.assertEqual(
+            {"sha256": hashlib.sha256(b"binary").hexdigest(), "size_bytes": 6},
+            distributed._hash_and_size(artifact, "candidate control binary"),
+        )
+        with denied("stat", artifact), self.assertRaises(PgsoError) as raised:
+            distributed._hash_and_size(artifact, "candidate control binary")
+        self.assertEqual(f"could not read candidate control binary: {artifact}: Permission denied", str(raised.exception))
+        source = inspect.getsource(distributed.run_candidate)
+        self.assertNotIn(".stat().st_size", source)
+        self.assertEqual(2, source.count("_hash_and_size("))
 
 
 class CommandSafetyNetTests(unittest.TestCase):

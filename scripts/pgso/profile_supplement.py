@@ -419,6 +419,25 @@ def _remove_temporaries(temporaries: Sequence[tuple[pathlib.Path, str]]) -> None
         raise PgsoError(f"could not remove temporary {what}: {path_error(path, error)}") from error
 
 
+def _read_text(path: pathlib.Path, what: str, *, errors: str = "strict") -> str:
+    """The UTF-8 text of `path`; a read that fails is PgsoError `could not
+    read <what>: <path>: ...`."""
+    try:
+        return path.read_text(encoding="utf-8", errors=errors)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def _replace(temporary: pathlib.Path, destination: pathlib.Path, what: str) -> None:
+    """Moves `temporary` to `destination`; a move that fails is PgsoError
+    `could not write <what>: <destination>: ...`, as copy_file names its
+    write side."""
+    try:
+        os.replace(temporary, destination)
+    except OSError as error:
+        raise PgsoError(f"could not write {what}: {display(str(destination))}: {error.strerror or error}") from error
+
+
 def create_profile_supplement(
     toolchain: Toolchain,
     *,
@@ -442,29 +461,30 @@ def create_profile_supplement(
     log_dir.mkdir(parents=True, exist_ok=True)
     production_text = output_text.with_suffix(".production.txt")
     benchmark_text = output_text.with_suffix(".benchmark.txt")
-    for profile, destination, label in (
-        (production_profile, production_text, "production"),
-        (benchmark_profile, benchmark_text, "benchmark"),
-    ):
-        _dump_profile_text(
-            toolchain,
-            profile,
-            destination,
-            label=label,
-            log_dir=log_dir,
-        )
-
+    # Each temporary is removed after any failure from here on, a failed
+    # dump of the second text profile too.
     temporaries = ((production_text, "production text profile"), (benchmark_text, "benchmark text profile"))
     try:
-        benchmark_profile_text = benchmark_text.read_text(encoding="utf-8")
+        for profile, destination, label in (
+            (production_profile, production_text, "production"),
+            (benchmark_profile, benchmark_text, "benchmark"),
+        ):
+            _dump_profile_text(
+                toolchain,
+                profile,
+                destination,
+                label=label,
+                log_dir=log_dir,
+            )
+        benchmark_profile_text = _read_text(benchmark_text, "benchmark text profile")
         speed_functions = speed_shaped_functions(
-            benchmark_ir.read_text(encoding="utf-8", errors="replace"),
+            _read_text(benchmark_ir, "benchmark profile-use IR", errors="replace"),
             allowed_prefixes,
             benchmark_text=benchmark_profile_text,
             source_module=source_module,
         )
         supplement = extract_compatible_profile(
-            production_text.read_text(encoding="utf-8"),
+            _read_text(production_text, "production text profile"),
             benchmark_profile_text,
             source_module=source_module,
             destination_module=destination_module,
@@ -501,17 +521,6 @@ def create_mapped_benchmark_profile(
     log_dir.mkdir(parents=True, exist_ok=True)
     production_text = output_text.with_suffix(".production.txt")
     benchmark_text = output_text.with_suffix(".benchmark.txt")
-    for profile, destination, label in (
-        (production_profile, production_text, "production"),
-        (benchmark_profile, benchmark_text, "benchmark"),
-    ):
-        _dump_profile_text(
-            toolchain,
-            profile,
-            destination,
-            label=label,
-            log_dir=log_dir,
-        )
     temporary = output_profile.with_name(
         f".{output_profile.name}.{uuid.uuid4().hex}.tmp"
     )
@@ -521,9 +530,20 @@ def create_mapped_benchmark_profile(
         (benchmark_text, "benchmark text profile"),
     )
     try:
+        for profile, destination, label in (
+            (production_profile, production_text, "production"),
+            (benchmark_profile, benchmark_text, "benchmark"),
+        ):
+            _dump_profile_text(
+                toolchain,
+                profile,
+                destination,
+                label=label,
+                log_dir=log_dir,
+            )
         mapped = map_production_profile(
-            production_text.read_text(encoding="utf-8"),
-            benchmark_text.read_text(encoding="utf-8"),
+            _read_text(production_text, "production text profile"),
+            _read_text(benchmark_text, "benchmark text profile"),
             source_module=source_module,
             destination_module=destination_module,
         )
@@ -546,7 +566,7 @@ def create_mapped_benchmark_profile(
             raise PgsoError(
                 f"mapped benchmark profile is missing: {temporary}"
             )
-        os.replace(temporary, output_profile)
+        _replace(temporary, output_profile, "mapped benchmark profile")
     except BaseException as error:
         _note_temporaries_left(error, temporaries)
         raise
@@ -564,21 +584,25 @@ def merge_profile_supplement(
     temporary = production_profile.with_name(
         f".{production_profile.name}.{uuid.uuid4().hex}.tmp"
     )
-    run_checked(
-        (
-            str(toolchain.llvm_profdata),
-            "merge",
-            str(production_profile),
-            str(supplement_text),
-            "-o",
-            str(temporary),
-        ),
-        cwd=production_profile.parent,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=log_path,
-        require_empty_stderr=True,
-    )
-    if missing_or_empty(temporary, "merged production profile"):
-        raise PgsoError(f"merged production profile is missing: {temporary}")
-    os.replace(temporary, production_profile)
+    try:
+        run_checked(
+            (
+                str(toolchain.llvm_profdata),
+                "merge",
+                str(production_profile),
+                str(supplement_text),
+                "-o",
+                str(temporary),
+            ),
+            cwd=production_profile.parent,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=log_path,
+            require_empty_stderr=True,
+        )
+        if missing_or_empty(temporary, "merged production profile"):
+            raise PgsoError(f"merged production profile is missing: {temporary}")
+        _replace(temporary, production_profile, "merged production profile")
+    except BaseException as error:
+        _note_temporaries_left(error, ((temporary, "merged production profile"),))
+        raise

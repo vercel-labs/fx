@@ -32,6 +32,7 @@ from scripts.pgso.model import (
     path_error,
     present,
     read_sha256,
+    read_size,
     resolve_executable,
     sha256_file,
     verify_identity,
@@ -438,9 +439,8 @@ def _fresh_directory(path: pathlib.Path) -> pathlib.Path:
                 raise PgsoError(f"output directory is not empty: {path}")
         path.mkdir(parents=True, exist_ok=True)
     except OSError as error:
-        # A folder that cannot be listed or made, or a path in a folder
-        # without search permission, is an error that names it, as
-        # __main__.ensure_fresh_output gives, not only the command's net.
+        # A folder that cannot be listed or made is an error that names it,
+        # as __main__.ensure_fresh_output gives, not only the command's net.
         raise PgsoError(f"could not prepare output directory: {display(str(path))}: {error.strerror or error}") from error
     return path
 
@@ -980,6 +980,12 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     return manifest_path
 
 
+def _hash_and_size(path: pathlib.Path, what: str) -> dict[str, object]:
+    """The `sha256` and `size_bytes` of `path` for a manifest. A read that
+    fails is PgsoError `could not read <what>: <path>: ...`."""
+    return {"sha256": read_sha256(path, what), "size_bytes": read_size(path, what)}
+
+
 def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     output = _fresh_directory(arguments.output_dir)
     paths = PipelinePaths.create(output)
@@ -1084,8 +1090,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         )
     artifacts = {
         "control": {
-            "sha256": read_sha256(paths.control_binary, "candidate control binary"),
-            "size_bytes": paths.control_binary.stat().st_size,
+            **_hash_and_size(paths.control_binary, "candidate control binary"),
             **control_identity,
         },
         "candidate": {
@@ -1110,8 +1115,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         production_ir,
     )
     profile = {
-        "sha256": sha256_file(paths.merged_profile),
-        "size_bytes": paths.merged_profile.stat().st_size,
+        **_hash_and_size(paths.merged_profile, "merged profile"),
         "merged_raw_profiles": int(training["merged_raw_profiles"])
         + int(smoke_profile.get("merged_raw_profiles", 0)),
         "supplements": supplement_evidence,
