@@ -46,14 +46,15 @@ pub fn Menus(comptime App: type) type {
         /// The menu that holds `agent`'s composer, the first open one in
         /// `ComposerMenu`'s order. `agent` is the agent on screen, of any
         /// runtime's agent type; an app without session pickers passes `{}`.
-        pub fn active(app: *App, agent: anytype) ?ComposerMenu {
+        /// `app` is an `*App` or a `*const App`.
+        pub fn active(app: anytype, agent: anytype) ?ComposerMenu {
             for (std.enums.values(ComposerMenu)) |menu| {
                 if (isOpen(app, agent, menu)) return menu;
             }
             return null;
         }
 
-        pub fn isOpen(app: *App, agent: anytype, menu: ComposerMenu) bool {
+        pub fn isOpen(app: anytype, agent: anytype, menu: ComposerMenu) bool {
             return switch (menu) {
                 .agents => if (comptime @hasField(App, "instances")) app.instances.agents_menu.open else false,
                 .settings => if (comptime hasInputMenu("settings_menu")) app.input_runtime.settings_menu.active else false,
@@ -65,7 +66,7 @@ pub fn Menus(comptime App: type) type {
                     app.mcp.hostMenuActive()
                 else
                     false,
-                .skills => if (comptime @hasField(App, "skills"))
+                .skills => if (comptime @hasField(App, "skills") and @hasField(@FieldType(App, "skills"), "menu"))
                     app.skills.menu.active and !app.skills.menu.origin.isMention()
                 else
                     false,
