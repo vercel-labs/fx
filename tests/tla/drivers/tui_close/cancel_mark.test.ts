@@ -220,6 +220,7 @@ test("the model's shown-cancel verdicts", async () => {
   expect({ exitCode: design.exitCode, violated: design.violated }).toEqual({ exitCode: 0, violated: null });
   expect((await run("at-esc", "resume-mutation-shows-cancelled-at-esc.cfg")).violated).toBe("ShownCancelKept");
   expect((await run("when-done", "resume-mutation-shows-cancelled-when-done.cfg")).violated).toBe("ShownCancelKept");
+  expect((await run("when-end-unsaved", "resume-mutation-shows-cancelled-when-end-unsaved.cfg")).violated).toBe("ShownCancelKept");
 }, TIMEOUT * 4);
 
 test.skipIf(!canRun())("Esc says Cancelling… until the mark is saved, and a close then writes the mark, which no later start continues", async () => {
@@ -302,6 +303,27 @@ test.skipIf(!canRun())("a /new after Esc never says Cancelled on the new session
       .map((entry) => entry.kind)
       .filter((kind) => kind === "turn_cancelling" || kind === "turn_interrupted");
     expect({ rule: "CancelNeverResumes", kept: ends.length > 0 }).toEqual({ rule: "CancelNeverResumes", kept: true });
+    expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    run.stop();
+    rmSync(run.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+// With the marker held back, only the turn's own end keeps the cancel:
+// "Cancelled" shows once the loop saved it, never before (ShownCancelKept).
+test.skipIf(!canRun())("with no mark, Esc says Cancelled once the turn's end is saved", async () => {
+  const run = await startRun("end-saved", true);
+  let session: any = null;
+  try {
+    session = await startScreen(run);
+    await session.waitForText(CANCELLING, TIMEOUT);
+    expect((await session.capturePane()).includes("Cancelled")).toBe(false);
+    writeFileSync(join(run.root, "cancel-end-release"), "");
+    await session.waitForText("Cancelled", TIMEOUT);
+    const ends = (await kinds(run)).filter((kind) => kind === "turn_cancelling" || kind === "turn_interrupted");
+    expect({ step: "EscEnd", ends }).toEqual({ step: "EscEnd", ends: ["turn_interrupted"] });
     expect(readFileSync(join(run.root, "stderr.log"), "utf8")).toBe("");
   } finally {
     if (session) await session.kill();

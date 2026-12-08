@@ -314,6 +314,10 @@ pub const ProvisionalToolStatuses = struct {
             alloc.free(action);
             return true;
         }
+        // Only arguments that end their object can be the whole call, so
+        // the parse below runs once, not on every chunk.
+        const trimmed = std.mem.trim(u8, arguments, " \t\r\n");
+        if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         _ = tool_args.parseToolArgsObject(scratch.allocator(), arguments) catch |err| switch (err) {
@@ -2935,6 +2939,18 @@ test "a provisional row carries its call's arguments once all of them have arriv
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
     try std.testing.expect(capture.events.items[0].provisional.arguments_json == null);
     try std.testing.expectEqualStrings(whole, capture.events.items[2].provisional.arguments_json.?);
+}
+
+test "a toolbox call's arguments that cannot be whole yet are not parsed on each chunk" {
+    // An allocator that refuses every request: a parse of the arguments so
+    // far would fail, so a false answer shows that none was tried.
+    var refusing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const alloc = refusing.allocator();
+    for ([_][]const u8{ "{\"search\":\"rev", "{\"search\":\"review\"", "{\"server\":\"fixture\",\"search\":\"echo\"  " }) |partial| {
+        try std.testing.expect(!try ProvisionalToolStatuses.toolboxArgumentsNameAction(alloc, partial));
+    }
+    // The whole call still names its action.
+    try std.testing.expect(try ProvisionalToolStatuses.toolboxArgumentsNameAction(std.testing.allocator, "{\"search\":\"review\"}"));
 }
 
 test "provisional toolbox labels read as what the call opens, runs, or searches" {

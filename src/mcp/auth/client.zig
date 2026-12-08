@@ -162,7 +162,10 @@ pub const Auth = struct {
     cred: ?Credential = null,
     /// The latest challenge's resource_metadata.
     challenge_url: ?[]u8 = null,
-    announced: bool = false,
+    /// What the last sign-in asked for says: nothing yet, more scopes for a
+    /// login that still works, or that the login is gone. Each says once, and
+    /// a gone login can follow more scopes, never the other way.
+    announced: Announced = .none,
     // The sign-in in progress.
     stage: Stage = .idle,
     redirect_uri: []const u8 = "",
@@ -336,9 +339,12 @@ pub const Auth = struct {
         }
     }
 
+    const Announced = enum { none, step_up, gone };
+
     fn announce(a: *Auth, step_up: bool) Allocator.Error!void {
-        if (a.announced) return;
-        a.announced = true;
+        const said: Announced = if (step_up) .step_up else .gone;
+        if (@backingInt(a.announced) >= @backingInt(said)) return;
+        a.announced = said;
         try a.actions.append(a.gpa, .{
             .needs_sign_in = .{
                 .step_up = step_up,
@@ -570,7 +576,7 @@ pub const Auth = struct {
         a.flow.challenge = if (raw[11]) |v| try a.scopes.ofArray(a.keep.allocator(), v) else 0;
         // A new login, as after a sign-in: when it stops working, that is
         // announced too, with its own reason.
-        a.announced = false;
+        a.announced = .none;
         a.refusal = null;
         a.rejection_status = 0;
         try a.stepGate(.{ .signed_in = .{ .refreshable = a.refresh_token != null } });
@@ -602,7 +608,7 @@ pub const Auth = struct {
                 try a.stepGate(.signed_out);
             },
             .signed_in => {
-                a.announced = false;
+                a.announced = .none;
                 a.refusal = null;
                 a.rejection_status = 0;
                 try a.stepGate(.{ .signed_in = .{ .refreshable = a.refresh_token != null } });
@@ -1196,7 +1202,7 @@ test "a sign-out, or a discarded login, forgets the refused refresh before it" {
         try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
         // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
         a.actions.clearRetainingCapacity();
-        a.announced = false;
+        a.announced = .none;
         try a.announce(false);
         const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
@@ -1470,6 +1476,37 @@ test "a step-up is saved with the login, so a sign-in in a new process asks for 
     var step: core.FlowOutput = .{};
     b.flow.step(.sign_in, &step);
     try testing.expectEqual(try b.scopeBits("a b"), b.flow.flow_scopes);
+}
+
+test "a login that asked for more scopes and then drops asks for a sign-in again, naming the drop, once" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const login = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\"],\"step_up\":[]}";
+    try testing.expect(try a.restore(login));
+    try a.beforeSend(1);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 403, .challenge = "Bearer error=\"insufficient_scope\", scope=\"b\"" } });
+    try testing.expect((neededSignIn(&a) orelse return error.TestUnexpectedResult).step_up);
+    // The login still works for what it had. Then its token stops working, and the refresh is refused.
+    a.actions.clearRetainingCapacity();
+    try a.beforeSend(2);
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    a.refresh_due = false;
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    const dropped = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+    try testing.expect(!dropped.step_up);
+    try testing.expectEqualStrings("invalid_grant", (dropped.refused orelse return error.TestUnexpectedResult).code);
+    // The drop is said once: a request after it asks for nothing more, and nor does another step-up.
+    a.actions.clearRetainingCapacity();
+    try a.announce(false);
+    try a.announce(true);
+    try testing.expect(neededSignIn(&a) == null);
 }
 
 test "a saved credential whose endpoints discovery may not reach is ignored" {

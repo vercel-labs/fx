@@ -35,6 +35,80 @@ def denied(method: str, target: pathlib.Path) -> Iterator[None]:
         yield
 
 
+def failing_io(target: pathlib.Path, method: str, number: int, reason: str) -> contextlib.AbstractContextManager:
+    """The file that model.copy_file opens at `target` raises OSError(number)
+    from its `method` (read, write or close), as a disk or a full disk does."""
+    import builtins
+    import os
+
+    from scripts.pgso import model
+
+    real_open = builtins.open
+
+    class Failing:
+        def __init__(self, file):
+            self._file = file
+
+        def __getattr__(self, name):
+            if name == method:
+                def fail(*args, **kwargs):
+                    if method == "close":
+                        self._file.close()
+                    raise OSError(number, reason)
+
+                return fail
+            return getattr(self._file, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._file.close()
+            return False
+
+    def fake(path, *args, **kwargs):
+        file = real_open(path, *args, **kwargs)
+        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+            return Failing(file)
+        return file
+
+    return mock.patch.object(model, "open", fake, create=True)
+
+
+def full_disk(target: pathlib.Path) -> contextlib.AbstractContextManager:
+    """A write to the copy at `target` fails as on a full disk (ENOSPC)."""
+    return failing_io(target, "write", 28, "No space left on device")
+
+
+def refused_open(target: pathlib.Path) -> contextlib.AbstractContextManager:
+    """model.copy_file cannot open `target`: PermissionError, as for mode 000."""
+    import builtins
+    import os
+
+    from scripts.pgso import model
+
+    real_open = builtins.open
+
+    def fake(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target:
+            raise PermissionError(13, "Permission denied", str(target))
+        return real_open(path, *args, **kwargs)
+
+    return mock.patch.object(model, "open", fake, create=True)
+
+
+def mode_holds(attempt) -> bool:
+    """Whether a permission mode the test set refuses `attempt`. A user that
+    reads any file, such as root or the Linux sandbox's user with its read
+    capability, gets through, and os.access() does not tell (it checks the
+    real user)."""
+    try:
+        attempt()
+    except PermissionError:
+        return True
+    return False
+
+
 @contextlib.contextmanager
 def unsearchable_on_3_14(target: pathlib.Path) -> Iterator[None]:
     """What Python 3.14 shows for `target` in a folder without search
@@ -546,17 +620,75 @@ class UnreadablePathTests(unittest.TestCase):
         logs.mkdir()
         record = seed_logs / "control-link.json"
         record.write_text("{}", encoding="utf-8")
-        refused = PermissionError(13, "Permission denied", str(record))
-        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+        copy = logs / "control-link.json"
+        with refused_open(record), self.assertRaises(PgsoError) as raised:
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assert_could_not_read(raised.exception, "could not read seed control link record: ", record)
-        self.assertFalse((logs / "control-link.json").exists())
+        self.assertFalse(copy.exists())
         # The #4919 gate: a copy that logs/ refuses is a write, not a read.
-        copy = logs / "control-link.json"
-        refused = PermissionError(13, "Permission denied", str(copy))
-        with mock.patch.object(distributed.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+        with refused_open(copy), self.assertRaises(PgsoError) as raised:
             distributed._copy_seed_control_link(seed_logs, logs)
         self.assertEqual(f"could not write seed control link copy: {copy}: Permission denied", str(raised.exception))
+        # The deep review of #4919: a full disk during the copy was called a
+        # read of the record, since shutil's fast copy names both files.
+        with full_disk(copy), self.assertRaises(PgsoError) as raised:
+            distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual(f"could not write seed control link copy: {copy}: No space left on device", str(raised.exception))
+        self.assertFalse(copy.exists())
+        distributed._copy_seed_control_link(seed_logs, logs)
+        self.assertEqual("{}", copy.read_text(encoding="utf-8"))
+
+    def test_a_file_to_place_that_cannot_be_read_or_written(self) -> None:
+        # The deep review of #4919: the file to place passed its stat check,
+        # and then shutil.copyfile raised a raw PermissionError (mode 000).
+        source = self.root / "addon\x1b[2J.node"
+        source.write_bytes(b"addon")
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        destination = snapshot / "zig-out" / "lib" / "fx.node"
+        parts = ("zig-out", "lib", "fx.node")
+        with refused_open(source), self.assertRaises(PgsoError) as raised:
+            repository_copy._place(snapshot, parts, source)
+        self.assert_could_not_read(raised.exception, "could not read the file to place at zig-out/lib/fx.node: ", source)
+        self.assertFalse(destination.exists())
+        with full_disk(destination), self.assertRaises(PgsoError) as raised:
+            repository_copy._place(snapshot, parts, source)
+        self.assertEqual(
+            f"could not write the snapshot's zig-out/lib/fx.node: {destination}: No space left on device", str(raised.exception)
+        )
+        self.assertFalse(destination.exists())
+        source.chmod(0)
+        try:
+            if mode_holds(lambda: source.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    repository_copy._place(snapshot, parts, source)
+                self.assert_could_not_read(raised.exception, "could not read the file to place at zig-out/lib/fx.node: ", source)
+        finally:
+            source.chmod(0o644)
+        repository_copy._place(snapshot, parts, source)
+        self.assertEqual(b"addon", destination.read_bytes())
+
+    def test_copy_file_names_the_side_that_failed(self) -> None:
+        from scripts.pgso import model
+
+        source = self.root / "source"
+        source.write_bytes(b"x" * (model.COPY_CHUNK_BYTES + 3))
+        destination = self.root / "destination"
+        cases = (
+            ("open source", refused_open(source), f"could not read the source: {source}: Permission denied"),
+            ("open destination", refused_open(destination), f"could not write the copy: {destination}: Permission denied"),
+            ("read", failing_io(source, "read", 5, "Input/output error"), f"could not read the source: {source}: Input/output error"),
+            ("write", full_disk(destination), f"could not write the copy: {destination}: No space left on device"),
+            ("close", failing_io(destination, "close", 28, "No space left on device"), f"could not write the copy: {destination}: No space left on device"),
+        )
+        for name, patch, message in cases:
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    model.copy_file(source, destination, "the source", "the copy")
+                self.assertEqual(message, str(raised.exception))
+                self.assertFalse(destination.exists())
+        model.copy_file(source, destination, "the source", "the copy")
+        self.assertEqual(source.read_bytes(), destination.read_bytes())
 
     def test_a_stray_link_in_the_shard_root_is_skipped(self) -> None:
         # The deep review of #4879: the root walk checked an entry's target
@@ -781,6 +913,168 @@ class UnreadablePathTests(unittest.TestCase):
             with corpus._installed_training_binary(loaded, binary):
                 self.fail("the binary must not be installed")
         self.assertEqual(f"training binary is missing or empty: {binary}", str(raised.exception))
+
+    def test_a_training_binary_that_cannot_be_copied_or_hashed(self) -> None:
+        # The deep review of #4898: the binary passed its stat check, then the
+        # copy or the hash raised a raw PermissionError (a mode-000 binary).
+        import os
+
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx\x1b[2J"
+        binary.write_bytes(b"binary")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        refused = PermissionError(13, "Permission denied", str(binary))
+        with mock.patch.object(corpus.shutil, "copy2", side_effect=refused), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        # A failure while the data is copied names both files: shutil's fast
+        # copy cannot say which side failed.
+        full = OSError(28, "No space left on device", str(binary), None, str(canonical.parent / ".fx.x.tmp"))
+        with mock.patch.object(corpus.shutil, "copy2", side_effect=full), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertEqual(
+            f"could not copy training binary: {display(str(binary))} to {canonical}: No space left on device",
+            str(raised.exception),
+        )
+        real_hash = corpus.sha256_file
+
+        def hash_refused(path):
+            if path == binary:
+                raise PermissionError(13, "Permission denied", str(binary))
+            return real_hash(path)
+
+        with mock.patch.object(corpus, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+        self.assertFalse(canonical.exists())
+        # A real mode-000 binary, where the mode holds (not for a user that
+        # reads any file, such as root or the CI sandbox's).
+        binary.chmod(0)
+        try:
+            if mode_holds(lambda: binary.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read training binary: ", binary)
+                self.assertFalse(canonical.exists())
+        finally:
+            binary.chmod(0o600)
+
+    def test_an_installed_training_binary_that_cannot_be_checked(self) -> None:
+        # The deep review of #4898: `canonical.exists()` raised on 3.12 and
+        # said False on 3.14, so the copy went on over a file it could not see.
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        canonical = self.root / "zig-out" / "bin" / "fx"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_bytes(b"old")
+        for name, patch in (("stat", denied("stat", canonical)), ("3.14", unsearchable_on_3_14(canonical))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+                self.assertEqual(b"old", canonical.read_bytes())
+        # The #4926 gate: a zig-out/bin/fx that is there but cannot be read
+        # (mode 000) raised raw from its hash, before the old one was kept.
+        real_hash = corpus.sha256_file
+
+        def hash_refused(path):
+            if path == canonical:
+                raise PermissionError(13, "Permission denied", str(canonical))
+            return real_hash(path)
+
+        with mock.patch.object(corpus, "sha256_file", hash_refused), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+        self.assertEqual(b"old", canonical.read_bytes())
+        canonical.chmod(0)
+        try:
+            if mode_holds(lambda: canonical.open("rb").close()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_could_not_read(raised.exception, "could not read canonical training binary: ", canonical)
+        finally:
+            canonical.chmod(0o644)
+        self.assertEqual(b"old", canonical.read_bytes())
+
+    def test_a_canonical_binary_folder_that_cannot_be_made(self) -> None:
+        # The #4926 gate: the mkdir of zig-out/bin raised raw for a zig-out
+        # without write or search permission.
+        loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
+        binary = self.root / "fx"
+        binary.write_bytes(b"new")
+        folder = self.root / "zig-out" / "bin"
+        with denied("mkdir", folder), self.assertRaises(PgsoError) as raised:
+            with corpus._installed_training_binary(loaded, binary):
+                self.fail("the binary must not be installed")
+        self.assertTrue(str(raised.exception).startswith("could not prepare canonical training binary folder: "), str(raised.exception))
+        self.assert_named_error(raised.exception, folder)
+        (self.root / "zig-out").mkdir()
+        (self.root / "zig-out").chmod(0)
+        try:
+            if mode_holds(lambda: folder.mkdir()):
+                with self.assertRaises(PgsoError) as raised:
+                    with corpus._installed_training_binary(loaded, binary):
+                        self.fail("the binary must not be installed")
+                self.assert_named_error(raised.exception, folder)
+        finally:
+            (self.root / "zig-out").chmod(0o755)
+
+    def test_a_host_keychains_folder_that_cannot_be_checked(self) -> None:
+        # The deep review of #4898: a bare is_dir() raised on 3.12 and said
+        # the folder does not exist on 3.14.
+        keychains = self.root / "home" / "Library" / "Keychains"
+        keychains.mkdir(parents=True)
+        with mock.patch.object(corpus.sys, "platform", "darwin"), mock.patch.object(pathlib.Path, "home", return_value=self.root / "home"):
+            for name, patch in (("is_dir", denied("is_dir", keychains)), ("3.14", unsearchable_on_3_14(keychains))):
+                with self.subTest(case=name):
+                    with patch, self.assertRaises(PgsoError) as raised:
+                        corpus._prepare_runtime_home(self.root / f"runtime-{name}", allow_keychain=True)
+                    self.assert_could_not_read(raised.exception, "could not read host Keychains directory: ", keychains)
+            keychains.rmdir()
+            with self.assertRaises(PgsoError) as raised:
+                corpus._prepare_runtime_home(self.root / "runtime-missing", allow_keychain=True)
+            self.assertEqual(f"host Keychains directory does not exist: {keychains}", str(raised.exception))
+
+    def test_a_runtime_executable_that_cannot_be_checked(self) -> None:
+        # The deep review of #4898: `--bun` / `--hyperfine` used a bare
+        # is_file(), and a path that which() could not check was "missing".
+        import os
+
+        tool = self.root / "bin" / "bun"
+        tool.parent.mkdir()
+        tool.write_text("#!/bin/sh\n", encoding="utf-8")
+        tool.chmod(0o755)
+        for name, patch in (("is_file", denied("is_file", tool)), ("3.14", unsearchable_on_3_14(tool))):
+            with self.subTest(case=name):
+                with patch, mock.patch.object(pgso_main.shutil, "which", return_value=str(tool)), self.assertRaises(PgsoError) as raised:
+                    pgso_main._resolve_runtime_executable(str(tool), "Bun")
+                self.assert_could_not_read(raised.exception, "could not read runtime executable: Bun: ", tool)
+        with denied("stat", tool), mock.patch.object(pgso_main.shutil, "which", return_value=None), self.assertRaises(PgsoError) as raised:
+            pgso_main._resolve_runtime_executable(str(tool), "Bun")
+        self.assert_could_not_read(raised.exception, "could not read runtime executable: Bun: ", tool)
+        # A real folder without search permission, where the mode holds.
+        tool.parent.chmod(0)
+        try:
+            if mode_holds(lambda: os.stat(tool)):
+                with self.assertRaises(PgsoError) as raised:
+                    pgso_main._resolve_runtime_executable(str(tool), "Bun")
+                self.assert_could_not_read(raised.exception, "could not read runtime executable: Bun: ", tool)
+        finally:
+            tool.parent.chmod(0o755)
+        # A name that is not on PATH, and a path that is not there, are missing.
+        for command in ("fx-pgso-no-such-runtime", str(self.root / "bin" / "gone")):
+            with self.subTest(command=command), self.assertRaises(PgsoError) as raised:
+                pgso_main._resolve_runtime_executable(command, "Bun")
+            self.assertEqual("missing runtime executable: Bun", str(raised.exception))
+        self.assertEqual(tool.resolve(), pgso_main._resolve_runtime_executable(str(tool), "Bun"))
 
 
 class CommandSafetyNetTests(unittest.TestCase):

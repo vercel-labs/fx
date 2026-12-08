@@ -2886,6 +2886,8 @@ test "a toolbox open or search reads as what it does, and its approval asks in t
     const cases = [_]struct { arguments_json: []const u8, expected: []const u8 }{
         .{ .arguments_json = "{\"search\":\"review\"}", .expected = "Searching skills and tools for review" },
         .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .expected = "Searching fixture's tools for echo" },
+        // A server name with spaces around it reads as the name alone.
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\" fixture \"}", .expected = "Searching fixture's tools for echo" },
         .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .expected = "Listing fixture's tools" },
         .{ .arguments_json = "{\"search\":\"  \"}", .expected = "Searching skills and tools" },
         .{ .arguments_json = "{\"open\":\"demo-review\"}", .expected = "Opening demo-review" },
