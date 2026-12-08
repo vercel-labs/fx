@@ -81,8 +81,10 @@ pub fn personChoseMode(comptime Mode: type, saved: Mode) void {
     applyAcceptedMode(Mode, saved, true);
 }
 
-/// `mode`, lowered to the ceiling a narrowing set.
+/// `mode`, lowered to the ceiling a narrowing set, and to ask, the lowest, while actions need the person: full access
+/// would otherwise run them unasked.
 pub fn modeAtMost(comptime Mode: type, mode: Mode) Mode {
+    if (actionsNeedPerson()) return @fromBackingInt(0);
     const ceiling = mode_ceiling.load(.acquire);
     if (ceiling == no_ceiling or @backingInt(mode) <= ceiling) return mode;
     return @fromBackingInt(@intCast(ceiling));
@@ -264,6 +266,14 @@ pub fn mayLoad(item: Item) bool {
     return guard.mayLoad(item);
 }
 
+/// Whether the sandbox config changed while fx could not tell who changed it, and the person has not decided. No
+/// config at all runs commands on this machine, so the sandbox then places no command at all.
+pub fn sandboxUndecided() bool {
+    if (comptime is_wasm) return false;
+    const guard = current.load(.acquire) orelse return false;
+    return guard.undecided(.sandbox);
+}
+
 /// `mayLoad` for a loader on the UI thread: never waits; "not now" while a check runs.
 pub fn mayLoadNow(item: Item) bool {
     if (comptime is_wasm) return true;
@@ -434,6 +444,16 @@ test "control files are classified under the profile and home folders, and other
     const beside = try std.Io.Dir.path.join(alloc, &.{ root, "agents-notes.txt" });
     defer alloc.free(beside);
     try std.testing.expectEqual(PathClass.free, try classifyPath(alloc, beside));
+}
+
+test "while actions need the person, every action's mode is ask, full access too" {
+    const Mode = enum { ask, auto, yolo };
+    defer guard_mod.setActionsNeedPersonForTest(false);
+    guard_mod.setActionsNeedPersonForTest(true);
+    try std.testing.expectEqual(Mode.ask, modeAtMost(Mode, .yolo));
+    try std.testing.expectEqual(Mode.ask, modeAtMost(Mode, .auto));
+    guard_mod.setActionsNeedPersonForTest(false);
+    try std.testing.expectEqual(Mode.yolo, modeAtMost(Mode, .yolo));
 }
 
 test "the re-apply list: a settings change derives again what its keys feed, and a narrowing never widens" {

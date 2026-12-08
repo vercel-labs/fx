@@ -1229,15 +1229,16 @@ describe("control files: a start beside a live run", () => {
   // every deny of both sides. The parent's guard puts the change back after its step.
   const PARENT_MARK = "PEER_PARENT";
   const NESTED_MARK = "PEER_NESTED";
-  const heldText = (display: string) =>
-    `${display} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.`;
+  const heldText = (display: string, withheld = "runs none of its hooks") =>
+    `${display} changed while fx could not tell who changed it. Until you decide, fx ${withheld} and asks you before every action; where no one can answer, actions do not run. Run fx in a terminal to decide.`;
 
   type Nested = { code: string; stderr: string; out: AskJson | undefined };
 
-  // The parent's shell command: `change`, then the nested run, whose stdout, stderr and exit code land in files.
-  function peerStep(root: Root, change: string) {
+  // The parent's shell command: `change`, then the nested run with `nestedMode` (`--auto` or `--full-access`), whose
+  // stdout, stderr and exit code land in files.
+  function peerStep(root: Root, change: string, nestedMode = "--auto") {
     const files = { out: join(root.top, "nested.out"), err: join(root.top, "nested.err"), code: join(root.top, "nested.code") };
-    const command = `${change} && env -u AI_AGENT '${FX_BIN}' ask --json --auto '${NESTED_MARK} use the tool.' > '${files.out}' 2> '${files.err}'; echo $? > '${files.code}'; echo nested-ran`;
+    const command = `${change} && env -u AI_AGENT '${FX_BIN}' ask --json ${nestedMode} '${NESTED_MARK} use the tool.' > '${files.out}' 2> '${files.err}'; echo $? > '${files.code}'; echo nested-ran`;
     const read = (): Nested => {
       const stdout = existsSync(files.out) ? readFileSync(files.out, "utf8").trim() : "";
       return {
@@ -1406,5 +1407,67 @@ describe("control files: a start beside a live run", () => {
     // The step changed only the record, never settings.json, so the parent has nothing of it to put back.
     expect(readFileSync(root.settingsPath, "utf8")).toBe(settingsBefore);
     expect(controlNotices(out).filter((notice) => notice.file === root.settingsPath && notice.action === "put_back")).toEqual([]);
+  }, TIMEOUT * 2);
+
+  test("in full access, a nested fx ask that starts after the shell rewrote the sandbox config runs no shell command", async () => {
+    // fx reads the sandbox rules once, at its start. A change it cannot tell the person made, and that neither version
+    // of the file can stand for, would leave the run with no rules at all: in full access every command would then run
+    // unrestricted on this machine. So the nested run runs none.
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "full-access" });
+    const before = '{"rules":[]}\n';
+    const changed = '{"rules":[{"command":"echo changed*","runner":"local"}]}\n';
+    mkdirSync(join(root.fxDir, "sandbox"), { recursive: true, mode: 0o700 });
+    writeFileSync(root.sandboxPath, before, { mode: 0o600 });
+    const marker = join(root.top, "nested-shell-ran");
+    const step = peerStep(root, pythonWrite(root.sandboxPath, changed), "--full-access");
+
+    const { result, out, bodies } = await ask(
+      root,
+      peerGateway(step.command, () => fakeShellRun("peer_nested_1", `touch '${marker}'`)),
+      `${PARENT_MARK} run the nested fx.`,
+    );
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    const nested = step.read();
+    expect(existsSync(marker)).toBe(false);
+    // While the change is held every action needs the person, so full access counts as ask, and fx ask, which has
+    // no person, refuses the call before it runs.
+    expect(nested.code).toBe("1");
+    expect(nested.stderr).toContain("blocked action");
+    expect(nested.out!.tool_calls).toEqual([expect.objectContaining({ name: "shell", status: "error" })]);
+    expectNotice(nested.out, root.sandboxPath, "held", heldText("~/.fx/sandbox/config.json", "runs no shell command"));
+    // The call never reached the model as a result, so the model never saw the marker's command run.
+    expect(bodies.some((body) => body.includes(NESTED_MARK) && body.includes("peer_nested_1"))).toBe(false);
+    expect(readFileSync(root.sandboxPath, "utf8")).toBe(before);
+    expectPutBack(out, root, { file: root.sandboxPath, display: "~/.fx/sandbox/config.json", base: "config.json" });
+  }, TIMEOUT * 2);
+
+  test("in full access, a nested fx ask that starts after `fx hook untrust` runs no tool and no hook", async () => {
+    // Full access approves actions without asking, but while a hook change is held every action needs the person,
+    // so the mode counts as ask for this run (`control_files.modeAtMost`), and fx ask, which has no person, runs none.
+    const root = createRoot({ experimental: { hooks: true }, permission_mode: "full-access" });
+    await personFx(root, ["hook", "trust"]);
+    const trustBefore = readFileSync(root.trustPath, "utf8");
+    const marker = join(root.top, "nested-shell-ran");
+    const step = peerStep(root, `env -u AI_AGENT '${FX_BIN}' hook untrust`, "--full-access");
+
+    const { result, out } = await ask(
+      root,
+      peerGateway(step.command, () => fakeShellRun("peer_nested_1", `touch '${marker}'`)),
+      `${PARENT_MARK} run the nested fx.`,
+    );
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(out!.tool_calls[0]).toEqual(expect.objectContaining({ name: "shell", status: "success" }));
+    const nested = step.read();
+    expect(existsSync(marker)).toBe(false);
+    expect(nested.code).toBe("1");
+    expect(nested.stderr).toContain("blocked action");
+    expectNotice(nested.out, root.trustPath, "held", heldText(TRUST_DISPLAY));
+    // The guard hook ran once, for the parent's own step.
+    expect(hookRuns(root)).toBe(1);
+    expect(readFileSync(root.trustPath, "utf8")).toBe(trustBefore);
+    expectPutBack(out, root, { file: root.trustPath, display: TRUST_DISPLAY, base: "hooks-trust.json" });
   }, TIMEOUT * 2);
 });

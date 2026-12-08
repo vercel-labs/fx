@@ -37,6 +37,9 @@ pub fn narrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
     const toward_b = try compare.change(arena, item, a, b);
     if (toward_b.change == .narrows) return .{ .entries = b };
     if ((try compare.change(arena, item, b, a)).change == .narrows) return .{ .entries = a };
+    // No sandbox config runs commands on this machine, so nothing is not the narrower one: the sandbox places no
+    // command, and actions wait for the person (`control_files.sandboxUndecided`).
+    if (item == .sandbox) return .{ .entries = &.{}, .blocks = true };
     return .{ .entries = &.{} };
 }
 
@@ -177,6 +180,21 @@ test "of two trust files that differ, neither is taken, and actions wait for the
         try testing.expect(both.blocks);
     }
     try testing.expect(!(try narrower(arena, .hooks_trust, &less, &less)).blocks);
+}
+
+test "two sandbox configs where neither only narrows give no config and block actions" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const here = file("{\"floors\":[\"/w\"]}");
+    const there = file("{\"floors\":[\"/v\"]}");
+    const both = try narrower(arena, .sandbox, &here, &there);
+    try testing.expectEqual(@as(usize, 0), both.entries.len);
+    try testing.expect(both.blocks);
+    // Other whole files where neither side only narrows give nothing, which grants nothing, and need no person.
+    const mcp_a = file("{\"mcpServers\":{\"a\":{\"command\":\"x\"}}}");
+    const mcp_b = file("{\"mcpServers\":{\"b\":{\"command\":\"y\"}}}");
+    try testing.expect(!(try narrower(arena, .mcp, &mcp_a, &mcp_b)).blocks);
 }
 
 test "the narrower of two settings files keeps each key's narrower value, and of rules fx cannot order only what they deny or ask" {

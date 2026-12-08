@@ -454,6 +454,13 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
 /// changed file.
 fn readConfigText(self: *Policy, arena: Allocator, sandbox: *io_mod.VerifiedDir, config_path: []const u8) Allocator.Error!?[]const u8 {
     control_files.checkBeforeLoad();
+    // The rules are read once, here, so a held change that neither version of the file can stand for refuses every
+    // command for this run, also in full access: no config would run them on this machine.
+    if (control_files.sandboxUndecided()) {
+        debug_trace.logf("sandbox", "event=config_held effect=no_command_placed", .{});
+        try invalid(self, arena, "{s} changed while fx could not tell who changed it, so fx runs no shell command in this run. Decide about the change, then start fx again", .{config_path});
+        return null;
+    }
     switch (try control_files.acceptedBytes(arena, .sandbox)) {
         .disk => {},
         .absent => {

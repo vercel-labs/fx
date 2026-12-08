@@ -78,6 +78,12 @@ pub fn actionsNeedPerson() bool {
     return actions_need_person.load(.acquire);
 }
 
+/// Tests only: sets what a held start sets, so callers' handling of it can be tested alone.
+pub fn setActionsNeedPersonForTest(value: bool) void {
+    if (!@import("builtin").is_test) @compileError("tests only");
+    actions_need_person.store(value, .release);
+}
+
 fn noteNarrowingTaken(item: Item, changed_keys: []const []const u8) void {
     if (!items.appliedBy(item, changed_keys).contains(.permission_rules)) return;
     if (!allow_rules_paused.swap(true, .acq_rel)) debug_trace.logf("control_files", "allow rules paused: the permission rules narrowed outside this session", .{});
@@ -977,6 +983,14 @@ pub const Guard = struct {
         return self.loadable(item);
     }
 
+    /// Whether a start's held change to `item` still waits for the person, with neither side's state taken.
+    pub fn undecided(self: *Guard, item: Item) bool {
+        self.lock();
+        defer self.unlock();
+        const slot = &self.slots[@backingInt(item)];
+        return slot.blocks_actions and slot.state != .accepted;
+    }
+
     /// `mayLoad` for a loader on the UI thread: it never waits, and while another check runs the answer is "not now".
     pub fn mayLoadNow(self: *Guard, item: Item) bool {
         if (!self.mutex.tryLock()) return false;
@@ -1397,8 +1411,10 @@ const Collector = struct {
             .action = .held,
             .item = item,
             .file = guard.slots[@backingInt(item)].path,
-            .text = try self.arena.print("{f} changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. {s}", .{
+            .text = try self.arena.print("{f} changed while fx could not tell who changed it. Until you decide, fx {s} and asks you before every action; where no one can answer, actions do not run. {s}", .{
                 text_utils.terminalSafe(file),
+                // No sandbox config runs commands on this machine, so the sandbox's hold refuses every command.
+                if (item == .sandbox) "runs no shell command" else "runs none of its hooks",
                 if (guard.config.surface.personAnswers()) "Answer its question to decide." else "Run fx in a terminal to decide.",
             }),
         });
@@ -2094,5 +2110,43 @@ test "a start beside another run or after an unclean exit with the trust file ch
     try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
     try std.testing.expect(actionsNeedPerson());
     _ = try guard.answer(arena, asked.questions[0].id, true);
+    try std.testing.expect(!actionsNeedPerson());
+}
+
+test "a start after an unclean exit with the sandbox config changed both ways places no command and blocks actions until the person decides" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/sandbox");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/sandbox/config.json", .data = "{\"floors\":[\"/w\"]}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    {
+        const first = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+        try first.checkAndKeep(arena);
+        actedOnce(first);
+        first.deinit();
+    }
+    const stale = try record.writeMarker(alloc, try record.folder(arena, root), .{ .pid = 999_999_999, .start = 9 });
+    defer alloc.free(stale);
+    // Even a change that only moves the floor is neither side's alone: no config would run commands here.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/sandbox/config.json", .data = "{\"floors\":[\"/v\"]}" });
+
+    const guard = try Guard.init(alloc, .{ .surface = .tui, .profile_root = root, .home = home });
+    defer guard.deinit();
+    defer resumeAllowRules();
+    try guard.checkAndKeep(arena);
+    try std.testing.expect(guard.undecided(.sandbox));
+    try std.testing.expect(actionsNeedPerson());
+    const asked = try guard.check(arena);
+    try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
+    _ = try guard.answer(arena, asked.questions[0].id, true);
+    try std.testing.expect(!guard.undecided(.sandbox));
     try std.testing.expect(!actionsNeedPerson());
 }
