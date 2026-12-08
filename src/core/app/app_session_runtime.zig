@@ -644,34 +644,75 @@ pub const DroppedPrompts = struct {
     }
 };
 
-/// The one notice for `dropped`, written into `buf`, or empty when nothing was dropped. Fails only when `buf` is
-/// too small for it.
-fn droppedPromptsNotice(buf: []u8, dropped: DroppedPrompts) std.Io.Writer.Error![]const u8 {
+/// What one operation's notice says: a close's, or a session switch's.
+const PromptsNotice = struct {
+    /// Prompts that had not started, which no worker had.
+    unsent: usize = 0,
+    /// The prompts the root agent's worker had queued, which a switch leaves in the session it left, so they come
+    /// back when that session is reopened.
+    kept_queued: usize = 0,
+    /// Queued prompts that leave for good: a closed agent's, or a switch's stopped subagents'.
+    lost_queued: usize = 0,
+    /// Whose `lost_queued` they are. A switch names its subagents', so they read apart from the root's.
+    lost_from: enum { closed_agents, subagents } = .closed_agents,
+};
+
+/// The one notice for `notice`, written into `buf`, in this order: the prompts that had not started, the root's
+/// queued prompts, then the lost queued ones. Empty when nothing was dropped. Fails only when `buf` is too small.
+fn droppedPromptsNotice(buf: []u8, notice: PromptsNotice) std.Io.Writer.Error![]const u8 {
     var w = std.Io.Writer.fixed(buf);
-    if (dropped.unsent == 1) {
+    if (notice.unsent == 1) {
         try w.writeAll(dropped_unstarted_prompt_notice);
-    } else if (dropped.unsent > 1) {
-        try w.print("Your last {d} prompts had not started, so they were not sent.", .{dropped.unsent});
+    } else if (notice.unsent > 1) {
+        try w.print("Your last {d} prompts had not started, so they were not sent.", .{notice.unsent});
     }
-    if (dropped.queued > 0 and w.end > 0) try w.writeAll(" ");
-    if (dropped.queued == 1) {
-        try w.writeAll("1 queued prompt was not sent.");
-    } else if (dropped.queued > 1) {
-        try w.print("{d} queued prompts were not sent.", .{dropped.queued});
+    if (notice.kept_queued > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        if (notice.kept_queued == 1) {
+            try w.writeAll("1 queued prompt was not sent. It comes back when you reopen this session.");
+        } else {
+            try w.print("{d} queued prompts were not sent. They come back when you reopen this session.", .{notice.kept_queued});
+        }
+    }
+    if (notice.lost_queued > 0) {
+        if (w.end > 0) try w.writeAll(" ");
+        const kind = switch (notice.lost_from) {
+            .closed_agents => "",
+            .subagents => "subagent ",
+        };
+        if (notice.lost_queued == 1) {
+            try w.print("1 queued {s}prompt was not sent.", .{kind});
+        } else {
+            try w.print("{d} queued {s}prompts were not sent.", .{ notice.lost_queued, kind });
+        }
     }
     return w.buffered();
 }
 
-test "the dropped prompts notice names the unsent and the queued prompts in one line" {
-    var buf: [256]u8 = undefined;
+/// Room for the longest notice, with the largest count in each sentence.
+const prompts_notice_max_bytes = 384;
+
+test "the dropped prompts notice names each kind of prompt in one line, in order" {
+    var buf: [prompts_notice_max_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("", try droppedPromptsNotice(&buf, .{}));
     try std.testing.expectEqualStrings(dropped_unstarted_prompt_notice, try droppedPromptsNotice(&buf, .{ .unsent = 1 }));
     try std.testing.expectEqualStrings("Your last 3 prompts had not started, so they were not sent.", try droppedPromptsNotice(&buf, .{ .unsent = 3 }));
-    try std.testing.expectEqualStrings("1 queued prompt was not sent.", try droppedPromptsNotice(&buf, .{ .queued = 1 }));
+    // A close.
+    try std.testing.expectEqualStrings("1 queued prompt was not sent.", try droppedPromptsNotice(&buf, .{ .lost_queued = 1 }));
     try std.testing.expectEqualStrings(
         "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.",
-        try droppedPromptsNotice(&buf, .{ .unsent = 1, .queued = 2 }),
+        try droppedPromptsNotice(&buf, .{ .unsent = 1, .lost_queued = 2 }),
     );
+    // A switch.
+    try std.testing.expectEqualStrings("1 queued subagent prompt was not sent.", try droppedPromptsNotice(&buf, .{ .lost_queued = 1, .lost_from = .subagents }));
+    try std.testing.expectEqualStrings("2 queued subagent prompts were not sent.", try droppedPromptsNotice(&buf, .{ .lost_queued = 2, .lost_from = .subagents }));
+    try std.testing.expectEqualStrings("1 queued prompt was not sent. It comes back when you reopen this session.", try droppedPromptsNotice(&buf, .{ .kept_queued = 1 }));
+    try std.testing.expectEqualStrings(
+        "Your last 2 prompts had not started, so they were not sent. 3 queued prompts were not sent. They come back when you reopen this session. 1 queued subagent prompt was not sent.",
+        try droppedPromptsNotice(&buf, .{ .unsent = 2, .kept_queued = 3, .lost_queued = 1, .lost_from = .subagents }),
+    );
+    const max = std.math.maxInt(usize);
+    _ = try droppedPromptsNotice(&buf, .{ .unsent = max, .kept_queued = max, .lost_queued = max, .lost_from = .subagents });
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -1450,8 +1491,7 @@ pub fn Runtime(comptime App: type) type {
             if (keeps_process_model) try applyProcessModelOverride(app, agent);
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
-            noteDroppedUnstartedPrompt(app, agent);
-            try noteKeptQueuedPrompts(app, agent);
+            noteSwitchDroppedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
         }
 
@@ -1473,58 +1513,61 @@ pub fn Runtime(comptime App: type) type {
             noteSwitchSaveFailure(app, agent);
         }
 
-        /// Says how many prompts that had not started were not sent: the waiting one and the ones held behind
-        /// it. It says so in the session the switch opened, or in the one it kept when it failed. The worker never
-        /// had them, so the session the switch left keeps no record of them (R3.8).
-        fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
-            if (comptime !agents.hasAgentField(App, "session_persistence") or
-                !@hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts"))
+        /// Says, in the session a switch opened, in one notice, what the switch did not send: the prompts that
+        /// had not started, the root agent's queued prompts, which come back with the session it left, and its
+        /// stopped subagents' queued prompts, which do not (R3.8).
+        fn noteSwitchDroppedPrompts(app: *App, agent: *AppAgent) void {
+            var notice = takeSwitchDropped(agent);
+            if (comptime runtime_profile.allows(App, .durable_sessions) and
+                agents.hasAgentField(App, "session_persistence") and
+                @hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts"))
             {
-                return;
+                notice.kept_queued = agent.session_persistence.switch_kept_queued_prompts;
+                agent.session_persistence.switch_kept_queued_prompts = 0;
             }
-            var dropped: DroppedPrompts = .{ .unsent = agent.session_persistence.switch_dropped_unstarted_prompts };
-            agent.session_persistence.switch_dropped_unstarted_prompts = 0;
+            writePromptsNotice(app, notice);
+        }
+
+        /// Says how many prompts that had not started were not sent, and how many queued prompts the switch's
+        /// subagents had, in the session the switch kept when it failed. The worker never had the first, so the
+        /// session the switch left keeps no record of them (R3.8).
+        fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
+            writePromptsNotice(app, takeSwitchDropped(agent));
+        }
+
+        /// The prompts a switch dropped before they started and its subagents' queued prompts, which it then
+        /// forgets.
+        fn takeSwitchDropped(agent: *AppAgent) PromptsNotice {
+            var notice: PromptsNotice = .{ .lost_from = .subagents };
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return notice;
+            if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts")) {
+                notice.unsent = agent.session_persistence.switch_dropped_unstarted_prompts;
+                agent.session_persistence.switch_dropped_unstarted_prompts = 0;
+            }
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_queued_prompts")) {
-                dropped.queued = agent.session_persistence.switch_dropped_queued_prompts;
+                notice.lost_queued = agent.session_persistence.switch_dropped_queued_prompts;
                 agent.session_persistence.switch_dropped_queued_prompts = 0;
             }
-            noteDroppedPrompts(app, dropped);
+            return notice;
         }
 
-        /// Says on the screen, in one notice, how many prompts had not started and were not sent: the ones the
-        /// worker never had, which no session keeps, and the ones a stopped worker had queued (R3.8).
+        /// Says on the screen, in one notice, how many prompts a close dropped before they started: the ones the
+        /// closed agents waited to send, which no session keeps, and the ones their stopped workers had queued
+        /// (R3.8).
         pub fn noteDroppedPrompts(app: *App, dropped: DroppedPrompts) void {
+            writePromptsNotice(app, .{ .unsent = dropped.unsent, .lost_queued = dropped.queued });
+        }
+
+        fn writePromptsNotice(app: *App, notice: PromptsNotice) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            var body_buf: [256]u8 = undefined;
-            const written = droppedPromptsNotice(&body_buf, dropped) catch |err| return traceDroppedPromptsNoticeLost(dropped, err);
+            var body_buf: [prompts_notice_max_bytes]u8 = undefined;
+            const written = droppedPromptsNotice(&body_buf, notice) catch |err| return tracePromptsNoticeLost(notice, err);
             if (written.len == 0) return;
-            app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = written }, true) catch |err| traceDroppedPromptsNoticeLost(dropped, err);
+            app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = written }, true) catch |err| tracePromptsNoticeLost(notice, err);
         }
 
-        fn traceDroppedPromptsNoticeLost(dropped: DroppedPrompts, err: anyerror) void {
-            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} queued={d} err={s}", .{ dropped.unsent, dropped.queued, @errorName(err) });
-        }
-
-        fn noteKeptQueuedPrompts(app: *App, agent: *AppAgent) !void {
-            if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
-            if (comptime !agents.hasAgentField(App, "session_persistence") or
-                !@hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts"))
-            {
-                return;
-            }
-            const kept = agent.session_persistence.switch_kept_queued_prompts;
-            agent.session_persistence.switch_kept_queued_prompts = 0;
-            if (kept == 0) return;
-            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            var buf: [128]u8 = undefined;
-            var w = std.Io.Writer.fixed(&buf);
-            const body = if (kept == 1)
-                "1 queued prompt was not sent. It comes back when you reopen this session."
-            else blk: {
-                try w.print("{d} queued prompts were not sent. They come back when you reopen this session.", .{kept});
-                break :blk w.buffered();
-            };
-            try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = body }, true);
+        fn tracePromptsNoticeLost(notice: PromptsNotice, err: anyerror) void {
+            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} kept_queued={d} queued={d} err={s}", .{ notice.unsent, notice.kept_queued, notice.lost_queued, @errorName(err) });
         }
 
         fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !@import("app_agents_runtime.zig").SwitchStop {
@@ -2346,8 +2389,7 @@ pub fn Runtime(comptime App: type) type {
             startResumedSessionWarmup(app);
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
-            noteDroppedUnstartedPrompt(app, agent);
-            try noteKeptQueuedPrompts(app, agent);
+            noteSwitchDroppedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
             // What the conversion said shows in the session it opened, never
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
@@ -2468,8 +2510,7 @@ pub fn Runtime(comptime App: type) type {
             startResumedSessionWarmup(app);
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
-            noteDroppedUnstartedPrompt(app, agent);
-            try noteKeptQueuedPrompts(app, agent);
+            noteSwitchDroppedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
             return prompt;
         }

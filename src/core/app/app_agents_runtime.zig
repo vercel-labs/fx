@@ -3128,7 +3128,7 @@ pub fn Runtime(comptime App: type) type {
                     app.alloc.free(ids);
                 }
                 for (ids) |id| if (findChild(app, id)) |child| {
-                    prompts.add(try closeBranch(app, child));
+                    try closeBranch(app, child, &prompts);
                     any_dropped = true;
                 };
             }
@@ -3183,8 +3183,9 @@ pub fn Runtime(comptime App: type) type {
         /// instance (`tests/tla/agents_menu/spec/AgentsMenu.tla`
         /// CloseShowsRowAbove); the agent that started `child` does when
         /// `child` is not listed.
-        /// Returns the prompts the branch dropped before they started, for its caller's one notice.
-        fn closeBranch(app: *App, child: *ChildAgent) !DroppedPrompts {
+        /// Adds the prompts the branch dropped before they started to `total`, for its caller's one notice, as
+        /// soon as they are dropped, so a later failure does not lose them.
+        fn closeBranch(app: *App, child: *ChildAgent, total: *DroppedPrompts) !void {
             var branch: std.ArrayList(*ChildAgent) = .empty;
             defer branch.deinit(app.alloc);
             try branch.append(app.alloc, child);
@@ -3199,7 +3200,7 @@ pub fn Runtime(comptime App: type) type {
             const menu = &app.instances.agents_menu;
             stopSet(app, branch.items, null);
             debug_trace.eventf("host", "subagent_closed", .{}, "agent={s} subagents={d}", .{ child.id, branch.items.len - 1 });
-            const dropped = dropSet(app, branch.items);
+            total.add(dropSet(app, branch.items));
             // The list's highlight stays on its agent, not on whichever row
             // took the closed one's place, or moves to the agent on screen
             // when its agent closed.
@@ -3210,7 +3211,6 @@ pub fn Runtime(comptime App: type) type {
                 menu.window_start = @min(menu.window_start, menu.selected);
                 app.shell.render_requests.request(.footer);
             }
-            return dropped;
         }
 
         /// Stops `set`, agents each listed after the agent that started
