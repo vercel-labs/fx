@@ -2757,9 +2757,12 @@ not drop the cached prompt):
   LaunchAsksWhenShown). A session whose folder is gone resumes here at once
   with the line that says so, and one another fx holds fails busy, as
   before. The launch's first prompt (`fx -r <id> "<prompt>"`) waits for the
-  answer: it goes in the session the picker opens, the restart passes it on
-  as `fx --resume <id> -- <prompt>`, and a picker that closes without an
-  open leaves it in the composer, unsent. An update's restart
+  answer, and goes only in the launch's own session: `n` sends it there,
+  and the restart passes it on as `fx --resume <id> -- <prompt>`. Another
+  session the person opens gets it in its composer, unsent, as a picker
+  that closes without an open does, and a restart into another session
+  prints it to stderr instead of sending it, so nothing runs that the
+  person did not choose and the prompt is not lost. An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the

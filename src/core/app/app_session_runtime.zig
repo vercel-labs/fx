@@ -1850,7 +1850,11 @@ pub fn Runtime(comptime App: type) type {
             // the first one lands in a later poll.
             agent.session_persistence.session_picker.launch_pick = try app.alloc.dupe(u8, session_id);
             if (comptime agents.hasAgentField(App, "submission")) {
-                agent.submission.launch_prompt_waits = agent.submission.launch_prompt != null;
+                const waits = agent.submission.launch_prompt != null;
+                agent.submission.launch_prompt_waits = waits;
+                if (waits and !agent.submission.launch_prompt_session.set(session_id)) {
+                    debug_trace.logf("input", "event=launch_prompt_session_unknown bytes={d}", .{session_id.len});
+                }
             }
         }
 
@@ -2267,7 +2271,9 @@ pub fn Runtime(comptime App: type) type {
                     };
                     debug_trace.logf("session", "event=picker_folder_restart session={s}", .{question.request.session_id});
                     if (comptime @hasField(App, "session_folder_relaunch")) {
-                        relaunch.launch_prompt = takeWaitingLaunchPrompt(agent);
+                        if (takeWaitingLaunchPrompt(agent, question.request.session_id)) |prompt| {
+                            if (prompt.sends) relaunch.launch_prompt = prompt.text else relaunch.unsent_prompt = prompt.text;
+                        }
                         if (app.session_folder_relaunch) |*old| old.deinit(app.alloc);
                         app.session_folder_relaunch = relaunch;
                     } else relaunch.deinit(app.alloc);
@@ -2287,15 +2293,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The launch's first prompt while it waits for the answer (D112),
-        /// for the restart to pass on; null otherwise. Caller owns it.
-        fn takeWaitingLaunchPrompt(agent: *AppAgent) ?[]u8 {
+        /// for the restart into `session_id`: the restart sends it only when
+        /// it opens the launch's own session, and prints it otherwise so it is
+        /// not lost. Null when no prompt waits. Caller owns the prompt.
+        fn takeWaitingLaunchPrompt(agent: *AppAgent, session_id: []const u8) ?session_persistence.FolderRelaunch.Prompt {
             if (comptime !agents.hasAgentField(App, "submission")) return null;
             if (!agent.submission.launch_prompt_waits) return null;
             const prompt = agent.submission.launch_prompt orelse return null;
             agent.submission.launch_prompt = null;
             agent.submission.launch_prompt_waits = false;
-            debug_trace.logf("input", "event=launch_prompt_to_restart prompt_bytes={d}", .{prompt.len});
-            return prompt;
+            const sends = agent.submission.launch_prompt_session.is(session_id);
+            debug_trace.logf("input", "event=launch_prompt_to_restart sends={} prompt_bytes={d}", .{ sends, prompt.len });
+            return .{ .text = prompt, .sends = sends };
         }
 
         /// One loop turn of the picker's open: takes a finished worker
@@ -2561,9 +2570,12 @@ pub fn Runtime(comptime App: type) type {
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
-            // The person chose this session, so the launch's first prompt
-            // goes in it (D112).
-            if (comptime agents.hasAgentField(App, "submission")) agent.submission.launch_prompt_waits = false;
+            // The launch's first prompt goes in the launch's own session; any
+            // other session the person opened gets it in its composer, unsent
+            // (D112), as a picker that opens none does.
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.launch_prompt_session.is(v2.id())) agent.submission.launch_prompt_waits = false;
+            }
             startPendingResume(app, agent);
             if (startup_pick) {
                 if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();

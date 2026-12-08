@@ -1264,9 +1264,17 @@ pub const FolderRelaunch = struct {
     /// sends it in the session, as any launch prompt goes in. Owned by the
     /// app allocator; whoever holds the restart frees it with `deinit`.
     launch_prompt: ?[]u8 = null,
+    /// A launch prompt for another session than the one the restart opens:
+    /// fx prints it before the restart instead of sending it. Owned like
+    /// `launch_prompt`.
+    unsent_prompt: ?[]u8 = null,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
+
+    /// A waiting launch prompt for the restart, and whether it is for the
+    /// session the restart opens.
+    pub const Prompt = struct { text: []u8, sends: bool };
 
     pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
         var relaunch: FolderRelaunch = .{};
@@ -1281,6 +1289,8 @@ pub const FolderRelaunch = struct {
     pub fn deinit(self: *FolderRelaunch, alloc: Allocator) void {
         if (self.launch_prompt) |prompt| alloc.free(prompt);
         self.launch_prompt = null;
+        if (self.unsent_prompt) |prompt| alloc.free(prompt);
+        self.unsent_prompt = null;
         for (self.args) |arg| alloc.free(arg);
         if (self.args.len > 0) alloc.free(self.args);
         self.args = &.{};

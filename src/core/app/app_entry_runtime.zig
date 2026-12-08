@@ -614,6 +614,7 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     defer alloc.free(argv);
+    writeUnsentLaunchPrompt(alloc, deps, relaunch);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
@@ -624,6 +625,20 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
         .environ_map = if (relaunch_environ) |*environ| environ else null,
     });
     writeFolderRelaunchFailure(deps, err, relaunch);
+}
+
+/// The launch's first prompt was for another session than the one the
+/// restart opens (D112), so the restart does not send it. It goes to stderr,
+/// which stays in the terminal's scrollback, so it is not lost (R3.8).
+fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    const prompt = relaunch.unsent_prompt orelse return;
+    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart prompt_bytes={d}", .{prompt.len});
+    const message = alloc.print(
+        "fx: the first prompt of the launch was for another session, so it was not sent:\n{f}\n",
+        .{text_utils.terminalSafe(prompt)},
+    ) catch return writeStderr(deps, "fx: the first prompt of the launch was for another session, so it was not sent.\n");
+    defer alloc.free(message);
+    writeStderr(deps, message);
 }
 
 fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {

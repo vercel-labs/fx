@@ -16,6 +16,7 @@ import { bunSpawnFx } from "./fx-spawn";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -1192,6 +1193,84 @@ test.skipIf(!tmuxAvailable())(
       active = null;
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.other]]);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a launch prompt goes only to the launch's session: another session opened after Esc gets it in its composer, unsent (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      await saveSessionIn(fixture, fixture.other, "OTHER_START");
+      active = await launchResumeInOther(fixture, "FOLDER_PWD");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume") && text.includes("OTHER_START");
+      }, TIMEOUT);
+      // The newer session lists first, above the launch's.
+      await active.sendKeys("Up");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("session resumed: OTHER_START") && composerContains(text, "FOLDER_PWD");
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a restart into another session than the launch's sends no launch prompt and prints it so it is not lost (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    const third = join(fixture.root, "projC");
+    mkdirSync(third, { recursive: true });
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      await saveSessionIn(fixture, third, "THIRD_START");
+      active = await launchResumeInOther(fixture, "FOLDER_PWD");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("enter resume") && text.includes("THIRD_START");
+      }, TIMEOUT);
+      await active.sendKeys("Up");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(third)), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(third)) && text.includes("session resumed: THIRD_START") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toContain("FOLDER_PWD");
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(pwdRequests(fixture)).toHaveLength(0);
       passed = true;
     } finally {
       if (active) await active.kill();

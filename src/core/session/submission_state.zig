@@ -118,10 +118,11 @@ test "a prompt waits for its skill refresh only until the limit" {
 pub const LaunchPromptStep = enum {
     submit,
     /// The picker asks where the launch's session works (D112): the prompt
-    /// waits for the session the person opens there.
+    /// waits for the person to open that session.
     wait,
-    /// The picker closed and opened none: the prompt goes to the composer,
-    /// unsent, so nothing runs that the person did not choose.
+    /// The picker closed and opened none, or opened another session: the
+    /// prompt goes to the composer, unsent, so nothing runs that the person
+    /// did not choose.
     to_composer,
 };
 
@@ -135,6 +136,41 @@ test "a launch prompt waits for the picker's open, and goes to the composer when
     try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, true));
     try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(true, true));
     try std.testing.expectEqual(LaunchPromptStep.to_composer, launchPromptStep(true, false));
+}
+
+/// A session id the launch prompt is for, kept without an allocation.
+pub const LaunchSession = struct {
+    const max_bytes = 256;
+    buf: [max_bytes]u8 = undefined,
+    len: usize = 0,
+
+    /// Keeps `id`; false, keeping none, when it is too long for an id.
+    pub fn set(self: *LaunchSession, id: []const u8) bool {
+        if (id.len == 0 or id.len > max_bytes) {
+            self.len = 0;
+            return false;
+        }
+        @memcpy(self.buf[0..id.len], id);
+        self.len = id.len;
+        return true;
+    }
+
+    /// Whether the prompt is for session `id`.
+    pub fn is(self: *const LaunchSession, id: []const u8) bool {
+        return self.len > 0 and std.mem.eql(u8, self.buf[0..self.len], id);
+    }
+};
+
+test "a launch prompt is only for the session the launch named (D112)" {
+    var session: LaunchSession = .{};
+    try std.testing.expect(!session.is("abc"));
+    try std.testing.expect(session.set("abc"));
+    try std.testing.expect(session.is("abc"));
+    try std.testing.expect(!session.is("abd"));
+    try std.testing.expect(!session.is(""));
+    const long: [LaunchSession.max_bytes + 1]u8 = @splat('a');
+    try std.testing.expect(!session.set(&long));
+    try std.testing.expect(!session.is("abc"));
 }
 
 /// What the composer sends when Enter is pressed.
@@ -202,8 +238,11 @@ pub const State = struct {
     /// screen. Owned by the app allocator.
     launch_prompt: ?[]u8 = null,
     /// The launch's session works in another folder, so its prompt waits
-    /// for the session the person opens from the picker (D112).
+    /// for the picker (D112).
     launch_prompt_waits: bool = false,
+    /// The session the waiting launch prompt is for. Only that session
+    /// gets it; another the person opens gets it in its composer, unsent.
+    launch_prompt_session: LaunchSession = .{},
     retry_after_auth: bool = false,
     compaction_pending: bool = false,
     /// Identity only; auth retains its existing pending execution flag.
